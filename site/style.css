@@ -7,7 +7,6 @@
 }
 
 @font-face { font-family: OpenMono; src: url(assets/openmono-Regular.woff2) format("woff2"); font-weight: 400; font-display: swap; }
-@font-face { font-family: OpenMono; src: url(assets/openmono-SemiBold.woff2) format("woff2"); font-weight: 600; font-display: swap; }
 
 :root {
   --red: #c8102e;
@@ -93,11 +92,9 @@ button { font: inherit; color: inherit; background: none; border: 0; cursor: poi
 
 /* Themes */
 .themes { padding: clamp(64px, 11vh, 128px) 0; }
-.themes[data-theme=terminal] { background: #0b0c0b; color: #d6d9d4; }
-.themes[data-theme=glass] { background: linear-gradient(120deg, #bfe3f5, #d9d2f6 55%, #f8d9cc); }
 .themes[data-theme=classic] { background: #9c9cce; }
 .themes [class^=for-] { display: none; }
-[data-theme=macos] .for-macos, [data-theme=glass] .for-glass, [data-theme=classic] .for-classic, [data-theme=terminal] .for-terminal { display: revert !important; }
+[data-theme=macos] .for-macos, [data-theme=classic] .for-classic { display: revert !important; }
 .themes .wrap { display: grid; grid-template-columns: minmax(0, 5fr) minmax(0, 8fr); gap: clamp(32px, 5vw, 88px); align-items: start; }
 .themes-text { position: sticky; top: calc(var(--bar) + 48px); }
 .themes-text h2 { font-size: clamp(1.625rem, 2.7vw, 2.375rem); }
@@ -105,12 +102,9 @@ button { font: inherit; color: inherit; background: none; border: 0; cursor: poi
 .switch { display: inline-flex; flex-wrap: wrap; margin-top: 28px; padding: 3px; border-radius: 10px; background: rgb(128 140 145 / .22); }
 .switch button { min-height: 42px; padding: 0 14px; border-radius: 7px; font-weight: 600; }
 .switch button[aria-pressed=true] { background: #fff; color: var(--ink); }
-[data-theme=terminal] .switch button[aria-pressed=true] { background: #8fd694; color: #0b0c0b; }
 figure img { display: block; width: 100%; height: auto; border-radius: 12px; box-shadow: 0 0 0 1px rgb(128 140 145 / .35), 0 24px 60px -24px rgb(20 30 35 / .35); }
 figcaption { margin-top: 14px; font-size: .875rem; color: var(--soft); }
-[data-theme=terminal] figcaption { color: #868c86; }
-
-[data-theme=glass] figcaption, [data-theme=classic] figcaption { color: var(--ink); }
+[data-theme=classic] figcaption { color: var(--ink); }
 [data-theme=classic] figure img { border-radius: 0; }
 
 /* Recorder */

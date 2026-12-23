@@ -44,14 +44,13 @@ function words(metric, s) {
 }
 
 // Drawing, in points on a bar 22 points tall
-let mono = false;
 const ruler = document.createElement("canvas").getContext("2d");
-const family = () => mono ? "OpenMono, ui-monospace, monospace" : "-apple-system, system-ui, sans-serif";
+const FAMILY = "-apple-system, system-ui, sans-serif";
 const widths = new Map();
 function width(text, size, weight) {
-  const key = `${mono}${size}${weight}${text}`;
+  const key = `${size}${weight}${text}`;
   if (!widths.has(key)) {
-    ruler.font = `${weight} ${size}px ${family()}`;
+    ruler.font = `${weight} ${size}px ${FAMILY}`;
     widths.set(key, ruler.measureText(text).width);
   }
   return widths.get(key);
@@ -67,7 +66,7 @@ function graph(metric) {
   const high = Math.max(least, ...lines.flat());
   return rect(0, 17.5, POINTS, .5, .4) + lines.map((line, n) => {
     const path = line.map((v, i) => `${i + .5},${(17.5 - (v - low) / (high - low) * 13).toFixed(2)}`).join(" ");
-    return (n ? "" : `<polygon points="0.5,18 ${path} ${POINTS - .5},18" opacity="${mono ? .3 : .45}"/>`)
+    return (n ? "" : `<polygon points="0.5,18 ${path} ${POINTS - .5},18" opacity=".45"/>`)
       + `<polyline points="${path}" fill="none" stroke="currentColor" stroke-linejoin="round"/>`;
   }).join("");
 }
@@ -106,7 +105,7 @@ function bars(metric) {
 
 function draw({ metric, look }) {
   const s = latest(), m = METRICS[metric], value = words(metric, s);
-  const caption = mono ? m.short.toLowerCase() : m.short;
+  const caption = m.short;
   const room = Math.max(width(m.widest, 12, 400), width(value, 12, 400));
   let w, body;
   if (look === "value") {
@@ -154,7 +153,7 @@ function draw({ metric, look }) {
     if (look === "graphValue") { w += 4 + room; body += text(w, 15.2, value, 12, 400, 1, "end"); }
   }
   w = Math.ceil(w * 2) / 2;
-  return `<svg viewBox="0 0 ${w} 22" style="aspect-ratio:${w}/22" fill="currentColor" font-family="${family()}" aria-hidden="true">${body}</svg>`;
+  return `<svg viewBox="0 0 ${w} 22" style="aspect-ratio:${w}/22" fill="currentColor" font-family="${FAMILY}" aria-hidden="true">${body}</svg>`;
 }
 
 // Composer
@@ -274,8 +273,6 @@ for (const button of document.querySelectorAll("[data-set]")) {
     const theme = button.dataset.set;
     $("themes").dataset.theme = theme;
     for (const other of document.querySelectorAll("[data-set]")) other.setAttribute("aria-pressed", other === button);
-    mono = theme === "terminal";
-    tick();
   };
 }
 
