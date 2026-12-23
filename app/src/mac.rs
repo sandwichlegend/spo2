@@ -3,20 +3,35 @@
 use std::ffi::{CString, c_char, c_int};
 
 unsafe extern "C" {
-    fn spo2_text_width(text: *const c_char, size: f64, bold: c_int, mono: c_int) -> f64;
+    fn spo2_font_add(bytes: *const u8, count: usize);
+    fn spo2_text_width(text: *const c_char, size: f64, bold: c_int, face: c_int) -> f64;
     fn spo2_text_draw(
         alpha: *mut u8, width: c_int, height: c_int, scale: f64, x: f64, baseline: f64,
-        text: *const c_char, size: f64, bold: c_int, mono: c_int, opacity: f64,
+        text: *const c_char, size: f64, bold: c_int, face: c_int, opacity: f64,
     );
     fn spo2_status_item_place(place: *mut f64) -> bool;
     fn spo2_on_outside_click(clicked: extern "C" fn());
+}
+
+/// The numbers match the enum in `native/mac.h`.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Face {
+    System = 0,
+    OpenMono = 1,
+    Geneva = 2,
+}
+
+/// Makes a font file built into the app available to [`Font`].
+pub fn add_font(file: &'static [u8]) {
+    // SAFETY: the bytes live as long as the program, and the function only reads them.
+    unsafe { spo2_font_add(file.as_ptr(), file.len()) }
 }
 
 #[derive(Clone, Copy)]
 pub struct Font {
     pub size: f32,
     pub bold: bool,
-    pub mono: bool,
+    pub face: Face,
 }
 
 fn c_text(text: &str) -> CString {
@@ -28,7 +43,7 @@ impl Font {
     pub fn width(self, text: &str) -> f32 {
         let text = c_text(text);
         // SAFETY: `text` is NUL-terminated and outlives the call.
-        unsafe { spo2_text_width(text.as_ptr(), self.size.into(), self.bold.into(), self.mono.into()) as f32 }
+        unsafe { spo2_text_width(text.as_ptr(), self.size.into(), self.bold.into(), self.face as c_int) as f32 }
     }
 
     /// Adds `text` to `coverage`, one byte per pixel in rows of `width`.
@@ -42,7 +57,7 @@ impl Font {
             spo2_text_draw(
                 coverage.as_mut_ptr(), width as c_int, (coverage.len() / width) as c_int, scale.into(),
                 at[0].into(), at[1].into(), text.as_ptr(), self.size.into(), self.bold.into(),
-                self.mono.into(), opacity.into(),
+                self.face as c_int, opacity.into(),
             );
         }
     }

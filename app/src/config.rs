@@ -29,8 +29,19 @@ pub enum Look {
     /// Two short lines: a caption over the value, or up over down.
     Stacked,
     Bar,
+    /// A bar that fills upwards.
+    Column,
+    Ring,
+    RingValue,
+    /// A dial open at the bottom.
+    Gauge,
+    Pie,
+    /// A disc that grows.
+    Disc,
     Graph,
     GraphValue,
+    /// History as separate bars.
+    Bars,
     Cores,
 }
 
@@ -38,13 +49,31 @@ pub enum Look {
 #[serde(rename_all = "snake_case")]
 pub enum Theme {
     Native,
+    Glass,
+    Classic,
     Mono,
+}
+
+impl Theme {
+    pub const ALL: [Theme; 4] = [Theme::Native, Theme::Glass, Theme::Classic, Theme::Mono];
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Theme::Native => "macOS",
+            Theme::Glass => "Liquid Glass",
+            Theme::Classic => "Classic",
+            Theme::Mono => "Terminal",
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct Item {
     pub metric: Metric,
     pub look: Look,
+    /// Hidden until the metric needs attention.
+    #[serde(default)]
+    pub quiet: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -96,12 +125,16 @@ impl Metric {
     pub fn looks(self) -> &'static [Look] {
         use Look::*;
         match self {
-            Metric::Cpu => &[Value, Labelled, Stacked, Bar, Graph, GraphValue, Cores],
-            Metric::Gpu | Metric::Memory => &[Value, Labelled, Stacked, Bar, Graph, GraphValue],
-            Metric::Clock | Metric::Temperature | Metric::Power => &[Value, Labelled, Stacked, Graph, GraphValue],
-            Metric::Network | Metric::Disk => &[Stacked, Value, Graph],
+            Metric::Cpu => &[
+                Value, Labelled, Stacked, Bar, Column, Ring, RingValue, Gauge, Pie, Disc, Graph, GraphValue, Bars, Cores,
+            ],
+            Metric::Gpu | Metric::Memory | Metric::Temperature => &[
+                Value, Labelled, Stacked, Bar, Column, Ring, RingValue, Gauge, Pie, Disc, Graph, GraphValue, Bars,
+            ],
+            Metric::Clock | Metric::Power => &[Value, Labelled, Stacked, Graph, GraphValue, Bars],
+            Metric::Network | Metric::Disk => &[Stacked, Value, Graph, Bars],
             Metric::Fan => &[Value, Labelled, Stacked],
-            Metric::Battery => &[Value, Labelled, Stacked, Bar],
+            Metric::Battery => &[Value, Labelled, Stacked, Bar, Column, Ring, RingValue, Gauge, Pie, Disc],
         }
     }
 }
@@ -113,7 +146,14 @@ impl Look {
             Look::Labelled => "Label",
             Look::Stacked => "Stacked",
             Look::Bar => "Bar",
+            Look::Column => "Column",
+            Look::Ring => "Doughnut",
+            Look::RingValue => "Doughnut + value",
+            Look::Gauge => "Gauge",
+            Look::Pie => "Pie",
+            Look::Disc => "Circle",
             Look::Graph => "Graph",
+            Look::Bars => "Bar chart",
             Look::GraphValue => "Graph + value",
             Look::Cores => "Cores",
         }
@@ -122,7 +162,7 @@ impl Look {
 
 impl Default for Config {
     fn default() -> Self {
-        let item = |metric, look| Item { metric, look };
+        let item = |metric, look| Item { metric, look, quiet: false };
         Self {
             items: vec![
                 item(Metric::Cpu, Look::GraphValue),

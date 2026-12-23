@@ -104,7 +104,7 @@ impl Skin {
 
     pub fn font(&self, size: f32, weight: f32) -> TextStyle {
         if self.mono {
-            TextStyle::new(size - 0.5, weight.min(500.0)).family(Family::SystemMono)
+            TextStyle::new(size - 0.5, if weight > 500.0 { 600.0 } else { 400.0 }).family(Family::Named("OpenMono"))
         } else {
             TextStyle::new(size, weight).family(SYSTEM).features("'tnum' 1")
         }

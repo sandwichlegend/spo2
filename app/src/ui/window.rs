@@ -24,7 +24,7 @@ pub fn view(ui: &Ui, cx: &mut Cx<Ui>) -> El {
     for (page, name) in [(Page::Overview, "Overview"), (Page::MenuBar, "Menu bar"), (Page::General, "General")] {
         tabs = tabs.child(choice(&skin, name, name, ui.page == page, move |ui, _| ui.go(page)).role("tab"));
     }
-    let up = ui.frame.as_ref().map(|f| format!("{} {}", skin.say("Up"), uptime(f.now.uptime_secs))).unwrap_or_default();
+    let up = ui.frame.as_ref().map(|f| format!("{} {}", skin.say("Up"), uptime(f.now().uptime_secs))).unwrap_or_default();
     let bar = row()
         .key("bar")
         .w_full()
@@ -51,8 +51,7 @@ pub fn view(ui: &Ui, cx: &mut Cx<Ui>) -> El {
 }
 
 fn overview(ui: &Ui, skin: &Skin) -> El {
-    let Some(frame) = &ui.frame else { return sections::waiting(skin) };
-    let s = &*frame.now;
+    let Some(s) = ui.shown() else { return sections::waiting(skin) };
     let gap = if skin.mono { 28.0 } else { 12.0 };
     let column = |key: &'static str| col().key(key).grow(1.0).flex_basis(0.0).min_w(0.0).gap(12.0);
     row()
@@ -65,7 +64,7 @@ fn overview(ui: &Ui, skin: &Skin) -> El {
                 .child(sections::cpu(ui, skin, s))
                 .child(sections::memory_use(skin, s))
                 .child(sections::network(ui, skin, s))
-                .child(sections::tasks(skin, "top-cpu", "Top by CPU", &frame.top_cpu, sections::by_cpu)),
+                .child(sections::tasks(skin, "top-cpu", "Top by CPU", s.top_cpu(), sections::by_cpu)),
         )
         .child(
             column("right")
@@ -73,7 +72,7 @@ fn overview(ui: &Ui, skin: &Skin) -> El {
                 .child(sections::sensors(ui, skin, s))
                 .children(sections::battery(skin, s))
                 .child(sections::disk(ui, skin, s))
-                .child(sections::tasks(skin, "top-memory", "Top by memory", &frame.top_memory, sections::by_memory)),
+                .child(sections::tasks(skin, "top-memory", "Top by memory", s.top_memory(), sections::by_memory)),
         )
 }
 
@@ -99,10 +98,10 @@ fn menu_bar(ui: &Ui, skin: &Skin) -> El {
         })
         .build(&kit);
     let mut add = row().key("add").w_full().flex_wrap().gap(6.0);
-    let present = |m: &Metric| ui.frame.as_ref().is_none_or(|f| m.present(&f.now));
+    let present = |m: &Metric| ui.frame.as_ref().is_none_or(|f| m.present(f.now()));
     for metric in Metric::ALL.into_iter().filter(present) {
         add = add.child(button(skin, metric.name(), &format!("+ {}", metric.name()), move |ui, _| {
-            ui.edit(|config| config.items.push(Item { metric, look: metric.looks()[0] }));
+            ui.edit(|config| config.items.push(Item { metric, look: metric.looks()[0], quiet: false }));
         }));
     }
     let strip = row().key("strip").w_full().h(40.0).center().children(ui.whole.as_ref().map(|p| picture(skin, p)));
@@ -176,7 +175,7 @@ fn general(ui: &Ui, skin: &Skin) -> El {
             .child(control)
     };
     let mut themes = row().key("themes").role("radiogroup").label("Theme").gap(4.0);
-    for (theme, name) in [(Theme::Native, "macOS"), (Theme::Mono, "Terminal")] {
+    for (theme, name) in Theme::ALL.map(|t| (t, t.name())) {
         themes = themes.child(choice(skin, name, name, ui.config.theme == theme, move |ui, _| ui.edit(|c| c.theme = theme)));
     }
     let mut paces = row().key("paces").role("radiogroup").label("Update every").gap(4.0);

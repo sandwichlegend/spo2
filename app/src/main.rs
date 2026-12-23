@@ -6,6 +6,7 @@ mod engine;
 mod frame;
 mod mac;
 mod monitor;
+mod recorder;
 mod strip;
 mod ui;
 
@@ -168,19 +169,21 @@ fn on_reopen(_: &mut Ui, window_visible: bool, _: &mut Tx) -> bool {
     !window_visible
 }
 
-/// Two seconds of real readings, for headless snapshots and tests.
+/// Two seconds of real readings, for tests.
+#[cfg(not(feature = "snapshots"))]
 fn sample_frame() -> Arc<Frame> {
     let mut engine = engine::Engine::new();
-    let mut history = frame::History::default();
     engine.sample(true);
-    for _ in 0..40 {
+    let past = (0..40).map(|_| {
         std::thread::sleep(Duration::from_millis(50));
-        history.push(&engine.sample(false));
-    }
-    let now = engine.sample(true);
-    let (top_cpu, top_memory) = (now.top_cpu().to_vec(), now.top_memory().to_vec());
-    Arc::new(Frame { now, history, top_cpu, top_memory })
+        Arc::from(engine.sample(true))
+    });
+    Arc::new(Frame::new(past.collect(), recorder::Record::default()))
 }
+
+/// Four made-up minutes, so pictures of the app show no one's processes.
+#[cfg(feature = "snapshots")]
+fn sample_frame() -> Arc<Frame> { engine::demo::frame() }
 
 /// State for headless snapshots. Nobody listens for its edits.
 fn sample() -> Ui {
@@ -202,7 +205,14 @@ const SCENES: &[Scene] = &[
     ("mono-general", |ui| { mono(ui); ui.go(Page::General) }),
 ];
 
+/// Built in, because few Macs have it installed. Licensed under `assets/OpenMono-OFL.txt`.
+const OPENMONO: &[&[u8]] =
+    &[include_bytes!("../assets/OpenMono-Regular.ttf"), include_bytes!("../assets/OpenMono-SemiBold.ttf")];
+
 fn main() {
+    for file in OPENMONO {
+        mac::add_font(file);
+    }
     rune::set_app_id("dev.spo2.SpO2");
     let args: Vec<String> = std::env::args().skip(1).collect();
     let has = |name: &str| args.iter().any(|a| a == name);
@@ -211,11 +221,12 @@ fn main() {
     let window = AppSpec {
         min_size: Some(window::MIN_SIZE),
         scenes: SCENES,
+        fonts: OPENMONO,
         on_key: Some(on_window_key),
         ..AppSpec::new("SpO2", window::SIZE, sample, window::view)
     };
     if headless {
-        let popover = AppSpec { scenes: SCENES, ..AppSpec::new("SpO2", (panel::WIDTH, 900.0), sample, panel::view) };
+        let popover = AppSpec { scenes: SCENES, fonts: OPENMONO, ..AppSpec::new("SpO2", (panel::WIDTH, 900.0), sample, panel::view) };
         App::new(if has("--panel") { popover } else { window }).run();
         return;
     }

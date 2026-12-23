@@ -3,7 +3,7 @@
 use rune::{El, col, el, row, text};
 
 use super::Ui;
-use super::parts::{cores, graph, keyed, note, pair, reading, section, stack};
+use super::parts::{cores, graph, keyed, note, pair, section, stack};
 use super::skin::Skin;
 use crate::engine::{Snapshot, Task, known};
 use crate::frame::{Series, degrees, ghz, memory, memory_percent, percent, rate, rpm, storage, uptime, watts};
@@ -13,7 +13,7 @@ const GRAPH: f32 = 44.0;
 pub fn cpu(ui: &Ui, skin: &Skin, s: &Snapshot) -> El {
     const SERIES: &[Series] = &[Series::Cpu];
     let load = s.load.map(|v| format!("{v:.1}")).join(" ");
-    section(skin, "cpu", "CPU", reading(ui, "cpu-graph", SERIES, percent(s.cpu_usage)), vec![
+    section(skin, "cpu", "CPU", percent(s.cpu_usage), vec![
         graph(ui, skin, "cpu-graph", SERIES, GRAPH),
         cores(skin, s.cores(), 26.0),
         note(skin, "split", skin.say(&format!(
@@ -24,7 +24,7 @@ pub fn cpu(ui: &Ui, skin: &Skin, s: &Snapshot) -> El {
 
 pub fn gpu(ui: &Ui, skin: &Skin, s: &Snapshot) -> El {
     const SERIES: &[Series] = &[Series::Gpu];
-    section(skin, "gpu", "GPU", reading(ui, "gpu-graph", SERIES, percent(s.gpu_usage)), vec![
+    section(skin, "gpu", "GPU", percent(s.gpu_usage), vec![
         graph(ui, skin, "gpu-graph", SERIES, GRAPH),
         // An idle GPU is powered off and has no clock.
         pair(skin, "clock", "Clock", if s.gpu_usage == 0.0 { skin.say("Off") } else { ghz(s.gpu_mhz) }),
@@ -62,8 +62,8 @@ pub fn memory_use(skin: &Skin, s: &Snapshot) -> El {
 pub fn sensors(ui: &Ui, skin: &Skin, s: &Snapshot) -> El {
     const HEAT: &[Series] = &[Series::Temperature];
     const POWER: &[Series] = &[Series::Power];
-    let heat = reading(ui, "heat-graph", HEAT, degrees(s.cpu_temp));
-    let power = reading(ui, "power-graph", POWER, watts(s.system_watts));
+    let heat = degrees(s.cpu_temp);
+    let power = watts(s.system_watts);
     let half = |key, graph: El, line: El| col().key(key).grow(1.0).flex_basis(0.0).min_w(0.0).gap(6.0).child(line).child(graph);
     let mut body = vec![
         row()
@@ -90,8 +90,7 @@ fn traffic(
     ui: &Ui, skin: &Skin, keys: [&'static str; 2], title: &str, series: &'static [Series], names: [&str; 2], now: [f32; 2],
 ) -> (El, Vec<El>) {
     let words = |v: f32| rate(v) + "/s";
-    let at = reading(ui, keys[1], series, String::new());
-    let head = section(skin, keys[0], title, at, vec![graph(ui, skin, keys[1], series, GRAPH)]);
+    let head = section(skin, keys[0], title, String::new(), vec![graph(ui, skin, keys[1], series, GRAPH)]);
     let legend = [0, 1].map(|i| keyed(skin, names[i], Some(skin.series[i]), names[i], words(now[i])));
     (head, legend.into())
 }

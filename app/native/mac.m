@@ -3,12 +3,14 @@
 #import <AppKit/AppKit.h>
 #include "mac.h"
 
-static CTLineRef make_line(const char *text, double size, int bold, int mono) {
+static CTLineRef make_line(const char *text, double size, int bold, int face) {
     NSString *string = [NSString stringWithUTF8String:text];
     if (string == nil) return NULL;
     NSFontWeight weight = bold ? NSFontWeightSemibold : NSFontWeightMedium;
-    NSFont *font = mono ? [NSFont monospacedSystemFontOfSize:size weight:weight]
-                        : [NSFont monospacedDigitSystemFontOfSize:size weight:weight];
+    NSFont *font = nil;
+    if (face == SPO2_OPENMONO) font = [NSFont fontWithName:bold ? @"OpenMono-SemiBold" : @"OpenMono-Regular" size:size];
+    if (face == SPO2_GENEVA) font = [NSFont fontWithName:@"Geneva" size:size];
+    if (font == nil) font = [NSFont monospacedDigitSystemFontOfSize:size weight:weight];
     NSDictionary *attributes = @{
         (__bridge id)kCTFontAttributeName : font,
         (__bridge id)kCTForegroundColorFromContextAttributeName : @YES,
@@ -17,9 +19,17 @@ static CTLineRef make_line(const char *text, double size, int bold, int mono) {
     return CTLineCreateWithAttributedString((__bridge CFAttributedStringRef)line);
 }
 
-double spo2_text_width(const char *text, double size, int bold, int mono) {
+void spo2_font_add(const uint8_t *bytes, size_t count) {
+    CGDataProviderRef data = CGDataProviderCreateWithData(NULL, bytes, count, NULL);
+    CGFontRef font = CGFontCreateWithDataProvider(data);
+    if (font != NULL) CTFontManagerRegisterGraphicsFont(font, NULL);
+    CGFontRelease(font);
+    CGDataProviderRelease(data);
+}
+
+double spo2_text_width(const char *text, double size, int bold, int face) {
     @autoreleasepool {
-        CTLineRef line = make_line(text, size, bold, mono);
+        CTLineRef line = make_line(text, size, bold, face);
         if (line == NULL) return 0;
         double width = CTLineGetTypographicBounds(line, NULL, NULL, NULL);
         CFRelease(line);
@@ -29,12 +39,12 @@ double spo2_text_width(const char *text, double size, int bold, int mono) {
 
 // Adds text to a one-byte-per-pixel coverage buffer. `x` and `baseline` are points from the top left.
 void spo2_text_draw(uint8_t *alpha, int width, int height, double scale, double x, double baseline,
-                    const char *text, double size, int bold, int mono, double opacity) {
+                    const char *text, double size, int bold, int face, double opacity) {
     @autoreleasepool {
         CGContextRef context = CGBitmapContextCreate(alpha, width, height, 8, width, NULL,
                                                      (CGBitmapInfo)kCGImageAlphaOnly);
         if (context == NULL) return;
-        CTLineRef line = make_line(text, size, bold, mono);
+        CTLineRef line = make_line(text, size, bold, face);
         if (line != NULL) {
             CGContextScaleCTM(context, scale, scale);
             CGContextSetAlpha(context, opacity);

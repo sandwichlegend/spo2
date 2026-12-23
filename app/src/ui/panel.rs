@@ -20,8 +20,7 @@ pub fn view(ui: &Ui, cx: &mut Cx<Ui>) -> El {
         .padding(if skin.mono { 14.0 } else { 10.0 })
         .gap(if skin.mono { 6.0 } else { 8.0 });
     let mut up = String::new();
-    if let Some(frame) = &ui.frame {
-        let s = &*frame.now;
+    if let Some(s) = ui.shown() {
         up = format!("{} {}", skin.say("Up"), uptime(s.uptime_secs));
         body = body
             .child(sections::cpu(ui, &skin, s))
@@ -31,7 +30,7 @@ pub fn view(ui: &Ui, cx: &mut Cx<Ui>) -> El {
             .child(sections::network(ui, &skin, s))
             .child(sections::disk(ui, &skin, s))
             .children(sections::battery(&skin, s))
-            .child(sections::tasks(&skin, "top-cpu", "Top processes", &frame.top_cpu[..frame.top_cpu.len().min(5)], sections::by_cpu));
+            .child(sections::tasks(&skin, "top-cpu", "Top processes", &s.top_cpu()[..s.top_cpu().len().min(5)], sections::by_cpu));
     } else {
         body = body.child(sections::waiting(&skin));
     }

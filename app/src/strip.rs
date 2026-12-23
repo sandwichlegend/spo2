@@ -1,9 +1,9 @@
 //! Draws the menu bar's components as one template image, which macOS tints to suit the bar.
 
 use crate::config::{Config, Item, Look, Metric, Theme};
-use crate::engine::{Core, known};
-use crate::frame::{Frame, Series, rate, recent, scale};
-use crate::mac::Font;
+use crate::engine::{Core, Snapshot, known};
+use crate::frame::{Frame, Series, rate, scale};
+use crate::mac::{Face, Font};
 
 pub const HEIGHT: f32 = 22.0;
 const SCALE: f32 = 2.0;
@@ -11,6 +11,10 @@ const GAP: f32 = 9.0;
 const TOP: f32 = 4.0;
 const BOTTOM: f32 = 18.0;
 const GRAPH_WIDTH: f32 = 34.0;
+/// The radius of round looks, centred on the bar.
+const DIAL: f32 = 7.5;
+/// The empty part of a shape.
+const TRACK: f32 = 0.25;
 
 /// Coverage only: one byte per pixel, `HEIGHT` points tall.
 #[derive(Clone, PartialEq, Eq)]
@@ -33,21 +37,21 @@ impl Strip {
 struct Pen<'a> {
     strip: Option<&'a mut Strip>,
     x: f32,
-    mono: bool,
+    theme: Theme,
 }
 
 pub fn render(config: &Config, frame: &Frame) -> Strip {
-    let mono = config.theme == Theme::Mono;
-    let mut items: Vec<Item> = config.items.iter().copied().filter(|i| i.metric.present(&frame.now)).collect();
+    let theme = config.theme;
+    let mut items: Vec<Item> = config.items.iter().copied().filter(|i| i.metric.present(frame.now()) && (!i.quiet || frame.matters(i.metric))).collect();
     // An empty status item has no width, so nothing could be clicked to get the app back.
     if items.is_empty() {
-        items.push(Item { metric: Metric::Cpu, look: Look::Bar });
+        items.push(Item { metric: Metric::Cpu, look: Look::Bar, quiet: false });
     }
-    let mut measure = Pen { strip: None, x: 0.0, mono };
+    let mut measure = Pen { strip: None, x: 0.0, theme };
     measure.items(&items, frame);
     let width = (measure.x * SCALE).ceil() as usize;
     let mut strip = Strip { width, coverage: vec![0; width * (HEIGHT * SCALE) as usize] };
-    Pen { strip: Some(&mut strip), x: 0.0, mono }.items(&items, frame);
+    Pen { strip: Some(&mut strip), x: 0.0, theme }.items(&items, frame);
     strip
 }
 
@@ -61,10 +65,10 @@ impl Pen<'_> {
         }
     }
 
-    fn item(&mut self, Item { metric, look }: Item, frame: &Frame) {
+    fn item(&mut self, Item { metric, look, .. }: Item, frame: &Frame) {
         // Shapes start on a whole pixel, or their edges blur.
         self.x = (self.x * SCALE).ceil() / SCALE;
-        let s = &*frame.now;
+        let s = frame.now();
         let (value, widest) = metric.value(s);
         match look {
             Look::Value => self.value(&value, widest),
@@ -91,10 +95,41 @@ impl Pen<'_> {
                 let caption = self.caption(metric);
                 let width = small.width(&caption).max(26.0);
                 self.centred(small, 9.6, &caption, 0.6, width);
-                self.rect(self.x, 13.0, width, 4.0, 0.25);
+                self.rect(self.x, 13.0, width, 4.0, TRACK);
                 self.rect(self.x, 13.0, width * metric.fraction(s), 4.0, 1.0);
                 self.x += width;
             }
+            Look::Column => {
+                let (height, fill) = (BOTTOM - TOP, (BOTTOM - TOP) * metric.fraction(s));
+                self.rect(self.x, TOP, 6.0, height, TRACK);
+                self.rect(self.x, BOTTOM - fill, 6.0, fill, 1.0);
+                self.x += 6.0;
+            }
+            Look::Ring => self.ring(metric, s),
+            Look::RingValue => {
+                self.ring(metric, s);
+                self.x += 4.0;
+                self.value(&value, widest);
+            }
+            Look::Gauge => {
+                // Three quarters of a turn, from lower left to lower right.
+                self.sector([DIAL - 2.5, DIAL], [-0.375, 0.375], TRACK);
+                self.sector([DIAL - 2.5, DIAL], [-0.375, 0.75 * metric.fraction(s) - 0.375], 1.0);
+                self.initial(metric);
+                self.x += DIAL * 2.0;
+            }
+            Look::Pie => {
+                self.sector([0.0, DIAL], [0.0, 1.0], TRACK);
+                self.shares(0.0, metric, s);
+                self.x += DIAL * 2.0;
+            }
+            Look::Disc => {
+                self.sector([DIAL - 0.75, DIAL], [0.0, 1.0], 0.5);
+                // The area grows with the reading, not the width.
+                self.sector([0.0, (DIAL - 1.75) * metric.fraction(s).sqrt()], [0.0, 1.0], 1.0);
+                self.x += DIAL * 2.0;
+            }
+            Look::Bars => self.bars(metric.series(), frame),
             Look::Graph => self.graph(metric.series(), frame),
             Look::GraphValue => {
                 self.graph(metric.series(), frame);
@@ -105,10 +140,18 @@ impl Pen<'_> {
         }
     }
 
-    fn font(&self, size: f32, bold: bool) -> Font { Font { size, bold, mono: self.mono } }
+    fn font(&self, size: f32, bold: bool) -> Font { Font { size, bold, face: self.face() } }
+
+    fn face(&self) -> Face {
+        match self.theme {
+            Theme::Native | Theme::Glass => Face::System,
+            Theme::Classic => Face::Geneva,
+            Theme::Mono => Face::OpenMono,
+        }
+    }
 
     fn caption(&self, metric: Metric) -> String {
-        if self.mono { metric.short().to_lowercase() } else { metric.short().to_owned() }
+        if self.theme == Theme::Mono { metric.short().to_lowercase() } else { metric.short().to_owned() }
     }
 
     fn text(&mut self, font: Font, baseline: f32, text: &str, opacity: f32) {
@@ -154,16 +197,83 @@ impl Pen<'_> {
             }
             let height = BOTTOM - TOP;
             let fill = height * known(core.usage).unwrap_or(0.0).clamp(0.0, 100.0) / 100.0;
-            self.rect(self.x, TOP, 3.0, height, 0.25);
+            self.rect(self.x, TOP, 3.0, height, TRACK);
             self.rect(self.x, BOTTOM - fill, 3.0, fill, 1.0);
             self.x += 3.0;
         }
     }
 
+    fn ring(&mut self, metric: Metric, s: &Snapshot) {
+        self.sector([DIAL - 2.5, DIAL], [0.0, 1.0], TRACK);
+        self.shares(DIAL - 2.5, metric, s);
+        self.initial(metric);
+        self.x += DIAL * 2.0;
+    }
+
+    /// The metric's first letter, inside a ring.
+    fn initial(&mut self, metric: Metric) {
+        let letter = &self.caption(metric)[..1];
+        self.centred(self.font(7.5, true), 13.7, letter, 0.9, DIAL * 2.0);
+    }
+
+    /// The used part of a ring or pie. Memory shows what it is made of: apps, wired, compressed.
+    fn shares(&mut self, inner: f32, metric: Metric, s: &Snapshot) {
+        let parts = [s.memory_app, s.memory_wired, s.memory_compressed];
+        let total = s.memory_total.max(1) as f32;
+        let shares = if metric == Metric::Memory { parts.map(|v| v as f32 / total) } else { [metric.fraction(s), 0.0, 0.0] };
+        let mut from = 0.0;
+        for (share, opacity) in shares.into_iter().zip([1.0, 0.72, 0.5]) {
+            self.sector([inner, DIAL], [from, from + share], opacity);
+            from += share;
+        }
+    }
+
+    /// Part of a ring between two radii, centred `DIAL` to the right of the pen. Angles are in turns,
+    /// clockwise from the top.
+    fn sector(&mut self, [inner, outer]: [f32; 2], [from, to]: [f32; 2], opacity: f32) {
+        const FINE: usize = 4;
+        let Some(strip) = &mut self.strip else { return };
+        let (cx, cy) = ((self.x + DIAL) * SCALE, HEIGHT / 2.0 * SCALE);
+        let reach = (DIAL * SCALE) as usize + 1;
+        for row in (cy as usize - reach)..(cy as usize + reach) {
+            for column in (cx as usize).saturating_sub(reach)..(cx as usize + reach).min(strip.width) {
+                let inside = (0..FINE * FINE).filter(|i| {
+                    let at = |pixel: usize, step: usize| pixel as f32 + (step as f32 + 0.5) / FINE as f32;
+                    let (x, y) = (at(column, i % FINE) - cx, at(row, i / FINE) - cy);
+                    let radius = x.hypot(y) / SCALE;
+                    let turn = (x.atan2(-y) / std::f32::consts::TAU - from).rem_euclid(1.0);
+                    (inner..outer).contains(&radius) && turn < to - from
+                });
+                let cover = inside.count() as f32 / (FINE * FINE) as f32 * opacity;
+                let pixel = &mut strip.coverage[row * strip.width + column];
+                *pixel = (*pixel).max((cover * 255.0).round() as u8);
+            }
+        }
+    }
+
+    /// The newest samples as separate bars. Two series grow apart from a shared middle.
+    fn bars(&mut self, series: &[Series], frame: &Frame) {
+        const COUNT: usize = 9;
+        let lines: Vec<Vec<f32>> = series.iter().map(|&s| frame.line(s, COUNT)).collect();
+        let (low, high) = scale(series, lines.iter().flatten().copied());
+        let mirrored = lines.len() > 1;
+        let (base, room) = if mirrored { (HEIGHT / 2.0, 7.0) } else { (BOTTOM, BOTTOM - TOP) };
+        for (n, line) in lines.iter().enumerate() {
+            for (i, v) in line.iter().enumerate().filter(|(_, v)| v.is_finite()) {
+                let height = (((v - low) / (high - low)).clamp(0.0, 1.0) * room).max(0.5);
+                let x = self.x + ((COUNT - line.len() + i) * 4) as f32;
+                // The first series is what comes in: down, or read.
+                let (y, opacity) = if mirrored && n == 0 { (base + 0.5, 1.0) } else { (base - height, if mirrored { 0.6 } else { 1.0 }) };
+                self.rect(x, y, 3.0, height, opacity);
+            }
+        }
+        self.x += (COUNT * 4 - 1) as f32;
+    }
+
     /// One sample per point. The first series is a filled area, the second a line.
     fn graph(&mut self, series: &[Series], frame: &Frame) {
         let columns = GRAPH_WIDTH as usize;
-        let lines: Vec<Vec<f32>> = series.iter().map(|&s| recent(frame.history.get(s), columns)).collect();
+        let lines: Vec<Vec<f32>> = series.iter().map(|&s| frame.line(s, columns)).collect();
         let (low, high) = scale(series, lines.iter().flatten().copied());
         self.rect(self.x, BOTTOM - 0.5, GRAPH_WIDTH, 0.5, 0.4);
         for (n, line) in lines.iter().enumerate() {
@@ -178,7 +288,7 @@ impl Pen<'_> {
                 let x = start + i as f32;
                 let last = before.replace(height).unwrap_or(height);
                 if n == 0 {
-                    self.rect(x, BOTTOM - height, 1.0, height, if self.mono { 0.3 } else { 0.45 });
+                    self.rect(x, BOTTOM - height, 1.0, height, if self.theme == Theme::Mono { 0.3 } else { 0.45 });
                 }
                 self.rect(x, BOTTOM - height.max(last) - 1.0, 1.0, (height - last).abs().max(1.0), 1.0);
             }

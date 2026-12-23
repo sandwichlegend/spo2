@@ -1,12 +1,44 @@
 //! One moment as every surface sees it: the latest sample, recent history and the wording of values.
 
 use std::collections::VecDeque;
+use std::sync::Arc;
 
 use crate::config::Metric;
-use crate::engine::{Snapshot, Task, known};
+use crate::engine::{Snapshot, known};
+use crate::recorder::Record;
 
-/// Samples kept per series.
+/// Samples kept.
 pub const HISTORY: usize = 120;
+
+/// What every surface draws from: the recent samples, and what the recorder made of them.
+pub struct Frame {
+    /// Oldest first, never empty.
+    past: VecDeque<Arc<Snapshot>>,
+    pub record: Record,
+}
+
+impl Frame {
+    pub fn new(past: VecDeque<Arc<Snapshot>>, record: Record) -> Self {
+        assert!(!past.is_empty(), "a frame needs a sample");
+        Self { past, record }
+    }
+
+    pub fn now(&self) -> &Snapshot { self.back(0) }
+
+    /// The sample taken `back` samples ago, or the oldest there is.
+    pub fn back(&self, back: usize) -> &Snapshot { &self.past[self.past.len().saturating_sub(back + 1)] }
+
+    /// The newest `count` readings, oldest first. A gap is NaN.
+    pub fn line(&self, series: Series, count: usize) -> Vec<f32> {
+        self.past.iter().skip(self.past.len().saturating_sub(count)).map(|s| series.read(s)).collect()
+    }
+
+    /// Whether `metric` needed attention within the last few samples.
+    pub fn matters(&self, metric: Metric) -> bool {
+        // A few samples' grace, or an item near its limit would blink.
+        self.past.iter().rev().take(5).any(|s| metric.matters(s))
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Series {
@@ -20,34 +52,6 @@ pub enum Series {
     NetUp,
     DiskRead,
     DiskWrite,
-}
-
-const SERIES: [Series; 10] = [
-    Series::Cpu, Series::Gpu, Series::Memory, Series::Clock, Series::Temperature, Series::Power,
-    Series::NetDown, Series::NetUp, Series::DiskRead, Series::DiskWrite,
-];
-
-/// The last [`HISTORY`] readings of each series, oldest first. A gap is NaN.
-#[derive(Clone, Default)]
-pub struct History([VecDeque<f32>; SERIES.len()]);
-
-impl History {
-    pub fn push(&mut self, s: &Snapshot) {
-        for series in SERIES {
-            let line = &mut self.0[series as usize];
-            if line.len() == HISTORY {
-                line.pop_front();
-            }
-            line.push_back(series.read(s));
-        }
-    }
-
-    pub fn get(&self, series: Series) -> &VecDeque<f32> { &self.0[series as usize] }
-}
-
-/// The newest `count` readings, oldest first.
-pub fn recent(line: &VecDeque<f32>, count: usize) -> Vec<f32> {
-    line.iter().skip(line.len().saturating_sub(count)).copied().collect()
 }
 
 /// The range a graph of `series` covers: its usual one, stretched to fit the readings shown.
@@ -136,16 +140,48 @@ impl Metric {
         }
     }
 
-    /// How full a bar of this metric is, from 0 to 1.
+    /// How full a bar or ring of this metric is, from 0 to 1.
     pub fn fraction(self, s: &Snapshot) -> f32 {
         let percent = match self {
             Metric::Cpu => s.cpu_usage,
             Metric::Gpu => s.gpu_usage,
             Metric::Memory => memory_percent(s),
             Metric::Battery => s.battery_percent,
+            // The same span its graph covers.
+            Metric::Temperature => (s.cpu_temp - 20.0) / 80.0 * 100.0,
             _ => 0.0,
         };
         known(percent).unwrap_or(0.0).clamp(0.0, 100.0) / 100.0
+    }
+
+    /// When a quiet item shows itself, in words. A clock is never news.
+    pub fn quiet_until(self) -> Option<&'static str> {
+        Some(match self {
+            Metric::Cpu | Metric::Gpu => "over 60%",
+            Metric::Memory => "macOS runs short",
+            Metric::Temperature => "over 80°",
+            Metric::Power => "over 40 W",
+            Metric::Fan => "over 2500 rpm",
+            Metric::Network => "over 1 MB/s",
+            Metric::Disk => "over 50 MB/s",
+            Metric::Battery => "under 20%",
+            Metric::Clock => return None,
+        })
+    }
+
+    fn matters(self, s: &Snapshot) -> bool {
+        match self {
+            Metric::Cpu => s.cpu_usage > 60.0,
+            Metric::Gpu => s.gpu_usage > 60.0,
+            Metric::Memory => s.memory_pressure >= 2,
+            Metric::Temperature => s.cpu_temp > 80.0,
+            Metric::Power => s.system_watts > 40.0,
+            Metric::Fan => s.fans().iter().any(|&v| v > 2500.0),
+            Metric::Network => s.net_down.max(s.net_up) > 1e6,
+            Metric::Disk => s.disk_read.max(s.disk_write) > 50e6,
+            Metric::Battery => s.battery_percent < 20.0,
+            Metric::Clock => true,
+        }
     }
 }
 
@@ -187,18 +223,23 @@ fn scaled(bytes: f64, step: f64, units: &[&str]) -> String {
     if unit > 0 && v < 9.95 { format!("{v:.1} {}", units[unit]) } else { format!("{v:.0} {}", units[unit]) }
 }
 
+/// A length of time with its seconds.
+pub fn duration(secs: f32) -> String {
+    let secs = secs.round() as u64;
+    match (secs / 3600, secs / 60 % 60, secs % 60) {
+        (0, 0, s) => format!("{s}s"),
+        (0, m, s) => format!("{m}m {s:02}s"),
+        (h, m, _) => format!("{h}h {m:02}m"),
+    }
+}
+
+pub fn energy(watt_hours: f32) -> String {
+    or_missing(watt_hours, |v| if v < 9.95 { format!("{v:.2} Wh") } else { format!("{v:.0} Wh") })
+}
+
 pub fn uptime(secs: u64) -> String {
     let (days, hours, minutes) = (secs / 86400, secs / 3600 % 24, secs / 60 % 60);
     if days > 0 { format!("{days}d {hours}h") } else { format!("{hours}h {minutes}m") }
-}
-
-/// A sample with the history that led to it.
-pub struct Frame {
-    pub now: Box<Snapshot>,
-    pub history: History,
-    /// Ranked less often than the rest is sampled, so these can be a few samples old.
-    pub top_cpu: Vec<Task>,
-    pub top_memory: Vec<Task>,
 }
 
 #[cfg(test)]

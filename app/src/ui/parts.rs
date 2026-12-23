@@ -3,9 +3,9 @@
 use rune::{Color, El, LineCap, Shape, Tx, col, el, row, text};
 
 use super::skin::Skin;
-use super::{Hover, Ui};
+use super::Ui;
 use crate::engine::{Core, known};
-use crate::frame::{HISTORY, Series, recent, scale};
+use crate::frame::{HISTORY, Series, scale};
 
 /// A titled block: a card in the native theme, a rule and some air in the terminal one.
 pub fn section(skin: &Skin, key: &'static str, title: &str, value: String, body: Vec<El>) -> El {
@@ -44,12 +44,12 @@ pub fn note(skin: &Skin, key: &'static str, words: String) -> El {
 }
 
 /// History over the last [`HISTORY`] samples. The first series has a wash under its line. Pointing
-/// at it moves the readout of whoever asks [`reading`].
+/// at it takes every reading on screen back to that moment.
 pub fn graph(ui: &Ui, skin: &Skin, key: &'static str, series: &'static [Series], height: f32) -> El {
     let lines: Vec<Vec<f32>> =
-        ui.frame.iter().flat_map(|f| series.iter().map(|&s| recent(f.history.get(s), HISTORY))).collect();
+        ui.frame.iter().flat_map(|f| series.iter().map(|&s| f.line(s, HISTORY))).collect();
     let (low, high) = scale(series, lines.iter().flatten().copied());
-    let back = ui.hover.filter(|h| h.graph == key).map(|h| h.back);
+    let back = ui.back;
     let skin = *skin;
     let name = series.iter().map(|s| format!("{s:?}")).collect::<Vec<_>>().join(", ");
     el().key(key)
@@ -81,11 +81,11 @@ pub fn graph(ui: &Ui, skin: &Skin, key: &'static str, series: &'static [Series],
         })
         .on_pointer_move_local(move |ui: &mut Ui, at, _: &mut Tx| {
             let back = ((1.0 - at.x / at.w.max(1.0)) * (HISTORY - 1) as f32).round().max(0.0) as usize;
-            ui.hover = Some(Hover { graph: key, back });
+            ui.back = Some(back);
         })
-        .on_hover_change(move |ui: &mut Ui, inside, _: &mut Tx| {
-            if !inside && ui.hover.is_some_and(|h| h.graph == key) {
-                ui.hover = None;
+        .on_hover_change(|ui: &mut Ui, inside, _: &mut Tx| {
+            if !inside {
+                ui.back = None;
             }
         })
 }
@@ -94,22 +94,6 @@ pub fn graph(ui: &Ui, skin: &Skin, key: &'static str, series: &'static [Series],
 fn runs(line: &[f32]) -> Vec<Vec<(usize, f32)>> {
     let points: Vec<(usize, f32)> = line.iter().copied().enumerate().collect();
     points.split(|(_, v)| !v.is_finite()).filter(|run| !run.is_empty()).map(<[_]>::to_vec).collect()
-}
-
-/// What graph `key` shows under the pointer, or `now` when the pointer is elsewhere.
-pub fn reading(ui: &Ui, key: &'static str, series: &'static [Series], now: String) -> String {
-    let (Some(hover), Some(frame)) = (ui.hover.filter(|h| h.graph == key), &ui.frame) else { return now };
-    let words: Option<Vec<String>> = series
-        .iter()
-        .map(|&s| {
-            let line = frame.history.get(s);
-            line.len().checked_sub(hover.back + 1).map(|i| s.words(line[i]))
-        })
-        .collect();
-    match words {
-        Some(words) => format!("{}  {}s ago", words.join("  "), hover.back * ui.config.interval_secs as usize),
-        None => now,
-    }
 }
 
 /// One column per core, grouped by cluster.
