@@ -1,0 +1,73 @@
+//! Safe calls into `native/mac.m`.
+
+use std::ffi::{CString, c_char, c_int};
+
+unsafe extern "C" {
+    fn spo2_text_width(text: *const c_char, size: f64, bold: c_int, mono: c_int) -> f64;
+    fn spo2_text_draw(
+        alpha: *mut u8, width: c_int, height: c_int, scale: f64, x: f64, baseline: f64,
+        text: *const c_char, size: f64, bold: c_int, mono: c_int, opacity: f64,
+    );
+    fn spo2_status_item_place(place: *mut f64) -> bool;
+    fn spo2_on_outside_click(clicked: extern "C" fn());
+}
+
+#[derive(Clone, Copy)]
+pub struct Font {
+    pub size: f32,
+    pub bold: bool,
+    pub mono: bool,
+}
+
+fn c_text(text: &str) -> CString {
+    CString::new(text).unwrap_or_default()
+}
+
+impl Font {
+    /// The width of `text` in points.
+    pub fn width(self, text: &str) -> f32 {
+        let text = c_text(text);
+        // SAFETY: `text` is NUL-terminated and outlives the call.
+        unsafe { spo2_text_width(text.as_ptr(), self.size.into(), self.bold.into(), self.mono.into()) as f32 }
+    }
+
+    /// Adds `text` to `coverage`, one byte per pixel in rows of `width`.
+    pub fn draw(self, coverage: &mut [u8], width: usize, scale: f32, at: [f32; 2], text: &str, opacity: f32) {
+        if width == 0 {
+            return;
+        }
+        let text = c_text(text);
+        // SAFETY: `coverage` holds `width * height` bytes, and `text` is NUL-terminated.
+        unsafe {
+            spo2_text_draw(
+                coverage.as_mut_ptr(), width as c_int, (coverage.len() / width) as c_int, scale.into(),
+                at[0].into(), at[1].into(), text.as_ptr(), self.size.into(), self.bold.into(),
+                self.mono.into(), opacity.into(),
+            );
+        }
+    }
+}
+
+/// Calls `clicked` on the main thread for every mouse press outside the popover, for the life of
+/// the app.
+pub fn on_outside_click(clicked: extern "C" fn()) {
+    // SAFETY: `clicked` is a plain function, valid forever.
+    unsafe { spo2_on_outside_click(clicked) }
+}
+
+/// Points from the top left of the first screen.
+pub struct Place {
+    pub item: [f32; 2],
+    pub item_bottom: f32,
+    pub screen: [f32; 2],
+    pub screen_bottom: f32,
+}
+
+/// Where the menu bar item is. Call it on the main thread.
+pub fn status_item_place() -> Option<Place> {
+    let mut place = [0.0; 6];
+    // SAFETY: the function writes exactly six values.
+    let found = unsafe { spo2_status_item_place(place.as_mut_ptr()) };
+    let [left, right, item_bottom, screen_left, screen_right, screen_bottom] = place.map(|v| v as f32);
+    found.then_some(Place { item: [left, right], item_bottom, screen: [screen_left, screen_right], screen_bottom })
+}

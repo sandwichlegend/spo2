@@ -36,6 +36,10 @@ fn main() {
     println!("cargo:rustc-link-lib=static=engine");
     // After the engine, which calls into it.
     cc::Build::new().file(engine.join("shim/apple.c")).std("c11").extra_warnings(true).compile("shim");
+    cc::Build::new().file("native/mac.m").flag("-fobjc-arc").extra_warnings(true).compile("mac");
+    println!("cargo:rerun-if-changed=native");
+    println!("cargo:rustc-link-lib=framework=AppKit");
+    println!("cargo:rustc-link-lib=framework=CoreText");
     println!("cargo:rustc-link-lib=framework=IOKit");
     println!("cargo:rustc-link-lib=framework=CoreFoundation");
     println!("cargo:rustc-link-lib=dylib=IOReport");

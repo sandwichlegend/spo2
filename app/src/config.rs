@@ -1,0 +1,178 @@
+//! What the user chose: the menu bar's components, the theme and the pace.
+
+use std::path::{Path, PathBuf};
+use std::{fs, io};
+
+use serde::{Deserialize, Serialize};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Metric {
+    Cpu,
+    Gpu,
+    Memory,
+    Clock,
+    Temperature,
+    Power,
+    Fan,
+    Network,
+    Disk,
+    Battery,
+}
+
+/// How a component looks in the menu bar.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Look {
+    Value,
+    Labelled,
+    /// Two short lines: a caption over the value, or up over down.
+    Stacked,
+    Bar,
+    Graph,
+    GraphValue,
+    Cores,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Theme {
+    Native,
+    Mono,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct Item {
+    pub metric: Metric,
+    pub look: Look,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Config {
+    pub items: Vec<Item>,
+    pub theme: Theme,
+    pub interval_secs: u32,
+}
+
+pub const INTERVALS: [u32; 4] = [1, 2, 5, 10];
+
+impl Metric {
+    pub const ALL: [Metric; 10] = [
+        Metric::Cpu, Metric::Gpu, Metric::Memory, Metric::Clock, Metric::Temperature,
+        Metric::Power, Metric::Fan, Metric::Network, Metric::Disk, Metric::Battery,
+    ];
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Metric::Cpu => "CPU",
+            Metric::Gpu => "GPU",
+            Metric::Memory => "Memory",
+            Metric::Clock => "Clock",
+            Metric::Temperature => "Temperature",
+            Metric::Power => "Power",
+            Metric::Fan => "Fan",
+            Metric::Network => "Network",
+            Metric::Disk => "Disk",
+            Metric::Battery => "Battery",
+        }
+    }
+
+    /// The caption used where space is short.
+    pub fn short(self) -> &'static str {
+        match self {
+            Metric::Memory => "MEM",
+            Metric::Clock => "CLK",
+            Metric::Temperature => "TEMP",
+            Metric::Power => "PWR",
+            Metric::Fan => "FAN",
+            Metric::Network => "NET",
+            Metric::Disk => "DISK",
+            Metric::Battery => "BAT",
+            Metric::Cpu | Metric::Gpu => self.name(),
+        }
+    }
+
+    pub fn looks(self) -> &'static [Look] {
+        use Look::*;
+        match self {
+            Metric::Cpu => &[Value, Labelled, Stacked, Bar, Graph, GraphValue, Cores],
+            Metric::Gpu | Metric::Memory => &[Value, Labelled, Stacked, Bar, Graph, GraphValue],
+            Metric::Clock | Metric::Temperature | Metric::Power => &[Value, Labelled, Stacked, Graph, GraphValue],
+            Metric::Network | Metric::Disk => &[Stacked, Value, Graph],
+            Metric::Fan => &[Value, Labelled, Stacked],
+            Metric::Battery => &[Value, Labelled, Stacked, Bar],
+        }
+    }
+}
+
+impl Look {
+    pub fn name(self) -> &'static str {
+        match self {
+            Look::Value => "Value",
+            Look::Labelled => "Label",
+            Look::Stacked => "Stacked",
+            Look::Bar => "Bar",
+            Look::Graph => "Graph",
+            Look::GraphValue => "Graph + value",
+            Look::Cores => "Cores",
+        }
+    }
+}
+
+impl Default for Config {
+    fn default() -> Self {
+        let item = |metric, look| Item { metric, look };
+        Self {
+            items: vec![
+                item(Metric::Cpu, Look::GraphValue),
+                item(Metric::Memory, Look::Stacked),
+                item(Metric::Temperature, Look::Stacked),
+                item(Metric::Network, Look::Stacked),
+            ],
+            theme: Theme::Native,
+            interval_secs: 2,
+        }
+    }
+}
+
+impl Config {
+    pub fn path() -> PathBuf {
+        let home = std::env::var_os("HOME").unwrap_or_default();
+        Path::new(&home).join("Library/Application Support/SpO2/config.json")
+    }
+
+    /// The saved config. A missing file means defaults; an unreadable one is set aside, not lost.
+    pub fn load(path: &Path) -> Self {
+        let Ok(text) = fs::read_to_string(path) else { return Self::default() };
+        match serde_json::from_str::<Self>(&text) {
+            Ok(config) => config.repaired(),
+            Err(e) => {
+                let aside = path.with_extension("json.bad");
+                eprintln!("spo2: {} is not valid ({e}); moved to {}", path.display(), aside.display());
+                fs::rename(path, aside).ok();
+                Self::default()
+            }
+        }
+    }
+
+    pub fn save(&self, path: &Path) -> io::Result<()> {
+        if let Some(dir) = path.parent() {
+            fs::create_dir_all(dir)?;
+        }
+        let part = path.with_extension("json.part");
+        fs::write(&part, serde_json::to_string_pretty(self)?)?;
+        fs::rename(part, path)
+    }
+
+    /// A hand-edited file can pair a metric with a look it doesn't have.
+    fn repaired(mut self) -> Self {
+        for item in &mut self.items {
+            if !item.metric.looks().contains(&item.look) {
+                item.look = item.metric.looks()[0];
+            }
+        }
+        self.interval_secs = self.interval_secs.clamp(1, 60);
+        self
+    }
+}

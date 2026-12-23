@@ -1,20 +1,283 @@
+//! SpO2: a system monitor for the menu bar and the desktop. The Blood engine reads the machine,
+//! one thread samples it, and Rune draws the results.
+
+mod config;
 mod engine;
-fn main() {
-    let mut e = engine::Engine::new();
-    let t = std::time::Instant::now();
-    e.sample(true);
-    println!("first {:?}", t.elapsed());
-    for _ in 0..3 {
-        std::thread::sleep(std::time::Duration::from_secs(1));
-        let t = std::time::Instant::now();
-        let s = e.sample(false);
-        let lite = t.elapsed();
-        std::thread::sleep(std::time::Duration::from_secs(1));
-        let t = std::time::Instant::now();
-        let s = e.sample(true);
-        println!("lite {lite:?} full {:?} cpu {} gpu {} {:?} {} t {} {} w {} {} up {} tasks {}", t.elapsed(), s.cpu_usage, s.gpu_usage, s.gpu_mhz, s.gpu_watts, s.cpu_temp, s.gpu_temp, s.system_watts, s.cpu_watts, s.uptime_secs, s.task_total);
-        println!("  {}", s.cores().iter().map(|c| format!("{}{:.0}%@{:.0}", c.kind(), c.usage, c.mhz)).collect::<Vec<_>>().join(" "));
-        println!("  {}", s.top_cpu().iter().take(5).map(|t| format!("{}={:.1}", t.name(), t.cpu)).collect::<Vec<_>>().join(", "));
-        println!("  {}", s.top_memory().iter().take(5).map(|t| format!("{}={}M", t.name(), t.memory >> 20)).collect::<Vec<_>>().join(", "));
+mod frame;
+mod mac;
+mod monitor;
+mod strip;
+mod ui;
+
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{Sender, channel};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
+use std::time::{Duration, Instant};
+
+use rune::{
+    App, AppHandle, AppSpec, Key, KeyEvent, KeyPolicy, OverlayHandle, OverlayOptions, OverlayPlacement, OverlaySpec,
+    Tray, TrayEvent, TrayIcon, TrayItem, TraySpec, Tx,
+};
+
+use config::{Config, Theme};
+use frame::Frame;
+use monitor::{Command, Surfaces};
+use strip::Strip;
+use ui::{Page, Ui, panel, window};
+
+/// The live app, for callbacks that carry no state of their own.
+struct Live {
+    app: AppHandle<Ui>,
+    panel: OverlayHandle<Ui>,
+    tray: Mutex<Option<Tray>>,
+    panel_open: AtomicBool,
+    hidden_at: Mutex<Option<Instant>>,
+    commands: Sender<Command>,
+}
+
+static LIVE: OnceLock<Live> = OnceLock::new();
+
+impl Live {
+    fn with_tray<R>(&self, f: impl FnOnce(&Tray) -> R) -> Option<R> {
+        self.tray.lock().unwrap_or_else(PoisonError::into_inner).as_ref().map(f)
     }
+
+    fn open_window(&self, page: Page) {
+        self.hide_panel();
+        self.app.update(move |ui, _| ui.go(page));
+        self.app.set_dock_icon(true);
+        self.app.open();
+        self.commands.send(Command::Shown).ok();
+    }
+
+    fn hide_panel(&self) {
+        if self.panel_open.swap(false, Ordering::Relaxed) {
+            self.panel.hide();
+            self.with_tray(|t| t.set_highlighted(false));
+            *self.hidden_at.lock().unwrap_or_else(PoisonError::into_inner) = Some(Instant::now());
+        }
+    }
+
+    fn toggle_panel(&self) {
+        // The press that lands on the status item also counts as a press outside the popover, so
+        // by now that press may already have closed it.
+        let hidden_at = *self.hidden_at.lock().unwrap_or_else(PoisonError::into_inner);
+        let just_hidden = hidden_at.is_some_and(|at| at.elapsed() < Duration::from_millis(400));
+        if self.panel_open.load(Ordering::Relaxed) {
+            self.hide_panel();
+        } else if !just_hidden {
+            if let Some(place) = mac::status_item_place() {
+                self.panel.set_placement(Some(under(&place)));
+            }
+            self.panel_open.store(true, Ordering::Relaxed);
+            self.commands.send(Command::Shown).ok();
+            self.panel.show();
+            self.panel.request_keys();
+            self.with_tray(|t| t.set_highlighted(true));
+        }
+    }
+}
+
+/// Where the popover goes: centred under the menu bar item, kept on its screen.
+fn under(place: &mac::Place) -> OverlayPlacement {
+    const MARGIN: f32 = 8.0;
+    const TALLEST: f32 = 900.0;
+    let y = place.item_bottom + 6.0;
+    let centre = (place.item[0] + place.item[1]) / 2.0;
+    let x = (centre - panel::WIDTH / 2.0).min(place.screen[1] - panel::WIDTH - MARGIN).max(place.screen[0] + MARGIN);
+    OverlayPlacement::Rect { x, y, width: panel::WIDTH, height: (place.screen_bottom - y - MARGIN).min(TALLEST) }
+}
+
+struct Outputs;
+
+impl Surfaces for Outputs {
+    fn watched(&self) -> bool {
+        LIVE.get().is_some_and(|l| l.app.is_visible() || l.panel_open.load(Ordering::Relaxed))
+    }
+
+    fn show(&self, frame: &Arc<Frame>) {
+        let Some(live) = LIVE.get() else { return };
+        let (a, b) = (frame.clone(), frame.clone());
+        live.app.update(move |ui, _| ui.receive(a));
+        live.panel.update(move |ui, _| ui.receive(b));
+    }
+
+    fn configure(&self, config: &Config) {
+        let Some(live) = LIVE.get() else { return };
+        // The window made the change, so only the popover hasn't heard.
+        let config = config.clone();
+        live.panel.update(move |ui, _| ui.configure(config));
+    }
+
+    fn set_strip(&self, strip: &Strip) {
+        let Some(live) = LIVE.get() else { return };
+        live.with_tray(|t| {
+            if let Err(e) = t.set_icon(icon(strip)) {
+                eprintln!("spo2: can't update the menu bar: {e}");
+            }
+        });
+    }
+}
+
+fn icon(strip: &Strip) -> TrayIcon {
+    let ((w, h), (wide, tall)) = (strip.pixels(), strip.points());
+    TrayIcon::rgba(w, h, strip.rgba([0; 3])).point_size(wide, tall).template(true)
+}
+
+fn open_window(page: Page) {
+    if let Some(live) = LIVE.get() {
+        live.open_window(page);
+    }
+}
+
+extern "C" fn clicked_outside() {
+    if let Some(live) = LIVE.get() {
+        live.hide_panel();
+    }
+}
+
+fn on_window_key(ui: &mut Ui, event: &KeyEvent, tx: &mut Tx) -> bool {
+    match event.key {
+        Key::Command('w') => tx.close_window(),
+        Key::Command('q') => tx.quit(),
+        Key::Command(',') => ui.go(Page::MenuBar),
+        _ => return false,
+    }
+    true
+}
+
+fn on_panel_key(_: &mut Ui, event: &KeyEvent, _: &mut Tx) -> bool {
+    let escape = event.key == Key::Escape;
+    if escape {
+        clicked_outside();
+    }
+    escape
+}
+
+fn on_window_close(_: &mut Ui, _: &mut Tx) {
+    if let Some(live) = LIVE.get() {
+        live.app.set_dock_icon(false);
+    }
+}
+
+/// Two seconds of real readings, for headless snapshots and tests.
+fn sample_frame() -> Arc<Frame> {
+    let mut engine = engine::Engine::new();
+    let mut history = frame::History::default();
+    engine.sample(true);
+    for _ in 0..40 {
+        std::thread::sleep(Duration::from_millis(50));
+        history.push(&engine.sample(false));
+    }
+    let now = engine.sample(true);
+    let (top_cpu, top_memory) = (now.top_cpu().to_vec(), now.top_memory().to_vec());
+    Arc::new(Frame { now, history, top_cpu, top_memory })
+}
+
+/// State for headless snapshots. Nobody listens for its edits.
+fn sample() -> Ui {
+    let mut ui = Ui::new(Config::default(), channel().0, |_| {});
+    ui.receive(sample_frame());
+    ui
+}
+
+fn mono(ui: &mut Ui) { ui.configure(Config { theme: Theme::Mono, ..ui.config.clone() }) }
+
+type Scene = (&'static str, fn(&mut Ui));
+
+const SCENES: &[Scene] = &[
+    ("overview", |_| {}),
+    ("menu-bar", |ui| ui.go(Page::MenuBar)),
+    ("general", |ui| ui.go(Page::General)),
+    ("mono", mono),
+    ("mono-menu-bar", |ui| { mono(ui); ui.go(Page::MenuBar) }),
+    ("mono-general", |ui| { mono(ui); ui.go(Page::General) }),
+];
+
+fn main() {
+    rune::set_app_id("dev.spo2.SpO2");
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let has = |name: &str| args.iter().any(|a| a == name);
+    // Rune's own headless commands. `--panel` draws the popover instead of the window.
+    let headless = ["--snap", "--tree", "--script", "--list-scenes"].into_iter().any(has);
+    let window = AppSpec {
+        min_size: Some(window::MIN_SIZE),
+        scenes: SCENES,
+        on_key: Some(on_window_key),
+        ..AppSpec::new("SpO2", window::SIZE, sample, window::view)
+    };
+    if headless {
+        let popover = AppSpec { scenes: SCENES, ..AppSpec::new("SpO2", (panel::WIDTH, 900.0), sample, panel::view) };
+        App::new(if has("--panel") { popover } else { window }).run();
+        return;
+    }
+
+    let path = Config::path();
+    let first_run = !path.exists();
+    let config = Config::load(&path);
+    if first_run && let Err(e) = config.save(&path) {
+        eprintln!("spo2: can't save {}: {e}", path.display());
+    }
+    let (commands, inbox) = channel();
+    let (state, sender) = (config.clone(), commands.clone());
+    let mut app = App::new(window)
+        .init(move || {
+            let mut ui = Ui::new(state, sender, open_window);
+            ui.login = rune::login_item_status();
+            ui
+        })
+        .keep_running()
+        .release_gpu_when_closed()
+        .on_close(on_window_close);
+    // The first run opens the window, or a new user might not notice anything started.
+    if !first_run && !has("--window") {
+        app = app.accessory().windowless();
+    }
+    let popover = OverlaySpec::new("spo2-panel", (panel::WIDTH, 900.0), panel::view)
+        .interactive(true)
+        .options(OverlayOptions { keys: KeyPolicy::OnDemand, ..OverlayOptions::default() })
+        .on_key(on_panel_key);
+    let panel = app.overlay(popover, Ui::new(config.clone(), commands.clone(), open_window));
+    let live = Live {
+        app: app.handle(),
+        panel,
+        tray: Mutex::new(None),
+        panel_open: AtomicBool::new(false),
+        hidden_at: Mutex::new(None),
+        commands,
+    };
+    LIVE.set(live).ok().expect("main runs once");
+    let live = LIVE.get().expect("set above");
+
+    let blank = TrayIcon::rgba(2, 44, vec![0; 2 * 44 * 4]).point_size(1.0, strip::HEIGHT).template(true);
+    let menu = vec![
+        TrayItem::action("open", "Open SpO2"),
+        TrayItem::action("settings", "Settings…"),
+        TrayItem::Separator,
+        TrayItem::action("quit", "Quit SpO2"),
+    ];
+    let tray = Tray::new(TraySpec::new("dev.spo2.SpO2", "SpO2", blank).menu(menu), |event| {
+        let Some(live) = LIVE.get() else { return };
+        match event {
+            TrayEvent::Activate { .. } => live.toggle_panel(),
+            TrayEvent::MenuOpened => live.hide_panel(),
+            TrayEvent::Menu(id) => match id.as_str() {
+                "open" => live.open_window(Page::Overview),
+                "settings" => live.open_window(Page::MenuBar),
+                "quit" => live.app.quit(),
+                _ => {}
+            },
+            _ => {}
+        }
+    });
+    match tray {
+        Ok(tray) => *live.tray.lock().unwrap_or_else(PoisonError::into_inner) = Some(tray),
+        Err(e) => eprintln!("spo2: no menu bar item: {e}"),
+    }
+    mac::on_outside_click(clicked_outside);
+    std::thread::Builder::new()
+        .name("monitor".into())
+        .spawn(move || monitor::run(config, path, inbox, Outputs))
+        .expect("the system can start a thread");
+    app.run();
 }
