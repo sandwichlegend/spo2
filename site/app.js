@@ -12,6 +12,7 @@ const METRICS = {
 };
 const LOOKS = { value: "Value", label: "Label", stacked: "Stacked", bar: "Bar", column: "Column", ring: "Doughnut", ringValue: "Doughnut + value", gauge: "Gauge", pie: "Pie", disc: "Circle", bars: "Bar chart", graph: "Graph", graphValue: "Graph + value", cores: "Cores" };
 const POINTS = 34;
+const KEPT = 120;
 
 // Simulated readings
 const noise = (t, k) => Math.abs((Math.sin(t * 12.9898 + k) * 43758.547) % 1);
@@ -26,9 +27,9 @@ function read(t) {
     cores: Array.from({ length: 12 }, (_, i) => Math.min(98, Math.max(4, cpu * (1.5 - .09 * i) + 18 * noise(t, i * 3.1)))),
   };
 }
-let now = 40;
-const history = Array.from({ length: POINTS }, (_, i) => read(now - POINTS + 1 + i));
-const latest = () => history[history.length - 1];
+let now = 130;
+const past = Array.from({ length: KEPT }, (_, i) => read(now - KEPT + 1 + i));
+const latest = () => past[KEPT - 1];
 
 const rate = mb => mb < .9995 ? `${Math.round(mb * 1000)} KB` : mb < 9.95 ? `${mb.toFixed(1)} MB` : `${Math.round(mb)} MB`;
 function words(metric, s) {
@@ -45,7 +46,7 @@ function words(metric, s) {
 
 // Drawing, in points on a bar 22 points tall
 const ruler = document.createElement("canvas").getContext("2d");
-const FAMILY = "-apple-system, system-ui, sans-serif";
+const FAMILY = "Geneva, Verdana, sans-serif";
 const widths = new Map();
 function width(text, size, weight) {
   const key = `${size}${weight}${text}`;
@@ -61,7 +62,7 @@ const rect = (x, y, w, h, opacity = 1) => `<rect x="${x}" y="${y}" width="${w}" 
 
 function graph(metric) {
   const pair = metric === "network" || metric === "disk";
-  const lines = pair ? [0, 1].map(i => history.map(s => s[metric][i])) : [history.map(s => s[metric])];
+  const lines = pair ? [0, 1].map(i => past.slice(-POINTS).map(s => s[metric][i])) : [past.slice(-POINTS).map(s => s[metric])];
   const [low, least] = { clock: [0, 4], temperature: [20, 100], power: [0, 20], network: [0, .1], disk: [0, 1] }[metric] || [0, 100];
   const high = Math.max(least, ...lines.flat());
   return rect(0, 17.5, POINTS, .5, .4) + lines.map((line, n) => {
@@ -93,7 +94,7 @@ const ring = (metric, s, caption) => sector(5, DIAL, 0, 1, .3) + shares(5, metri
 
 // The newest samples as separate bars. Two series grow apart from a shared middle.
 function bars(metric) {
-  const recent = history.slice(-9), pair = Array.isArray(recent[0][metric]);
+  const recent = past.slice(-9), pair = Array.isArray(recent[0][metric]);
   const lines = pair ? [0, 1].map(i => recent.map(s => s[metric][i])) : [recent.map(s => s[metric])];
   const [low, least] = { clock: [0, 4], temperature: [20, 100], power: [0, 20], network: [0, .1], disk: [0, 1] }[metric] || [0, 100];
   const high = Math.max(least, ...lines.flat());
@@ -268,13 +269,90 @@ for (const [metric, m] of Object.entries(METRICS)) {
   $("adds").append(button);
 }
 
-for (const button of document.querySelectorAll("[data-set]")) {
-  button.onclick = () => {
-    const theme = button.dataset.set;
-    $("themes").dataset.theme = theme;
-    for (const other of document.querySelectorAll("[data-set]")) other.setAttribute("aria-pressed", other === button);
+for (const radio of document.querySelectorAll("[name=theme]")) radio.onchange = () => { $("themes").dataset.theme = radio.value; };
+
+// The popover, live. `moment` is the sample being pointed at, or null for now.
+let moment = null;
+const busiest = s => [
+  ["clang", Math.max(1.2, (s.cpu - 22) * 5)], ["Xcode", 14 + s.cpu * .9], ["Safari", 9 + s.gpu * .5], ["WindowServer", 6 + s.gpu * .4], ["Music", 2.1 + s.power * .1], ["mds_stores", .6 + s.disk[0] * .3],
+].sort((a, b) => b[1] - a[1]).slice(0, 5);
+const cylinders = parts => parts.map((share, i) => `<i class="tone${i}" style="width:${(share * 100).toFixed(1)}%"></i>`).join("");
+// Stepped, as in 1998. The first series is filled.
+function steps(series, high) {
+  const lines = series.map((line, n) => {
+    const top = v => (40 - Math.min(1, v / high) * 36).toFixed(1);
+    const path = line.map((v, i) => `${i ? "" : `M0 ${top(v)}`}V${top(v)}H${i + 1}`).join("");
+    return (n ? "" : `<path d="${path}V40H0Z" fill="#ccccff"/>`) + `<path d="${path}" fill="none" stroke="${n ? "#cc6600" : "#333399"}" vector-effect="non-scaling-stroke"/>`;
+  }).join("");
+  const at = moment === null ? "" : `<path d="M${moment + .5} 0V40" stroke="#000" vector-effect="non-scaling-stroke"/>`;
+  return `<svg viewBox="0 0 ${KEPT} 40" preserveAspectRatio="none" shape-rendering="crispEdges" aria-hidden="true"><path d="M0 10H${KEPT}M0 20H${KEPT}M0 30H${KEPT}" stroke="#ddd" vector-effect="non-scaling-stroke"/>${lines}${at}</svg>`;
+}
+function popover() {
+  const s = past[moment ?? KEPT - 1], high = s.cpu >= 60, ago = (KEPT - 1 - (moment ?? KEPT - 1)) * 2;
+  $("live-head").textContent = high ? "CPU is high" : "All clear";
+  const when = ago ? ago < 60 ? `Showing ${ago}s ago` : `Showing ${Math.floor(ago / 60)}m ${ago % 60}s ago` : "Now";
+  $("live-note").textContent = `${when} · ${busiest(s)[0][0]} is busiest`;
+  for (const key of ["cpu", "memory", "gpu", "temperature"]) {
+    const all = fraction(key, s);
+    $(`g-${key}`).innerHTML = cylinders(key === "memory" ? [all * .64, all * .2, all * .16] : [all]);
+    $(`v-${key}`).textContent = words(key, s);
+  }
+  $("scrub").innerHTML = steps([past.map(p => p.cpu)], 100);
+  $("scrub").setAttribute("aria-valuenow", moment ?? KEPT - 1);
+  $("scrub").setAttribute("aria-valuetext", `${when}, CPU ${words("cpu", s)}`);
+  for (const [id, key] of [["net", "network"], ["dsk", "disk"]]) {
+    const lines = [0, 1].map(i => past.map(p => p[key][i]));
+    $(id).innerHTML = steps(lines, Math.max(...lines.flat()));
+    $(`r-${id}`).innerHTML = [0, 1].map(i => `<span>${(id === "net" ? "↓↑" : "RW")[i]} ${rate(s[key][i])}/s</span>`).join("");
+  }
+  $("tasks").innerHTML = busiest(s).map(([name, share]) => `<li><span>${name}</span><span>${share.toFixed(1)}%</span></li>`).join("");
+}
+const visit = at => { moment = at === null || at >= KEPT - 1 ? null : Math.max(0, at); popover(); };
+const pointAt = e => { const box = $("scrub").getBoundingClientRect(); visit(Math.floor((e.clientX - box.left) / box.width * KEPT)); };
+$("scrub").onpointerdown = $("scrub").onpointermove = pointAt;
+$("scrub").onpointerleave = $("scrub").onblur = () => visit(null);
+$("scrub").onkeydown = e => {
+  const by = { ArrowLeft: -1, ArrowRight: 1, PageUp: 15, PageDown: -15 }[e.key], at = moment ?? KEPT - 1;
+  if (!by && e.key !== "Home" && e.key !== "End") return;
+  e.preventDefault();
+  visit(e.key === "Home" ? 0 : e.key === "End" ? null : at + by);
+};
+
+// Windows roll up, come forward and move, as they did.
+const windows = [...document.querySelectorAll(".window")];
+let depth = 1;
+const activate = win => { for (const other of windows) other.classList.toggle("active", other === win); };
+for (const win of windows) {
+  const bar = win.querySelector(".bar"), shade = win.querySelector(".shade"), title = win.querySelector(".title").textContent;
+  const roll = () => {
+    const up = win.classList.toggle("rolled");
+    shade.setAttribute("aria-expanded", !up);
+    shade.setAttribute("aria-label", `${up ? "Roll down" : "Roll up"} ${title}`);
+  };
+  let x = 0, y = 0;
+  shade.onclick = roll;
+  bar.ondblclick = e => { if (e.target !== shade) roll(); };
+  win.addEventListener("pointerdown", () => { activate(win); win.style.zIndex = ++depth; });
+  bar.onpointerdown = down => {
+    if (down.button || down.pointerType !== "mouse" || down.target === shade) return;
+    down.preventDefault();
+    const box = win.getBoundingClientRect(), [fromX, fromY] = [x, y];
+    // Some of the title bar stays on the page, so a window can always come back.
+    const room = [60 - box.right, document.documentElement.clientWidth - 60 - box.left];
+    bar.setPointerCapture(down.pointerId);
+    bar.onpointermove = e => {
+      x = fromX + Math.min(room[1], Math.max(room[0], e.clientX - down.clientX));
+      y = Math.max(fromY - box.top - scrollY + 40, fromY + e.clientY - down.clientY);
+      win.style.translate = `${x}px ${y}px`;
+    };
+    bar.onpointerup = bar.onpointercancel = () => { bar.onpointermove = null; };
   };
 }
+// The window being read is the active one.
+const reading = new IntersectionObserver(entries => { for (const e of entries) if (e.isIntersecting) activate(e.target); }, { rootMargin: "-35% 0px -60% 0px" });
+windows.forEach(win => reading.observe(win));
+activate(windows[0]);
+for (const link of document.querySelectorAll(".go a")) link.onclick = () => { document.querySelector(".go").open = false; };
 
 $("copy").onclick = async () => {
   try {
@@ -290,4 +368,13 @@ $("copy").onclick = async () => {
 const clock = () => { $("clock").textContent = new Date().toLocaleTimeString([], { hour: "numeric", minute: "2-digit" }); };
 layout();
 clock();
-setInterval(() => { history.shift(); history.push(read(++now)); tick(); clock(); }, 2000);
+popover();
+setInterval(() => {
+  past.shift();
+  past.push(read(++now));
+  // The moment pointed at moves left with the graph.
+  if (moment !== null) moment = Math.max(0, moment - 1);
+  tick();
+  clock();
+  popover();
+}, 2000);
