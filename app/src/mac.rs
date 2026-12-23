@@ -66,9 +66,10 @@ impl Font {
 }
 
 /// The time of day at `at`, as short as the user's settings write it: "21:41", or "9:41 PM".
+/// Another day is named too: "Yesterday, 9:41 PM".
 pub fn short_time(at: SystemTime) -> String {
     let secs = at.duration_since(UNIX_EPOCH).map_or(0.0, |d| d.as_secs_f64());
-    let mut out = [0; 32];
+    let mut out = [0; 64];
     // SAFETY: the function writes at most `size` bytes, the last of them a NUL.
     unsafe { spo2_short_time(secs, out.as_mut_ptr(), out.len()) };
     // SAFETY: zeroed above, so there is a NUL even if nothing was written.

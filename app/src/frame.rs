@@ -5,6 +5,7 @@ use std::sync::Arc;
 
 use crate::config::Metric;
 use crate::engine::{Snapshot, known};
+use crate::history::Minute;
 use crate::recorder::Record;
 
 /// Samples kept.
@@ -15,12 +16,14 @@ pub struct Frame {
     /// Oldest first, never empty.
     past: VecDeque<Arc<Snapshot>>,
     pub record: Record,
+    /// The last day by the minute, oldest first.
+    pub day: Arc<Vec<Minute>>,
 }
 
 impl Frame {
-    pub fn new(past: VecDeque<Arc<Snapshot>>, record: Record) -> Self {
+    pub fn new(past: VecDeque<Arc<Snapshot>>, record: Record, day: Arc<Vec<Minute>>) -> Self {
         assert!(!past.is_empty(), "a frame needs a sample");
-        Self { past, record }
+        Self { past, record, day }
     }
 
     pub fn now(&self) -> &Snapshot { self.back(0) }
@@ -64,7 +67,7 @@ pub fn scale(series: &[Series], shown: impl Iterator<Item = f32>) -> (f32, f32) 
 }
 
 impl Series {
-    fn read(self, s: &Snapshot) -> f32 {
+    pub fn read(self, s: &Snapshot) -> f32 {
         match self {
             Series::Cpu => s.cpu_usage,
             Series::Gpu => s.gpu_usage,

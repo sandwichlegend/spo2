@@ -3,41 +3,51 @@
 use std::collections::{HashMap, VecDeque};
 use std::time::SystemTime;
 
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
+
 use crate::engine::{Snapshot, Task, known};
 
-/// Incidents and runs kept, newest first. Nothing is written to disk.
+/// Incidents and runs kept, newest first.
 const KEPT: usize = 30;
 /// How long a reading must stay high to count, and stay calm to be over.
 const SETTLE_SECS: f32 = 10.0;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum Trouble {
     Cpu,
     Heat,
     Memory,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Incident {
     pub trouble: Trouble,
+    #[serde(with = "unix")]
     pub began: SystemTime,
     pub secs: f32,
     /// The highest reading, in the unit of `Trouble::reading`.
+    #[serde(deserialize_with = "or_nan")]
     pub peak: f32,
     /// The process that used the most while it lasted, if any could be ranked.
     pub culprit: Option<String>,
+    #[serde(skip)]
     pub ongoing: bool,
 }
 
 /// Totals over a stretch of time.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Run {
     pub number: u32,
+    #[serde(with = "unix")]
     pub began: SystemTime,
     pub secs: f32,
+    #[serde(deserialize_with = "or_nan")]
     pub cpu_peak: f32,
+    #[serde(deserialize_with = "or_nan")]
     pub temp_peak: f32,
     /// Watt-hours. NaN when the Mac doesn't report its power.
+    #[serde(deserialize_with = "or_nan")]
     pub energy: f32,
     /// Bytes.
     pub down: f64,
@@ -49,17 +59,36 @@ pub struct Run {
 }
 
 /// How much of something each process used, by name.
-#[derive(Clone, Debug, Default)]
-struct Tally(HashMap<String, f32>);
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct Tally(HashMap<String, f32>);
+
+/// Times as whole seconds since 1970.
+mod unix {
+    use super::*;
+
+    pub fn serialize<S: Serializer>(at: &SystemTime, to: S) -> Result<S::Ok, S::Error> {
+        to.serialize_u64(at.duration_since(SystemTime::UNIX_EPOCH).map_or(0, |d| d.as_secs()))
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(from: D) -> Result<SystemTime, D::Error> {
+        // Through 32 bits, which no sum can overflow.
+        u32::deserialize(from).map(|secs| SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(secs.into()))
+    }
+}
+
+/// JSON has no NaN, so a missing reading is written as null.
+fn or_nan<'de, D: Deserializer<'de>>(from: D) -> Result<f32, D::Error> {
+    Ok(Option::deserialize(from)?.unwrap_or(f32::NAN))
+}
 
 impl Tally {
-    fn add(&mut self, tasks: &[Task], weight: impl Fn(&Task) -> f32) {
+    pub fn add(&mut self, tasks: &[Task], weight: impl Fn(&Task) -> f32) {
         for task in tasks {
             *self.0.entry(task.name()).or_default() += weight(task);
         }
     }
 
-    fn top(&self) -> Option<String> {
+    pub fn top(&self) -> Option<String> {
         self.0.iter().max_by(|a, b| a.1.total_cmp(b.1)).map(|(name, _)| name.clone())
     }
 }
@@ -120,14 +149,32 @@ pub struct Record {
     pub runs: Vec<Run>,
 }
 
+/// What is worth keeping past a restart, newest first.
+#[derive(Default, Serialize, Deserialize)]
+pub struct Events {
+    incidents: VecDeque<Incident>,
+    runs: VecDeque<Run>,
+}
+
+impl From<Events> for Recorder {
+    fn from(Events { incidents, runs }: Events) -> Self {
+        let started = runs.iter().map(|r| r.number).max().unwrap_or(0);
+        Self { past: incidents, runs, started, ..Self::default() }
+    }
+}
+
 impl Recorder {
+    /// Everything that is over.
+    pub fn events(&self) -> Events { Events { incidents: self.past.clone(), runs: self.runs.clone() } }
+
     /// Whether each sample should rank processes, so blame lands on the right one.
     pub fn curious(&self) -> bool {
         self.run.is_some() || self.watches.iter().any(|w| w.began.is_some())
     }
 
-    /// Takes in a sample that covers the last `secs` seconds.
-    pub fn add(&mut self, s: &Snapshot, secs: f32) {
+    /// Takes in a sample that covers the last `secs` seconds. True when that ended an incident.
+    pub fn add(&mut self, s: &Snapshot, secs: f32) -> bool {
+        let mut ended = false;
         if let Some(run) = &mut self.run {
             run.add(s, secs);
         }
@@ -148,9 +195,11 @@ impl Recorder {
                     && let Some(incident) = std::mem::take(watch).incident(trouble)
                 {
                     keep(&mut self.past, Incident { ongoing: false, ..incident });
+                    ended = true;
                 }
             }
         }
+        ended
     }
 
     pub fn start(&mut self) {
@@ -162,7 +211,10 @@ impl Recorder {
     }
 
     pub fn stop(&mut self) {
-        if let Some(run) = self.run.take().filter(|r| r.secs > 0.0) {
+        if let Some(mut run) = self.run.take().filter(|r| r.secs > 0.0) {
+            // Only the winner is ever shown, and a long run can meet hundreds of processes.
+            let top = run.tally.top();
+            run.tally.0.retain(|name, _| Some(name) == top.as_ref());
             keep(&mut self.runs, run);
         }
     }

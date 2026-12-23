@@ -4,6 +4,7 @@
 mod config;
 mod engine;
 mod frame;
+mod history;
 mod mac;
 mod monitor;
 mod recorder;
@@ -178,7 +179,7 @@ fn sample_frame() -> Arc<Frame> {
         std::thread::sleep(Duration::from_millis(50));
         Arc::from(engine.sample(true))
     });
-    Arc::new(Frame::new(past.collect(), recorder::Record::default()))
+    Arc::new(Frame::new(past.collect(), recorder::Record::default(), Arc::default()))
 }
 
 /// Four made-up minutes, so pictures of the app show no one's processes.
@@ -187,7 +188,7 @@ fn sample_frame() -> Arc<Frame> { engine::demo::frame() }
 
 /// State for headless snapshots. Nobody listens for its edits.
 fn sample() -> Ui {
-    let mut ui = Ui::new(Config::default(), channel().0, |_| {});
+    let mut ui = Ui::new(Config { save_history: Some(true), ..Config::default() }, channel().0, |_| {});
     ui.receive(sample_frame());
     ui
 }
@@ -221,6 +222,12 @@ const SCENES: &[Scene] = &[
     ("mono-recorder", |ui| { theme(ui, Theme::Mono); ui.go(Page::Recorder) }),
     ("mono-menu-bar", |ui| { theme(ui, Theme::Mono); ui.go(Page::MenuBar) }),
     ("mono-general", |ui| { theme(ui, Theme::Mono); ui.go(Page::General) }),
+    ("welcome", |ui| ui.config.save_history = None),
+    ("glass-welcome", |ui| { theme(ui, Theme::Glass); ui.config.save_history = None }),
+    ("classic-welcome", |ui| { theme(ui, Theme::Classic); ui.config.save_history = None }),
+    ("mono-welcome", |ui| { theme(ui, Theme::Mono); ui.config.save_history = None }),
+    // The pointer on the day's graph, six hours back.
+    ("recorder-day", |ui| { ui.go(Page::Recorder); ui.rewind_day(Some(360)) }),
     // The pointer on a graph, 42 seconds back.
     ("time-travel", |ui| ui.rewind(Some(21))),
     ("glass-time-travel", |ui| { theme(ui, Theme::Glass); ui.rewind(Some(21)) }),

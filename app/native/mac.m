@@ -63,9 +63,13 @@ void spo2_text_draw(uint8_t *alpha, int width, int height, double scale, double 
 void spo2_short_time(double unix_secs, char *out, size_t size) {
     @autoreleasepool {
         NSDate *date = [NSDate dateWithTimeIntervalSince1970:unix_secs];
-        NSString *time = [NSDateFormatter localizedStringFromDate:date
-                                                        dateStyle:NSDateFormatterNoStyle
-                                                        timeStyle:NSDateFormatterShortStyle];
+        NSDateFormatter *formatter = [NSDateFormatter new];
+        formatter.timeStyle = NSDateFormatterShortStyle;
+        if (![NSCalendar.currentCalendar isDateInToday:date]) {
+            formatter.dateStyle = NSDateFormatterShortStyle;
+            formatter.doesRelativeDateFormatting = YES;
+        }
+        NSString *time = [formatter stringFromDate:date];
         strlcpy(out, time.UTF8String ?: "", size);
     }
 }

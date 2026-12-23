@@ -82,6 +82,9 @@ pub struct Config {
     pub items: Vec<Item>,
     pub theme: Theme,
     pub interval_secs: u32,
+    /// Whether history is written to disk. `None` until the user has been asked, and then it isn't.
+    #[serde(default)]
+    pub save_history: Option<bool>,
 }
 
 pub const INTERVALS: [u32; 4] = [1, 2, 5, 10];
@@ -172,6 +175,7 @@ impl Default for Config {
             ],
             theme: Theme::Native,
             interval_secs: 2,
+            save_history: None,
         }
     }
 }

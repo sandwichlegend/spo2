@@ -8,6 +8,7 @@ mod parts;
 mod recorder;
 mod sections;
 mod skin;
+mod welcome;
 pub mod window;
 
 use std::sync::Arc;
@@ -56,6 +57,11 @@ pub struct Ui {
     commands: Sender<Command>,
     /// How many samples back the pointer is, while it is on a graph.
     back: Option<usize>,
+    /// What the day's graph plots, and how many minutes back the pointer is while it is on it.
+    day_shows: Metric,
+    day_back: Option<usize>,
+    /// The answer about saving history, until the welcome page is done with.
+    save_choice: bool,
     order: SortableState,
     /// The menu bar component whose looks are on offer, by position.
     picked: usize,
@@ -99,6 +105,9 @@ impl Ui {
             login_failed: false,
             commands,
             back: None,
+            day_shows: Metric::Cpu,
+            day_back: None,
+            save_choice: true,
             order: SortableState::new(),
             picked: 0,
             compared: Vec::new(),
@@ -123,6 +132,8 @@ impl Ui {
         let oldest = self.frame.as_ref().map_or(0, |f| f.samples() - 1);
         self.back = back.map(|b| b.min(oldest));
     }
+
+    pub fn rewind_day(&mut self, back: Option<usize>) { self.day_back = back; }
 
     /// How long ago the sample on show was taken, when it isn't the latest.
     fn ago_secs(&self) -> Option<u32> {
@@ -164,6 +175,7 @@ impl Ui {
     pub fn go(&mut self, page: Page) {
         self.page = page;
         self.back = None;
+        self.day_back = None;
         self.refresh_previews();
     }
 

@@ -21,33 +21,42 @@ impl Theme {
     }
 }
 
+/// A named setting with its control at the far end.
+pub fn setting(skin: &Skin, key: &'static str, name: &str, control: El) -> El {
+    row()
+        .key(key)
+        .w_full()
+        .min_h(36.0)
+        .center_y()
+        .gap(12.0)
+        .child(text(skin.say(name)).key("name").font(skin.body()).color(skin.text))
+        .child(el().key("space").grow(1.0))
+        .child(control)
+}
+
 /// `dark` and `accent` are the system's, for drawing each theme as it would look here.
-pub fn page(ui: &Ui, skin: &Skin, dark: bool, accent: Color) -> El {
-    let setting = |key: &'static str, name: &str, control: El| {
-        row()
-            .key(key)
-            .w_full()
-            .min_h(36.0)
-            .center_y()
-            .gap(12.0)
-            .child(text(skin.say(name)).key("name").font(skin.body()).color(skin.text))
-            .child(el().key("space").grow(1.0))
-            .child(control)
-    };
+pub fn themes(ui: &Ui, skin: &Skin, dark: bool, accent: Color) -> El {
     let mut themes = row().key("themes").role("radiogroup").label("Theme").w_full().flex_wrap().gap(12.0);
     for theme in Theme::ALL {
         themes = themes.child(sample(skin, &Skin::new(theme, dark, accent), ui.config.theme == theme));
     }
-    let mut paces = choices(skin, "paces", "Update every");
-    for secs in INTERVALS {
-        let name = format!("{secs}s");
-        paces = paces.child(choice(skin, name.clone(), &name, ui.config.interval_secs == secs, move |ui: &mut Ui, _: &mut Tx| {
-            ui.edit(|c| c.interval_secs = secs);
-        }));
-    }
-    let span = duration(((HISTORY - 1) as u32 * ui.config.interval_secs) as f32);
+    section(skin, "theme", "Theme", skin.say(ui.config.theme.name()), vec![themes])
+}
+
+/// Whether to save history, and what that means.
+pub fn saving(skin: &Skin, on: bool, act: impl Fn(&mut Ui, &mut Tx) + 'static) -> Vec<El> {
+    vec![
+        setting(skin, "save", "Save history on this Mac", toggle(skin, "save-switch", "Save history on this Mac", on, act)),
+        note(skin, "save-about", skin.say(
+            "Keeps the last 24 hours by the minute, and your latest runs and incidents, after SpO2 quits. That includes the names of busy processes. Nothing leaves your Mac.",
+        )),
+    ]
+}
+
+/// Opening at login, and what macOS had to say about it.
+pub fn login(ui: &Ui, skin: &Skin) -> Vec<El> {
     let on = ui.login.is_enabled();
-    let login = toggle(skin, "login-switch", "Open at login", on, move |ui: &mut Ui, _: &mut Tx| {
+    let switch = toggle(skin, "login-switch", "Open at login", on, move |ui: &mut Ui, _: &mut Tx| {
         match rune::set_login_item(!on) {
             Ok(status) => {
                 ui.login = status;
@@ -59,24 +68,43 @@ pub fn page(ui: &Ui, skin: &Skin, dark: bool, accent: Color) -> El {
             }
         }
     });
-    let mut running = vec![
-        setting("pace", "Update every", paces),
-        note(skin, "span", skin.say(&format!("Graphs cover the last {span}. A slower pace uses less power."))),
-        setting("login", "Open at login", login),
-    ];
+    let mut lines = vec![setting(skin, "login", "Open at login", switch)];
     if ui.login == rune::LoginItemStatus::RequiresApproval {
-        running.push(note(skin, "approval", skin.say("Allow SpO2 in System Settings, under Login Items.")));
+        lines.push(note(skin, "approval", skin.say("Allow SpO2 in System Settings, under Login Items.")));
     }
     if ui.login_failed {
-        running.push(note(skin, "login-failed", skin.say("macOS refused. Move SpO2.app to Applications and try again.")));
+        lines.push(note(skin, "login-failed", skin.say("macOS refused. Move SpO2.app to Applications and try again.")));
     }
+    lines
+}
+
+pub fn page(ui: &Ui, skin: &Skin, dark: bool, accent: Color) -> El {
+    let mut paces = choices(skin, "paces", "Update every");
+    for secs in INTERVALS {
+        let name = format!("{secs}s");
+        paces = paces.child(choice(skin, name.clone(), &name, ui.config.interval_secs == secs, move |ui: &mut Ui, _: &mut Tx| {
+            ui.edit(|c| c.interval_secs = secs);
+        }));
+    }
+    let span = duration(((HISTORY - 1) as u32 * ui.config.interval_secs) as f32);
+    let mut running = vec![
+        setting(skin, "pace", "Update every", paces),
+        note(skin, "span", skin.say(&format!("Live graphs cover the last {span}. A slower pace uses less power."))),
+    ];
+    running.extend(login(ui, skin));
     let version = skin.say(concat!("SpO2 ", env!("CARGO_PKG_VERSION")));
-    running.push(setting("quit-row", &version, button(skin, "quit", "Quit SpO2", |_: &mut Ui, tx: &mut Tx| tx.quit())));
+    running.push(setting(skin, "quit-row", &version, button(skin, "quit", "Quit SpO2", |_: &mut Ui, tx: &mut Tx| tx.quit())));
+    let on = ui.config.save_history == Some(true);
+    let mut history = saving(skin, on, move |ui: &mut Ui, _: &mut Tx| ui.edit(|c| c.save_history = Some(!on)));
+    if on {
+        history.push(note(skin, "save-off", skin.say("Turning this off deletes what was saved.")));
+    }
     col()
         .key("general")
         .w_full()
         .gap(skin.gap())
-        .child(section(skin, "theme", "Theme", skin.say(ui.config.theme.name()), vec![themes]))
+        .child(themes(ui, skin, dark, accent))
+        .child(section(skin, "history", "History", String::new(), history))
         .child(section(skin, "running", "Running", String::new(), running))
 }
 

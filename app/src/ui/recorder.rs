@@ -2,12 +2,14 @@
 
 use rune::{Color, El, Tx, col, el, row, text};
 
-use super::parts::{Mark, button, figure, main_button, mark, note, section};
+use super::charts::day_graph;
+use super::parts::{Mark, button, choice, choices, figure, keyed, main_button, mark, note, section};
 use super::skin::Skin;
 use super::{Ui, sections};
-use crate::config::Theme;
+use crate::config::{Metric, Theme};
 use crate::engine::known;
-use crate::frame::{degrees, duration, energy, percent, storage};
+use crate::frame::{Frame, Series, degrees, duration, energy, percent, rate, storage, watts};
+use crate::history::{minute_of, time_of};
 use crate::mac::short_time;
 use crate::recorder::{Incident, Record, Run};
 
@@ -40,14 +42,72 @@ fn bytes(v: f64) -> String { storage(v as u64) }
 pub fn page(ui: &Ui, skin: &Skin) -> El {
     let Some(frame) = &ui.frame else { return sections::waiting(skin) };
     let record = &frame.record;
+    let kept = if ui.config.save_history == Some(true) {
+        "The latest 30 runs and incidents are saved on this Mac."
+    } else {
+        "All of this is forgotten when SpO2 quits. General has a switch to save it."
+    };
     col()
         .key("recorder")
         .w_full()
         .gap(skin.gap())
         .child(measure(skin, record))
         .child(runs(ui, skin, record))
+        .child(day(ui, skin, frame))
         .child(incidents(skin, record))
-        .child(note(skin, "kept", skin.say("Runs and incidents are kept until SpO2 quits.")))
+        .child(note(skin, "kept", skin.say(kept)))
+}
+
+/// The last 24 hours of one metric, and everything known about the minute under the pointer.
+fn day(ui: &Ui, skin: &Skin, frame: &Frame) -> El {
+    const SHOWN: [Metric; 7] =
+        [Metric::Cpu, Metric::Gpu, Metric::Memory, Metric::Temperature, Metric::Power, Metric::Network, Metric::Disk];
+    let mut metrics = choices(skin, "metrics", "What to show");
+    for metric in SHOWN {
+        metrics = metrics.child(choice(skin, metric.name(), metric.name(), ui.day_shows == metric, move |ui: &mut Ui, _: &mut Tx| {
+            ui.day_shows = metric;
+        }));
+    }
+    let names: &[&str] = match ui.day_shows {
+        Metric::Network => &["Down", "Up"],
+        Metric::Disk => &["Read", "Write"],
+        _ => &[],
+    };
+    let legend = names.iter().zip(skin.series).map(|(name, color)| el().key(*name).w(56.0).child(keyed(skin, "key", Some(color), name, String::new())));
+    let end = minute_of(std::time::SystemTime::now());
+    let words = match ui.day_back {
+        None => skin.say("Point at the graph to see a minute."),
+        Some(back) => {
+            let at = end - back as u64 * 60;
+            let when = skin.say(&short_time(time_of(at)));
+            match frame.day.iter().rfind(|m| m.at == at) {
+                None => format!("{when} · {}", skin.say("nothing recorded")),
+                Some(m) => {
+                    let r = |series| m.read(series);
+                    let mut words = format!("{when} · ") + &skin.say(&format!(
+                        "CPU {}, peak {} · GPU {} · Memory {} · {} · {} · ↓{} ↑{} · R {} W {}",
+                        percent(r(Series::Cpu)), percent(m.cpu_peak.unwrap_or(f32::NAN)), percent(r(Series::Gpu)),
+                        percent(r(Series::Memory)), degrees(r(Series::Temperature)), watts(r(Series::Power)),
+                        rate(r(Series::NetDown)), rate(r(Series::NetUp)), rate(r(Series::DiskRead)), rate(r(Series::DiskWrite)),
+                    ));
+                    words.extend(m.busiest.iter().map(|name| format!(" · {name}")));
+                    words
+                }
+            }
+        }
+    };
+    let ends = row()
+        .key("span")
+        .w_full()
+        .child(text(skin.say("24h ago")).key("then").font(skin.small()).color(skin.dim))
+        .child(el().key("space").grow(1.0))
+        .child(text(skin.say("Now")).key("now").font(skin.small()).color(skin.dim));
+    section(skin, "day", "Last 24 hours", String::new(), vec![
+        row().key("pick").w_full().center_y().gap(10.0).child(metrics).child(el().key("space").grow(1.0)).children(legend),
+        col().key("history").w_full().gap(3.0).child(day_graph(ui, skin, ui.day_shows.series(), &frame.day, end, 84.0)).child(ends),
+        // Two lines are always there, so pointing moves nothing.
+        col().key("minute").w_full().h(32.0).child(text(words).key("words").w_full().max_lines(2).font(skin.small()).color(skin.text)),
+    ])
 }
 
 /// Starts a run, or stops the one that is on. The popover's is `compact`: quiet until a run is
@@ -90,7 +150,7 @@ fn runs(ui: &Ui, skin: &Skin, record: &Record) -> El {
     }
     let live = record.run.as_ref().map(|r| r.number);
     let shown = ui.comparison(&all);
-    let mut list = col().key("list").role("group").label("Runs to compare").w(196.0);
+    let mut list = col().key("list").role("group").label("Runs to compare").w(216.0);
     for run in &all {
         let (number, on) = (run.number, shown.iter().any(|r| r.number == run.number));
         let when = skin.say(&if live == Some(number) { "Now".to_owned() } else { short_time(run.began) });
@@ -113,8 +173,7 @@ fn runs(ui: &Ui, skin: &Skin, record: &Record) -> El {
                 // The dot says a run is in the comparison; the fill only helps find it.
                 .child(if on { mark(Mark::Dot, skin.accent) } else { el().key("mark").size(10.0, 10.0) })
                 .child(text(skin.say(&format!("Run {number}"))).key("name").font(if on { skin.strong() } else { skin.body() }).color(skin.text).a11y_hidden())
-                .child(el().key("space").grow(1.0))
-                .child(text(format!("{when} · {}", duration(run.secs))).key("when").font(skin.small()).color(skin.dim).a11y_hidden()),
+                .child(row().key("when").grow(1.0).flex_basis(0.0).min_w(0.0).justify_end().child(text(format!("{when} · {}", duration(run.secs))).key("words").truncate().font(skin.small()).color(skin.dim).a11y_hidden())),
         );
     }
     let body = row().key("compare").w_full().items_start().gap(18.0).child(list).child(table(skin, &shown, live));

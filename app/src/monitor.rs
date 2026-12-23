@@ -4,11 +4,12 @@ use std::collections::VecDeque;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::mpsc::{Receiver, RecvTimeoutError};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use crate::config::Config;
 use crate::engine::{Engine, Snapshot};
 use crate::frame::{Frame, HISTORY};
+use crate::history::{History, Store};
 use crate::recorder::Recorder;
 use crate::strip::{self, Strip};
 
@@ -36,7 +37,10 @@ const IDLE_TASK_SAMPLES: u32 = 5;
 pub fn run(mut config: Config, path: PathBuf, commands: Receiver<Command>, surfaces: impl Surfaces) {
     let mut engine = Engine::new();
     let mut past: VecDeque<Arc<Snapshot>> = VecDeque::new();
-    let mut recorder = Recorder::default();
+    let mut store = Store::new(path.parent().unwrap_or(&path));
+    let saving = |config: &Config| config.save_history == Some(true);
+    let (mut history, mut recorder) =
+        if saving(&config) { store.load(SystemTime::now()) } else { (History::default(), Recorder::default()) };
     let mut sampled = Instant::now();
     let mut frame: Option<Arc<Frame>> = None;
     let mut strip: Option<Strip> = None;
@@ -54,7 +58,17 @@ pub fn run(mut config: Config, path: PathBuf, commands: Receiver<Command>, surfa
                     past.clear();
                     due = Instant::now();
                 }
+                let (before, after) = (saving(&config), saving(&new));
                 config = new;
+                // Switched on, it saves what is still in memory. Switched off, it leaves nothing behind.
+                if after != before {
+                    let done = if after {
+                        store.save_minutes(&history).and_then(|()| store.save_events(&recorder))
+                    } else {
+                        store.delete()
+                    };
+                    report("update the saved history", done);
+                }
                 if let Err(e) = config.save(&path) {
                     eprintln!("spo2: can't save {}: {e}", path.display());
                 }
@@ -82,18 +96,29 @@ pub fn run(mut config: Config, path: PathBuf, commands: Receiver<Command>, surfa
                 }
                 let interval = Duration::from_secs(config.interval_secs.into());
                 // Time asleep isn't time spent.
-                recorder.add(&now, sampled.elapsed().min(interval * 2).as_secs_f32());
+                let secs = sampled.elapsed().min(interval * 2).as_secs_f32();
+                let mut ended = recorder.add(&now, secs);
+                let minute = history.add(&now, secs, SystemTime::now());
                 sampled = Instant::now();
                 match measure.take() {
                     Some(true) => recorder.start(),
-                    Some(false) => recorder.stop(),
+                    Some(false) => {
+                        recorder.stop();
+                        ended = true;
+                    }
                     None => {}
+                }
+                if saving(&config) && minute {
+                    report("save history", store.add_minute(&history));
+                }
+                if saving(&config) && ended {
+                    report("save runs and incidents", store.save_events(&recorder));
                 }
                 if past.len() == HISTORY {
                     past.pop_front();
                 }
                 past.push_back(Arc::from(now));
-                let new = Arc::new(Frame::new(past.clone(), recorder.record()));
+                let new = Arc::new(Frame::new(past.clone(), recorder.record(), history.minutes()));
                 if watched {
                     surfaces.show(&new);
                 }
@@ -110,6 +135,12 @@ pub fn run(mut config: Config, path: PathBuf, commands: Receiver<Command>, surfa
                 strip = Some(new);
             }
         }
+    }
+}
+
+fn report(what: &str, done: std::io::Result<()>) {
+    if let Err(e) = done {
+        eprintln!("spo2: can't {what}: {e}");
     }
 }
 
@@ -142,9 +173,17 @@ mod tests {
 
         let mut changed = config;
         changed.items.truncate(1);
+        changed.save_history = Some(true);
         commands.send(Command::Configure(changed.clone())).unwrap();
         assert!(drawn.recv_timeout(wait).expect("a redraw") < before);
         assert_eq!(Config::load(&path), changed);
+        let saved = ["history.jsonl", "events.json"].map(|name| path.with_file_name(name));
+        assert!(saved.iter().all(|file| file.exists()));
+
+        // Switched off, nothing stays behind.
+        commands.send(Command::Configure(Config { save_history: Some(false), ..Config::default() })).unwrap();
+        drawn.recv_timeout(wait).expect("another redraw");
+        assert!(!saved.iter().any(|file| file.exists()));
         std::fs::remove_dir_all(path.parent().unwrap()).ok();
     }
 }

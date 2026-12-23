@@ -23,11 +23,17 @@ The build is signed for your own Mac only. To share the app, sign it with a Deve
 - Open the window from either one, or by opening the app again.
 - Point at a graph to take every reading back to that moment, including the process list.
 - Press **Measure** before a build or an export, and stop when it ends. The **Recorder** tab adds up its time, CPU, heat and energy, and compares two runs.
-- The Recorder also logs high CPU, heat and short memory that last ten seconds or more. Runs and incidents are kept until you quit.
+- The Recorder also logs high CPU, heat and short memory that last ten seconds or more. It graphs the last 24 hours too.
+- SpO2 asks on first launch whether to save history. The switch is in **General**, and turning it off deletes the files.
 - Set a menu bar component to stay hidden until its reading matters.
 - Change the menu bar in the window's **Menu bar** tab. The previews are drawn by the same code as the real thing.
 
 Settings are kept in `~/Library/Application Support/SpO2/config.json`. SpO2 reads that file at launch.
+
+Saved history sits next to it, readable only by you. Nothing is sent anywhere.
+
+- `history.jsonl` has one line per minute for the last day: averages for each reading, the CPU's peak and the busiest process. Percentages are 0 to 100, temperatures are Celsius, and traffic is bytes per second. `at` is seconds since 1970.
+- `events.json` has the latest 30 runs and incidents.
 
 ## What the numbers mean
 

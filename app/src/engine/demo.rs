@@ -5,6 +5,7 @@ use std::time::{Duration, SystemTime};
 
 use super::{Engine, Snapshot, Task};
 use crate::frame::{Frame, HISTORY};
+use crate::history::{DAY, Minute, minute_of};
 use crate::recorder::{Incident, Recorder, Trouble};
 
 pub fn frame() -> Arc<Frame> {
@@ -14,13 +15,13 @@ pub fn frame() -> Arc<Frame> {
     let mut recorder = Recorder::default();
     let mut run = |from: usize, to: usize| {
         recorder.start();
-        (from..to).for_each(|t| recorder.add(&at(&base, t as f32), 2.0));
+        (from..to).for_each(|t| { recorder.add(&at(&base, t as f32), 2.0); });
         recorder.stop();
     };
     run(40, 90);
     run(44, 80);
     recorder.start();
-    (100..HISTORY).for_each(|t| recorder.add(&at(&base, t as f32), 2.0));
+    (100..HISTORY).for_each(|t| { recorder.add(&at(&base, t as f32), 2.0); });
     let mut record = recorder.record();
     let incident = |trouble, minutes: u64, secs, peak, culprit: &str| Incident {
         trouble, began: SystemTime::now() - Duration::from_secs(minutes * 60), secs, peak,
@@ -32,7 +33,28 @@ pub fn frame() -> Arc<Frame> {
         incident(Trouble::Memory, 96, 212.0, 91.0, "Xcode"),
         incident(Trouble::Cpu, 171, 26.0, 88.0, "mds_stores"),
     ];
-    Arc::new(Frame::new((0..HISTORY).map(|t| Arc::new(at(&base, t as f32))).collect(), record))
+    Arc::new(Frame::new((0..HISTORY).map(|t| Arc::new(at(&base, t as f32))).collect(), record, Arc::new(day())))
+}
+
+/// A working day, a night asleep and a morning.
+fn day() -> Vec<Minute> {
+    let now = minute_of(SystemTime::now());
+    let awake = |back: usize| !(560..1010).contains(&back);
+    (0..DAY).rev().filter(|&back| awake(back)).map(|back| {
+        let t = back as f32;
+        let noise = |k: f32| ((t * 12.9898 + k).sin() * 43758.547).fract().abs();
+        let burst = |centre: f32, width: f32| (-((t - centre) / width).powi(2)).exp();
+        let busy = burst(360.0, 26.0) + 0.7 * burst(150.0, 14.0) + 0.8 * burst(1200.0, 40.0) + 0.5 * burst(1330.0, 12.0);
+        let cpu = 9.0 + 9.0 * noise(1.0) + 62.0 * busy;
+        Minute {
+            at: now - back as u64 * 60,
+            cpu: Some(cpu), cpu_peak: Some((cpu * 1.3 + 6.0).min(100.0)), gpu: Some(6.0 + 8.0 * noise(2.0) + 30.0 * busy),
+            memory: Some(48.0 + 4.0 * (t * 0.01).sin() + 18.0 * busy), temperature: Some(45.0 + 3.0 * noise(3.0) + 36.0 * busy),
+            watts: Some(9.0 + 3.0 * noise(4.0) + 38.0 * busy), net_down: Some(4e5 * noise(5.0) + 9e6 * burst(420.0, 9.0)),
+            net_up: Some(1e5 * noise(6.0) + 2e6 * burst(300.0, 7.0)), disk_read: Some(3e6 * noise(7.0) + 9e7 * busy),
+            disk_write: Some(2e6 * noise(8.0) + 5e7 * busy), busiest: Some(if busy > 0.2 { "clang" } else { "Safari" }.into()),
+        }
+    }).collect()
 }
 
 fn at(base: &Snapshot, t: f32) -> Snapshot {

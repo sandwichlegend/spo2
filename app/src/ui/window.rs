@@ -4,7 +4,7 @@ use rune::{Color, Cx, El, ScrollSpec, Shape, SystemMaterial, Titlebar, Tx, col, 
 
 use super::parts::{bevel, choice, choices};
 use super::skin::Skin;
-use super::{Page, Ui, general, menu_bar, recorder, sections};
+use super::{Page, Ui, general, menu_bar, recorder, sections, welcome};
 use crate::config::Theme;
 
 pub const SIZE: (f32, f32) = (820.0, 760.0);
@@ -19,7 +19,10 @@ pub fn view(ui: &Ui, cx: &mut Cx<Ui>) -> El {
     cx.focus_ring(2.0, 1.0, skin.accent);
     // Classic has its own close, zoom and collapse boxes, so the traffic lights go.
     cx.set_titlebar(Titlebar::new(if classic { TITLE } else { BAR }).controls(!classic));
+    // Until the first questions are answered they are all there is.
+    let new = ui.config.save_history.is_none();
     let page = match ui.page {
+        _ if new => welcome::page(ui, &skin, cx.system_dark(), cx.accent()),
         Page::Overview => overview(ui, &skin),
         Page::Recorder => recorder::page(ui, &skin),
         Page::MenuBar => menu_bar::page(ui, &skin),
@@ -28,20 +31,20 @@ pub fn view(ui: &Ui, cx: &mut Cx<Ui>) -> El {
     let edge = skin.gap() + if skin.is(Theme::Classic) { 2.0 } else { 6.0 };
     let mut content = col().key("content").w_full().grow(1.0).min_h(0.0).fill(skin.window);
     // The line that sums the Mac up stays put above the overview while it scrolls.
-    if let Some(frame) = ui.frame.as_ref().filter(|_| ui.page == Page::Overview) {
+    if let Some(frame) = ui.frame.as_ref().filter(|_| !new && ui.page == Page::Overview) {
         let status = sections::status(ui, &skin, frame, false, |ui: &mut Ui, _: &mut Tx| ui.go(Page::Recorder));
         content = content.child(row().key("summary").w_full().px(edge).child(status));
     }
     content = content.child(
         // Each page keeps its own scroll position.
         col()
-            .key(format!("{:?}", ui.page))
+            .key(if new { "Welcome".to_owned() } else { format!("{:?}", ui.page) })
             .w_full()
             .grow(1.0)
             .min_h(0.0)
             .scroll(ScrollSpec::default())
             .px(edge)
-            .pt(if ui.page == Page::Overview { 0.0 } else { skin.gap() })
+            .pt(if !new && ui.page == Page::Overview { 0.0 } else { skin.gap() })
             .pb(edge)
             .child(page),
     );
@@ -59,6 +62,8 @@ fn bar(ui: &Ui, skin: &Skin, cx: &Cx<Ui>) -> El {
     for (page, name) in Page::ALL {
         tabs = tabs.child(choice(skin, name, name, ui.page == page, move |ui: &mut Ui, _: &mut Tx| ui.go(page)).role("tab"));
     }
+    // The welcome page has nowhere else to go yet.
+    let tabs = (ui.config.save_history.is_some()).then_some(tabs);
     let bar = row()
         .key("bar")
         .w_full()
@@ -72,10 +77,10 @@ fn bar(ui: &Ui, skin: &Skin, cx: &Cx<Ui>) -> El {
         // tabs get the popover's plate, which keeps their words readable over any desktop.
         Theme::Glass => {
             let stand_in = if skin.dark { Color::srgb(0x2a2a2c).alpha(0.6) } else { Color::WHITE.alpha(0.55) };
-            bar.fill(stand_in).system_material(SystemMaterial::Glass).child(tabs.fill(skin.floating().card))
+            bar.fill(stand_in).system_material(SystemMaterial::Glass).children(tabs.map(|t| t.fill(skin.floating().card)))
         }
-        Theme::Mono => bar.border_sides([0.0, 0.0, 1.0, 0.0], skin.hairline).child(tabs),
-        _ => bar.child(tabs),
+        Theme::Mono => bar.border_sides([0.0, 0.0, 1.0, 0.0], skin.hairline).children(tabs),
+        _ => bar.children(tabs),
     }
 }
 
@@ -118,6 +123,9 @@ fn platinum(ui: &Ui, skin: &Skin) -> El {
         .child(el().key("right").grow(1.0))
         .child(patch("zoom-patch", gadget("zoom", "Zoom", zoom, |tx| tx.toggle_maximized())))
         .child(patch("collapse-patch", gadget("collapse", "Minimize", collapse, |tx| tx.minimize())));
+    if ui.config.save_history.is_none() {
+        return title.key("bar");
+    }
     // The chosen tab has no bottom edge, so it runs into the page below it.
     let edge = |key: &'static str| el().key(key).h_full().border_sides([0.0, 0.0, 1.0, 0.0], Color::BLACK);
     let mut tabs = row().key("tabs").role("tablist").label("Pages").w_full().h(28.0).pt(5.0).child(edge("lead").w(10.0));
@@ -182,7 +190,7 @@ mod tests {
 
     fn settings() -> (Runtime<Ui>, Receiver<Command>) {
         let (commands, inbox) = channel();
-        let mut ui = Ui::new(Config::default(), commands, |_| {});
+        let mut ui = Ui::new(Config { save_history: Some(false), ..Config::default() }, commands, |_| {});
         ui.receive(crate::sample_frame());
         ui.go(Page::MenuBar);
         let mut rt = Runtime::new(ui, view, SIZE, Env::new(true, 2.0));
