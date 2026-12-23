@@ -1,0 +1,62 @@
+# SpO2
+
+An open-source system monitor for the Mac menu bar and desktop. It shows CPU per core, GPU, memory, clocks, temperatures, power, fans, network, disk, battery and the busiest processes.
+
+You build your own menu bar item. Choose components, drag them into order and pick a look for each one. There are two themes. One follows macOS, light or dark. The other is a quiet monospaced terminal look.
+
+SpO2 needs an Apple Silicon Mac. It is tested on one machine, an M6 desktop with macOS 27.3.
+
+## Build
+
+You need Xcode's command line tools, [Rust](https://rustup.rs) and [Blood](https://github.com/anomalyco/blood) 0.0.19.
+
+```sh
+bundle/build.sh
+open dist/SpO2.app
+```
+
+The build is signed for your own Mac only. To share the app, sign it with a Developer ID certificate through `SIGN_IDENTITY` and notarize it.
+
+## Use
+
+- Click the menu bar item for the popover. Right-click it for the menu.
+- Open the window from either one, or by opening the app again.
+- Point at a graph to read an earlier value.
+- Change the menu bar in the window's **Menu bar** tab. The previews are drawn by the same code as the real thing.
+
+Settings are kept in `~/Library/Application Support/SpO2/config.json`. SpO2 reads that file at launch.
+
+## What the numbers mean
+
+- **Clocks are requested clocks.** macOS reports the speed a core was asked to run at while awake. With every core busy, an M6 really runs about 7% slower than that. An idle core can show a high clock.
+- **GPU use is the time the GPU is switched on.** Activity Monitor uses a different counter and often shows a higher figure.
+- **Temperatures are averages** of the sensors on the CPU or GPU cores.
+- **CPU power is hidden** on chips that don't report it, such as the M6. The whole-machine figure is still there.
+- **Process figures** cover processes your user may inspect. CPU is a percentage of one core, so it can pass 100%.
+
+## How it works
+
+| Part | Language | Job |
+| --- | --- | --- |
+| `engine/` | [Blood](https://github.com/anomalyco/blood) | Turns raw kernel counters into readings |
+| `engine/shim/apple.c` | C | Fetches the counters from Apple's frameworks |
+| `app/` | Rust with [Rune](https://github.com/anomalyco/rune) | Samples the engine, draws the menu bar, popover and window |
+| `app/native/mac.m` | Objective-C | Draws menu bar text and finds the menu bar item |
+
+Blood is a language and Rune is a Rust interface library. They meet at a small C interface in `engine/abi.blood`. The Rust build compiles the engine for you.
+
+Temperatures, clocks, power and GPU use come from interfaces Apple doesn't document. They need no password or extra permission. A macOS update can break them, and the App Store wouldn't accept them.
+
+## Develop
+
+```sh
+cd engine && blood test . && blood lint .
+cd app && cargo test && cargo clippy
+cd app && cargo run --features snapshots -- --snap out.png --scene mono
+```
+
+The last command draws a scene to a file without opening a window. Add `--panel` for the popover, or use `--list-scenes` to see the choices.
+
+## License
+
+MIT

@@ -160,6 +160,14 @@ fn on_window_close(_: &mut Ui, _: &mut Tx) {
     }
 }
 
+/// Opened again from Finder or Spotlight. Rune leaves a hidden window to apps without a Dock icon.
+fn on_reopen(_: &mut Ui, window_visible: bool, _: &mut Tx) -> bool {
+    if !window_visible {
+        open_window(Page::Overview);
+    }
+    !window_visible
+}
+
 /// Two seconds of real readings, for headless snapshots and tests.
 fn sample_frame() -> Arc<Frame> {
     let mut engine = engine::Engine::new();
@@ -199,7 +207,7 @@ fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let has = |name: &str| args.iter().any(|a| a == name);
     // Rune's own headless commands. `--panel` draws the popover instead of the window.
-    let headless = ["--snap", "--tree", "--script", "--list-scenes"].into_iter().any(has);
+    let headless = cfg!(feature = "snapshots") && ["--snap", "--tree", "--script", "--list-scenes"].into_iter().any(has);
     let window = AppSpec {
         min_size: Some(window::MIN_SIZE),
         scenes: SCENES,
@@ -228,7 +236,8 @@ fn main() {
         })
         .keep_running()
         .release_gpu_when_closed()
-        .on_close(on_window_close);
+        .on_close(on_window_close)
+        .on_reopen(on_reopen);
     // The first run opens the window, or a new user might not notice anything started.
     if !first_run && !has("--window") {
         app = app.accessory().windowless();
