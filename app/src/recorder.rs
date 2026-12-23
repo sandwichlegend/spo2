@@ -96,6 +96,14 @@ impl Tally {
 impl Trouble {
     const ALL: [Trouble; 3] = [Trouble::Cpu, Trouble::Heat, Trouble::Memory];
 
+    pub fn name(self) -> &'static str {
+        match self {
+            Trouble::Cpu => "CPU high",
+            Trouble::Heat => "hot",
+            Trouble::Memory => "memory short",
+        }
+    }
+
     fn reading(self, s: &Snapshot) -> f32 {
         match self {
             Trouble::Cpu => s.cpu_usage,

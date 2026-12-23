@@ -1,12 +1,14 @@
 //! SpO2: a system monitor for the menu bar and the desktop. The Blood engine reads the machine,
 //! one thread samples it, and Rune draws the results.
 
+mod cli;
 mod config;
 mod engine;
 mod frame;
 mod history;
 mod mac;
 mod monitor;
+mod processes;
 mod recorder;
 mod strip;
 mod ui;
@@ -246,11 +248,17 @@ const OPENMONO: &[&[u8]] =
     &[include_bytes!("../assets/OpenMono-Regular.ttf"), include_bytes!("../assets/OpenMono-SemiBold.ttf")];
 
 fn main() {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    // The installed link is `spo2` and the app is `SpO2`. A development build is no link.
+    let called = std::env::args_os().next().is_some_and(|name| std::path::Path::new(&name).ends_with("spo2"));
+    let named = called && std::env::current_exe().and_then(std::fs::canonicalize).is_ok_and(|exe| exe.ends_with("SpO2"));
+    if let Some(code) = cli::main(&args, named) {
+        std::process::exit(code);
+    }
     for file in OPENMONO {
         mac::add_font(file);
     }
     rune::set_app_id("dev.spo2.SpO2");
-    let args: Vec<String> = std::env::args().skip(1).collect();
     let has = |name: &str| args.iter().any(|a| a == name);
     // Rune's own headless commands. `--panel` draws the popover instead of the window.
     let headless = cfg!(feature = "snapshots") && ["--snap", "--tree", "--script", "--list-scenes"].into_iter().any(has);

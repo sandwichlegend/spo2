@@ -37,6 +37,24 @@ Saved history sits next to it, readable only by you. Nothing is sent anywhere.
 
 To keep a length of history that **General** doesn't offer, set `history_hours` in `config.json` to anything from 1 to 720 and reopen SpO2.
 
+## Command line and coding agents
+
+The app is also a command, which needs neither root nor the app running. Install it from the built app:
+
+```sh
+dist/SpO2.app/Contents/MacOS/SpO2 install   # links ~/.local/bin/spo2
+spo2 skill install                          # teaches coding agents when to use it
+```
+
+| Command | Answers |
+| --- | --- |
+| `spo2 now` | Is the Mac busy, with what, and how much is free? Add `--pid` to watch one process and its children. |
+| `spo2 run -- cargo build` | What did this command cost in time, CPU, memory and energy? |
+| `spo2 compare a.json b.json` | Did a change help? It takes two reports from `spo2 run --runs 5 --report FILE`, and gives no verdict on fewer than 3 runs each. |
+| `spo2 history --since 30m` | What happened earlier? It needs saved history switched on. |
+
+`spo2 run` passes the command's output and exit code through, and reports on stderr. CPU time is exact for every process the command waited for. Memory and energy are sampled, so very short processes can be missed, and the report says when they were. `spo2 skill` prints the [skill](skill/spo2/SKILL.md), and `spo2 skill install --project` puts it in the current project instead of your home folder.
+
 ## What the numbers mean
 
 - **Clocks are requested clocks.** macOS reports the speed a core was asked to run at while awake. With every core busy, an M6 really runs about 7% slower than that. An idle core can show a high clock.
