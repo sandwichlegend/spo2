@@ -1,0 +1,296 @@
+// A small copy of the app's menu bar renderer (app/src/strip.rs), fed with simulated readings.
+const METRICS = {
+  cpu: { name: "CPU", short: "CPU", looks: ["value", "label", "stacked", "bar", "column", "ring", "ringValue", "gauge", "pie", "disc", "graph", "graphValue", "bars", "cores"], widest: "100%" },
+  gpu: { name: "GPU", short: "GPU", looks: ["value", "label", "stacked", "bar", "column", "ring", "ringValue", "gauge", "pie", "disc", "graph", "graphValue", "bars"], widest: "100%" },
+  memory: { name: "Memory", short: "MEM", looks: ["value", "label", "stacked", "bar", "column", "ring", "ringValue", "gauge", "pie", "disc", "graph", "graphValue", "bars"], widest: "100%" },
+  clock: { name: "Clock", short: "CLK", looks: ["value", "label", "stacked", "graph", "graphValue", "bars"], widest: "4.4 GHz" },
+  temperature: { name: "Temperature", short: "TEMP", looks: ["value", "label", "stacked", "bar", "column", "ring", "ringValue", "gauge", "pie", "disc", "graph", "graphValue", "bars"], widest: "100°" },
+  power: { name: "Power", short: "PWR", looks: ["value", "label", "stacked", "graph", "graphValue", "bars"], widest: "100 W" },
+  fan: { name: "Fan", short: "FAN", looks: ["value", "label", "stacked"], widest: "8888 rpm" },
+  network: { name: "Network", short: "NET", looks: ["stacked", "value", "graph", "bars"], widest: "↓888 MB ↑888 MB" },
+  disk: { name: "Disk", short: "DISK", looks: ["stacked", "value", "graph", "bars"], widest: "R 888 MB W 888 MB" },
+};
+const LOOKS = { value: "Value", label: "Label", stacked: "Stacked", bar: "Bar", column: "Column", ring: "Doughnut", ringValue: "Doughnut + value", gauge: "Gauge", pie: "Pie", disc: "Circle", bars: "Bar chart", graph: "Graph", graphValue: "Graph + value", cores: "Cores" };
+const POINTS = 34;
+
+// Simulated readings
+const noise = (t, k) => Math.abs((Math.sin(t * 12.9898 + k) * 43758.547) % 1);
+const swell = (t, every, at, width) => Math.exp(-((((t + every * 9 - at) % every - every / 2) / width) ** 2));
+function read(t) {
+  const cpu = 14 + 7 * noise(t, 1) + 5 * Math.sin(t / 5) + 48 * swell(t, 47, 5, 5) + 20 * swell(t, 31, 0, 4);
+  return {
+    cpu, gpu: 12 + 5 * noise(t, 2) + 55 * swell(t, 53, 12, 6), memory: 55 + 2 * Math.sin(t / 17),
+    clock: 2.7 + 1.7 * Math.min(1, cpu / 45), temperature: 47 + 17 * swell(t, 47, 9, 9), power: 11 + 1.5 * noise(t, 4) + 26 * swell(t, 47, 6, 6),
+    fan: 1320 + 180 * swell(t, 47, 14, 12), network: [.4 + noise(t, 5) + 21 * swell(t, 37, 3, 4), .2 + .5 * noise(t, 6) + 6 * swell(t, 41, 20, 4)],
+    disk: [3 * noise(t, 7) + 150 * swell(t, 59, 0, 3), 5 * noise(t, 8) + 80 * swell(t, 59, 6, 4)],
+    cores: Array.from({ length: 12 }, (_, i) => Math.min(98, Math.max(4, cpu * (1.5 - .09 * i) + 18 * noise(t, i * 3.1)))),
+  };
+}
+let now = 40;
+const history = Array.from({ length: POINTS }, (_, i) => read(now - POINTS + 1 + i));
+const latest = () => history[history.length - 1];
+
+const rate = mb => mb < .9995 ? `${Math.round(mb * 1000)} KB` : mb < 9.95 ? `${mb.toFixed(1)} MB` : `${Math.round(mb)} MB`;
+function words(metric, s) {
+  switch (metric) {
+    case "clock": return `${s.clock.toFixed(1)} GHz`;
+    case "temperature": return `${Math.round(s.temperature)}°`;
+    case "power": return `${Math.round(s.power)} W`;
+    case "fan": return `${Math.round(s.fan)} rpm`;
+    case "network": return `↓${rate(s.network[0])} ↑${rate(s.network[1])}`;
+    case "disk": return `R ${rate(s.disk[0])} W ${rate(s.disk[1])}`;
+    default: return `${Math.round(s[metric])}%`;
+  }
+}
+
+// Drawing, in points on a bar 22 points tall
+let mono = false;
+const ruler = document.createElement("canvas").getContext("2d");
+const family = () => mono ? "OpenMono, ui-monospace, monospace" : "-apple-system, system-ui, sans-serif";
+const widths = new Map();
+function width(text, size, weight) {
+  const key = `${mono}${size}${weight}${text}`;
+  if (!widths.has(key)) {
+    ruler.font = `${weight} ${size}px ${family()}`;
+    widths.set(key, ruler.measureText(text).width);
+  }
+  return widths.get(key);
+}
+const text = (x, y, words, size, weight = 400, opacity = 1, anchor = "start") =>
+  `<text x="${x}" y="${y}" font-size="${size}" font-weight="${weight}" opacity="${opacity}" text-anchor="${anchor}">${words}</text>`;
+const rect = (x, y, w, h, opacity = 1) => `<rect x="${x}" y="${y}" width="${w}" height="${h}" opacity="${opacity}"/>`;
+
+function graph(metric) {
+  const pair = metric === "network" || metric === "disk";
+  const lines = pair ? [0, 1].map(i => history.map(s => s[metric][i])) : [history.map(s => s[metric])];
+  const [low, least] = { clock: [0, 4], temperature: [20, 100], power: [0, 20], network: [0, .1], disk: [0, 1] }[metric] || [0, 100];
+  const high = Math.max(least, ...lines.flat());
+  return rect(0, 17.5, POINTS, .5, .4) + lines.map((line, n) => {
+    const path = line.map((v, i) => `${i + .5},${(17.5 - (v - low) / (high - low) * 13).toFixed(2)}`).join(" ");
+    return (n ? "" : `<polygon points="0.5,18 ${path} ${POINTS - .5},18" opacity="${mono ? .3 : .45}"/>`)
+      + `<polyline points="${path}" fill="none" stroke="currentColor" stroke-linejoin="round"/>`;
+  }).join("");
+}
+
+const DIAL = 7.5;
+const point = (turn, r) => [DIAL + r * Math.sin(turn * 2 * Math.PI), 11 - r * Math.cos(turn * 2 * Math.PI)].map(v => v.toFixed(3)).join(" ");
+// Part of a ring between two radii. Angles are in turns, clockwise from the top.
+function sector(inner, outer, from, to, opacity) {
+  if (to - from <= 0.001) return "";
+  if (to - from > .999) return sector(inner, outer, from, from + .5, opacity) + sector(inner, outer, from + .5, to - .0001, opacity);
+  const far = to - from > .5 ? 1 : 0;
+  return `<path opacity="${opacity}" d="M${point(from, outer)}A${outer} ${outer} 0 ${far} 1 ${point(to, outer)}L${point(to, inner)}`
+    + (inner ? `A${inner} ${inner} 0 ${far} 0 ${point(from, inner)}` : "") + `Z"/>`;
+}
+const fraction = (metric, s) => metric === "temperature" ? (s.temperature - 20) / 80 : s[metric] / 100;
+// Memory shows what it is made of: apps, wired, compressed.
+function shares(inner, metric, s) {
+  const all = fraction(metric, s), parts = metric === "memory" ? [all * .64, all * .2, all * .16] : [all];
+  let from = 0;
+  return parts.map((part, i) => { from += part; return sector(inner, DIAL, from - part, from, [1, .72, .5][i]); }).join("");
+}
+const initial = caption => text(DIAL, 13.7, caption[0], 7.5, 600, .9, "middle");
+const ring = (metric, s, caption) => sector(5, DIAL, 0, 1, .3) + shares(5, metric, s) + initial(caption);
+
+// The newest samples as separate bars. Two series grow apart from a shared middle.
+function bars(metric) {
+  const recent = history.slice(-9), pair = Array.isArray(recent[0][metric]);
+  const lines = pair ? [0, 1].map(i => recent.map(s => s[metric][i])) : [recent.map(s => s[metric])];
+  const [low, least] = { clock: [0, 4], temperature: [20, 100], power: [0, 20], network: [0, .1], disk: [0, 1] }[metric] || [0, 100];
+  const high = Math.max(least, ...lines.flat());
+  return lines.map((line, n) => line.map((v, i) => {
+    const h = Math.max(.5, (v - low) / (high - low) * (pair ? 7 : 14));
+    return pair && !n ? rect(i * 4, 11.5, 3, h) : rect(i * 4, (pair ? 11 : 18) - h, 3, h, pair ? .6 : 1);
+  }).join("")).join("");
+}
+
+function draw({ metric, look }) {
+  const s = latest(), m = METRICS[metric], value = words(metric, s);
+  const caption = mono ? m.short.toLowerCase() : m.short;
+  const room = Math.max(width(m.widest, 12, 400), width(value, 12, 400));
+  let w, body;
+  if (look === "value") {
+    w = room; body = text(w, 15.2, value, 12, 400, 1, "end");
+  } else if (look === "label") {
+    w = width(caption, 12, 400) + 4 + room;
+    body = text(0, 15.2, caption, 12, 400, .7) + text(w, 15.2, value, 12, 400, 1, "end");
+  } else if (look === "stacked" && Array.isArray(s[metric])) {
+    const rows = metric === "network" ? [["↑", s.network[1]], ["↓", s.network[0]]] : [["R", s.disk[0]], ["W", s.disk[1]]];
+    w = Math.max(...rows.map(r => width(r[0], 9, 400))) + 3 + width("888 MB", 9, 400);
+    body = rows.map(([sign, v], i) => text(0, i ? 18.8 : 9.4, sign, 9, 400, .7) + text(w, i ? 18.8 : 9.4, rate(v), 9, 400, 1, "end")).join("");
+  } else if (look === "stacked") {
+    w = Math.max(width(caption, 7.5, 600), width(m.widest, 10.5, 600));
+    body = text(w / 2, 8.6, caption, 7.5, 600, .7, "middle") + text(w / 2, 18.4, value, 10.5, 600, 1, "middle");
+  } else if (look === "bar") {
+    w = Math.max(width(caption, 7.5, 600), 26);
+    body = text(w / 2, 9.6, caption, 7.5, 600, .7, "middle") + rect(0, 13, w, 4, .3) + rect(0, 13, w * fraction(metric, s), 4);
+  } else if (look === "column") {
+    const h = 14 * fraction(metric, s);
+    w = 6; body = rect(0, 4, 6, 14, .3) + rect(0, 18 - h, 6, h);
+  } else if (look === "ring") {
+    w = DIAL * 2; body = ring(metric, s, caption);
+  } else if (look === "ringValue") {
+    w = DIAL * 2 + 4 + room; body = ring(metric, s, caption) + text(w, 15.2, value, 12, 400, 1, "end");
+  } else if (look === "gauge") {
+    w = DIAL * 2;
+    body = sector(5, DIAL, -.375, .375, .3) + sector(5, DIAL, -.375, .75 * fraction(metric, s) - .375, 1) + initial(caption);
+  } else if (look === "pie") {
+    w = DIAL * 2; body = sector(0, DIAL, 0, 1, .3) + shares(0, metric, s);
+  } else if (look === "disc") {
+    w = DIAL * 2; body = sector(6.75, DIAL, 0, 1, .5) + sector(0, 5.75 * Math.sqrt(fraction(metric, s)), 0, 1, 1);
+  } else if (look === "bars") {
+    w = 35; body = bars(metric);
+  } else if (look === "cores") {
+    let x = 0;
+    body = s.cores.map((usage, i) => {
+      if (i) x += i === 6 || i === 8 ? 3 : 1;
+      const fill = 14 * usage / 100, bar = rect(x, 4, 3, 14, .3) + rect(x, 18 - fill, 3, fill);
+      x += 3;
+      return bar;
+    }).join("");
+    w = x;
+  } else {
+    w = POINTS; body = graph(metric);
+    if (look === "graphValue") { w += 4 + room; body += text(w, 15.2, value, 12, 400, 1, "end"); }
+  }
+  w = Math.ceil(w * 2) / 2;
+  return `<svg viewBox="0 0 ${w} 22" style="aspect-ratio:${w}/22" fill="currentColor" font-family="${family()}" aria-hidden="true">${body}</svg>`;
+}
+
+// Composer
+const $ = id => document.getElementById(id);
+let serial = 0;
+const item = (metric, look) => ({ metric, look, id: ++serial });
+let items = [item("cpu", "graphValue"), item("memory", "ringValue"), item("temperature", "stacked"), item("network", "stacked")];
+let picked = items[0].id;
+const nodes = new Map();
+const say = words => { $("said").textContent = words; };
+
+function tick() {
+  $("tray").innerHTML = items.map(draw).join("");
+  for (const it of items) nodes.get(it.id).innerHTML = draw(it);
+  const chosen = items.find(it => it.id === picked);
+  for (const button of $("looks").children) button.innerHTML = draw({ metric: chosen.metric, look: button.dataset.look });
+}
+
+function layout() {
+  for (const [id, node] of nodes) if (!items.some(it => it.id === id)) { node.remove(); nodes.delete(id); }
+  items.forEach((it, i) => {
+    if (!nodes.has(it.id)) nodes.set(it.id, handle(it.id));
+    const node = nodes.get(it.id);
+    node.setAttribute("aria-label", `${METRICS[it.metric].name}, ${LOOKS[it.look]}`);
+    node.setAttribute("aria-pressed", it.id === picked);
+    // Moving a node that is already in place would drop keyboard focus.
+    if ($("strip").children[i] !== node) $("strip").insertBefore(node, $("strip").children[i] || null);
+  });
+  const at = items.findIndex(it => it.id === picked), chosen = items[at];
+  $("picked-name").textContent = METRICS[chosen.metric].name;
+  $("left").disabled = at === 0;
+  $("right").disabled = at === items.length - 1;
+  $("remove").disabled = items.length === 1;
+  const looks = METRICS[chosen.metric].looks;
+  if ($("looks").dataset.metric !== chosen.metric) {
+    $("looks").dataset.metric = chosen.metric;
+    $("looks").replaceChildren(...looks.map(look => {
+      const button = document.createElement("button");
+      button.type = "button";
+      button.dataset.look = look;
+      button.setAttribute("aria-label", LOOKS[look]);
+      button.title = LOOKS[look];
+      button.onclick = () => { items.find(it => it.id === picked).look = look; layout(); };
+      return button;
+    }));
+  }
+  for (const button of $("looks").children) button.setAttribute("aria-pressed", button.dataset.look === chosen.look);
+  tick();
+}
+
+function move(id, to) {
+  const from = items.findIndex(it => it.id === id);
+  if (to < 0 || to >= items.length || to === from) return;
+  items.splice(to, 0, ...items.splice(from, 1));
+  layout();
+  say(`${METRICS[items[to].metric].name} is now ${to + 1} of ${items.length}`);
+}
+
+function handle(id) {
+  const node = document.createElement("button");
+  node.type = "button";
+  node.onclick = () => { picked = id; layout(); };
+  node.onpointerdown = down => {
+    if (down.button) return;
+    let dragging = false;
+    const drag = e => {
+      if (!dragging && Math.abs(e.clientX - down.clientX) < 6) return;
+      if (!dragging) { dragging = true; picked = id; node.classList.add("held"); layout(); }
+      const over = items.findIndex(it => {
+        const box = nodes.get(it.id).getBoundingClientRect();
+        return e.clientX >= box.left && e.clientX < box.right && e.clientY >= box.top - 20 && e.clientY < box.bottom + 20;
+      });
+      if (over < 0 || items[over].id === id) return;
+      // Swap only past the middle, or parts of unequal width flicker back and forth.
+      const box = nodes.get(items[over].id).getBoundingClientRect(), from = items.findIndex(it => it.id === id);
+      const past = e.clientX > box.left + box.width / 2;
+      if (over > from ? past : !past) move(id, over);
+    };
+    const drop = () => {
+      node.classList.remove("held");
+      removeEventListener("pointermove", drag);
+      removeEventListener("pointerup", drop);
+      removeEventListener("pointercancel", drop);
+    };
+    addEventListener("pointermove", drag);
+    addEventListener("pointerup", drop);
+    addEventListener("pointercancel", drop);
+  };
+  return node;
+}
+
+$("left").onclick = () => move(picked, items.findIndex(it => it.id === picked) - 1);
+$("right").onclick = () => move(picked, items.findIndex(it => it.id === picked) + 1);
+$("remove").onclick = () => {
+  const at = items.findIndex(it => it.id === picked);
+  const [gone] = items.splice(at, 1);
+  picked = items[Math.min(at, items.length - 1)].id;
+  layout();
+  say(`${METRICS[gone.metric].name} removed`);
+};
+for (const [metric, m] of Object.entries(METRICS)) {
+  const button = document.createElement("button");
+  button.type = "button";
+  button.textContent = m.name;
+  button.onclick = () => {
+    const added = item(metric, m.looks.includes("stacked") ? "stacked" : "value");
+    items.push(added);
+    picked = added.id;
+    layout();
+    say(`${m.name} added`);
+  };
+  $("adds").append(button);
+}
+
+for (const button of document.querySelectorAll("[data-set]")) {
+  button.onclick = () => {
+    const theme = button.dataset.set;
+    $("themes").dataset.theme = theme;
+    for (const other of document.querySelectorAll("[data-set]")) other.setAttribute("aria-pressed", other === button);
+    mono = theme === "terminal";
+    tick();
+  };
+}
+
+$("copy").onclick = async () => {
+  try {
+    await navigator.clipboard.writeText($("commands").textContent);
+    $("copy").textContent = "Copied";
+  } catch {
+    getSelection().selectAllChildren($("commands"));
+    $("copy").textContent = "Selected";
+  }
+  setTimeout(() => { $("copy").textContent = "Copy"; }, 1600);
+};
+
+const clock = () => { $("clock").textContent = new Date().toLocaleTimeString([], { hour: "numeric", minute: "2-digit" }); };
+layout();
+clock();
+setInterval(() => { history.shift(); history.push(read(++now)); tick(); clock(); }, 2000);
