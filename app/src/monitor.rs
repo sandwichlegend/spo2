@@ -40,7 +40,7 @@ pub fn run(mut config: Config, path: PathBuf, commands: Receiver<Command>, surfa
     let mut store = Store::new(path.parent().unwrap_or(&path));
     let saving = |config: &Config| config.save_history == Some(true);
     let (mut history, mut recorder) =
-        if saving(&config) { store.load(SystemTime::now()) } else { (History::default(), Recorder::default()) };
+        if saving(&config) { store.load(config.history_hours, SystemTime::now()) } else { (History::new(config.history_hours), Recorder::default()) };
     let mut sampled = Instant::now();
     let mut frame: Option<Arc<Frame>> = None;
     let mut strip: Option<Strip> = None;
@@ -59,6 +59,12 @@ pub fn run(mut config: Config, path: PathBuf, commands: Receiver<Command>, surfa
                     due = Instant::now();
                 }
                 let (before, after) = (saving(&config), saving(&new));
+                if new.history_hours != config.history_hours {
+                    history.keep(new.history_hours, SystemTime::now());
+                    if before && after {
+                        report("update the saved history", store.save_minutes(&history));
+                    }
+                }
                 config = new;
                 // Switched on, it saves what is still in memory. Switched off, it leaves nothing behind.
                 if after != before {

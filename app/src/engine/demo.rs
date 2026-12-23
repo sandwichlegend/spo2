@@ -5,7 +5,7 @@ use std::time::{Duration, SystemTime};
 
 use super::{Engine, Snapshot, Task};
 use crate::frame::{Frame, HISTORY};
-use crate::history::{DAY, Minute, minute_of};
+use crate::history::{Minute, minute_of};
 use crate::recorder::{Incident, Recorder, Trouble};
 
 pub fn frame() -> Arc<Frame> {
@@ -40,7 +40,7 @@ pub fn frame() -> Arc<Frame> {
 fn day() -> Vec<Minute> {
     let now = minute_of(SystemTime::now());
     let awake = |back: usize| !(560..1010).contains(&back);
-    (0..DAY).rev().filter(|&back| awake(back)).map(|back| {
+    (0..24 * 60).rev().filter(|&back| awake(back)).map(|back| {
         let t = back as f32;
         let noise = |k: f32| ((t * 12.9898 + k).sin() * 43758.547).fract().abs();
         let burst = |centre: f32, width: f32| (-((t - centre) / width).powi(2)).exp();

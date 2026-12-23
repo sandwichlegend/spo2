@@ -8,8 +8,8 @@ use super::skin::Skin;
 use super::{Ui, sections};
 use crate::config::{Metric, Theme};
 use crate::engine::known;
-use crate::frame::{Frame, Series, degrees, duration, energy, percent, rate, storage, watts};
-use crate::history::{minute_of, time_of};
+use crate::frame::{Frame, Series, degrees, duration, energy, hours, percent, rate, storage, watts};
+use crate::history::{minute_of, points, time_of};
 use crate::mac::short_time;
 use crate::recorder::{Incident, Record, Run};
 
@@ -58,7 +58,7 @@ pub fn page(ui: &Ui, skin: &Skin) -> El {
         .child(note(skin, "kept", skin.say(kept)))
 }
 
-/// The last 24 hours of one metric, and everything known about the minute under the pointer.
+/// The history of one metric, and everything known about the minute under the pointer.
 fn day(ui: &Ui, skin: &Skin, frame: &Frame) -> El {
     const SHOWN: [Metric; 7] =
         [Metric::Cpu, Metric::Gpu, Metric::Memory, Metric::Temperature, Metric::Power, Metric::Network, Metric::Disk];
@@ -75,14 +75,14 @@ fn day(ui: &Ui, skin: &Skin, frame: &Frame) -> El {
     };
     let legend = names.iter().zip(skin.series).map(|(name, color)| el().key(*name).w(56.0).child(keyed(skin, "key", Some(color), name, String::new())));
     let end = minute_of(std::time::SystemTime::now());
-    let words = match ui.day_back {
+    let points = points(&frame.day, end, ui.config.history_hours, ui.day_shows.series()[0]);
+    let words = match ui.day_back.and_then(|back| points.len().checked_sub(back + 1)) {
         None => skin.say("Point at the graph to see a minute."),
-        Some(back) => {
-            let at = end - back as u64 * 60;
-            let when = skin.say(&short_time(time_of(at)));
-            match frame.day.iter().rfind(|m| m.at == at) {
-                None => format!("{when} · {}", skin.say("nothing recorded")),
+        Some(at) => {
+            match points[at] {
+                None => skin.say("Nothing was recorded then."),
                 Some(m) => {
+                    let when = skin.say(&short_time(time_of(m.at)));
                     let r = |series| m.read(series);
                     let mut words = format!("{when} · ") + &skin.say(&format!(
                         "CPU {}, peak {} · GPU {} · Memory {} · {} · {} · ↓{} ↑{} · R {} W {}",
@@ -99,12 +99,12 @@ fn day(ui: &Ui, skin: &Skin, frame: &Frame) -> El {
     let ends = row()
         .key("span")
         .w_full()
-        .child(text(skin.say("24h ago")).key("then").font(skin.small()).color(skin.dim))
+        .child(text(skin.say(&format!("{} ago", hours(ui.config.history_hours)))).key("then").font(skin.small()).color(skin.dim))
         .child(el().key("space").grow(1.0))
         .child(text(skin.say("Now")).key("now").font(skin.small()).color(skin.dim));
-    section(skin, "day", "Last 24 hours", String::new(), vec![
+    section(skin, "day", &format!("Last {}", hours(ui.config.history_hours)), String::new(), vec![
         row().key("pick").w_full().center_y().gap(10.0).child(metrics).child(el().key("space").grow(1.0)).children(legend),
-        col().key("history").w_full().gap(3.0).child(day_graph(ui, skin, ui.day_shows.series(), &frame.day, end, 84.0)).child(ends),
+        col().key("history").w_full().gap(3.0).child(day_graph(ui, skin, ui.day_shows.series(), &points, format!("The last {}", hours(ui.config.history_hours)), 84.0)).child(ends),
         // Two lines are always there, so pointing moves nothing.
         col().key("minute").w_full().h(32.0).child(text(words).key("words").w_full().max_lines(2).font(skin.small()).color(skin.text)),
     ])

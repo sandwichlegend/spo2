@@ -57,7 +57,7 @@ pub struct Ui {
     commands: Sender<Command>,
     /// How many samples back the pointer is, while it is on a graph.
     back: Option<usize>,
-    /// What the day's graph plots, and how many minutes back the pointer is while it is on it.
+    /// What the day's graph plots, and how many of its points back the pointer is while it is on it.
     day_shows: Metric,
     day_back: Option<usize>,
     /// The answer about saving history, until the welcome page is done with.

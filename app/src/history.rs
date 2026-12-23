@@ -1,4 +1,4 @@
-//! The last day, a reading a minute, and the files that carry it past a restart.
+//! The last day or so, a reading a minute, and the files that carry it past a restart.
 //!
 //! `history.jsonl` holds one [`Minute`] per line. `events.json` holds the recorder's runs and
 //! incidents. Both are readable only by the user, as they name processes.
@@ -16,8 +16,8 @@ use crate::engine::{Snapshot, known};
 use crate::frame::Series;
 use crate::recorder::{Events, Recorder, Tally};
 
-/// Minutes in a day, which is how many are kept.
-pub const DAY: usize = 24 * 60;
+/// The most points a graph of the history has. Past that, each stands for several minutes.
+const POINTS: usize = 24 * 60;
 
 /// Averages over one minute. A reading the Mac doesn't report is left out.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -106,14 +106,42 @@ pub fn minute_of(at: SystemTime) -> u64 {
 
 pub fn time_of(minute: u64) -> SystemTime { UNIX_EPOCH + Duration::from_secs(minute) }
 
-#[derive(Default)]
 pub struct History {
     /// Oldest first. Minutes asleep or not running are missing.
     minutes: Arc<Vec<Minute>>,
     open: Option<Open>,
+    /// How far back to keep them.
+    secs: u64,
+}
+
+/// `minutes` as the points of a graph over the `hours` up to `end`, oldest first. A point that
+/// stands for several minutes is the one highest in `series`, so no spike is lost.
+pub fn points(minutes: &[Minute], end: u64, hours: u32, series: Series) -> Vec<Option<&Minute>> {
+    let span = hours as usize * 60;
+    let each = span.div_ceil(POINTS);
+    let mut points = vec![None::<&Minute>; span.div_ceil(each)];
+    let last = points.len() - 1;
+    for minute in minutes {
+        let back = end.checked_sub(minute.at).map(|secs| secs as usize / 60 / each).filter(|&back| back <= last);
+        let Some(point) = back.map(|back| &mut points[last - back]) else { continue };
+        // Written so that any reading beats a missing one.
+        if !point.is_some_and(|best| best.read(series) >= minute.read(series) || minute.read(series).is_nan()) {
+            *point = Some(minute);
+        }
+    }
+    points
 }
 
 impl History {
+    pub fn new(hours: u32) -> Self { Self { minutes: Arc::default(), open: None, secs: u64::from(hours) * 3600 } }
+
+    /// Changes how far back it goes, and forgets what is older.
+    pub fn keep(&mut self, hours: u32, now: SystemTime) {
+        self.secs = u64::from(hours) * 3600;
+        let (now, secs) = (minute_of(now), self.secs);
+        Arc::make_mut(&mut self.minutes).retain(|m| m.at + secs > now);
+    }
+
     pub fn minutes(&self) -> Arc<Vec<Minute>> { self.minutes.clone() }
 
     /// Takes in a sample that covers the last `secs` seconds. True when that finished a minute.
@@ -124,7 +152,8 @@ impl History {
         let Some(minute) = done else { return false };
         let minutes = Arc::make_mut(&mut self.minutes);
         // If the clock was set back, what it says now replaces what it said before.
-        minutes.retain(|m| m.at < minute.at && m.at + DAY as u64 * 60 > minute.at);
+        let secs = self.secs;
+        minutes.retain(|m| m.at < minute.at && m.at + secs > minute.at);
         minutes.push(minute);
         true
     }
@@ -144,19 +173,21 @@ impl Store {
     }
 
     /// What was saved. Anything unreadable, such as a line cut short by a crash, is skipped.
-    pub fn load(&self, now: SystemTime) -> (History, Recorder) {
-        let (last, day) = (minute_of(now), DAY as u64 * 60);
+    pub fn load(&self, hours: u32, now: SystemTime) -> (History, Recorder) {
+        let mut history = History::new(hours);
+        let last = minute_of(now);
         let minutes = fs::read_to_string(&self.minutes).unwrap_or_default();
         let mut minutes: Vec<Minute> = minutes.lines().filter_map(|l| serde_json::from_str(l).ok()).collect();
-        minutes.retain(|m| m.at <= last && m.at + day > last);
+        minutes.retain(|m| m.at <= last && m.at + history.secs > last);
         minutes.sort_by_key(|m| m.at);
         let events = fs::read_to_string(&self.events).ok().and_then(|text| {
             serde_json::from_str::<Events>(&text).inspect_err(|e| eprintln!("spo2: can't read {}: {e}", self.events.display())).ok()
         });
-        (History { minutes: Arc::new(minutes), open: None }, Recorder::from(events.unwrap_or_default()))
+        history.minutes = Arc::new(minutes);
+        (history, Recorder::from(events.unwrap_or_default()))
     }
 
-    /// Adds the newest minute. Once an hour the file is written afresh without what is over a day old.
+    /// Adds the newest minute. Once an hour the file is written afresh without what is too old.
     pub fn add_minute(&mut self, history: &History) -> io::Result<()> {
         let Some(minute) = history.minutes.last() else { return Ok(()) };
         self.added += 1;
@@ -223,7 +254,7 @@ mod tests {
         let mut s = crate::engine::Engine::new().sample(false);
         (s.cpu_temp, s.memory_pressure, s.system_watts) = (f32::NAN, 1, f32::NAN);
 
-        let (mut history, mut recorder) = store.load(start);
+        let (mut history, mut recorder) = store.load(24, start);
         store.save_minutes(&history).unwrap();
         recorder.start();
         for i in 0..90 {
@@ -237,7 +268,7 @@ mod tests {
         store.save_events(&recorder).unwrap();
         OpenOptions::new().append(true).open(&store.minutes).unwrap().write_all(b"{\"at\":18000").unwrap();
 
-        let (loaded, recorder) = store.load(after(180));
+        let (loaded, recorder) = store.load(24, after(180));
         assert_eq!(loaded.minutes, history.minutes);
         assert_eq!(loaded.minutes.len(), 2);
         assert_eq!((loaded.minutes[0].cpu, loaded.minutes[0].cpu_peak, loaded.minutes[0].watts), (Some(30.0), Some(40.0), None));
@@ -246,9 +277,14 @@ mod tests {
         assert!(runs[0].energy.is_nan() && runs[0].temp_peak.is_nan());
 
         // A day later the first minute is too old to show.
-        assert_eq!(store.load(after(DAY as u64 * 60)).0.minutes.len(), 1);
+        assert_eq!(store.load(24, after(24 * 3600)).0.minutes.len(), 1);
+        // Over a week a point stands for seven minutes, and shows the busier of these two.
+        let mut minutes = loaded.minutes.to_vec();
+        minutes[1].cpu = Some(90.0);
+        let shown: Vec<&Minute> = points(&minutes, minutes[1].at, 7 * 24, Series::Cpu).into_iter().flatten().collect();
+        assert_eq!(shown, [&minutes[1]]);
         store.delete().unwrap();
-        assert!(store.load(after(180)).0.minutes.is_empty());
+        assert!(store.load(24, after(180)).0.minutes.is_empty());
         fs::remove_dir_all(dir).ok();
     }
 }

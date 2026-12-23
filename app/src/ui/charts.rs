@@ -10,7 +10,7 @@ use super::skin::Skin;
 use crate::config::Theme;
 use crate::engine::{Core, known};
 use crate::frame::{HISTORY, Series, ghz, scale};
-use crate::history::{DAY, Minute};
+use crate::history::Minute;
 
 /// History over the last [`HISTORY`] samples. The first series has a wash under its line. Pointing
 /// at any graph takes every reading on screen back to that moment, and all of them mark it.
@@ -41,35 +41,24 @@ pub fn graph(ui: &Ui, skin: &Skin, key: &'static str, series: &'static [Series],
         })
 }
 
-/// The last day by the minute. Pointing at it picks the minute the page describes.
-pub fn day_graph(ui: &Ui, skin: &Skin, series: &[Series], day: &[Minute], end: u64, height: f32) -> El {
-    let lines: Vec<Vec<f32>> = series
-        .iter()
-        .map(|&s| {
-            // Minutes with no reading stay gaps.
-            let mut line = vec![f32::NAN; DAY];
-            for minute in day {
-                let back = end.checked_sub(minute.at).map(|secs| secs as usize / 60).filter(|&back| back < DAY);
-                if let Some(back) = back {
-                    line[DAY - 1 - back] = minute.read(s);
-                }
-            }
-            line
-        })
-        .collect();
+/// The saved history. Pointing at it picks the minute the page describes.
+pub fn day_graph(ui: &Ui, skin: &Skin, series: &[Series], points: &[Option<&Minute>], label: String, height: f32) -> El {
+    // Minutes with no reading stay gaps.
+    let lines: Vec<Vec<f32>> =
+        series.iter().map(|&s| points.iter().map(|m| m.map_or(f32::NAN, |m| m.read(s))).collect()).collect();
     let (low, high) = scale(series, lines.iter().flatten().copied());
-    let (back, look) = (ui.day_back, *skin);
+    let (back, look, count) = (ui.day_back, *skin, points.len());
     let top = text(series[0].words(high)).key("top").absolute(5.0, 3.0).font(skin.font(10.0, 400.0)).color(skin.dim).a11y_hidden();
     el().key("day-graph")
         .role("img")
-        .label("The last 24 hours")
+        .label(label)
         .w_full()
         .h(height)
         .fill(skin.well)
-        .shape_with(move |size, _| plot(&look, size, &lines, [low, high], DAY, back))
+        .shape_with(move |size, _| plot(&look, size, &lines, [low, high], count, back))
         .child(top)
-        .on_pointer_move_local(|ui: &mut Ui, at, _: &mut Tx| {
-            ui.rewind_day(Some(((1.0 - at.x / at.w.max(1.0)).clamp(0.0, 1.0) * (DAY - 1) as f32).round() as usize));
+        .on_pointer_move_local(move |ui: &mut Ui, at, _: &mut Tx| {
+            ui.rewind_day(Some(((1.0 - at.x / at.w.max(1.0)).clamp(0.0, 1.0) * (count - 1) as f32).round() as usize));
         })
         .on_hover_change(|ui: &mut Ui, inside, _: &mut Tx| {
             if !inside {

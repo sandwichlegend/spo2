@@ -228,6 +228,7 @@ const SCENES: &[Scene] = &[
     ("mono-welcome", |ui| { theme(ui, Theme::Mono); ui.config.save_history = None }),
     // The pointer on the day's graph, six hours back.
     ("recorder-day", |ui| { ui.go(Page::Recorder); ui.rewind_day(Some(360)) }),
+    ("week", |ui| { ui.config.history_hours = 7 * 24; ui.go(Page::Recorder) }),
     // The pointer on a graph, 42 seconds back.
     ("time-travel", |ui| ui.rewind(Some(21))),
     ("glass-time-travel", |ui| { theme(ui, Theme::Glass); ui.rewind(Some(21)) }),

@@ -85,9 +85,17 @@ pub struct Config {
     /// Whether history is written to disk. `None` until the user has been asked, and then it isn't.
     #[serde(default)]
     pub save_history: Option<bool>,
+    /// How far back the history goes.
+    #[serde(default = "a_day")]
+    pub history_hours: u32,
 }
 
+fn a_day() -> u32 { 24 }
+
 pub const INTERVALS: [u32; 4] = [1, 2, 5, 10];
+/// The lengths of history on offer. The file may ask for any up to [`LONGEST_HISTORY`].
+pub const HISTORY_HOURS: [u32; 4] = [6, 24, 3 * 24, 7 * 24];
+const LONGEST_HISTORY: u32 = 30 * 24;
 
 impl Metric {
     pub const ALL: [Metric; 10] = [
@@ -176,6 +184,7 @@ impl Default for Config {
             theme: Theme::Native,
             interval_secs: 2,
             save_history: None,
+            history_hours: a_day(),
         }
     }
 }
@@ -217,6 +226,7 @@ impl Config {
             }
         }
         self.interval_secs = self.interval_secs.clamp(1, 60);
+        self.history_hours = self.history_hours.clamp(1, LONGEST_HISTORY);
         self
     }
 }

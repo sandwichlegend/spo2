@@ -239,6 +239,15 @@ pub fn duration(secs: f32) -> String {
     }
 }
 
+/// A length of history: "24 hours", or "3 days".
+pub fn hours(count: u32) -> String {
+    match count {
+        1 => "1 hour".into(),
+        n if n > 24 && n % 24 == 0 => format!("{} days", n / 24),
+        n => format!("{n} hours"),
+    }
+}
+
 pub fn energy(watt_hours: f32) -> String {
     or_missing(watt_hours, |v| if v < 9.95 { format!("{v:.2} Wh") } else { format!("{v:.0} Wh") })
 }

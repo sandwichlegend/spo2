@@ -5,8 +5,8 @@ use rune::{Color, El, Shape, Tx, col, el, row, text};
 use super::Ui;
 use super::parts::{Mark, bevel, button, choice, choices, mark, note, section, toggle};
 use super::skin::Skin;
-use crate::config::{INTERVALS, Theme};
-use crate::frame::{HISTORY, duration};
+use crate::config::{HISTORY_HOURS, INTERVALS, Theme};
+use crate::frame::{HISTORY, duration, hours};
 
 const THUMB: (f32, f32) = (134.0, 86.0);
 
@@ -44,12 +44,13 @@ pub fn themes(ui: &Ui, skin: &Skin, dark: bool, accent: Color) -> El {
 }
 
 /// Whether to save history, and what that means.
-pub fn saving(skin: &Skin, on: bool, act: impl Fn(&mut Ui, &mut Tx) + 'static) -> Vec<El> {
+pub fn saving(ui: &Ui, skin: &Skin, on: bool, act: impl Fn(&mut Ui, &mut Tx) + 'static) -> Vec<El> {
     vec![
         setting(skin, "save", "Save history on this Mac", toggle(skin, "save-switch", "Save history on this Mac", on, act)),
-        note(skin, "save-about", skin.say(
-            "Keeps the last 24 hours by the minute, and your latest runs and incidents, after SpO2 quits. That includes the names of busy processes. Nothing leaves your Mac.",
-        )),
+        note(skin, "save-about", skin.say(&format!(
+            "Keeps the last {} by the minute, and your latest runs and incidents, after SpO2 quits. That includes the names of busy processes. Nothing leaves your Mac.",
+            hours(ui.config.history_hours),
+        ))),
     ]
 }
 
@@ -95,10 +96,25 @@ pub fn page(ui: &Ui, skin: &Skin, dark: bool, accent: Color) -> El {
     let version = skin.say(concat!("SpO2 ", env!("CARGO_PKG_VERSION")));
     running.push(setting(skin, "quit-row", &version, button(skin, "quit", "Quit SpO2", |_: &mut Ui, tx: &mut Tx| tx.quit())));
     let on = ui.config.save_history == Some(true);
-    let mut history = saving(skin, on, move |ui: &mut Ui, _: &mut Tx| ui.edit(|c| c.save_history = Some(!on)));
+    let mut history = saving(ui, skin, on, move |ui: &mut Ui, _: &mut Tx| ui.edit(|c| c.save_history = Some(!on)));
     if on {
         history.push(note(skin, "save-off", skin.say("Turning this off deletes what was saved.")));
     }
+    // A length set in the file is on offer too, or nothing would look chosen.
+    let mut lengths = HISTORY_HOURS.to_vec();
+    if !lengths.contains(&ui.config.history_hours) {
+        lengths.push(ui.config.history_hours);
+        lengths.sort_unstable();
+    }
+    let keeps = lengths.into_iter().fold(choices(skin, "lengths", "Keep history for"), |keeps, length| {
+        let name = hours(length);
+        keeps.child(choice(skin, name.clone(), &name, ui.config.history_hours == length, move |ui: &mut Ui, _: &mut Tx| {
+            ui.edit(|c| c.history_hours = length);
+            ui.rewind_day(None);
+        }))
+    });
+    history.push(setting(skin, "length", "Keep history for", keeps));
+    history.push(note(skin, "length-about", skin.say("A shorter time forgets what is older right away.")));
     col()
         .key("general")
         .w_full()
