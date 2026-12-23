@@ -131,7 +131,7 @@ priv fn read_report(st: State, mut out: Snapshot, first: bool, span_ns: u64) nee
     let rows: u64 = st.cpus.to_u64() + 1
     let times: Vec<u64> = Vec.with_capacity(rows * STATES)
     for _ in 0..rows * STATES { times.push(0) }
-    let energy: [i64; 3] = [-1; 3]
+    let energy: [i64; 2] = [-1; 2]
     let answered: i32 = Kernel.report(mut times, mut energy)
     if answered == 0 || first { return }
     for c in 0..st.cpus.to_u64() {

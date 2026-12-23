@@ -27,7 +27,7 @@ pub fn gpu(ui: &Ui, skin: &Skin, s: &Snapshot) -> El {
     section(skin, "gpu", "GPU", reading(ui, "gpu-graph", SERIES, percent(s.gpu_usage)), vec![
         graph(ui, skin, "gpu-graph", SERIES, GRAPH),
         // An idle GPU is powered off and has no clock.
-        pair(skin, "clock", "Clock", known(s.gpu_mhz).filter(|&v| v > 0.0).map_or_else(|| skin.say("Off"), ghz)),
+        pair(skin, "clock", "Clock", if s.gpu_usage == 0.0 { skin.say("Off") } else { ghz(s.gpu_mhz) }),
         pair(skin, "memory", "Memory in use", memory(s.gpu_memory)),
     ])
 }
@@ -119,13 +119,17 @@ pub fn battery(skin: &Skin, s: &Snapshot) -> Option<El> {
         return None;
     }
     let charge = known(s.battery_percent).unwrap_or(0.0) / 100.0;
-    let state = if s.battery_charging != 0 { "Charging" } else { "On battery" };
+    let (state, left) = match s.battery_charging {
+        0 => ("On battery", "Time left"),
+        1 => ("Charging", "Time to full"),
+        _ => ("Plugged in", "Time to full"),
+    };
     let mut body = vec![
         stack(skin, "charge", vec![(charge, skin.good)]),
         pair(skin, "power", state, watts(s.battery_watts.abs())),
     ];
     if s.battery_minutes > 0 {
-        body.push(pair(skin, "left", "Time left", uptime(u64::from(s.battery_minutes) * 60)));
+        body.push(pair(skin, "left", left, uptime(u64::from(s.battery_minutes) * 60)));
     }
     body.push(pair(skin, "health", "Health", percent(s.battery_health)));
     body.push(pair(skin, "cycles", "Cycles", s.battery_cycles.to_string()));

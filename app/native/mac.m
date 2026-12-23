@@ -63,18 +63,21 @@ void spo2_on_outside_click(void (*clicked)(void)) {
 }
 
 bool spo2_status_item_place(double place[6]) {
-    for (NSWindow *window in NSApp.windows) {
-        if (![window isKindOfClass:NSClassFromString(@"NSStatusBarWindow")] || window.screen == nil) continue;
-        // AppKit measures up from the bottom of the first screen; everything else here measures down.
-        double height = NSMaxY(NSScreen.screens.firstObject.frame);
-        NSRect item = window.frame, screen = window.screen.visibleFrame;
-        place[0] = NSMinX(item);
-        place[1] = NSMaxX(item);
-        place[2] = height - NSMinY(item);
-        place[3] = NSMinX(screen);
-        place[4] = NSMaxX(screen);
-        place[5] = height - NSMinY(screen);
-        return true;
+    // With several displays there can be one of these windows per menu bar. The one just clicked wins.
+    NSWindow *window = nil;
+    for (NSWindow *candidate in NSApp.windows) {
+        if (![candidate isKindOfClass:NSClassFromString(@"NSStatusBarWindow")] || candidate.screen == nil) continue;
+        if (window == nil || NSPointInRect(NSEvent.mouseLocation, candidate.frame)) window = candidate;
     }
-    return false;
+    if (window == nil) return false;
+    // AppKit measures up from the bottom of the first screen; everything else here measures down.
+    double height = NSMaxY(NSScreen.screens.firstObject.frame);
+    NSRect item = window.frame, screen = window.screen.visibleFrame;
+    place[0] = NSMinX(item);
+    place[1] = NSMaxX(item);
+    place[2] = height - NSMinY(item);
+    place[3] = NSMinX(screen);
+    place[4] = NSMaxX(screen);
+    place[5] = height - NSMinY(screen);
+    return true;
 }

@@ -91,7 +91,9 @@ test "a discharging laptop battery" {
     assert out.battery_present == 1 && out.battery_percent == 80.0
     assert out.battery_health == 90.0 && out.battery_cycles == 212
     assert out.battery_watts == -18.0 && out.battery_minutes == 245
+    assert out.battery_charging == 0
+    v[9] = 1
     v[10] = 65535
     decode_battery(mut out, v[0..11])
-    assert out.battery_minutes == 0
+    assert out.battery_minutes == 0 && out.battery_charging == 2
 }

@@ -183,7 +183,7 @@ pub fn decode_battery(mut out: Snapshot, v: [i64]) {
     }
     out.battery_cycles = if v[5] > 0 { v[5].to_u32() } else { 0 }
     out.battery_watts = (v[6].to_f64() * v[7].to_f64() / 1000000.0).to_f32()
-    out.battery_charging = if v[8] != 0 { 1 } else { 0 }
+    out.battery_charging = if v[8] != 0 { 1 } else if v[9] != 0 { 2 } else { 0 }
     // 65535 means "still estimating".
     out.battery_minutes = if v[10] > 0 && v[10] < 65535 { v[10].to_u32() } else { 0 }
 }

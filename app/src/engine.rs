@@ -2,6 +2,7 @@
 
 use std::alloc::{Layout, alloc_zeroed, handle_alloc_error};
 use std::ptr::NonNull;
+use std::sync::{Mutex, PoisonError};
 
 pub const TOP_TASKS: usize = 12;
 
@@ -111,12 +112,15 @@ impl Snapshot {
     }
 }
 
-/// The engine and what it remembers between samples. It moves between threads but isn't shared.
+/// The C shim keeps its handles in one place for the whole process.
+static SHIM: Mutex<()> = Mutex::new(());
+
+/// The engine and what it remembers between samples.
 pub struct Engine {
     state: NonNull<u8>,
 }
 
-// SAFETY: `state` is uniquely owned plain memory; the engine keeps no thread-bound resources.
+// SAFETY: `state` is uniquely owned plain memory; `SHIM` guards the rest.
 unsafe impl Send for Engine {}
 
 impl Engine {
@@ -137,6 +141,7 @@ impl Engine {
     /// Reads the machine. Rates cover the time since the previous call, so the first sample has
     /// none. Ranking processes costs the most; `tasks` turns it off.
     pub fn sample(&mut self, tasks: bool) -> Box<Snapshot> {
+        let _shim = SHIM.lock().unwrap_or_else(PoisonError::into_inner);
         let mut out = Box::<Snapshot>::new_uninit();
         // SAFETY: `state` is a zeroed-then-engine-owned block of the size the engine asked for,
         // `&mut self` makes the call exclusive, and the engine fills all of `out`.

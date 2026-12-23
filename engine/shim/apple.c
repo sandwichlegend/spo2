@@ -171,18 +171,18 @@ int32_t spo2_shim_clocks(uint32_t *out, size_t n) {
 }
 
 // Time in each performance state since the previous call: `STATES` slots per CPU then one row for
-// the GPU. Slot 0 is all idle time; active state k is slot k + 1. `energy` takes the CPU, GPU and
-// Neural Engine energy in nanojoules over the same span, or -1 where the chip has no channel.
+// the GPU. Slot 0 is all idle time; active state k is slot k + 1. `energy` takes the CPU and
+// GPU energy in nanojoules over the same span, or -1 where the chip has no channel.
 int32_t spo2_shim_report(uint64_t *out, size_t n, int64_t *energy, size_t energy_n) {
     size_t rows = (size_t)g.cpus + 1;
-    if (!g.subscription || n < rows * STATES || energy_n < 3) return 0;
+    if (!g.subscription || n < rows * STATES || energy_n < 2) return 0;
     CFDictionaryRef now = IOReportCreateSamples(g.subscription, g.channels, NULL);
     if (!now) return 0;
     CFDictionaryRef delta = g.last ? IOReportCreateSamplesDelta(g.last, now, NULL) : NULL;
     if (g.last) CFRelease(g.last);
     g.last = now;
     if (!delta) return 0;
-    energy[0] = energy[1] = energy[2] = -1;
+    energy[0] = energy[1] = -1;
     bool seen[MAX_CPU] = {false};
     CFArrayRef list = CFDictionaryGetValue(delta, CFSTR("IOReportChannels"));
     for (CFIndex i = 0; list && i < CFArrayGetCount(list); i++) {
@@ -191,7 +191,7 @@ int32_t spo2_shim_report(uint64_t *out, size_t n, int64_t *energy, size_t energy
         text(IOReportChannelGetGroup(ch), group, sizeof group);
         text(IOReportChannelGetChannelName(ch), name, sizeof name);
         if (strcmp(group, "Energy Model") == 0) {
-            int slot = strcmp(name, "CPU Energy") == 0 ? 0 : strcmp(name, "GPU Energy") == 0 ? 1 : strcmp(name, "ANE") == 0 || strcmp(name, "ANE Energy") == 0 ? 2 : -1;
+            int slot = strcmp(name, "CPU Energy") == 0 ? 0 : strcmp(name, "GPU Energy") == 0 ? 1 : -1;
             if (slot < 0) continue;
             char unit[16];
             text(IOReportChannelGetUnitLabel(ch), unit, sizeof unit);

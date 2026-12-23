@@ -1,5 +1,5 @@
-/// The C ABI the app calls. The caller owns both records and must not share a `State` between
-/// threads; the first call on a zeroed `State` discovers the hardware and has no rates yet.
+/// The C ABI the app calls. The caller owns both records and must not call from
+/// two threads at once; the first call on a zeroed `State` discovers the hardware and has no rates yet.
 namespace engine
 
 @export("spo2_state_size") pub fn c_state_size() -> u64 { std.mem.size_of<State>() }

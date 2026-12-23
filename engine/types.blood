@@ -62,6 +62,7 @@ pub struct Snapshot {
     battery_health: f32
     battery_watts: f32
     battery_cycles: u32
+    /// 0 on battery, 1 charging, 2 plugged in but not charging.
     battery_charging: u32
     /// Minutes to full or empty; 0 while macOS is still estimating.
     battery_minutes: u32

@@ -189,10 +189,13 @@ fn general(ui: &Ui, skin: &Skin) -> El {
     let on = ui.login.is_enabled();
     let login = choice(skin, "login-switch", if on { "On" } else { "Off" }, on, move |ui, _| {
         match rune::set_login_item(!on) {
-            Ok(status) => ui.login = status,
+            Ok(status) => {
+                ui.login = status;
+                ui.login_failed = false;
+            }
             Err(e) => {
                 eprintln!("spo2: can't change the login item: {e}");
-                ui.login = rune::login_item_status();
+                ui.login_failed = true;
             }
         }
     })
@@ -203,14 +206,11 @@ fn general(ui: &Ui, skin: &Skin) -> El {
         setting("pace", "Update every", paces),
         setting("login", "Open at login", login),
     ];
-    match ui.login {
-        rune::LoginItemStatus::RequiresApproval => {
-            body.push(note(skin, "approval", "Allow SpO2 in System Settings, under Login Items.".into()));
-        }
-        rune::LoginItemStatus::NotFound => {
-            body.push(note(skin, "bundle", "Opening at login needs the bundled SpO2.app.".into()));
-        }
-        _ => {}
+    if ui.login == rune::LoginItemStatus::RequiresApproval {
+        body.push(note(skin, "approval", "Allow SpO2 in System Settings, under Login Items.".into()));
+    }
+    if ui.login_failed {
+        body.push(note(skin, "login-failed", "macOS refused. Move SpO2.app to Applications and try again.".into()));
     }
     body.push(row().key("quit-row").w_full().pt(6.0).child(button(skin, "quit", "Quit SpO2", |_, tx| tx.quit())));
     section(skin, "general", "General", String::new(), body)
