@@ -2,15 +2,18 @@
 
 mod charts;
 mod general;
+mod icons;
 mod menu_bar;
 pub mod panel;
+mod pages;
 mod parts;
+mod platinum;
 mod recorder;
-mod sections;
 mod skin;
 mod welcome;
 pub mod window;
 
+use std::cell::Cell;
 use std::sync::Arc;
 use std::sync::mpsc::Sender;
 
@@ -20,6 +23,7 @@ use rune_kit::SortableState;
 use crate::config::{Config, Item, Look, Metric, Theme};
 use crate::engine::Snapshot;
 use crate::frame::Frame;
+use crate::mac;
 use crate::monitor::Command;
 use crate::recorder::Run;
 use crate::strip::{self, Strip};
@@ -28,18 +32,63 @@ use skin::Skin;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Page {
     Overview,
+    Cpu,
+    Gpu,
+    Memory,
+    Sensors,
+    Network,
+    Disk,
+    Battery,
     Recorder,
     MenuBar,
     General,
 }
 
 impl Page {
-    const ALL: [(Page, &'static str); 4] = [
-        (Page::Overview, "Overview"),
-        (Page::Recorder, "Recorder"),
-        (Page::MenuBar, "Menu bar"),
-        (Page::General, "General"),
+    /// In the order they are listed, and that Classic's icons are stored in.
+    pub const ALL: [Page; 11] = [
+        Page::Overview, Page::Cpu, Page::Gpu, Page::Memory, Page::Sensors, Page::Network, Page::Disk, Page::Battery,
+        Page::Recorder, Page::MenuBar, Page::General,
     ];
+    /// Those that are about something this Mac measures.
+    const METRICS: [Page; 7] =
+        [Page::Cpu, Page::Gpu, Page::Memory, Page::Sensors, Page::Network, Page::Disk, Page::Battery];
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Page::Overview => "Overview",
+            Page::Cpu => "CPU",
+            Page::Gpu => "GPU",
+            Page::Memory => "Memory",
+            Page::Sensors => "Sensors",
+            Page::Network => "Network",
+            Page::Disk => "Disk",
+            Page::Battery => "Battery",
+            Page::Recorder => "Recorder",
+            Page::MenuBar => "Menu Bar",
+            Page::General => "General",
+        }
+    }
+
+    /// The SF Symbol that stands for it.
+    fn symbol(self) -> &'static str {
+        match self {
+            Page::Overview => "gauge.with.dots.needle.50percent",
+            Page::Cpu => "cpu",
+            Page::Gpu => "display",
+            Page::Memory => "memorychip",
+            Page::Sensors => "thermometer.medium",
+            Page::Network => "network",
+            Page::Disk => "internaldrive",
+            Page::Battery => "battery.75percent",
+            Page::Recorder => "record.circle",
+            Page::MenuBar => "menubar.rectangle",
+            Page::General => "gearshape",
+        }
+    }
+
+    /// Whether this Mac has what the page is about.
+    fn present(self, s: &Snapshot) -> bool { self != Page::Battery || Metric::Battery.present(s) }
 }
 
 /// A strip rendered for the settings page, with its size in points.
@@ -57,9 +106,13 @@ pub struct Ui {
     commands: Sender<Command>,
     /// How many samples back the pointer is, while it is on a graph.
     back: Option<usize>,
-    /// What the day's graph plots, and how many of its points back the pointer is while it is on it.
-    day_shows: Metric,
+    /// How many points back the pointer is, while it is on a graph of the saved history.
     day_back: Option<usize>,
+    /// Whether the busiest processes are those that use the most memory, not CPU.
+    by_memory: bool,
+    /// The window's size, and what it was before it was rolled up to its title bar.
+    size: Cell<(f32, f32)>,
+    rolled_up: Option<(f32, f32)>,
     /// The answer about saving history, until the welcome page is done with.
     save_choice: bool,
     order: SortableState,
@@ -82,17 +135,13 @@ impl Preview {
 }
 
 impl Theme {
-    /// Classic is always light and Terminal always dark, so the window's own frame should be too.
+    /// Classic is always light, so the window's own frame should be too.
     pub fn scheme(self) -> ColorScheme {
         match self {
-            Theme::Native | Theme::Glass => ColorScheme::System,
+            Theme::Native => ColorScheme::System,
             Theme::Classic => ColorScheme::Light,
-            Theme::Mono => ColorScheme::Dark,
         }
     }
-
-    /// Glass shows the desktop through the window's toolbar, which only a see-through window can do.
-    pub fn transparent(self) -> bool { self == Theme::Glass }
 }
 
 impl Ui {
@@ -105,8 +154,10 @@ impl Ui {
             login_failed: false,
             commands,
             back: None,
-            day_shows: Metric::Cpu,
             day_back: None,
+            by_memory: false,
+            size: Cell::new(window::SIZE),
+            rolled_up: None,
             save_choice: true,
             order: SortableState::new(),
             picked: 0,
@@ -176,7 +227,32 @@ impl Ui {
         self.page = page;
         self.back = None;
         self.day_back = None;
+        self.by_memory = page == Page::Memory;
         self.refresh_previews();
+    }
+
+    /// Opens the page at `at` in the window's list, if there is one.
+    pub fn go_to(&mut self, at: usize) {
+        if let Some(&page) = window::pages(self).get(at) {
+            self.go(page);
+        }
+    }
+
+    /// Mac OS 8's WindowShade: up to the title bar, or back down.
+    pub fn roll_up(&mut self, tx: &mut Tx) {
+        let title_bar = platinum::TITLE + 2.0;
+        match self.rolled_up.take() {
+            Some(size) => {
+                tx.set_window_size_limits(Some(window::MIN_SIZE), None);
+                tx.resize_window_instant(size);
+            }
+            None => {
+                let size = self.size.get();
+                self.rolled_up = Some(size);
+                tx.set_window_size_limits(Some((window::MIN_SIZE.0, title_bar)), None);
+                tx.resize_window_instant((size.0, title_bar));
+            }
+        }
     }
 
     /// Changes the config here at once, then hands it to the monitor to save and apply.
@@ -189,7 +265,7 @@ impl Ui {
     fn set_theme(&mut self, theme: Theme, tx: &mut Tx) {
         self.edit(|config| config.theme = theme);
         tx.set_color_scheme(theme.scheme());
-        tx.set_window_transparent(theme.transparent());
+        mac::square_window(theme == Theme::Classic);
     }
 
     /// Draws what the settings page shows with the real menu bar renderer.

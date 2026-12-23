@@ -144,14 +144,13 @@ impl Pen<'_> {
 
     fn face(&self) -> Face {
         match self.theme {
-            Theme::Native | Theme::Glass => Face::System,
+            Theme::Native => Face::System,
             Theme::Classic => Face::Geneva,
-            Theme::Mono => Face::OpenMono,
         }
     }
 
     fn caption(&self, metric: Metric) -> String {
-        if self.theme == Theme::Mono { metric.short().to_lowercase() } else { metric.short().to_owned() }
+        metric.short().to_owned()
     }
 
     fn text(&mut self, font: Font, baseline: f32, text: &str, opacity: f32) {
@@ -288,7 +287,7 @@ impl Pen<'_> {
                 let x = start + i as f32;
                 let last = before.replace(height).unwrap_or(height);
                 if n == 0 {
-                    self.rect(x, BOTTOM - height, 1.0, height, if self.theme == Theme::Mono { 0.3 } else { 0.45 });
+                    self.rect(x, BOTTOM - height, 1.0, height, 0.45);
                 }
                 self.rect(x, BOTTOM - height.max(last) - 1.0, 1.0, (height - last).abs().max(1.0), 1.0);
             }

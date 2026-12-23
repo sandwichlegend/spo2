@@ -48,21 +48,19 @@ pub enum Look {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Theme {
+    // Two themes that are gone. A file that names one keeps the rest of its settings.
+    #[serde(alias = "glass", alias = "mono")]
     Native,
-    Glass,
     Classic,
-    Mono,
 }
 
 impl Theme {
-    pub const ALL: [Theme; 4] = [Theme::Native, Theme::Glass, Theme::Classic, Theme::Mono];
+    pub const ALL: [Theme; 2] = [Theme::Native, Theme::Classic];
 
     pub fn name(self) -> &'static str {
         match self {
             Theme::Native => "macOS",
-            Theme::Glass => "Liquid Glass",
             Theme::Classic => "Classic",
-            Theme::Mono => "Terminal",
         }
     }
 }
@@ -228,5 +226,19 @@ impl Config {
         self.interval_secs = self.interval_secs.clamp(1, 60);
         self.history_hours = self.history_hours.clamp(1, LONGEST_HISTORY);
         self
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_file_that_names_a_removed_theme_keeps_its_other_settings() {
+        for gone in ["glass", "mono"] {
+            let text = format!(r#"{{"theme":"{gone}","interval_secs":5,"items":[{{"metric":"disk","look":"graph"}}]}}"#);
+            let config: Config = serde_json::from_str(&text).unwrap();
+            assert_eq!((config.theme, config.interval_secs, config.items[0].metric), (Theme::Native, 5, Metric::Disk));
+        }
     }
 }

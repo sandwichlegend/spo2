@@ -100,8 +100,9 @@ fn at(base: &Snapshot, t: f32) -> Snapshot {
         bytes[..name.len()].copy_from_slice(name.as_bytes());
         Task { pid: 1, cpu, memory, name: bytes }
     };
-    s.top_cpu = cpu.map(|(name, v)| task(name, v, 0));
-    s.top_memory = memory.map(|(name, v)| task(name, 0.0, gb(v)));
+    let of = |list: &[(&str, f32)], name: &str| list.iter().find(|(n, _)| *n == name).map_or(0.05, |(_, v)| *v);
+    s.top_cpu = cpu.map(|(name, v)| task(name, v, gb(of(&memory, name))));
+    s.top_memory = memory.map(|(name, v)| task(name, of(&cpu, name), gb(v)));
     (s.top_cpu_count, s.top_memory_count) = (12, 12);
     s
 }

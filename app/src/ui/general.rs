@@ -3,20 +3,19 @@
 use rune::{Color, El, Shape, Tx, col, el, row, text};
 
 use super::Ui;
-use super::parts::{Mark, bevel, button, choice, choices, mark, note, section, toggle};
-use super::skin::Skin;
+use super::parts::{button, choice, choices, note, section, toggle};
+use super::platinum::bevel;
+use super::skin::{Skin, hex};
 use crate::config::{HISTORY_HOURS, INTERVALS, Theme};
 use crate::frame::{HISTORY, duration, hours};
 
-const THUMB: (f32, f32) = (134.0, 86.0);
+const THUMB: (f32, f32) = (176.0, 116.0);
 
 impl Theme {
     fn about(self) -> &'static str {
         match self {
             Theme::Native => "Follows light and dark",
-            Theme::Glass => "The real material, light and dark",
             Theme::Classic => "Mac OS 8, always light",
-            Theme::Mono => "One accent, always dark",
         }
     }
 }
@@ -29,28 +28,28 @@ pub fn setting(skin: &Skin, key: &'static str, name: &str, control: El) -> El {
         .min_h(36.0)
         .center_y()
         .gap(12.0)
-        .child(text(skin.say(name)).key("name").font(skin.body()).color(skin.text))
+        .child(text(name).key("name").font(skin.body()).color(skin.text))
         .child(el().key("space").grow(1.0))
         .child(control)
 }
 
 /// `dark` and `accent` are the system's, for drawing each theme as it would look here.
 pub fn themes(ui: &Ui, skin: &Skin, dark: bool, accent: Color) -> El {
-    let mut themes = row().key("themes").role("radiogroup").label("Theme").w_full().flex_wrap().gap(12.0);
+    let mut themes = row().key("themes").role("radiogroup").label("Theme").w_full().flex_wrap().gap(24.0).py(4.0);
     for theme in Theme::ALL {
         themes = themes.child(sample(skin, &Skin::new(theme, dark, accent), ui.config.theme == theme));
     }
-    section(skin, "theme", "Theme", skin.say(ui.config.theme.name()), vec![themes])
+    section(skin, "theme", "Theme", "", vec![themes])
 }
 
 /// Whether to save history, and what that means.
 pub fn saving(ui: &Ui, skin: &Skin, on: bool, act: impl Fn(&mut Ui, &mut Tx) + 'static) -> Vec<El> {
     vec![
         setting(skin, "save", "Save history on this Mac", toggle(skin, "save-switch", "Save history on this Mac", on, act)),
-        note(skin, "save-about", skin.say(&format!(
+        note(skin, "save-about", format!(
             "Keeps the last {} by the minute, and your latest runs and incidents, after SpO2 quits. That includes the names of busy processes. Nothing leaves your Mac.",
             hours(ui.config.history_hours),
-        ))),
+        )),
     ]
 }
 
@@ -71,10 +70,10 @@ pub fn login(ui: &Ui, skin: &Skin) -> Vec<El> {
     });
     let mut lines = vec![setting(skin, "login", "Open at login", switch)];
     if ui.login == rune::LoginItemStatus::RequiresApproval {
-        lines.push(note(skin, "approval", skin.say("Allow SpO2 in System Settings, under Login Items.")));
+        lines.push(note(skin, "approval", "Allow SpO2 in System Settings, under Login Items."));
     }
     if ui.login_failed {
-        lines.push(note(skin, "login-failed", skin.say("macOS refused. Move SpO2.app to Applications and try again.")));
+        lines.push(note(skin, "login-failed", "macOS refused. Move SpO2.app to Applications and try again."));
     }
     lines
 }
@@ -90,15 +89,15 @@ pub fn page(ui: &Ui, skin: &Skin, dark: bool, accent: Color) -> El {
     let span = duration(((HISTORY - 1) as u32 * ui.config.interval_secs) as f32);
     let mut running = vec![
         setting(skin, "pace", "Update every", paces),
-        note(skin, "span", skin.say(&format!("Live graphs cover the last {span}. A slower pace uses less power."))),
+        note(skin, "span", format!("Live graphs cover the last {span}. A slower pace uses less power.")),
     ];
     running.extend(login(ui, skin));
-    let version = skin.say(concat!("SpO2 ", env!("CARGO_PKG_VERSION")));
-    running.push(setting(skin, "quit-row", &version, button(skin, "quit", "Quit SpO2", |_: &mut Ui, tx: &mut Tx| tx.quit())));
+    let version = concat!("SpO2 ", env!("CARGO_PKG_VERSION"));
+    running.push(setting(skin, "quit-row", version, button(skin, "quit", "Quit SpO2", |_: &mut Ui, tx: &mut Tx| tx.quit())));
     let on = ui.config.save_history == Some(true);
     let mut history = saving(ui, skin, on, move |ui: &mut Ui, _: &mut Tx| ui.edit(|c| c.save_history = Some(!on)));
     if on {
-        history.push(note(skin, "save-off", skin.say("Turning this off deletes what was saved.")));
+        history.push(note(skin, "save-off", "Turning this off deletes what was saved."));
     }
     // A length set in the file is on offer too, or nothing would look chosen.
     let mut lengths = HISTORY_HOURS.to_vec();
@@ -114,7 +113,7 @@ pub fn page(ui: &Ui, skin: &Skin, dark: bool, accent: Color) -> El {
         }))
     });
     history.push(setting(skin, "length", "Keep history for", keeps));
-    history.push(note(skin, "length-about", skin.say("A shorter time forgets what is older right away.")));
+    history.push(note(skin, "length-about", "A shorter time forgets what is older right away."));
     col()
         .key("general")
         .w_full()
@@ -126,14 +125,9 @@ pub fn page(ui: &Ui, skin: &Skin, dark: bool, accent: Color) -> El {
 
 /// A theme to choose, shown as a small window drawn in its own colours and shapes.
 fn sample(skin: &Skin, of: &Skin, on: bool) -> El {
-    let (theme, look) = (of.theme, *of);
-    let ring = if skin.is(Theme::Classic) { Color::BLACK } else { skin.accent };
-    let name = row()
-        .key("name")
-        .center_y()
-        .gap(5.0)
-        .children(on.then(|| mark(Mark::Dot, skin.accent)))
-        .child(text(skin.say(theme.name())).key("words").font(if on { skin.strong() } else { skin.body() }).color(skin.text));
+    let (theme, classic) = (of.theme, of.classic_look());
+    let ring = if skin.classic_look() { Color::BLACK } else { skin.accent };
+    let round = if classic { 0.0 } else { 9.0 };
     col()
         .key(theme.name())
         .role("radio")
@@ -141,75 +135,82 @@ fn sample(skin: &Skin, of: &Skin, on: bool) -> El {
         .checked(on)
         .focusable(true)
         .w(THUMB.0)
-        .gap(6.0)
+        .gap(2.0)
         .on_press(move |ui: &mut Ui, tx: &mut Tx| ui.set_theme(theme, tx))
         .child(
-            el().key("window")
-                .size(THUMB.0, THUMB.1)
-                .radius(look.corner().min(9.0))
-                .clip_rounded(look.corner().min(9.0))
-                .outline(if on { 2.0 } else { 0.0 }, 2.0, ring)
-                .border(1.0, if theme == Theme::Classic { Color::BLACK } else { skin.hairline })
-                .shape(thumbnail(&look)),
+            // The ring is outside the picture, which clips itself.
+            el().key("chosen").radius(round).outline(if on { 3.0 } else { 0.0 }, 3.0, ring).child(
+                el().key("window")
+                    .size(THUMB.0, THUMB.1)
+                    .radius(round)
+                    .clip_rounded(round)
+                    .border(if classic { 0.0 } else { 1.0 }, skin.hairline)
+                    .shape(if classic { platinum_thumbnail() } else { thumbnail(of) }),
+            ),
         )
-        .child(name)
-        .child(text(skin.say(theme.about())).key("about").w_full().wrap().font(skin.font(10.5, 400.0)).color(skin.dim).a11y_hidden())
+        .child(text(theme.name()).key("name").pt(9.0).font(skin.strong()).color(skin.text).a11y_hidden())
+        .child(text(theme.about()).key("about").w_full().wrap().font(skin.small()).color(skin.dim).a11y_hidden())
 }
 
-/// A window in miniature: its bar, a reading, a graph and a meter, as `skin` would draw them.
-fn thumbnail(skin: &Skin) -> Shape {
+/// The graph both thumbnails show, as heights from 0 to 1.
+const LINE: [f32; 12] = [0.2, 0.26, 0.22, 0.4, 0.78, 0.66, 0.34, 0.3, 0.26, 0.46, 0.36, 0.24];
+
+/// The macOS window in miniature: a sidebar, and cards with a reading and a graph.
+fn thumbnail(of: &Skin) -> Shape {
     let (w, h) = THUMB;
-    let mut shape = Shape::new().rect([0.0, 0.0, w, h], skin.window);
-    shape = match skin.theme {
-        Theme::Native => shape.rounded_rect([30.0, 6.0, 60.0, 9.0], 3.0, skin.track).rounded_rect([31.0, 7.0, 18.0, 7.0], 2.0, skin.raised),
-        // A glass bar lets what is behind the window tint it.
-        Theme::Glass => shape
-            .rect_gradient([0.0, 0.0, w, 21.0], rune::ShapeGradient::linear([0.0, 0.0], [w, 0.0], [
-                (0.0, Color::srgb(0x6fb6ff).alpha(0.55)),
-                (0.5, Color::srgb(0xc9a7ff).alpha(0.5)),
-                (1.0, Color::srgb(0xffb199).alpha(0.55)),
-            ]))
-            .rounded_rect([30.0, 5.0, 60.0, 11.0], 5.5, skin.floating().card)
-            .rounded_rect([31.0, 6.0, 18.0, 9.0], 4.5, skin.raised),
-        Theme::Classic => {
-            let ridges = (0..5).fold(shape, |shape, i| {
-                let y = 4.0 + 2.0 * i as f32;
-                shape.rect([4.0, y, w - 8.0, 1.0], Color::WHITE).rect([5.0, y + 1.0, w - 8.0, 1.0], skin.hairline)
-            });
-            let boxed = ridges.rect([6.0, 3.0, 11.0, 11.0], skin.window).rect([7.0, 4.0, 9.0, 9.0], Color::BLACK).rect([8.0, 5.0, 7.0, 7.0], skin.window);
-            boxed.rect([0.0, 16.0, w, 1.0], Color::BLACK)
+    let side = if of.dark { hex(0x2a2a2d) } else { hex(0xe4e7ec) };
+    let mut shape = Shape::new().rect([0.0, 0.0, w, h], of.window).rect([0.0, 0.0, 44.0, h], side);
+    for (i, light) in [0xff5f57, 0xfebc2e, 0x28c840].into_iter().enumerate() {
+        shape = shape.rounded_rect([6.0 + 7.0 * i as f32, 6.0, 5.0, 5.0], 2.5, hex(light));
+    }
+    for i in 0..6 {
+        let y = 19.0 + 10.0 * i as f32;
+        if i == 0 {
+            shape = shape.rounded_rect([4.0, y - 2.5, 36.0, 9.0], 2.5, of.text.alpha(0.1));
         }
-        Theme::Mono => shape.rect([10.0, 9.0, 16.0, 1.0], skin.accent).rect([32.0, 9.0, 14.0, 1.0], skin.dim).rect([0.0, 20.0, w, 1.0], skin.hairline),
-    };
-    if matches!(skin.theme, Theme::Native | Theme::Glass) {
-        // The traffic lights, without their colours.
-        shape = (0..3).fold(shape, |shape, i| shape.rounded_rect([6.0 + 7.0 * i as f32, 8.0, 5.0, 5.0], 2.5, skin.dim.alpha(0.45)));
+        shape = shape.rounded_rect([7.0, y, 4.0, 4.0], 1.5, of.accent).rounded_rect([14.0, y + 0.5, 16.0, 3.0], 1.5, of.text.alpha(0.45));
     }
-    let (left, top, wide) = (10.0, 28.0, w - 20.0);
-    let card = [left - 4.0, top - 3.0, wide + 8.0, h - top - 3.0];
-    shape = match skin.theme {
-        Theme::Native | Theme::Glass => shape.rounded_rect(card, skin.corner().min(7.0), skin.card),
-        Theme::Classic => bevel(bevel(shape, [card[0] + 1.0, card[1] + 1.0, card[2], card[3]], Color::WHITE, Color::WHITE), card, skin.hairline, skin.hairline),
-        Theme::Mono => shape,
-    };
-    // A reading, a line of small print, a graph and a meter.
-    shape = shape.rect([left, top + 2.0, 22.0, 6.0], skin.text).rect([left + 28.0, top + 4.0, 34.0, 3.0], skin.dim.alpha(0.6));
-    let points: Vec<[f32; 2]> = [0.7, 0.62, 0.66, 0.4, 0.2, 0.34, 0.6, 0.55, 0.42, 0.5]
-        .iter()
-        .enumerate()
-        .map(|(i, v)| [left + wide * i as f32 / 9.0, top + 14.0 + 22.0 * v])
-        .collect();
-    let floor = top + 37.0;
-    if skin.is(Theme::Classic) {
-        shape = shape.rect([left, top + 12.0, wide, 26.0], Color::BLACK).rect([left + 1.0, top + 13.0, wide - 2.0, 24.0], skin.well);
+    shape = shape.rounded_rect([51.0, 7.0, 30.0, 4.0], 2.0, of.text.alpha(0.7));
+    for (i, series) in [0, 1, 0, 2].into_iter().enumerate() {
+        let [x, y, wide, tall] = [51.0 + 61.0 * (i % 2) as f32, 18.0 + 48.0 * (i / 2) as f32, 57.0, 44.0];
+        let floor = y + tall - 1.0;
+        let points: Vec<[f32; 2]> = LINE.iter().cycle().skip(i * 5).take(12).enumerate().map(|(n, v)| [x + 0.5 + (wide - 1.0) * n as f32 / 11.0, floor - 3.0 - v * 18.0]).collect();
+        let mut area = points.clone();
+        area.extend([[x + wide - 0.5, floor], [x + 0.5, floor]]);
+        shape = shape
+            .rounded_rect([x, y, wide, tall], 4.0, of.card)
+            .rounded_rect([x + 5.0, y + 6.0, 16.0, 6.0], 2.0, of.text.alpha(0.8))
+            .fill(area, of.series[series].alpha(0.18))
+            .stroke(points, 1.0, of.series[series]);
     }
-    let mut area = points.clone();
-    area.extend([[left + wide, floor], [left, floor]]);
-    let wash = if skin.is(Theme::Classic) { skin.series[0].mix(Color::WHITE, 0.72) } else { skin.series[0].alpha(0.16) };
-    shape = shape.fill(area, wash).stroke(points, if skin.is(Theme::Glass) { 2.0 } else { 1.2 }, skin.series[0]);
-    let round = match skin.theme {
-        Theme::Native | Theme::Glass => 2.0,
-        Theme::Classic | Theme::Mono => 0.0,
-    };
-    shape.rounded_rect([left, h - 14.0, wide, 4.0], round, skin.track).rounded_rect([left, h - 14.0, wide * 0.55, 4.0], round, skin.series[0])
+    shape
+}
+
+/// The Platinum window in miniature.
+fn platinum_thumbnail() -> Shape {
+    let (w, h) = THUMB;
+    let mut shape = bevel(Shape::new().rect([0.0, 0.0, w, h], Color::BLACK).rect([1.0, 1.0, w - 2.0, h - 2.0], hex(0xcccccc)), [1.0, 1.0, w - 2.0, h - 2.0], Color::WHITE, hex(0x999999));
+    for i in 0..4 {
+        shape = shape.rect([15.0, 4.0 + 2.0 * i as f32, w - 43.0, 1.0], Color::WHITE).rect([16.0, 5.0 + 2.0 * i as f32, w - 43.0, 1.0], hex(0x777777));
+    }
+    for x in [4.0, w - 23.0, w - 13.0] {
+        shape = shape.rect([x, 4.0, 8.0, 8.0], hex(0x222222)).rect([x + 1.0, 5.0, 6.0, 6.0], hex(0xdddddd));
+    }
+    shape = shape.rect([4.0, 15.0, w - 8.0, h - 19.0], Color::BLACK).rect([5.0, 16.0, w - 10.0, h - 21.0], hex(0xdddddd));
+    shape = shape.rect([9.0, 21.0, 38.0, h - 30.0], Color::BLACK).rect([10.0, 22.0, 36.0, h - 32.0], Color::WHITE).rect([11.0, 23.0, 34.0, 9.0], hex(0x333399));
+    for i in 0..6 {
+        let y = 25.0 + 10.0 * i as f32;
+        shape = shape.rect([13.0, y, 5.0, 5.0], hex([0x6699cc, 0x666666, 0xcc3333, 0x339933, 0xcc5500, 0x3366cc][i])).rect([21.0, y + 1.0, 16.0, 2.0], if i == 0 { Color::WHITE } else { Color::BLACK });
+    }
+    for i in 0..4 {
+        let [x, y, wide, tall] = [52.0 + 59.0 * (i % 2) as f32, 22.0 + 44.0 * (i / 2) as f32, 54.0, 39.0];
+        shape = bevel(bevel(shape, [x + 1.0, y + 1.0, wide, tall], Color::WHITE, Color::WHITE), [x, y, wide, tall], hex(0x888888), hex(0x888888));
+        shape = shape.rect([x + 5.0, y + 5.0, 16.0, 6.0], Color::BLACK).rect([x + 5.0, y + 15.0, wide - 10.0, 19.0], Color::BLACK).rect([x + 6.0, y + 16.0, wide - 12.0, 17.0], Color::WHITE);
+        for column in 0..(wide - 12.0) as usize {
+            let tall = (LINE[(column * 12 / 42 + i * 5) % 12] * 15.0).round();
+            let at = x + 6.0 + column as f32;
+            shape = shape.rect([at, y + 33.0 - tall, 1.0, tall], hex(0xccccff)).rect([at, y + 33.0 - tall, 1.0, 1.0], hex(0x333399));
+        }
+    }
+    shape
 }

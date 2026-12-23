@@ -1,0 +1,405 @@
+//! The overview and a page per metric: what each says about a sample.
+
+use rune::{Color, El, Tx, col, el, row, text};
+
+use super::charts::{Fit, cores, day_graph, framed, graph, hours_foot, minutes_foot};
+use super::parts::{card, figure, keyed, meter, pair, section, swatch};
+use super::platinum::sunken;
+use super::skin::{Skin, hex};
+use super::{Page, Ui, icons};
+use crate::engine::{Snapshot, Task, known};
+use crate::frame::{
+    Frame, HISTORY, Series, degrees, duration, ghz, hours, memory, memory_percent, percent, rate, rpm, scale, storage, uptime, watts,
+};
+use crate::history::{Minute, minute_of, points, time_of};
+use crate::mac::{chip, short_time};
+use crate::recorder::Trouble;
+
+/// The recorder calls it heat at this temperature.
+const HOT: f32 = 90.0;
+
+impl Trouble {
+    /// What it is called while it lasts, afterwards, and as a heading.
+    pub fn words(self) -> [&'static str; 3] {
+        match self {
+            Trouble::Cpu => ["CPU is high", "CPU was high", "CPU high"],
+            Trouble::Heat => ["Running hot", "Ran hot", "Hot"],
+            Trouble::Memory => ["Memory is short", "Memory was short", "Memory short"],
+        }
+    }
+
+    pub fn peak(self, v: f32) -> String {
+        if self == Trouble::Heat { degrees(v) } else { percent(v) }
+    }
+}
+
+/// Is this Mac fine, and if not, why: the answer in a few words, and the rest of the sentence.
+pub fn verdict(frame: &Frame) -> (bool, String, String) {
+    let incidents = &frame.record.incidents;
+    let with = |mut words: String, culprit: &Option<String>| {
+        words.extend(culprit.iter().map(|name| format!(" · {name}")));
+        words
+    };
+    if let Some(first) = incidents.iter().find(|i| i.ongoing) {
+        let others = incidents.iter().filter(|i| i.ongoing).count() - 1;
+        let more = if others > 0 { format!(" · and {others} more") } else { String::new() };
+        return (false, first.trouble.words()[0].into(), with(format!("for {}", duration(first.secs)), &first.culprit) + &more);
+    }
+    let s = frame.now();
+    if s.disk_total > 0 && s.disk_free < s.disk_total / 20 {
+        return (false, "Disk is almost full".into(), format!("{} free", storage(s.disk_free)));
+    }
+    // What just ended is still the answer to "why was it slow?".
+    let recent = incidents.first().filter(|i| i.began.elapsed().is_ok_and(|ago| ago.as_secs_f32() - i.secs < 600.0));
+    let detail = match recent {
+        Some(i) => with(format!("{} at {} for {}", i.trouble.words()[1], short_time(i.began), duration(i.secs)), &i.culprit),
+        None => format!("Up {}", uptime(s.uptime_secs)),
+    };
+    (true, "All clear".into(), detail)
+}
+
+fn per_second(v: f32) -> String { rate(v) + "/s" }
+
+/// What a page's metric reads now: the one number, and two things about it.
+pub fn glance(page: Page, s: &Snapshot) -> (String, [String; 2]) {
+    match page {
+        Page::Cpu => (percent(s.cpu_usage), [format!("User {}", percent(s.cpu_user)), format!("System {}", percent(s.cpu_system))]),
+        // An idle GPU is powered off and has no clock.
+        Page::Gpu => (percent(s.gpu_usage), [
+            if s.gpu_usage == 0.0 { "Idle".into() } else { ghz(s.gpu_mhz) },
+            format!("{} in use", memory(s.gpu_memory)),
+        ]),
+        Page::Memory => (percent(memory_percent(s)), [
+            format!("{} of {}", memory(s.memory_used), memory(s.memory_total)),
+            format!("Pressure {}", pressure(s).to_lowercase()),
+        ]),
+        Page::Sensors => (degrees(s.cpu_temp), [
+            watts(s.system_watts),
+            s.fans().iter().copied().reduce(f32::max).map_or(String::new(), |v| if v < 1.0 { "Fan off".into() } else { format!("Fan {}", rpm(v)) }),
+        ]),
+        Page::Network => (per_second(s.net_down), ["Down".into(), format!("{} up", per_second(s.net_up))]),
+        Page::Disk => (per_second(s.disk_read), ["Read".into(), format!("{} written", per_second(s.disk_write))]),
+        Page::Battery => (percent(s.battery_percent), [
+            match s.battery_charging { 0 => "On battery", 1 => "Charging", _ => "Plugged in" }.into(),
+            if s.battery_minutes > 0 { format!("{} {}", uptime(u64::from(s.battery_minutes) * 60), if s.battery_charging == 0 { "left" } else { "to full" }) } else { String::new() },
+        ]),
+        Page::Overview | Page::Recorder | Page::MenuBar | Page::General => Default::default(),
+    }
+}
+
+fn pressure(s: &Snapshot) -> &'static str {
+    match s.memory_pressure {
+        4 => "Critical",
+        2 => "High",
+        _ => "Normal",
+    }
+}
+
+/// The line under a page's title.
+pub fn about(ui: &Ui, page: Page, frame: &Frame) -> Vec<String> {
+    let s = frame.now();
+    match page {
+        Page::Cpu => vec![chip(), format!("{} cores", s.cores().len())],
+        Page::Gpu => vec![chip()],
+        Page::Memory => vec![format!("{} installed", memory(s.memory_total)), format!("{} processes", s.task_total)],
+        Page::Disk => vec![format!("{} available of {}", storage(s.disk_free), storage(s.disk_total))],
+        Page::MenuBar => vec![match ui.config.items.len() { 1 => "1 component".into(), n => format!("{n} components") }],
+        Page::General => vec![concat!("SpO2 ", env!("CARGO_PKG_VERSION")).into()],
+        _ => {
+            let (_, words, detail) = verdict(frame);
+            vec![words, detail]
+        }
+    }
+}
+
+/// What a page's graph plots.
+fn series(page: Page) -> &'static [Series] {
+    match page {
+        Page::Cpu => &[Series::Cpu],
+        Page::Gpu => &[Series::Gpu],
+        Page::Memory => &[Series::Memory],
+        Page::Sensors => &[Series::Temperature],
+        Page::Network => &[Series::NetDown, Series::NetUp],
+        Page::Disk => &[Series::DiskRead, Series::DiskWrite],
+        _ => &[],
+    }
+}
+
+/// How far up its dial the CPU's temperature is, the colour that goes with it, and where on the
+/// dial [`HOT`] is. The dial spans what the temperature's graph does.
+pub fn heat(skin: &Skin, s: &Snapshot) -> (f32, Color, f32) {
+    let color = match known(s.cpu_temp) {
+        Some(v) if v >= HOT => skin.bad,
+        Some(v) if v >= HOT - 10.0 => skin.warn,
+        _ => skin.series[0],
+    };
+    (crate::config::Metric::Temperature.fraction(s), color, (HOT - 20.0) / 80.0)
+}
+
+/// What fills the memory, as shares of all of it.
+pub fn memory_parts(skin: &Skin, s: &Snapshot) -> Vec<(f32, Color)> {
+    let share = |bytes: u64| bytes as f32 / s.memory_total.max(1) as f32;
+    [s.memory_app, s.memory_wired, s.memory_compressed].map(share).into_iter().zip(skin.series).collect()
+}
+
+/// Two things side by side and equally wide.
+fn halves(key: impl Into<String>, gap: f32, pair: Vec<El>) -> El {
+    let short = pair.len() < 2;
+    let half = |i: usize, inside: El| col().key(format!("half{i}")).grow(1.0).flex_basis(0.0).min_w(0.0).child(inside);
+    row()
+        .key(key.into())
+        .w_full()
+        .items_stretch()
+        .gap(gap)
+        .children(pair.into_iter().enumerate().map(|(i, inside)| half(i, inside)))
+        .children(short.then(|| el().key("half1").grow(1.0).flex_basis(0.0)))
+}
+
+/// Named values in two columns.
+fn facts(skin: &Skin, facts: Vec<(String, String)>) -> El {
+    let lines: Vec<El> = facts
+        .chunks(2)
+        .enumerate()
+        .map(|(i, two)| halves(format!("facts{i}"), 32.0, two.iter().map(|(name, value)| pair(skin, name.clone(), name, value.clone())).collect()))
+        .collect();
+    col().key("facts").w_full().gap(6.0).children(lines)
+}
+
+pub fn overview(ui: &Ui, skin: &Skin, s: &Snapshot) -> El {
+    let tiles: Vec<Page> = Page::METRICS.into_iter().filter(|p| p.present(s) && *p != Page::Battery).collect();
+    let gap = if skin.classic_look() { 14.0 } else { skin.gap() };
+    // The mocks' order: what is worth comparing stands side by side.
+    let order = [Page::Cpu, Page::Memory, Page::Gpu, Page::Sensors, Page::Network, Page::Disk];
+    let rows = order.chunks(2).enumerate().map(|(i, two)| {
+        halves(format!("tiles{i}"), gap, two.iter().filter(|p| tiles.contains(p)).map(|&page| tile(ui, skin, page, s)).collect())
+    });
+    col().key("overview").w_full().gap(if skin.classic_look() { 6.0 } else { skin.gap() }).children(rows).child(processes(ui, skin, s, 8))
+}
+
+/// A metric at a glance. Pressing it opens its page.
+fn tile(ui: &Ui, skin: &Skin, page: Page, s: &Snapshot) -> El {
+    let (value, about) = glance(page, s);
+    let name = page.name();
+    let chart = if page == Page::Memory {
+        let legend = ["App", "Wired", "Compressed"].iter().zip(skin.series).map(|(name, color)| {
+            row().key(*name).center_y().gap(5.0).child(swatch(skin, color)).child(text(*name).key("name").font(skin.small()).color(skin.dim))
+        });
+        col().key("made-of").w_full().gap(9.0).child(meter(skin, "parts", memory_parts(skin, s))).child(row().key("legend").gap(14.0).children(legend))
+    } else {
+        graph(ui, skin, page.name(), series(page), Fit::Tile)
+    };
+    let act = move |ui: &mut Ui, _: &mut Tx| ui.go(page);
+    let described = format!("{name}: {value}, {}", about.iter().filter(|w| !w.is_empty()).cloned().collect::<Vec<_>>().join(", "));
+    let frame = col().key(format!("{name}-tile")).role("button").label(described).focusable(true).on_press(act).w_full();
+    if skin.classic_look() {
+        let title = text(name).key("title").font(skin.strong()).color(skin.text);
+        let chart = if page == Page::Memory { chart.pt(7.0).h(52.0) } else { chart.h(52.0) };
+        return super::platinum::group_box(skin, Some(title), frame.gap(8.0).child(figure(skin, 24.0, &value, about)).child(chart));
+    }
+    let title = row()
+        .key("title")
+        .center_y()
+        .gap(4.0)
+        .child(icons::symbol(page.symbol(), 12.0, skin.dim))
+        .child(text(name).key("name").font(skin.font(12.0, 600.0)).color(skin.dim));
+    let words = col().key("words").w_full().px(14.0).pt(11.0).gap(2.0).child(title).child(figure(skin, 28.0, &value, about));
+    let chart = if page == Page::Memory { chart.px(14.0).pb(13.0) } else { chart.h(62.0) };
+    // The graph runs out to the card's own edges, so the card clips it.
+    card(skin, frame.h(142.0).justify_between().clip_rounded(skin.corner()).hover(skin.hover).child(words).child(chart))
+}
+
+/// A metric's own page.
+pub fn metric(ui: &Ui, skin: &Skin, page: Page, frame: &Frame, s: &Snapshot) -> El {
+    let mut body = vec![hero(ui, skin, page, s)];
+    let mut fact = |title: &'static str, extra: Vec<El>, list: Vec<(&str, String)>| {
+        let mut inside = extra;
+        if !list.is_empty() {
+            inside.push(facts(skin, list.into_iter().map(|(name, value)| (name.to_owned(), value)).collect()));
+        }
+        body.push(section(skin, "details", title, String::new(), inside));
+    };
+    match page {
+        Page::Cpu => fact("Cores", vec![cores(skin, s.cores(), if skin.classic_look() { 46.0 } else { 52.0 })], vec![]),
+        Page::Gpu => fact("Details", vec![], vec![
+            ("Clock", if s.gpu_usage == 0.0 { "Off".into() } else { ghz(s.gpu_mhz) }),
+            ("Temperature", degrees(s.gpu_temp)),
+            ("Memory in use", memory(s.gpu_memory)),
+            ("Power", watts(s.gpu_watts)),
+        ]),
+        Page::Memory => {
+            let parts = [("App", s.memory_app), ("Wired", s.memory_wired), ("Compressed", s.memory_compressed)];
+            let legend = parts.iter().zip(skin.series).map(|(&(name, bytes), color)| {
+                el().key(name).grow(1.0).flex_basis(0.0).min_w(0.0).child(keyed(skin, "part", Some(color), name, memory(bytes)))
+            });
+            fact("What it holds", vec![meter(skin, "parts", memory_parts(skin, s)), row().key("legend").w_full().gap(32.0).children(legend)], vec![
+                ("Cached files", memory(s.memory_cached)),
+                ("Swap used", memory(s.swap_used)),
+            ]);
+        }
+        Page::Sensors => {
+            let mut list = vec![("CPU", degrees(s.cpu_temp)), ("GPU", degrees(s.gpu_temp))];
+            let names = ["Fan 1", "Fan 2", "Fan 3", "Fan 4", "Fan 5", "Fan 6", "Fan 7", "Fan 8"];
+            let many = s.fans().len() > 1;
+            for (&speed, name) in s.fans().iter().zip(names) {
+                list.push((if many { name } else { "Fan" }, if speed < 1.0 { "Off".into() } else { rpm(speed) }));
+            }
+            fact("Temperatures and fans", vec![], list);
+            let mut list = vec![("Whole Mac", watts(s.system_watts)), ("GPU", watts(s.gpu_watts))];
+            if known(s.cpu_watts).is_some() {
+                list.insert(1, ("CPU", watts(s.cpu_watts)));
+            }
+            let trend = graph(ui, skin, "power-graph", &[Series::Power], Fit::Page);
+            let foot = minutes_foot(skin, span_secs(ui));
+            let list = facts(skin, list.into_iter().map(|(name, value)| (name.to_owned(), value)).collect());
+            body.push(section(skin, "power", "Power", String::new(), vec![framed(skin, 60.0, trend, bounds(ui, &[Series::Power]), Series::Power, foot), list]));
+        }
+        Page::Disk => {
+            let used = 1.0 - s.disk_free as f32 / s.disk_total.max(1) as f32;
+            fact("Space", vec![meter(skin, "space", vec![(used, skin.series[0])])], vec![
+                ("Used", storage(s.disk_total.saturating_sub(s.disk_free))),
+                ("Available", storage(s.disk_free)),
+            ]);
+        }
+        Page::Battery => fact("Details", vec![], vec![
+            ("Power", watts(s.battery_watts.abs())),
+            ("Health", percent(s.battery_health)),
+            ("Cycles", s.battery_cycles.to_string()),
+        ]),
+        _ => {}
+    }
+    if !series(page).is_empty() {
+        body.push(day(ui, skin, page, frame));
+    }
+    if matches!(page, Page::Cpu | Page::Memory) {
+        body.push(processes(ui, skin, s, 12));
+    }
+    col().key(page.name()).w_full().gap(if skin.classic_look() { 6.0 } else { skin.gap() }).children(body)
+}
+
+fn span_secs(ui: &Ui) -> u32 { (HISTORY - 1) as u32 * ui.config.interval_secs }
+
+/// The bottom and top of a live graph's scale.
+fn bounds(ui: &Ui, series: &[Series]) -> (f32, f32) {
+    let shown = ui.frame.iter().flat_map(|f| series.iter().flat_map(|&s| f.line(s, HISTORY)));
+    scale(series, shown)
+}
+
+/// The reading large, and its last minutes.
+fn hero(ui: &Ui, skin: &Skin, page: Page, s: &Snapshot) -> El {
+    let (value, [a, mut b]) = glance(page, s);
+    if page == Page::Cpu {
+        b = format!("{b} · Load {}", s.load.map(|v| format!("{v:.1}")).join(" "));
+    }
+    let said = figure(skin, if skin.classic_look() { 24.0 } else { 34.0 }, &value, [a, b]);
+    let plotted = series(page);
+    let picture = if plotted.is_empty() {
+        meter(skin, "charge", vec![(known(s.battery_percent).unwrap_or(0.0) / 100.0, skin.series[2])])
+    } else {
+        framed(skin, 116.0, graph(ui, skin, "live-graph", plotted, Fit::Page), bounds(ui, plotted), plotted[0], minutes_foot(skin, span_secs(ui)))
+    };
+    // Two lines need telling apart.
+    let names: &[&str] = match page {
+        Page::Network => &["Down", "Up"],
+        Page::Disk => &["Read", "Written"],
+        _ => &[],
+    };
+    let legend = names.iter().zip(skin.series).map(|(name, color)| {
+        row().key(*name).center_y().gap(5.0).child(swatch(skin, color)).child(text(*name).key("words").font(skin.small()).color(skin.dim))
+    });
+    let head = row().key("head-line").w_full().items_end().gap(14.0).child(el().key("said").grow(1.0).flex_basis(0.0).min_w(0.0).child(said)).children(legend);
+    let body = vec![head, picture];
+    if skin.classic_look() { section(skin, "now", page.name(), String::new(), body) } else { section(skin, "now", "", String::new(), body) }
+}
+
+/// The saved history of a page's metric. Its heading tells the peak, or the minute under the pointer.
+fn day(ui: &Ui, skin: &Skin, page: Page, frame: &Frame) -> El {
+    let (plotted, length) = (series(page), ui.config.history_hours);
+    let end = minute_of(std::time::SystemTime::now());
+    let points = points(&frame.day, end, length, plotted[0]);
+    let read = |m: &Minute| plotted.iter().map(|&s| s.words(m.read(s))).collect::<Vec<_>>().join(", ");
+    let words = match ui.day_back.and_then(|back| points.len().checked_sub(back + 1)) {
+        Some(at) => points[at].map_or("Nothing was recorded then".into(), |m| {
+            let who = m.busiest.iter().filter(|_| page == Page::Cpu).map(|name| format!(" · {name}")).collect::<String>();
+            format!("{} · {}{who}", short_time(time_of(m.at)), read(m))
+        }),
+        None => {
+            let peak = points.iter().flatten().filter(|m| m.read(plotted[0]).is_finite()).max_by(|a, b| a.read(plotted[0]).total_cmp(&b.read(plotted[0])));
+            peak.map_or("Nothing recorded yet".into(), |m| format!("Peak {} at {}", plotted[0].words(m.read(plotted[0])), short_time(time_of(m.at))))
+        }
+    };
+    let shown = points.iter().flatten().flat_map(|m| plotted.iter().map(|&s| m.read(s)));
+    let bounds = scale(plotted, shown);
+    let title = format!("Last {}", hours(length));
+    let graph = day_graph(ui, skin, plotted, &points, format!("{}, {}", page.name(), title.to_lowercase()));
+    section(skin, "day", &title, words, vec![framed(skin, 56.0, graph, bounds, plotted[0], hours_foot(skin, end, length))])
+}
+
+/// The busiest processes. A press on a column's name sorts by it.
+pub fn processes(ui: &Ui, skin: &Skin, s: &Snapshot, most: usize) -> El {
+    let by_memory = ui.by_memory;
+    let tasks = if by_memory { s.top_memory() } else { s.top_cpu() };
+    let tasks = &tasks[..tasks.len().min(most)];
+    let classic = skin.classic_look();
+    let (cpu, memory_wide, pad) = (90.0, 100.0, if classic { 7.0 } else { 14.0 });
+    let head = |key: &'static str, sorts: Option<bool>| {
+        let on = sorts == Some(by_memory);
+        let words = text(key).key("words").font(if on && !classic { skin.font(11.0, 600.0) } else { skin.small() }).color(if classic || on { skin.text } else { skin.dim });
+        let cell = row().key(key).h_full().px(pad).center_y().child(words);
+        let cell = match sorts {
+            Some(to) => cell.justify_end().role("button").label(format!("Sort by {key}")).focusable(true).on_press(move |ui: &mut Ui, _: &mut Tx| ui.by_memory = to),
+            None => cell,
+        };
+        if !classic {
+            return cell;
+        }
+        cell.fill(if on { hex(0xbbbbbb) } else { hex(0xdddddd) }).press_fill(hex(0x999999)).shape_with(|[w, h], _| {
+            super::platinum::bevel(rune::Shape::new(), [0.0, 0.0, w - 1.0, h], Color::WHITE, hex(0xaaaaaa)).rect([w - 1.0, 0.0, 1.0, h], Color::BLACK)
+        })
+    };
+    let header = row()
+        .key("head")
+        .w_full()
+        .h(if classic { 18.0 } else { 28.0 })
+        .border_sides([0.0, 0.0, if classic { 1.0 } else { 0.5 }, 0.0], if classic { Color::BLACK } else { skin.hairline })
+        .child(head(if classic { "Name" } else { "Busiest processes" }, None).grow(1.0).flex_basis(0.0).min_w(0.0))
+        .child(head("CPU", Some(false)).w(cpu))
+        .child(head("Memory", Some(true)).w(memory_wide));
+    let number = |key: &'static str, words: String, wide: f32, on: bool| {
+        let ink = if on || classic { skin.text } else { skin.dim };
+        row().key(key).w(wide).px(pad).justify_end().child(text(words).key("words").font(skin.body()).color(ink))
+    };
+    let lines = tasks.iter().enumerate().map(|(i, task)| {
+        row()
+            .key(format!("task{i}"))
+            .role("row")
+            .label(format!("{}, {}, {}", task.name(), by_cpu(task), memory(task.memory)))
+            .w_full()
+            .h(if classic { 18.0 } else { 26.0 })
+            .center_y()
+            .fill(if !classic && i % 2 == 1 { skin.track.alpha(skin.track.a * 0.35) } else { Color::TRANSPARENT })
+            .child(process_name(skin, task).pl(pad))
+            .child(number("cpu", by_cpu(task), cpu, !by_memory))
+            .child(number("memory", memory(task.memory), memory_wide, by_memory))
+    });
+    let table = col().key("processes").role("table").label("Busiest processes").w_full().child(header).children(lines);
+    if classic { el().key("table-well").w_full().mt(6.0).child(sunken(table)) } else { card(skin, table.clip_rounded(skin.corner())) }
+}
+
+/// A process by its icon and name. Mac OS 8's lists had no room for a modern icon.
+pub fn process_name(skin: &Skin, task: &Task) -> El {
+    row()
+        .key("name")
+        .grow(1.0)
+        .flex_basis(0.0)
+        .min_w(0.0)
+        .center_y()
+        .gap(7.0)
+        .children((!skin.classic_look()).then(|| icons::process(task)))
+        .child(text(task.name()).key("words").grow(1.0).flex_basis(0.0).min_w(0.0).truncate().font(skin.body()).color(skin.text))
+}
+
+pub fn by_cpu(task: &Task) -> String { format!("{:.1}%", task.cpu) }
+
+pub fn waiting(skin: &Skin) -> El {
+    text("Taking the first reading…").key("waiting").font(skin.body()).color(skin.dim)
+}
