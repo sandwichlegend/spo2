@@ -144,10 +144,10 @@ impl Recorder {
             } else if watch.began.is_some() {
                 watch.calm_secs += secs;
                 // Too short to matter ends at once; a real one gets time to come back.
-                if watch.calm_secs >= SETTLE_SECS || watch.high_secs < SETTLE_SECS {
-                    if let Some(incident) = std::mem::take(watch).incident(trouble) {
-                        keep(&mut self.past, Incident { ongoing: false, ..incident });
-                    }
+                if (watch.calm_secs >= SETTLE_SECS || watch.high_secs < SETTLE_SECS)
+                    && let Some(incident) = std::mem::take(watch).incident(trouble)
+                {
+                    keep(&mut self.past, Incident { ongoing: false, ..incident });
                 }
             }
         }

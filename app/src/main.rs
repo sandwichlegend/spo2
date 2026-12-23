@@ -17,7 +17,7 @@ use std::time::{Duration, Instant};
 
 use rune::{
     App, AppHandle, AppSpec, Key, KeyEvent, KeyPolicy, OverlayHandle, OverlayOptions, OverlayPlacement, OverlaySpec,
-    Tray, TrayEvent, TrayIcon, TrayItem, TraySpec, Tx,
+    Titlebar, Tray, TrayEvent, TrayIcon, TrayItem, TraySpec, Tx,
 };
 
 use config::{Config, Theme};
@@ -192,17 +192,45 @@ fn sample() -> Ui {
     ui
 }
 
-fn mono(ui: &mut Ui) { ui.configure(Config { theme: Theme::Mono, ..ui.config.clone() }) }
-
 type Scene = (&'static str, fn(&mut Ui));
 
+fn theme(ui: &mut Ui, theme: Theme) { ui.configure(Config { theme, ..ui.config.clone() }) }
+
+/// Changes what the recorder knows, in a scene.
+fn record(ui: &mut Ui, change: impl FnOnce(&mut recorder::Record)) {
+    let frame = ui.frame.as_mut().and_then(Arc::get_mut).expect("a scene starts with the only copy of its frame");
+    change(&mut frame.record);
+}
+
+/// Every page in every theme, and the states that have a look of their own. The window draws the
+/// page; with `--panel` the same scene sets up the popover.
 const SCENES: &[Scene] = &[
     ("overview", |_| {}),
+    ("recorder", |ui| ui.go(Page::Recorder)),
     ("menu-bar", |ui| ui.go(Page::MenuBar)),
     ("general", |ui| ui.go(Page::General)),
-    ("mono", mono),
-    ("mono-menu-bar", |ui| { mono(ui); ui.go(Page::MenuBar) }),
-    ("mono-general", |ui| { mono(ui); ui.go(Page::General) }),
+    ("glass", |ui| theme(ui, Theme::Glass)),
+    ("glass-recorder", |ui| { theme(ui, Theme::Glass); ui.go(Page::Recorder) }),
+    ("glass-menu-bar", |ui| { theme(ui, Theme::Glass); ui.go(Page::MenuBar) }),
+    ("glass-general", |ui| { theme(ui, Theme::Glass); ui.go(Page::General) }),
+    ("classic", |ui| theme(ui, Theme::Classic)),
+    ("classic-recorder", |ui| { theme(ui, Theme::Classic); ui.go(Page::Recorder) }),
+    ("classic-menu-bar", |ui| { theme(ui, Theme::Classic); ui.go(Page::MenuBar) }),
+    ("classic-general", |ui| { theme(ui, Theme::Classic); ui.go(Page::General) }),
+    ("mono", |ui| theme(ui, Theme::Mono)),
+    ("mono-recorder", |ui| { theme(ui, Theme::Mono); ui.go(Page::Recorder) }),
+    ("mono-menu-bar", |ui| { theme(ui, Theme::Mono); ui.go(Page::MenuBar) }),
+    ("mono-general", |ui| { theme(ui, Theme::Mono); ui.go(Page::General) }),
+    // The pointer on a graph, 42 seconds back.
+    ("time-travel", |ui| ui.rewind(Some(21))),
+    ("glass-time-travel", |ui| { theme(ui, Theme::Glass); ui.rewind(Some(21)) }),
+    ("classic-time-travel", |ui| { theme(ui, Theme::Classic); ui.rewind(Some(21)) }),
+    ("mono-time-travel", |ui| { theme(ui, Theme::Mono); ui.rewind(Some(21)) }),
+    ("trouble", |ui| record(ui, |r| r.incidents[0].ongoing = true)),
+    ("idle", |ui| record(ui, |r| r.run = None)),
+    ("idle-recorder", |ui| { record(ui, |r| r.run = None); ui.go(Page::Recorder) }),
+    ("empty-recorder", |ui| { record(ui, |r| *r = recorder::Record::default()); ui.go(Page::Recorder) }),
+    ("mono-empty-recorder", |ui| { theme(ui, Theme::Mono); record(ui, |r| *r = recorder::Record::default()); ui.go(Page::Recorder) }),
 ];
 
 /// Built in, because few Macs have it installed. Licensed under `assets/OpenMono-OFL.txt`.
@@ -227,7 +255,7 @@ fn main() {
     };
     if headless {
         let popover = AppSpec { scenes: SCENES, fonts: OPENMONO, ..AppSpec::new("SpO2", (panel::WIDTH, 900.0), sample, panel::view) };
-        App::new(if has("--panel") { popover } else { window }).run();
+        if has("--panel") { App::new(popover).run() } else { App::new(window).titlebar(Titlebar::new(window::BAR)).run() }
         return;
     }
 
@@ -240,6 +268,9 @@ fn main() {
     let (commands, inbox) = channel();
     let (state, sender) = (config.clone(), commands.clone());
     let mut app = App::new(window)
+        .titlebar(Titlebar::new(window::BAR))
+        .transparent(config.theme.transparent())
+        .color_scheme(config.theme.scheme())
         .init(move || {
             let mut ui = Ui::new(state, sender, open_window);
             ui.login = rune::login_item_status();

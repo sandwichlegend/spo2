@@ -1,6 +1,7 @@
 //! Safe calls into `native/mac.m`.
 
-use std::ffi::{CString, c_char, c_int};
+use std::ffi::{CStr, CString, c_char, c_int};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 unsafe extern "C" {
     fn spo2_font_add(bytes: *const u8, count: usize);
@@ -9,6 +10,7 @@ unsafe extern "C" {
         alpha: *mut u8, width: c_int, height: c_int, scale: f64, x: f64, baseline: f64,
         text: *const c_char, size: f64, bold: c_int, face: c_int, opacity: f64,
     );
+    fn spo2_short_time(unix_secs: f64, out: *mut c_char, size: usize);
     fn spo2_status_item_place(place: *mut f64) -> bool;
     fn spo2_on_outside_click(clicked: extern "C" fn());
 }
@@ -61,6 +63,17 @@ impl Font {
             );
         }
     }
+}
+
+/// The time of day at `at`, as short as the user's settings write it: "21:41", or "9:41 PM".
+pub fn short_time(at: SystemTime) -> String {
+    let secs = at.duration_since(UNIX_EPOCH).map_or(0.0, |d| d.as_secs_f64());
+    let mut out = [0; 32];
+    // SAFETY: the function writes at most `size` bytes, the last of them a NUL.
+    unsafe { spo2_short_time(secs, out.as_mut_ptr(), out.len()) };
+    // SAFETY: zeroed above, so there is a NUL even if nothing was written.
+    // macOS puts a narrow no-break space before "PM", which Geneva has no glyph for.
+    unsafe { CStr::from_ptr(out.as_ptr()) }.to_string_lossy().replace('\u{202f}', " ")
 }
 
 /// Calls `clicked` on the main thread for every mouse press outside the popover, for the life of

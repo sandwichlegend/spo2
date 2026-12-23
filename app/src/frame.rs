@@ -25,6 +25,9 @@ impl Frame {
 
     pub fn now(&self) -> &Snapshot { self.back(0) }
 
+    /// How many samples there are.
+    pub fn samples(&self) -> usize { self.past.len() }
+
     /// The sample taken `back` samples ago, or the oldest there is.
     pub fn back(&self, back: usize) -> &Snapshot { &self.past[self.past.len().saturating_sub(back + 1)] }
 

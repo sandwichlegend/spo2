@@ -2,7 +2,7 @@
 
 An open-source system monitor for the Mac menu bar and desktop. It shows CPU per core, GPU, memory, clocks, temperatures, power, fans, network, disk, battery and the busiest processes.
 
-You build your own menu bar item. Choose components, drag them into order and pick a look for each one. There are two themes. One follows macOS, light or dark. The other is a quiet monospaced terminal look.
+You build your own menu bar item. Choose components, drag them into order and pick a look for each one. There are four themes. One follows macOS, light or dark. Liquid Glass uses the system's glass material. Classic looks like Mac OS 8. Terminal is a quiet monospaced look.
 
 SpO2 needs an Apple Silicon Mac. It is tested on one machine, an M6 desktop with macOS 27.3.
 

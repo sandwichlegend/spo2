@@ -56,6 +56,16 @@ void spo2_text_draw(uint8_t *alpha, int width, int height, double scale, double 
     }
 }
 
+void spo2_short_time(double unix_secs, char *out, size_t size) {
+    @autoreleasepool {
+        NSDate *date = [NSDate dateWithTimeIntervalSince1970:unix_secs];
+        NSString *time = [NSDateFormatter localizedStringFromDate:date
+                                                        dateStyle:NSDateFormatterNoStyle
+                                                        timeStyle:NSDateFormatterShortStyle];
+        strlcpy(out, time.UTF8String ?: "", size);
+    }
+}
+
 void spo2_on_outside_click(void (*clicked)(void)) {
     dispatch_async(dispatch_get_main_queue(), ^{
         NSEventMask mask = NSEventMaskLeftMouseDown | NSEventMaskRightMouseDown;
