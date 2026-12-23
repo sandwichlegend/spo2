@@ -22,7 +22,11 @@ static CTLineRef make_line(const char *text, double size, int bold, int face) {
 void spo2_font_add(const uint8_t *bytes, size_t count) {
     CGDataProviderRef data = CGDataProviderCreateWithData(NULL, bytes, count, NULL);
     CGFontRef font = CGFontCreateWithDataProvider(data);
+    // Deprecated, but its replacements can't make a font in memory findable by name.
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
     if (font != NULL) CTFontManagerRegisterGraphicsFont(font, NULL);
+#pragma clang diagnostic pop
     CGFontRelease(font);
     CGDataProviderRelease(data);
 }

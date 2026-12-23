@@ -21,7 +21,10 @@ The build is signed for your own Mac only. To share the app, sign it with a Deve
 
 - Click the menu bar item for the popover. Right-click it for the menu.
 - Open the window from either one, or by opening the app again.
-- Point at a graph to read an earlier value.
+- Point at a graph to take every reading back to that moment, including the process list.
+- Press **Measure** before a build or an export, and stop when it ends. The **Recorder** tab adds up its time, CPU, heat and energy, and compares two runs.
+- The Recorder also logs high CPU, heat and short memory that last ten seconds or more. Runs and incidents are kept until you quit.
+- Set a menu bar component to stay hidden until its reading matters.
 - Change the menu bar in the window's **Menu bar** tab. The previews are drawn by the same code as the real thing.
 
 Settings are kept in `~/Library/Application Support/SpO2/config.json`. SpO2 reads that file at launch.
@@ -60,3 +63,5 @@ The last command draws a scene to a file without opening a window. Add `--panel`
 ## License
 
 MIT
+
+The Terminal theme uses [OpenMono](https://github.com/anomalyco/openmono), under the [SIL Open Font License](app/assets/OpenMono-OFL.txt).

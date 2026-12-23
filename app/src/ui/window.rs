@@ -108,7 +108,7 @@ fn platinum(ui: &Ui, skin: &Skin) -> El {
         .shape_with(move |[w, h], _| {
             let mut shape = Shape::new();
             for y in (0..6).map(|i| 5.0 + 2.0 * i as f32) {
-                shape = shape.rect([4.0, y, w - 8.0, 1.0], Color::WHITE).rect([5.0, y + 1.0, w - 8.0, 1.0], ridge);
+                shape = shape.rect([6.0, y, w - 12.0, 1.0], Color::WHITE).rect([6.0, y + 1.0, w - 12.0, 1.0], ridge);
             }
             shape.rect([0.0, h - 1.0, w, 1.0], ridge)
         })

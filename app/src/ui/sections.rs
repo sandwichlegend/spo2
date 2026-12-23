@@ -233,7 +233,7 @@ pub fn sensors(ui: &Ui, skin: &Skin, s: &Snapshot) -> El {
         .flex_basis(0.0)
         .min_w(0.0)
         .gap(5.0)
-        .child(pair(skin, "heat", "CPU temperature", skin.say(&format!("Hot at {}", degrees(HOT)))))
+        .child(pair(skin, "heat", "CPU temperature", degrees(s.cpu_temp)))
         .child(graph(ui, skin, "heat-graph", HEAT, 26.0))
         .child(pair(skin, "power", "Power", watts(s.system_watts)))
         .child(graph(ui, skin, "power-graph", POWER, 26.0));
