@@ -4,7 +4,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
-use super::{Core, Snapshot, Task, known};
+use super::{Core, Interface, Snapshot, Task, Temp, known};
 use crate::frame::{Frame, HISTORY};
 use crate::history::{Minute, minute_of};
 use crate::recorder::{Incident, Record, Run, Trouble};
@@ -97,9 +97,24 @@ fn at(base: &Snapshot, t: f32) -> Snapshot {
     (s.gpu_mhz, s.gpu_memory, s.gpu_watts) = (910.0, 1300 << 20, 2.4);
     s.cpu_temp = 47.0 + 2.0 * (t * 0.08).sin() + 19.0 * swell(68.0, 18.0) + 8.0 * swell(112.0, 12.0);
     s.gpu_temp = s.cpu_temp - 4.0;
+    s.temps = vec![
+        Temp { name: "P cores".into(), celsius: s.cpu_temp + 3.0 },
+        Temp { name: "E cores".into(), celsius: s.cpu_temp - 3.0 },
+        Temp { name: "GPU".into(), celsius: s.gpu_temp },
+        Temp { name: "SSD".into(), celsius: 39.0 + 1.5 * swell(60.0, 16.0) + 0.5 * noise(9.0) },
+    ];
     s.system_watts = 11.0 + 1.5 * noise(4.0) + 27.0 * swell(62.0, 11.0) + 13.0 * swell(105.0, 8.0);
     s.net_down = 1e6 * (0.5 + noise(5.0) + 21.0 * swell(40.0, 7.0) + 12.0 * swell(98.0, 10.0));
     s.net_up = 1e6 * (0.2 + 0.6 * noise(6.0) + 5.0 * swell(75.0, 8.0) + 1.5 * swell(110.0, 6.0));
+    s.interfaces = vec![
+        Interface {
+            name: "en0".into(),
+            addresses: vec!["192.168.1.24".into(), "2001:db8:4a12::18".into()],
+            down: s.net_down,
+            up: s.net_up,
+        },
+        Interface { name: "en1".into(), addresses: vec!["10.0.4.12".into()], down: 0.0, up: 0.0 },
+    ];
     s.disk_read = 1e6 * (4.0 * noise(7.0) + 160.0 * swell(52.0, 5.0) + 45.0 * swell(100.0, 6.0));
     s.disk_write = 1e6 * (6.0 * noise(8.0) + 90.0 * swell(60.0, 7.0) + 38.0 * swell(113.0, 7.0));
     let gb = |v: f32| (v * GB) as u64;
@@ -118,22 +133,49 @@ fn at(base: &Snapshot, t: f32) -> Snapshot {
         ("Xcode", 3.4), ("Safari", 2.1), ("WindowServer", 1.2), ("Photos", 0.94), ("Music", 0.61), ("Mail", 0.52),
         ("clang", 0.48), ("Finder", 0.33), ("Notes", 0.27), ("Calendar", 0.21), ("Terminal", 0.14), ("Dock", 0.09),
     ];
-    let task = |name: &str, cpu: f32, memory: u64| {
+    let burst_disk = swell(100.0, 6.0);
+    let mut disk = [
+        ("Xcode", s.disk_read * 0.28, s.disk_write * 0.38),
+        ("clang", s.disk_read * (0.12 + 0.42 * burst_disk), s.disk_write * (0.16 + 0.35 * burst_disk)),
+        ("mds_stores", s.disk_read * 0.14, s.disk_write * 0.11),
+        ("Photos", s.disk_read * 0.09, s.disk_write * 0.06),
+        ("Safari", s.disk_read * 0.05, s.disk_write * 0.05),
+        ("Mail", s.disk_read * 0.03, s.disk_write * 0.03),
+        ("Music", s.disk_read * 0.02, s.disk_write * 0.01),
+        ("Notes", s.disk_read * 0.01, s.disk_write * 0.01),
+        ("Finder", s.disk_read * 0.008, s.disk_write * 0.005),
+        ("Terminal", s.disk_read * 0.005, s.disk_write * 0.004),
+        ("Calendar", s.disk_read * 0.003, s.disk_write * 0.002),
+        ("WindowServer", s.disk_read * 0.002, s.disk_write * 0.001),
+    ];
+    disk.sort_by(|a, b| (b.1 + b.2).total_cmp(&(a.1 + a.2)));
+    let mut network = [
+        ("Safari", s.net_down * 0.36, s.net_up * 0.28),
+        ("Xcode", s.net_down * (0.14 + 0.55 * swell(98.0, 10.0)), s.net_up * 0.12),
+        ("Music", s.net_down * 0.16, s.net_up * 0.04),
+        ("Mail", s.net_down * 0.08, s.net_up * 0.18),
+        ("Photos", s.net_down * 0.06, s.net_up * 0.22),
+        ("Notes", s.net_down * 0.03, s.net_up * 0.05),
+        ("Calendar", s.net_down * 0.02, s.net_up * 0.02),
+        ("Finder", s.net_down * 0.01, s.net_up * 0.01),
+        ("Terminal", s.net_down * 0.006, s.net_up * 0.008),
+        ("clang", 0.0, 0.0),
+        ("mds_stores", 0.0, 0.0),
+        ("WindowServer", 0.0, 0.0),
+    ];
+    network.sort_by(|a, b| (b.1 + b.2).total_cmp(&(a.1 + a.2)));
+    let of = |list: &[(&str, f32)], name: &str| list.iter().find(|(n, _)| *n == name).map_or(0.05, |(_, v)| *v);
+    let pair_of = |list: &[(&str, f32, f32)], name: &str| list.iter().find(|(n, _, _)| *n == name).map_or((0.0, 0.0), |&(_, a, b)| (a, b));
+    let task = |name: &str| {
         // Any number does, as long as it stays with the name.
         let pid = name.bytes().fold(7, |sum, b| (sum * 31 + i32::from(b)) % 1900);
-        Task {
-            pid,
-            cpu,
-            memory,
-            disk_read: f32::NAN,
-            disk_write: f32::NAN,
-            net_down: f32::NAN,
-            net_up: f32::NAN,
-            name: name.into(),
-        }
+        let (disk_read, disk_write) = pair_of(&disk, name);
+        let (net_down, net_up) = pair_of(&network, name);
+        Task { pid, cpu: of(&cpu, name), memory: gb(of(&memory, name)), disk_read, disk_write, net_down, net_up, name: name.into() }
     };
-    let of = |list: &[(&str, f32)], name: &str| list.iter().find(|(n, _)| *n == name).map_or(0.05, |(_, v)| *v);
-    s.top_cpu = cpu.into_iter().map(|(name, v)| task(name, v, gb(of(&memory, name)))).collect();
-    s.top_memory = memory.into_iter().map(|(name, v)| task(name, of(&cpu, name), gb(v))).collect();
+    s.top_cpu = cpu.into_iter().map(|(name, _)| task(name)).collect();
+    s.top_memory = memory.into_iter().map(|(name, _)| task(name)).collect();
+    s.top_disk = disk.into_iter().map(|(name, _, _)| task(name)).collect();
+    s.top_network = network.into_iter().map(|(name, _, _)| task(name)).collect();
     s
 }
