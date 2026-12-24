@@ -289,7 +289,16 @@ mod tests {
     fn a_run_adds_up_and_keeps_only_its_busiest_process() {
         let mut rec = Recorder::new(Events::default());
         rec.start(1_800_000_000);
-        let task = |pid: i32, cpu| Task { pid, cpu, memory: 0, name: format!("pid {pid}") };
+        let task = |pid: i32, cpu| Task {
+            pid,
+            cpu,
+            memory: 0,
+            disk_read: f32::NAN,
+            disk_write: f32::NAN,
+            net_down: f32::NAN,
+            net_up: f32::NAN,
+            name: format!("pid {pid}"),
+        };
         for cpu in [20.0, 60.0] {
             let s = Snapshot { top_cpu: vec![task(1, 100.0), task(2, 10.0)], ..sample(cpu) };
             for _ in 0..50 {

@@ -83,18 +83,40 @@ impl Smc {
     }
 }
 
-#[derive(Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Sensor {
-    Cpu,
-    Gpu,
+    PCores = 0,
+    ECores = 1,
+    Gpu = 2,
+    Ssd = 3,
+    Battery = 4,
+    Wifi = 5,
 }
 
-/// Which die a temperature key measures. `Tp` and `Te` are performance and efficiency core sensors
-/// and `Tg` the GPU's, from the M1 on.
+impl Sensor {
+    pub const ALL: [Self; 6] = [Self::PCores, Self::ECores, Self::Gpu, Self::Ssd, Self::Battery, Self::Wifi];
+
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::PCores => "P cores",
+            Self::ECores => "E cores",
+            Self::Gpu => "GPU",
+            Self::Ssd => "SSD",
+            Self::Battery => "Battery",
+            Self::Wifi => "Wi-Fi",
+        }
+    }
+}
+
+/// Which part of the Mac a temperature key measures, from Apple Silicon's SMC prefixes.
 pub fn sensor_of(key: Code) -> Option<Sensor> {
     match key.to_be_bytes() {
-        [b'T', b'p' | b'e', ..] => Some(Sensor::Cpu),
+        [b'T', b'p', ..] => Some(Sensor::PCores),
+        [b'T', b'e', ..] => Some(Sensor::ECores),
         [b'T', b'g', ..] => Some(Sensor::Gpu),
+        [b'T', b'H', ..] => Some(Sensor::Ssd),
+        [b'T', b'B', ..] => Some(Sensor::Battery),
+        [b'T', b'W', ..] => Some(Sensor::Wifi),
         _ => None,
     }
 }
@@ -104,9 +126,19 @@ mod tests {
     use super::*;
 
     #[test]
-    fn keys_sort_into_cpu_and_gpu_sensors() {
-        assert_eq!([b"Tp05", b"Te0c"].map(|k| sensor_of(code(k))), [Some(Sensor::Cpu), Some(Sensor::Cpu)]);
-        assert_eq!(sensor_of(code(b"Tg0a")), Some(Sensor::Gpu));
-        assert_eq!([b"TW0P", b"Fp05"].map(|k| sensor_of(code(k))), [None, None]);
+    fn keys_sort_into_sensor_groups() {
+        let cases = [
+            (b"Tp05", Some(Sensor::PCores)),
+            (b"Te0c", Some(Sensor::ECores)),
+            (b"Tg0a", Some(Sensor::Gpu)),
+            (b"TH0a", Some(Sensor::Ssd)),
+            (b"TB1T", Some(Sensor::Battery)),
+            (b"TW0P", Some(Sensor::Wifi)),
+            (b"Ts0P", None),
+            (b"Fp05", None),
+        ];
+        for (key, want) in cases {
+            assert_eq!(sensor_of(code(key)), want);
+        }
     }
 }
