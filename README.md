@@ -7,7 +7,7 @@ An open-source system monitor for the Mac with menu bar and desktop apps. Built 
 - Customize your menu bar layout and choose from four themes.
 - Save activity history to investigate slowdowns and spot patterns over time.
 - Use the [CLI](#command-line-and-coding-agents) to check live readings and review saved history.
-- Monitor live and historical usage across your fleet of Macs and [Linux machines](#on-linux) by running the CLI over SSH on each machine.
+- Monitor Macs and [Linux machines](#on-linux) from one menu bar. Use the CLI to check live readings across your fleet and review each machine's history.
 
 The app requires a Mac with Apple silicon. Testing so far covers one M6 desktop running macOS 27.3. The [command line](#command-line-and-coding-agents) also runs on [x86-64 Linux](#on-linux).
 
@@ -52,7 +52,9 @@ cargo run --manifest-path bundle/Cargo.toml -- mac --install
 open /Applications/SpO2.app
 ```
 
-Run the first line again to update. Without `--install`, the app stays in `dist/`.
+To include the Linux helper for remote setup, follow the [Linux build instructions](#on-linux) before building the Mac app.
+
+Rerun the Mac build command to update. Without `--install`, the app stays in `dist/`.
 
 The build draws the icon, places the `spo2` helper in `Contents/Helpers/`, and signs both the helper and the app for your Mac. To distribute the app to other Macs, follow the [release instructions](#release).
 
@@ -62,9 +64,11 @@ Click the menu bar item to open the popover. Right-click for the menu. You can o
 
 SpO2 tracks CPU use per core, GPU use, memory, clock speeds, temperatures, power, fan speeds, network and disk activity, and battery status.
 
-In **Menu bar**, drag components into order and preview each style. Any component can read from this Mac or an added server. A server's components sit together behind its marker, and each component chooses which parts of the marker to show. Only the marker carries color while readings keep following the menu bar's light or dark ink. You can make any component quiet so it stays hidden until its reading crosses a threshold. When a server cannot be reached, its items dim and show a dash, including quiet items unless **Hide quiet menu bar items when offline** is on for that server.
+In **Menu bar**, drag components into order and preview each style. Choose a Mac or Linux machine for each component. SpO2 groups readings from the same machine behind a marker. You can choose which parts of the marker to show and give it a color.
 
-### Monitor other servers
+Quiet components stay hidden until a reading crosses a threshold. When a server goes offline, its readings dim and show a dash. Quiet components also appear unless you enable **Hide quiet menu bar items when offline** for that server.
+
+### Monitor other computers
 
 Open **Servers** to add, test, and remove Macs and Linux servers over SSH. SpO2 suggests aliases from `~/.ssh/config` without adding any automatically, and shares the server list with the CLI in `config.json`.
 
@@ -126,7 +130,7 @@ On Mac, run this command to link `spo2` into `~/.local/bin`. Make sure that dire
 | `spo2 now --on NAME` | Live readings from an added server (also supports `--pid`) |
 | `spo2 now --all` | Live readings from this computer and every added server in parallel |
 | `spo2 run -- cargo build` | Elapsed time, CPU use, memory, and energy for a build |
-| `spo2 run --on NAME [--dir DIR] -- COMMAND` | Runs on an added server; `--report` writes on the client |
+| `spo2 run --on NAME [--dir DIR] -- COMMAND` | Runs on an added server and saves `--report` output on the client |
 | `spo2 history --since 30m` | The last 30 minutes of saved history, if enabled |
 | `spo2 history --on NAME --since 30m` | Saved history read from an added server without saving locally |
 
