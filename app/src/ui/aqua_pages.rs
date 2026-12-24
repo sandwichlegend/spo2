@@ -5,11 +5,12 @@ use rune::{Color, El, Shape, Tx, col, el, row, text};
 
 use super::aqua::{self, ROW};
 use super::charts::{Fit, graph};
-use super::pages::{by_cpu, glance, memory_parts, series, verdict};
+use super::pages::{app_key, by_cpu, disclosure, glance, memory_parts, more_count, series, server_meta, verdict};
 use super::parts::{button, note, swatch, toggle};
 use super::skin::{Skin, hex};
 use super::{Page, Ui, general, icons};
 use crate::config::{HISTORY_HOURS, INTERVALS, Theme};
+use crate::connections::{AppSummary, traffic};
 use crate::engine::{Snapshot, Task, known};
 use crate::frame::{Series, degrees, duration, ghz, hours, memory, percent, rate, rpm, storage, watts};
 
@@ -262,6 +263,133 @@ pub fn tasks(skin: &Skin, key: &'static str, cols: [&str; 2], list: &[Task], rea
 pub fn titled(skin: &Skin, key: &'static str, title: &str, inside: Vec<El>) -> El {
     let title = text(title.to_owned()).key("title").font(skin.font(13.0, 400.0)).color(hex(0x262626));
     col().key(key).role("group").w_full().gap(6.0).child(title).children(inside)
+}
+
+/// Aqua's Apps section on the Network page: segmented period picker beside the heading, over a white pane.
+pub fn apps(ui: &Ui, skin: &Skin, list: &[AppSummary], picker: Option<El>, max_apps: usize, max_servers: usize) -> El {
+    const SERVERS: f32 = 84.0;
+    const BYTES: f32 = 84.0;
+    let head = row()
+        .key("head")
+        .w_full()
+        .center_y()
+        .gap(12.0)
+        .child(text("Apps").key("title").font(skin.font(13.0, 400.0)).color(hex(0x262626)))
+        .child(el().key("space").grow(1.0))
+        .children(picker);
+    let body = if list.is_empty() {
+        aqua::list_box(row().key("empty").w_full().px(10.0).py(8.0).child(note(skin, "words", "No connections recorded in this period.")))
+    } else {
+        let header = row()
+            .key("head")
+            .w_full()
+            .h(17.0)
+            .child(aqua::head(skin, "App", false).grow(1.0).flex_basis(0.0).min_w(0.0))
+            .child(aqua::head(skin, "Servers", false).w(SERVERS).justify_end())
+            .child(aqua::head(skin, "Down", false).w(BYTES).justify_end())
+            .child(aqua::head(skin, "Up", false).w(BYTES).justify_end());
+        let mut rows = Vec::new();
+        for (i, app) in list.iter().take(max_apps).enumerate() {
+            let open = ui.open_apps.contains(&app.name);
+            let name = app.name.clone();
+            let servers_text = app.server_words();
+            let (down, up) = (traffic(app.down), traffic(app.up));
+            let label = format!("{}, {servers_text}, {down} down, {up} up", app.name);
+            let stripe = if i % 2 == 1 { hex(0xedf3fe) } else { Color::WHITE };
+            let app_row = row()
+                .key(app_key(&app.name))
+                .role("button")
+                .label(label)
+                .checked(open)
+                .focusable(true)
+                .w_full()
+                .h(ROW)
+                .center_y()
+                .fill(stripe)
+                .press(Color::BLACK.alpha(0.08))
+                .on_press(move |ui: &mut Ui, _: &mut Tx| ui.toggle_app(name.clone()))
+                .child(
+                    row()
+                        .key("name")
+                        .grow(1.0)
+                        .flex_basis(0.0)
+                        .min_w(0.0)
+                        .px(8.0)
+                        .center_y()
+                        .gap(6.0)
+                        .child(disclosure(open, hex(0x4c4c4c)))
+                        .child(text(app.name.clone()).key("words").grow(1.0).flex_basis(0.0).min_w(0.0).truncate().font(if open { skin.strong() } else { skin.body() }).color(Color::BLACK).a11y_hidden()),
+                )
+                .child(row().key("servers").w(SERVERS).px(8.0).justify_end().child(text(servers_text).key("words").font(skin.small()).color(skin.dim).a11y_hidden()))
+                .child(row().key("down").w(BYTES).px(8.0).justify_end().child(text(down).key("words").font(skin.body()).color(Color::BLACK).a11y_hidden()))
+                .child(row().key("up").w(BYTES).px(8.0).justify_end().child(text(up).key("words").font(skin.body()).color(Color::BLACK).a11y_hidden()));
+            rows.push(app_row);
+            if open {
+                let mut sub = Vec::new();
+                for (j, server) in app.servers.iter().take(max_servers).enumerate() {
+                    let addr = server.address();
+                    let meta = server_meta(server);
+                    let (s_down, s_up) = (traffic(server.down), traffic(server.up));
+                    let left = col()
+                        .key("server")
+                        .grow(1.0)
+                        .flex_basis(0.0)
+                        .min_w(0.0)
+                        .pl(24.0)
+                        .pr(8.0)
+                        .gap(1.0)
+                        .child(text(addr.clone()).key("addr").truncate().font(skin.body()).color(Color::BLACK))
+                        .children((!meta.is_empty()).then(|| text(meta.clone()).key("meta").truncate().font(skin.small()).color(skin.dim)));
+                    sub.push(
+                        row()
+                            .key(format!("srv{j}"))
+                            .role("row")
+                            .label(format!("{addr}, {meta}, {s_down} down, {s_up} up"))
+                            .w_full()
+                            .py(3.0)
+                            .items_start()
+                            .border_sides([if j > 0 { 1.0 } else { 0.0 }, 0.0, 0.0, 0.0], hex(0xe3e7ee))
+                            .child(left)
+                            .child(row().key("down").w(BYTES).px(8.0).justify_end().child(text(s_down).key("words").font(skin.body()).color(Color::BLACK)))
+                            .child(row().key("up").w(BYTES).px(8.0).justify_end().child(text(s_up).key("words").font(skin.body()).color(Color::BLACK))),
+                    );
+                }
+                if app.servers.len() > max_servers {
+                    sub.push(
+                        row()
+                            .key("more-servers")
+                            .w_full()
+                            .pl(24.0)
+                            .pr(8.0)
+                            .py(3.0)
+                            .child(note(skin, "words", more_count(app.servers.len() - max_servers, "server", "servers"))),
+                    );
+                }
+                rows.push(
+                    col()
+                        .key(format!("{}-servers", app_key(&app.name)))
+                        .w_full()
+                        .fill(hex(0xf5f7fa))
+                        .border_sides([1.0, 0.0, 1.0, 0.0], hex(0xd9d9d9))
+                        .children(sub),
+                );
+            }
+        }
+        if list.len() > max_apps {
+            rows.push(
+                row()
+                    .key("more-apps")
+                    .w_full()
+                    .px(8.0)
+                    .py(4.0)
+                    .fill(Color::WHITE)
+                    .border_sides([1.0, 0.0, 0.0, 0.0], hex(0xe0e0e0))
+                    .child(note(skin, "words", more_count(list.len() - max_apps, "app", "apps"))),
+            );
+        }
+        aqua::list_box(col().key("table").role("table").label("Apps").w_full().child(header).children(rows))
+    };
+    col().key("apps").role("group").label("Apps").w_full().gap(6.0).child(head).child(body)
 }
 
 /// What the run that is on has come to.

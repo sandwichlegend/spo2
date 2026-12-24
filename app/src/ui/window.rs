@@ -371,4 +371,72 @@ mod tests {
         let left: Vec<Metric> = saved(&inbox).into_iter().map(|(m, _, _)| m).collect();
         assert_eq!(left, [Metric::Cpu, Metric::Temperature, Metric::Network, Metric::Power]);
     }
+
+    #[test]
+    fn network_apps_expand_collapse_and_switch_period() {
+        use std::sync::Arc;
+        use std::time::{SystemTime, UNIX_EPOCH};
+
+        use crate::connections::{Connection, Period};
+        use crate::frame::Frame;
+
+        let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs();
+        let hour = now / 3600 * 3600;
+        let rows = vec![
+            Connection {
+                at: hour,
+                app: "Safari".into(),
+                remote: "17.253.144.10".into(),
+                port: 443,
+                protocol: "tcp".into(),
+                count: 2,
+                down: 50_000,
+                up: 4_000,
+                first: hour + 10,
+                last: hour + 60,
+            },
+        ];
+
+        // Older server (connections: None) omits the Apps section.
+        let (commands, _) = channel();
+        let mut ui = Ui::new(Config { save_history: Some(true), ..Config::default() }, commands, |_| {});
+        let older = Arc::new(Frame::new(
+            std::collections::VecDeque::from([Arc::new(crate::engine::Snapshot::default())]),
+            crate::recorder::Record::default(),
+            Arc::default(),
+            None,
+        ));
+        ui.receive(older);
+        ui.go(Page::Network);
+        let mut rt = Runtime::new(ui, view, (920.0, 900.0), Env::new(true, 2.0));
+        settle(&mut rt);
+        assert!(rt.find("apps").is_none());
+
+        // Newer server shows Apps; clicking an app opens and closes its servers, and clicking a period asks the server.
+        let (commands, inbox) = channel();
+        let mut ui = Ui::new(Config { save_history: Some(true), ..Config::default() }, commands, |_| {});
+        let frame = Arc::new(Frame::new(
+            std::collections::VecDeque::from([Arc::new(crate::engine::Snapshot::default())]),
+            crate::recorder::Record::default(),
+            Arc::default(),
+            Some(Arc::new(rows)),
+        ));
+        ui.receive(frame);
+        ui.go(Page::Network);
+        assert!(matches!(inbox.try_recv(), Ok(Command::Connections(Some(Period::Day)))));
+        let mut rt = Runtime::new(ui, view, (920.0, 900.0), Env::new(true, 2.0));
+        settle(&mut rt);
+
+        assert!(rt.find("apps/list/app-Safari").is_some());
+        assert!(rt.find("apps/list/app-Safari-servers").is_none());
+
+        click(&mut rt, "apps/list/app-Safari");
+        assert!(rt.find("apps/list/app-Safari-servers/srv0").is_some());
+
+        click(&mut rt, "apps/list/app-Safari");
+        assert!(rt.find("apps/list/app-Safari-servers").is_none());
+
+        click(&mut rt, "apps/head/period/1–2 hours");
+        assert!(matches!(inbox.try_recv(), Ok(Command::Connections(Some(Period::Hour)))));
+    }
 }
