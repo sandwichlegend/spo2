@@ -225,6 +225,7 @@ const SCENES: &[Scene] = &[
     ("bondi-grape", |ui| { ui.config.flavor = config::Flavor::Grape; theme(ui, Theme::Bondi) }),
     ("bondi-tangerine", |ui| { ui.config.flavor = config::Flavor::Tangerine; theme(ui, Theme::Bondi) }),
     ("bondi-welcome", |ui| { theme(ui, Theme::Bondi); ui.config.save_history = None }),
+    ("bondi-time-travel", |ui| { theme(ui, Theme::Bondi); ui.rewind(Some(21)) }),
     ("bondi-general", |ui| { theme(ui, Theme::Bondi); ui.go(Page::General) }),
     ("aqua", |ui| theme(ui, Theme::Aqua)),
     ("aqua-cpu", |ui| { theme(ui, Theme::Aqua); ui.go(Page::Cpu) }),
