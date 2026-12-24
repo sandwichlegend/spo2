@@ -1,0 +1,175 @@
+namespace engine
+
+/// A Mac that reports what the test says. Every process is named after its pid.
+layer Counters.Fake(hw: Hardware, raw: Raw): Counters {
+    fn discover(mut handles: darwin.Handles) -> Hardware { hw.clone() }
+    fn read(mut st: State, with_tasks: bool) -> Raw { raw.clone() }
+    fn name(pid: i32, mut out: [u8]) {
+        let name = "p$pid"
+        for i in 0..std.num.min(name.len(), out.len()) { out[i] = name.byte(i) }
+    }
+}
+
+priv fn sample_with(mut st: State, hw: Hardware, raw: Raw) -> Snapshot {
+    let out: Snapshot = empty_snapshot()
+    provide { Counters.Fake(hw, raw) } { sample_mac(mut st, mut out, true) }
+    out
+}
+
+/// One efficiency core and one performance core. Mach ticks are 125/3 ns, as on Apple Silicon.
+priv fn two_cores() -> Hardware {
+    let hw: Hardware = Hardware { kinds: ['E', 'P'], timebase: [125, 3], fans: 1 }
+    // Clock tables in kHz: E cores 1 and 2 GHz, P cores 3 GHz, GPU 500 MHz.
+    hw.clocks[0] = 1000000
+    hw.clocks[1] = 2000000
+    hw.clocks[STATES] = 3000000
+    hw.clocks[2 * STATES] = 500000
+    hw
+}
+
+priv fn seconds(n: u64) -> u64 { n * 1000000000 }
+
+test "the first sample has no rates and the second has them" {
+    let st: State = new_state()
+    let first = sample_with(mut st, two_cores(), Raw {
+        now_ns: seconds(10),
+        ticks: [100, 100, 800, 0, 500, 0, 500, 0],
+        traffic: Traffic { down: 1000, up: 500 },
+        disk_read: 4096,
+        disk_written: 0,
+    })
+    assert first.core_count == 2 && first.cores[0].kind == 'E' && first.cores[1].kind == 'P'
+    assert std.f32.is_nan(first.cpu_usage) && std.f32.is_nan(first.cores[1].usage)
+    assert std.f32.is_nan(first.net_down) && std.f32.is_nan(first.disk_read)
+
+    let second = sample_with(mut st, two_cores(), Raw {
+        now_ns: seconds(12),
+        // E core: 10 user, 10 system, 80 idle. P core: 50 user, 50 idle.
+        ticks: [110, 110, 880, 0, 550, 0, 550, 0],
+        traffic: Traffic { down: 5000, up: 500 },
+        disk_read: 8192,
+        disk_written: 0,
+    })
+    assert second.cores[0].usage == 20.0 && second.cores[1].usage == 50.0
+    assert second.cpu_user == 30.0 && second.cpu_system == 5.0 && second.cpu_usage == 35.0
+    assert second.net_down == 2000.0 && second.net_up == 0.0
+    assert second.disk_read == 2048.0
+    assert second.uptime_secs == 12
+}
+
+test "a counter that goes backwards reads as no traffic, not a huge jump" {
+    let st: State = new_state()
+    let _ = sample_with(mut st, two_cores(), Raw { now_ns: seconds(1), traffic: Traffic { down: 900000, up: 10 } })
+    // A network adapter went away and took its byte counts with it.
+    let after = sample_with(mut st, two_cores(), Raw { now_ns: seconds(2), traffic: Traffic { down: 300, up: 20 } })
+    assert after.net_down == 0.0 && after.net_up == 10.0
+}
+
+test "a reused pid doesn't show as a CPU spike" {
+    let st: State = new_state()
+    let _ = sample_with(mut st, two_cores(), Raw {
+        now_ns: seconds(1),
+        tasks: [RawTask { pid: 7, start: 100, ticks: 1000, memory: 0 }, RawTask { pid: 8, start: 50, ticks: 0, memory: 0 }],
+        task_total: 2,
+    })
+    let after = sample_with(mut st, two_cores(), Raw {
+        now_ns: seconds(2),
+        tasks: [
+            // Pid 7 is a new process that started later and has run for a long time already.
+            RawTask { pid: 7, start: 900, ticks: 240000000, memory: 0 },
+            // Pid 8 ran half of the second: 12 million ticks of 125/3 ns.
+            RawTask { pid: 8, start: 50, ticks: 12000000, memory: 0 },
+        ],
+        task_total: 3,
+    })
+    assert after.task_total == 3
+    assert after.top_cpu_count == 1
+    assert after.top_cpu[0].pid == 8 && after.top_cpu[0].cpu == 50.0
+}
+
+test "the busiest and largest processes are ranked and named" {
+    let st: State = new_state()
+    let tasks: Vec<RawTask> = [
+        RawTask { pid: 1, start: 1, ticks: 0, memory: 300 },
+        RawTask { pid: 2, start: 1, ticks: 0, memory: 900 },
+        RawTask { pid: 3, start: 1, ticks: 0, memory: 600 },
+    ]
+    let _ = sample_with(mut st, two_cores(), Raw { now_ns: seconds(1), tasks })
+    let busy: Vec<RawTask> = [
+        RawTask { pid: 1, start: 1, ticks: 24000000, memory: 300 },
+        RawTask { pid: 2, start: 1, ticks: 0, memory: 900 },
+        RawTask { pid: 3, start: 1, ticks: 6000000, memory: 600 },
+    ]
+    let after = sample_with(mut st, two_cores(), Raw { now_ns: seconds(2), tasks: busy })
+    assert after.top_cpu_count == 2
+    assert after.top_cpu[0].display_name() == "p1" && after.top_cpu[0].cpu == 100.0
+    assert after.top_cpu[1].display_name() == "p3" && after.top_cpu[1].cpu == 25.0
+    assert after.top_memory_count == 3
+    assert after.top_memory[0].pid == 2 && after.top_memory[1].pid == 3 && after.top_memory[2].pid == 1
+}
+
+test "missing sensors, fans, GPU and battery read as missing, never zero" {
+    let st: State = new_state()
+    let bare: Hardware = Hardware { kinds: ['P'] }
+    let _ = sample_with(mut st, bare, Raw { now_ns: seconds(1) })
+    let out = sample_with(mut st, bare, Raw { now_ns: seconds(2) })
+    assert std.f32.is_nan(out.cpu_temp) && std.f32.is_nan(out.gpu_temp)
+    assert std.f32.is_nan(out.system_watts) && out.fan_count == 0
+    assert std.f32.is_nan(out.gpu_usage) && std.f32.is_nan(out.cpu_watts)
+    assert std.f32.is_nan(out.cores[0].mhz) && std.f32.is_nan(out.gpu_mhz)
+    assert out.battery_present == 0
+}
+
+test "unpowered sensors are left out of the temperature" {
+    let st: State = new_state()
+    let hw: Hardware = two_cores()
+    hw.cpu_sensors = [smc_code("Tp01"), smc_code("Tp02"), smc_code("Tp03")]
+    let out = sample_with(mut st, hw, Raw { now_ns: seconds(1), cpu_temps: [0.0, 40.0, 50.0], fan_rpm: [1200.0] })
+    assert out.cpu_temp == 45.0
+    assert out.fan_count == 1 && out.fan_rpm[0] == 1200.0
+}
+
+test "clocks, GPU use and power come from IOReport's time in each state" {
+    let st: State = new_state()
+    let _ = sample_with(mut st, two_cores(), Raw { now_ns: seconds(1) })
+    let states: Vec<u64> = []
+    for _ in 0..3 * STATES { states.push(0) }
+    // E core: idle 900, then 50 at 1 GHz and 50 at 2 GHz. P core: 100 at 3 GHz.
+    states[0] = 900
+    states[1] = 50
+    states[2] = 50
+    states[STATES + 1] = 100
+    // GPU: idle 300, busy 100 at 500 MHz.
+    states[2 * STATES] = 300
+    states[2 * STATES + 1] = 100
+    let out = sample_with(mut st, two_cores(), Raw {
+        now_ns: seconds(3),
+        states,
+        // Over two seconds: 6 J of CPU, 1 J of GPU.
+        energy: [6000000000, 1000000000],
+        gpu_busy: .Some(60.0),
+    })
+    assert out.cores[0].mhz == 1500.0 && out.cores[1].mhz == 3000.0
+    assert out.gpu_mhz == 500.0
+    // IOReport's residency wins over the driver's 60%, which counts only powered time.
+    assert out.gpu_usage == 25.0
+    assert out.cpu_watts == 3.0 && out.gpu_watts == 0.5
+}
+
+test "without IOReport, GPU use falls back to the driver's figure" {
+    let st: State = new_state()
+    let _ = sample_with(mut st, two_cores(), Raw { now_ns: seconds(1) })
+    let out = sample_with(mut st, two_cores(), Raw { now_ns: seconds(2), gpu_busy: .Some(60.0), gpu_memory: 4096 })
+    assert out.gpu_usage == 60.0 && out.gpu_memory == 4096
+    assert std.f32.is_nan(out.cores[0].mhz)
+}
+
+test "the first sample shows no clocks or power, though IOReport already answers" {
+    let st: State = new_state()
+    let states: Vec<u64> = []
+    for _ in 0..3 * STATES { states.push(0) }
+    states[1] = 100
+    // Joules since the subscription opened moments ago, but the span runs from boot.
+    let out = sample_with(mut st, two_cores(), Raw { now_ns: seconds(5000), states, energy: [3000000, 0] })
+    assert std.f32.is_nan(out.cores[0].mhz) && std.f32.is_nan(out.cpu_watts)
+}
