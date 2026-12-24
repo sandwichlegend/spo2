@@ -22,6 +22,7 @@ type Done<T = ()> = Result<T, Box<dyn Error>>;
 
 const APP: &str = "dist/SpO2.app";
 const INSTALLED: &str = "/Applications/SpO2.app";
+const STAGED: &str = "/Applications/.SpO2-new.app";
 const LINUX: &str = "x86_64-unknown-linux-musl";
 
 fn run(program: &str, args: &[&str], folder: &str) -> Done {
@@ -97,9 +98,12 @@ fn install() -> Done {
     if !pids.is_empty() {
         return Err(format!("SpO2 did not quit, so {INSTALLED} is unchanged").into());
     }
+    // The old app goes only once the new one is whole beside it. mv, not rename, as the checkout may
+    // be on another volume.
+    remove(STAGED)?;
+    run("mv", &[APP, STAGED], ".")?;
     remove(INSTALLED)?;
-    // mv, not rename, so a checkout on another volume works too.
-    run("mv", &[APP, INSTALLED], ".")?;
+    fs::rename(STAGED, INSTALLED)?;
     eprintln!("Installed {INSTALLED}");
     if was_running { run("open", &["-g", INSTALLED], ".") } else { Ok(()) }
 }
