@@ -125,3 +125,13 @@ pub struct State {
     gpu_sensors: [u32; 128]
     marks: [TaskMark; 4096]
 }
+
+/// What the first sample starts from.
+pub fn new_state() -> State {
+    State {
+        ready: 0, host: 0, cpus: 0, timebase_numer: 0, timebase_denom: 0, fan_count: 0, cpu_sensor_count: 0, gpu_sensor_count: 0,
+        taken_ns: 0, tasks_ns: 0, net_down: 0, net_up: 0, disk_read: 0, disk_write: 0, mark_count: 0,
+        kinds: [0u8; 64], ticks: [0u32; 256], clocks: [0u32; 96], cpu_sensors: [0u32; 128], gpu_sensors: [0u32; 128],
+        marks: [TaskMark { pid: 0, pad: 0, start: 0, ticks: 0 }; 4096],
+    }
+}

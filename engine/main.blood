@@ -1,0 +1,10 @@
+/// The `spo2` program: the server, and every command.
+namespace engine
+
+pub fn main() -> u8 needs { std.sys.Host, std.os.Libc } {
+    let args: Vec<str> = std.os.args()
+    provide { Kernel, Proc } {
+        if args.len() > 0 && args[0] == "serve" { return serve() }
+        command(args)
+    }
+}

@@ -21,7 +21,7 @@ bundle/build.sh
 open dist/SpO2.app
 ```
 
-The build is signed for your own Mac only. To share the app, sign it with a Developer ID certificate through `SIGN_IDENTITY` and notarize it.
+`bundle/build.sh` builds the Rust app and the Blood `spo2` program, puts `spo2` at `Contents/Helpers/spo2` inside the bundle, and signs both. The default build is signed for your own Mac only. To share the app, sign it with a Developer ID certificate through `SIGN_IDENTITY` and notarize it.
 
 ## Use
 
@@ -30,7 +30,7 @@ The build is signed for your own Mac only. To share the app, sign it with a Deve
 - Point at a graph to take every reading back to that moment, including the process list.
 - Press **Measure** before a build or an export, and stop when it ends. The **Recorder** tab adds up its time, CPU, heat and energy, and compares two runs.
 - The Recorder also logs high CPU, heat and short memory that last ten seconds or more. It graphs the last 24 hours too, or another length you choose in **General**.
-- SpO2 asks on first launch whether to save history. The switch is in **General**, and turning it off deletes the files.
+- SpO2 asks on first launch whether to save history. The switch is in **General**. With history on, the server keeps recording after the app quits and starts at login. Turning history off deletes the files.
 - Set a menu bar component to stay hidden until its reading matters.
 - Change the menu bar in the window's **Menu bar** tab. The previews are drawn by the same code as the real thing.
 
@@ -45,11 +45,11 @@ To keep a length of history that **General** doesn't offer, set `history_hours` 
 
 ## Command line and coding agents
 
-The app is also a command, which needs neither root nor the app running. Install it from the built app:
+The `spo2` program inside the bundle is both the server and the command line. It needs neither root nor the app running. Install it from the built app:
 
 ```sh
-dist/SpO2.app/Contents/MacOS/SpO2 install   # links ~/.local/bin/spo2
-spo2 skill install                          # teaches coding agents when to use it
+dist/SpO2.app/Contents/Helpers/spo2 install   # links ~/.local/bin/spo2
+spo2 skill install                            # teaches coding agents when to use it
 ```
 
 | Command | Answers |
@@ -73,12 +73,12 @@ spo2 skill install                          # teaches coding agents when to use 
 
 | Part | Language | Job |
 | --- | --- | --- |
-| `engine/` | [Blood](https://github.com/anomalyco/blood) | Turns raw kernel counters into readings |
-| `engine/shim/apple.c` | C | Fetches the counters from Apple's frameworks |
-| `app/` | Rust with [Rune](https://github.com/anomalyco/rune) | Samples the engine, draws the menu bar, popover and window |
-| `app/native/mac.m` | Objective-C | Draws menu bar text and finds the menu bar item |
+| `engine/` | [Blood](https://github.com/anomalyco/blood) | The `spo2` program. Samples the Mac, keeps history and the recorder, serves the app and runs every command |
+| `engine/shim/` | C | Fetches raw counters from Apple's frameworks and follows processes |
+| `app/` | Rust with [Rune](https://github.com/anomalyco/rune) | Client of the server. Draws the menu bar, popover and window, and writes `config.json` |
+| `app/native/mac.m` | Objective-C | Draws menu bar text and icons, and finds the menu bar item |
 
-Blood is a language and Rune is a Rust interface library. They meet at a small C interface in `engine/abi.blood`. The Rust build compiles the engine for you.
+Blood is a language and Rune is a Rust interface library. The app connects to `spo2 serve` over a Unix socket in `~/Library/Application Support/SpO2/server.sock`, starting the server when nobody answers. With history on, the server keeps recording after the app quits and starts at login. [docs/server.md](docs/server.md) describes the protocol.
 
 Temperatures, clocks, power and GPU use come from interfaces Apple doesn't document. They need no password or extra permission. A macOS update can break them, and the App Store wouldn't accept them.
 
@@ -86,9 +86,13 @@ Temperatures, clocks, power and GPU use come from interfaces Apple doesn't docum
 
 ```sh
 cd engine && blood test . && blood lint .
-cd app && cargo test && cargo clippy
+cd engine && blood build engine.main --release -o spo2
+cd app && cargo test && cargo clippy --all-targets
+cd app && SPO2_HELPER=../engine/spo2 cargo run
 cd app && cargo run --features snapshots -- --snap out.png --scene classic
 ```
+
+Building `app/` does not need Blood. Set `SPO2_HELPER` to point a development build of the app at a local `spo2` binary.
 
 The last command draws a scene to a file without opening a window. Add `--panel` for the popover, or use `--list-scenes` to see the choices.
 
