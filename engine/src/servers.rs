@@ -710,10 +710,21 @@ mod tests {
         upsert_server(&home.0, server.clone()).unwrap();
         for save_history in [true, false] {
             let settings = Settings { interval_secs: 2, save_history, history_hours: 72 };
-            save_history_settings(&home.0, settings).unwrap();
+            save_history_settings(&home.0, save_history, save_history.then_some(72)).unwrap();
             assert_eq!(Settings::load(&config_path(&home.0)), settings);
             assert_eq!(load_list(&home.0), std::slice::from_ref(&server));
         }
+    }
+
+    #[test]
+    fn switching_history_refuses_invalid_settings() {
+        let home = TempHome::new();
+        let path = config_path(&home.0);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let invalid = r#"{"history_hours":"forever","save_history":true}"#;
+        fs::write(&path, invalid).unwrap();
+        assert!(crate::settings::save_history_settings(&home.0, false, None).is_err());
+        assert_eq!(fs::read_to_string(path).unwrap(), invalid);
     }
 
     #[test]
