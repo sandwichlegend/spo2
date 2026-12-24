@@ -76,7 +76,11 @@ A client that stops reading is dropped once 64 MB wait for it. It never holds up
 
 ## Connections
 
-On macOS the server follows every TCP and UDP connection from open to close, whether or not anything is on screen. `NetworkStatistics`, the private framework under `nettop`, announces each one and gives its last counts when it closes, so short ones aren't missed. Without the framework there are no network rates, no `apps` and no connections. Connections over the loopback, and sockets that only listen, don't count.
+On macOS one `nettop` runs for as long as the server does, whether or not anything is on screen, and reports every two seconds. The server reads it for network rates, `apps` and connections, and starts it again when it stops. It is the only source that sees everything: macOS shows connections made through its own networking libraries, which most apps use, only to tools with a permission Apple keeps to itself. Without `nettop` there are no network rates, no `apps` and no connections. Loopback connections, and sockets that only listen, don't count. What had moved before the server started doesn't either.
+
+`nettop` gives totals for each process, which include connections that opened and closed between two reports, and for each connection open at the time of a report. Bytes a process moved that no open connection explains go to its row with `remote` `""`, port 0 and protocol `""`. So no bytes are lost, but a server an app spoke to for less than two seconds may not be named.
+
+An app's name is that of the outermost `.app` its program is in, without the ending: a browser's helpers count as the browser. WebKit's processes count as the app they work for. Any other process goes by its own name. `top_network` still ranks processes.
 
 Each `minute` has `apps`: a list of `{"name":"Dropbox","down":1200.0,"up":80.0}`, the five that moved the most in that minute, most first. The rates are bytes per second over the whole minute, rounded to a tenth. One that moved less than 1 KB is left out. The field is left out when the list is empty, and a reader takes a missing one as empty.
 
@@ -87,9 +91,10 @@ A row of `connections` adds up what one app exchanged with one server in one hou
 ```
 
 - `at` is when the hour began, a multiple of 3600. `first` and `last` are when the app was first and last seen connected to it in that hour. All are seconds since 1970.
-- `count` is how many connections opened in that hour. One still open from the hour before adds bytes but no count, so `count` may be 0.
+- `count` is how many connections were first seen in that hour. One still open from the hour before adds bytes but no count, so `count` may be 0, as it is where `remote` is `""`.
 - `down` and `up` are bytes, whole numbers.
-- `remote` is an IP address, never a name: the server looks nothing up. It is `""`, with port 0, for traffic that has no single other end, such as an unconnected UDP socket. Those rows are left out while they have moved no bytes.
+- `protocol` is `tcp`, `udp`, `quic`, or `""` where it is not known.
+- `remote` is an IP address, never a name: the server looks nothing up. It is `""`, with port 0, for traffic that has no single other end, such as an unconnected UDP socket, or whose other end was not seen. Those rows are left out while they have moved no bytes.
 - An app keeps 200 rows in an hour. Past that, what is new goes to one row with `remote` `""` and port 0 for each protocol.
 - Rows are sorted by `at`, then `app`, `remote`, `port` and `protocol`.
 
