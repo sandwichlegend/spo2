@@ -26,7 +26,7 @@ pub fn view(ui: &Ui, cx: &mut Cx<Ui>) -> El {
         return if classic {
             platinum::window(ui, &skin, "SpO2", col().key("welcome-page").child(page.pt(28.0)))
         } else {
-            made_of(ui, &skin, cx, col().key("window").child(el().key("bar").w_full().h(BAR).window_drag()).child(page))
+            made_of(ui, &skin, cx, col().key("window").fill(skin.window).child(el().key("bar").w_full().h(BAR).window_drag()).child(page))
         };
     }
     let page = match (ui.page, &ui.frame, ui.shown()) {
@@ -61,12 +61,12 @@ pub fn view(ui: &Ui, cx: &mut Cx<Ui>) -> El {
     made_of(ui, &skin, cx, row().key("window").child(sidebar(ui, &skin)).child(main))
 }
 
-/// The whole window, on what the theme makes it of.
+/// The whole window, on what the theme makes it of. The macOS theme's sidebar is a material of its own, so nothing goes behind it.
 fn made_of(ui: &Ui, skin: &Skin, cx: &Cx<Ui>, inside: El) -> El {
     let inside = inside.w_full().h_full();
     match skin.plastic {
         Some(plastic) => plastic.behind(inside, 0.0, ui.load(), cx.system_reduced_transparency()),
-        None => inside.fill(skin.window),
+        None => inside,
     }
 }
 
