@@ -170,6 +170,12 @@ void spo2_square_window(bool square) {
     for (NSWindow *window in NSApp.windows) shape_window(window);
 }
 
+void spo2_dark_popover(bool dark) {
+    NSAppearance *appearance = dark ? [NSAppearance appearanceNamed:NSAppearanceNameDarkAqua] : nil;
+    for (NSWindow *window in NSApp.windows)
+        if ([window isKindOfClass:NSPanel.class]) window.appearance = appearance;
+}
+
 double spo2_utc_offset(double unix_secs) {
     return [NSTimeZone.localTimeZone secondsFromGMTForDate:[NSDate dateWithTimeIntervalSince1970:unix_secs]];
 }

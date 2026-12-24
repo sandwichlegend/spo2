@@ -75,6 +75,7 @@ impl Live {
             }
             self.panel_open.store(true, Ordering::Relaxed);
             self.commands.send(Command::Shown).ok();
+            self.panel.update(|ui, _| mac::dark_popover(ui.config.theme.scheme() == rune::ColorScheme::Dark));
             self.panel.show();
             self.panel.request_keys();
             self.with_tray(|t| t.set_highlighted(true));
@@ -220,6 +221,12 @@ const SCENES: &[Scene] = &[
     ("general", |ui| ui.go(Page::General)),
     ("bondi", |ui| theme(ui, Theme::Bondi)),
     ("bondi-cpu", |ui| { theme(ui, Theme::Bondi); ui.go(Page::Cpu) }),
+    ("bondi-recorder", |ui| { theme(ui, Theme::Bondi); ui.go(Page::Recorder) }),
+    ("bondi-menu-bar", |ui| { theme(ui, Theme::Bondi); ui.go(Page::MenuBar) }),
+    ("bondi-memory", |ui| { theme(ui, Theme::Bondi); ui.go(Page::Memory) }),
+    ("bondi-grape", |ui| { ui.config.flavor = config::Flavor::Grape; theme(ui, Theme::Bondi) }),
+    ("bondi-tangerine", |ui| { ui.config.flavor = config::Flavor::Tangerine; theme(ui, Theme::Bondi) }),
+    ("bondi-welcome", |ui| { theme(ui, Theme::Bondi); ui.config.save_history = None }),
     ("bondi-general", |ui| { theme(ui, Theme::Bondi); ui.go(Page::General) }),
     ("classic", |ui| theme(ui, Theme::Classic)),
     ("classic-cpu", |ui| { theme(ui, Theme::Classic); ui.go(Page::Cpu) }),

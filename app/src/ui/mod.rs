@@ -136,10 +136,12 @@ impl Preview {
 }
 
 impl Theme {
-    /// Classic is always light, so the window's own frame should be too.
+    /// How macOS should draw what it draws in the window. Classic is always light, and white text
+    /// needs dark glass behind it.
     pub fn scheme(self) -> ColorScheme {
         match self {
-            Theme::Native | Theme::Bondi => ColorScheme::System,
+            Theme::Native => ColorScheme::System,
+            Theme::Bondi => ColorScheme::Dark,
             Theme::Classic => ColorScheme::Light,
         }
     }
@@ -174,7 +176,7 @@ impl Ui {
         self.refresh_previews();
     }
 
-    fn skin(&self, cx: &Cx<Ui>) -> Skin { Skin::new(self.config.theme, cx.system_dark(), cx.accent()) }
+    fn skin(&self, cx: &Cx<Ui>) -> Skin { Skin::new(self.config.theme, &self.config, cx.system_dark(), cx.accent()) }
 
     /// The sample on show: the latest, or the one the pointer has gone back to.
     fn shown(&self) -> Option<&Snapshot> { Some(self.frame.as_ref()?.back(self.back.unwrap_or(0))) }

@@ -19,6 +19,7 @@ unsafe extern "C" {
     #[cfg(feature = "snapshots")]
     fn spo2_file_icon(path: *const c_char, rgba: *mut u8, side: c_int);
     fn spo2_square_window(square: bool);
+    fn spo2_dark_popover(dark: bool);
     fn spo2_has_battery() -> bool;
     fn spo2_chip(out: *mut c_char, size: usize);
     fn spo2_utc_offset(unix_secs: f64) -> f64;
@@ -148,6 +149,13 @@ pub fn process_icon(_: i32, name: &str, side: usize) -> Option<Vec<u8>> {
 pub fn square_window(square: bool) {
     // SAFETY: called on the main thread, as AppKit needs.
     unsafe { spo2_square_window(square) }
+}
+
+/// Whether macOS draws the popover's glass dark whatever the system's appearance. Call it on the
+/// main thread.
+pub fn dark_popover(dark: bool) {
+    // SAFETY: called on the main thread, as AppKit needs.
+    unsafe { spo2_dark_popover(dark) }
 }
 
 /// Calls `clicked` on the main thread for every mouse press outside the popover, for the life of

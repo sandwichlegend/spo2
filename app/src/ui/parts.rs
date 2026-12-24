@@ -18,11 +18,14 @@ pub fn section(skin: &Skin, key: &'static str, title: &str, value: impl Into<Str
         return group_box(skin, Some(name), block.children(said).children(body));
     }
     let head = row().key("head").w_full().center_y().gap(12.0).child(name).child(el().key("space").grow(1.0)).children(said);
-    card(skin, block.px(16.0).pt(12.0).pb(14.0)).children((!title.is_empty()).then_some(head)).children(body)
+    card(skin, block.px(if skin.plastic.is_some() { 0.0 } else { 16.0 }).pt(12.0).pb(14.0)).children((!title.is_empty()).then_some(head)).children(body)
 }
 
-/// The macOS theme's surface.
+/// The macOS theme's surface. On plastic a line over the block is enough.
 pub fn card(skin: &Skin, block: El) -> El {
+    if skin.plastic.is_some() {
+        return block.border_sides([0.5, 0.0, 0.0, 0.0], skin.hairline);
+    }
     block.radius(skin.corner()).continuous_corners().fill(skin.card).border(0.5, skin.hairline)
 }
 
@@ -125,7 +128,7 @@ fn control(skin: &Skin, key: String, words: &str, weight: Weight, grouped: bool)
     let style = skin.font(12.0, if weight == Weight::Plain { 400.0 } else { 500.0 });
     match weight {
         Weight::Main => base.fill(skin.accent).hover(Color::WHITE.alpha(0.12)).press(Color::BLACK.alpha(0.12)).child(label(style, skin.on_accent)),
-        Weight::Chosen => base.fill(skin.raised).shadow(1.0, 2.5, Color::BLACK.alpha(0.16)).child(label(style, skin.text)),
+        Weight::Chosen => base.fill(skin.raised).shadow(1.0, 2.5, Color::BLACK.alpha(0.16)).child(label(style, if skin.plastic.is_some() { skin.on_accent } else { skin.text })),
         Weight::Plain if grouped => base.hover(skin.hover).child(label(style, skin.text)),
         Weight::Plain => base.fill(skin.track).hover(skin.hover).press(skin.track).child(label(style, skin.text)),
     }
@@ -142,7 +145,7 @@ pub fn main_button(skin: &Skin, key: impl Into<String>, words: &str, act: impl F
 
 /// A pill in the macOS window's header.
 pub fn pill(skin: &Skin, key: &'static str, sign: El, words: String) -> El {
-    let face = if skin.dark { Color::WHITE.alpha(0.09) } else { Color::WHITE };
+    let face = if skin.plastic.is_some() { skin.track } else if skin.dark { Color::WHITE.alpha(0.09) } else { Color::WHITE };
     row()
         .key(key)
         .h(28.0)

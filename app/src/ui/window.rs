@@ -164,7 +164,7 @@ fn header(ui: &Ui, skin: &Skin) -> El {
     let Some(frame) = &ui.frame else { return bar.child(words) };
     let trouble = !pages::verdict(frame).0;
     let about = pages::about(ui, ui.page, frame).join(" · ");
-    let color = if trouble && ui.page == Page::Overview { skin.bad } else { skin.dim };
+    let color = if trouble && ui.page == Page::Overview && skin.plastic.is_none() { skin.bad } else { skin.dim };
     bar = bar.child(words.child(text(about).key("about").truncate().font(skin.font(11.0, 400.0).lh(14.0)).color(color)));
     // Pages with no readings of the moment have no moment to show.
     let timeless = matches!(ui.page, Page::Recorder | Page::MenuBar | Page::General);

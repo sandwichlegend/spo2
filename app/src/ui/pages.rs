@@ -165,7 +165,43 @@ fn facts(skin: &Skin, facts: Vec<(String, String)>) -> El {
     col().key("facts").w_full().gap(6.0).children(lines)
 }
 
+/// Bondi's overview: the CPU large, everything else as a number, and nothing in a box.
+fn calm(ui: &Ui, skin: &Skin, s: &Snapshot) -> El {
+    let opens = |made: El, page: Page, name: &str, value: &str| {
+        made.role("button").label(format!("{name}: {value}")).focusable(true).on_press(move |ui: &mut Ui, _: &mut Tx| ui.go(page))
+    };
+    let caption = |key: &'static str, words: String| text(words).key(key).truncate().font(skin.body()).color(skin.dim).a11y_hidden();
+    let (load, about) = glance(Page::Cpu, s);
+    let cpu = opens(col().key("CPU-tile").w_full(), Page::Cpu, "CPU", &load)
+        .child(caption("title", "CPU".into()))
+        .child(figure(skin, 52.0, &load, about))
+        .child(graph(ui, skin, "CPU", series(Page::Cpu), Fit::Tile).h(124.0));
+    let of = |page: Page, detail: usize| {
+        let (value, mut about) = glance(page, s);
+        (page, page.name(), value, std::mem::take(&mut about[detail]))
+    };
+    let mut readings = vec![of(Page::Memory, 0), of(Page::Gpu, 0), of(Page::Sensors, 0), of(Page::Network, 1), of(Page::Disk, 1)];
+    if Page::Battery.present(s) {
+        readings.push(of(Page::Battery, 0));
+    } else if let Some(&fastest) = s.fans().iter().max_by(|a, b| a.total_cmp(b)) {
+        readings.push((Page::Sensors, "Fan", if fastest < 1.0 { "Off".into() } else { rpm(fastest) }, String::new()));
+    }
+    let rows = readings.chunks(3).enumerate().map(|(i, three)| {
+        let cells = three.iter().map(|(page, name, value, detail)| {
+            opens(col().key(*name).grow(1.0).flex_basis(0.0).min_w(0.0).py(12.0), *page, name, value)
+                .child(caption("title", (*name).into()))
+                .child(text(value.clone()).key("value").font(skin.display(22.0, 500.0)).color(skin.text).a11y_hidden())
+                .child(caption("detail", detail.clone()))
+        });
+        card(skin, row().key(format!("readings{i}")).w_full().items_stretch().children(cells))
+    });
+    col().key("overview").w_full().child(cpu.pb(18.0)).children(rows).child(processes(ui, skin, s, 8))
+}
+
 pub fn overview(ui: &Ui, skin: &Skin, s: &Snapshot) -> El {
+    if skin.plastic.is_some() {
+        return calm(ui, skin, s);
+    }
     let tiles: Vec<Page> = Page::METRICS.into_iter().filter(|p| p.present(s) && *p != Page::Battery).collect();
     let gap = if skin.classic_look() { 14.0 } else { skin.gap() };
     // The mocks' order: what is worth comparing stands side by side.
@@ -340,7 +376,8 @@ pub fn processes(ui: &Ui, skin: &Skin, s: &Snapshot, most: usize) -> El {
     let tasks = if by_memory { s.top_memory() } else { s.top_cpu() };
     let tasks = &tasks[..tasks.len().min(most)];
     let classic = skin.classic_look();
-    let (cpu, memory_wide, pad) = (90.0, 100.0, if classic { 7.0 } else { 14.0 });
+    let calm = skin.plastic.is_some();
+    let (cpu, memory_wide, pad) = (90.0, 100.0, if calm { 0.0 } else if classic { 7.0 } else { 14.0 });
     let head = |key: &'static str, sorts: Option<bool>| {
         let on = sorts == Some(by_memory);
         let words = text(key).key("words").font(if on && !classic { skin.font(11.0, 600.0) } else { skin.small() }).color(if classic || on { skin.text } else { skin.dim });
@@ -376,12 +413,15 @@ pub fn processes(ui: &Ui, skin: &Skin, s: &Snapshot, most: usize) -> El {
             .w_full()
             .h(if classic { 18.0 } else { 26.0 })
             .center_y()
-            .fill(if !classic && i % 2 == 1 { skin.track.alpha(skin.track.a * 0.35) } else { Color::TRANSPARENT })
+            .fill(if !classic && !calm && i % 2 == 1 { skin.track.alpha(skin.track.a * 0.35) } else { Color::TRANSPARENT })
             .child(process_name(skin, task).pl(pad))
             .child(number("cpu", by_cpu(task), cpu, !by_memory))
             .child(number("memory", memory(task.memory), memory_wide, by_memory))
     });
     let table = col().key("processes").role("table").label("Busiest processes").w_full().child(header).children(lines);
+    if calm {
+        return card(skin, table);
+    }
     if classic { el().key("table-well").w_full().mt(6.0).child(sunken(table)) } else { card(skin, table.clip_rounded(skin.corner())) }
 }
 

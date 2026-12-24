@@ -1,12 +1,13 @@
 //! The General page: the theme, the pace and how SpO2 starts.
 
 use rune::{Color, El, Shape, Tx, col, el, row, text};
+use rune_kit::{Kit, Slider};
 
 use super::Ui;
 use super::parts::{button, choice, choices, note, section, toggle};
 use super::platinum::bevel;
 use super::skin::{Skin, hex};
-use crate::config::{HISTORY_HOURS, INTERVALS, Theme};
+use crate::config::{Flavor, HISTORY_HOURS, INTERVALS, Theme};
 use crate::frame::{HISTORY, duration, hours};
 
 const THUMB: (f32, f32) = (176.0, 116.0);
@@ -38,9 +39,51 @@ pub fn setting(skin: &Skin, key: &'static str, name: &str, control: El) -> El {
 pub fn themes(ui: &Ui, skin: &Skin, dark: bool, accent: Color) -> El {
     let mut themes = row().key("themes").role("radiogroup").label("Theme").w_full().flex_wrap().gap(24.0).py(4.0);
     for theme in Theme::ALL {
-        themes = themes.child(sample(skin, &Skin::new(theme, dark, accent), ui.config.theme == theme));
+        themes = themes.child(sample(skin, &Skin::new(theme, &ui.config, dark, accent), ui.config.theme == theme));
     }
     section(skin, "theme", "Theme", "", vec![themes])
+}
+
+/// The Bondi theme's own options.
+fn plastic(ui: &Ui, skin: &Skin) -> El {
+    let colors = Flavor::ALL.into_iter().fold(row().key("flavors").role("radiogroup").label("Color").gap(10.0), |colors, flavor| {
+        let on = ui.config.flavor == flavor;
+        colors.child(
+            el().key(flavor.name())
+                .role("radio")
+                .label(flavor.name())
+                .help(flavor.name())
+                .checked(on)
+                .focusable(true)
+                .size(22.0, 22.0)
+                .radius(11.0)
+                .fill(flavor.color())
+                .border(1.0, Color::WHITE.alpha(0.45))
+                .outline(if on { 2.0 } else { 0.0 }, 2.0, skin.accent)
+                .on_press(move |ui: &mut Ui, _: &mut Tx| ui.edit(|c| c.flavor = flavor)),
+        )
+    });
+    let mut kit = Kit::neutral(true);
+    (kit.c.bg_accent, kit.c.border_focus) = (skin.accent, skin.accent);
+    let percent = format!("{}%", ui.config.translucency);
+    let slider = Slider::new("translucency-slider", f32::from(ui.config.translucency))
+        .range(0.0..=100.0)
+        .step(1.0)
+        .keyboard_step(5.0)
+        .value_text(percent.clone())
+        .on_change(|ui: &mut Ui, value, done| {
+            ui.config.translucency = value as u8;
+            if done {
+                ui.edit(|_| {});
+            }
+        })
+        .build(&kit)
+        .label("Translucency");
+    let amount = row().key("amount").center_y().gap(10.0).child(slider).child(row().key("percent").w(36.0).justify_end().child(text(percent).key("words").font(skin.body()).color(skin.dim)));
+    section(skin, "plastic", "Plastic", ui.config.flavor.name(), vec![
+        setting(skin, "color", "Color", colors),
+        setting(skin, "translucency", "Translucency", amount),
+    ])
 }
 
 /// Whether to save history, and what that means.
@@ -120,6 +163,7 @@ pub fn page(ui: &Ui, skin: &Skin, dark: bool, accent: Color) -> El {
         .w_full()
         .gap(skin.gap())
         .child(themes(ui, skin, dark, accent))
+        .children(skin.plastic.map(|_| plastic(ui, skin)))
         .child(section(skin, "history", "History", String::new(), history))
         .child(section(skin, "running", "Running", String::new(), running))
 }
@@ -160,7 +204,7 @@ const LINE: [f32; 12] = [0.2, 0.26, 0.22, 0.4, 0.78, 0.66, 0.34, 0.3, 0.26, 0.46
 fn thumbnail(of: &Skin) -> Shape {
     let (w, h) = THUMB;
     let (window, side) = match of.plastic {
-        Some(plastic) => (plastic.tint()[1], Color::BLACK.alpha(0.1)),
+        Some(plastic) => (plastic.solid(), Color::BLACK.alpha(0.1)),
         None => (of.window, if of.dark { hex(0x2a2a2d) } else { hex(0xe4e7ec) }),
     };
     let mut shape = Shape::new().rect([0.0, 0.0, w, h], window).rect([0.0, 0.0, 44.0, h], side);

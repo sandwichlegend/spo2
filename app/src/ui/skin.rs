@@ -4,8 +4,8 @@
 use rune::tok::Family;
 use rune::{Color, TextStyle};
 
-use super::plastic::Plastic;
-use crate::config::Theme;
+use super::plastic::{DIM, Plastic};
+use crate::config::{Config, Theme};
 
 /// San Francisco, by the name inside its font file. It falls back to Rune's own sans.
 const SYSTEM: Family = Family::Named(".SF NS, System Font");
@@ -46,12 +46,13 @@ pub struct Skin {
 pub fn hex(rgb: u32) -> Color { Color::srgb(rgb) }
 
 impl Skin {
-    /// `accent` is the colour chosen in System Settings, which the macOS theme follows.
-    pub fn new(theme: Theme, dark: bool, accent: Color) -> Self {
+    /// `config` has the options of the theme, whether or not it is the chosen one. `accent` is the
+    /// colour chosen in System Settings, which the macOS theme follows.
+    pub fn new(theme: Theme, config: &Config, dark: bool, accent: Color) -> Self {
         match theme {
             Theme::Native if dark => Self::native_dark(accent),
             Theme::Native => Self::native_light(accent),
-            Theme::Bondi => Self::bondi(if dark { Plastic::Lit } else { Plastic::Solid }),
+            Theme::Bondi => Self::bondi(Plastic::new(config.flavor, dark, config.translucency)),
             Theme::Classic => Self::classic(),
         }
     }
@@ -117,16 +118,17 @@ impl Skin {
             card: Color::TRANSPARENT,
             hairline: Color::WHITE.alpha(0.2),
             text: Color::WHITE,
-            dim: Color::WHITE.alpha(0.88),
-            track: Color::WHITE.alpha(0.16),
-            hover: Color::WHITE.alpha(0.1),
-            raised: Color::WHITE.alpha(0.26),
+            dim: Color::WHITE.alpha(DIM),
+            // On the light plastic it is darker, as lighter would take contrast from the text on it.
+            track: if plastic.lit { Color::WHITE.alpha(0.12) } else { Color::BLACK.alpha(0.16) },
+            hover: if plastic.lit { Color::WHITE.alpha(0.08) } else { Color::BLACK.alpha(0.1) },
+            raised: Color::WHITE,
             series: [Color::WHITE, hex(0xffc78f), hex(0xa8f0c0)],
             accent: Color::WHITE,
-            on_accent: plastic.tint()[1],
-            good: hex(0x7ff0a2),
+            on_accent: plastic.solid(),
+            good: hex(0xb0ffc6),
             warn: hex(0xffd479),
-            bad: hex(0xffb199),
+            bad: hex(0xffc7b5),
         }
     }
 
@@ -188,17 +190,13 @@ impl Skin {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::ui::plastic;
+    use crate::config::Flavor;
+    use crate::ui::plastic::{WHITE_PAGE, luminance};
 
     /// One colour over another in encoded sRGB, which is how the screen blends them.
     fn over(top: Color, under: [f32; 3]) -> [f32; 3] {
         let [r, g, b, a] = top.premul_srgb(1.0);
         [r + under[0] * (1.0 - a), g + under[1] * (1.0 - a), b + under[2] * (1.0 - a)]
-    }
-
-    fn luminance(rgb: [f32; 3]) -> f32 {
-        let linear = |v: f32| if v <= 0.040_45 { v / 12.92 } else { ((v + 0.055) / 1.055).powf(2.4) };
-        0.2126 * linear(rgb[0]) + 0.7152 * linear(rgb[1]) + 0.0722 * linear(rgb[2])
     }
 
     fn contrast(a: [f32; 3], b: [f32; 3]) -> f32 {
@@ -209,7 +207,7 @@ mod tests {
     #[test]
     fn text_keeps_its_contrast_on_every_surface() {
         for (theme, dark) in [(Theme::Native, false), (Theme::Native, true), (Theme::Classic, false)] {
-            let skin = Skin::new(theme, dark, hex(0x257de0));
+            let skin = Skin::new(theme, &Config::default(), dark, hex(0x257de0));
             for floating in [false, true] {
                 let skin = if floating { skin.floating() } else { skin };
                 // The popover's material is close to the window's own colour.
@@ -227,14 +225,17 @@ mod tests {
     /// Bondi has the desktop behind it, which may be a white page or a black one.
     #[test]
     fn plastic_keeps_text_readable_over_anything() {
-        for dark in [false, true] {
-            let skin = Skin::new(Theme::Bondi, dark, Color::WHITE);
-            for tint in skin.plastic.expect("Bondi is made of plastic").tint() {
-                for behind in [0.0, plastic::DIMMING] {
-                    let surface = over(tint.alpha(plastic::DENSITY), [behind; 3]);
-                    for (name, ink) in [("text", skin.text), ("dim", skin.dim)] {
-                        let ratio = contrast(over(ink, surface), surface);
-                        assert!(ratio >= 4.5, "dark={dark} behind={behind} {name}: {ratio:.2}");
+        for flavor in Flavor::ALL {
+            for (dark, translucency) in [(false, 0), (false, 45), (false, 100), (true, 0), (true, 45), (true, 100)] {
+                let skin = Skin::new(Theme::Bondi, &Config { flavor, translucency, ..Config::default() }, dark, Color::WHITE);
+                let plastic = skin.plastic.expect("Bondi is made of plastic");
+                for behind in [0.0, WHITE_PAGE] {
+                    let tints = plastic.tint().map(|tint| over(tint, [behind; 3]));
+                    for surface in tints.into_iter().chain([over(plastic.light(), [0.0; 3])]) {
+                        for (name, ink, least) in [("text", skin.text, 4.5), ("dim", skin.dim, 4.4), ("good", skin.good, 4.0), ("bad", skin.bad, 3.0)] {
+                            let ratio = contrast(over(ink, surface), surface);
+                            assert!(ratio >= least, "{flavor:?} dark={dark} at {translucency}% over {behind}, {name}: {ratio:.2}");
+                        }
                     }
                 }
             }

@@ -20,6 +20,7 @@ void spo2_file_icon(const char *path, uint8_t *rgba, int side);
 bool spo2_process_icon(int32_t pid, uint8_t *rgba, int side);
 // Whether the app's window has square corners, now and whenever it opens. Main thread only.
 void spo2_square_window(bool square);
+void spo2_dark_popover(bool dark);
 bool spo2_has_battery(void);
 // The chip's name, such as "Apple M6".
 void spo2_chip(char *out, size_t size);
