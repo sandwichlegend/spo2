@@ -8,7 +8,11 @@ You build your own menu bar item. Choose components, drag them into order and pi
 | --- | --- |
 | ![SpO2 in the macOS theme](docs/macos.png) | ![SpO2 in the Classic theme](docs/classic.png) |
 
-These are drawn by the app from sample data.
+| Aqua | Bondi |
+| --- | --- |
+| ![SpO2 in the Aqua theme](docs/aqua.png) | ![SpO2 in the Bondi theme](docs/bondi.png) |
+
+The app drew these from sample data, except Bondi, which is a photograph of it in a virtual machine. A virtual machine has no GPU or sensor readings.
 
 SpO2 needs an Apple Silicon Mac. It is tested on one machine, an M6 desktop with macOS 27.3.
 
