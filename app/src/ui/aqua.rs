@@ -257,7 +257,7 @@ pub fn toolbar(line: El) -> El {
 
 /// What hangs from the menu bar, square where it meets it.
 pub fn panel(inside: El) -> El {
-    inside.shape_with(|[w, h], _| {
+    inside.radius(CORNER).shadow(5.0, 18.0, Color::BLACK.alpha(0.4)).shape_with(|[w, h], _| {
         let round = |by: f32| [0.0, 0.0, CORNER - by, CORNER - by];
         let shape = Shape::new().rounded_rect_corners([0.0, 0.0, w, h], round(0.0), hex(0xa0a0a0)).rounded_rect_corners([1.0, 0.0, w - 2.0, h - 1.0], round(1.0), hex(0xf0f0f0));
         pinstripes(shape, [1.0, 0.0, w - 2.0, h - CORNER], hex(0xf0f0f0), hex(0xececec))

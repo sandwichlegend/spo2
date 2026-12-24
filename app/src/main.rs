@@ -19,7 +19,7 @@ use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
 
 use rune::{
-    App, AppHandle, AppSpec, Key, KeyEvent, KeyPolicy, MenuItem, OverlayHandle, OverlayOptions, OverlayPlacement, OverlaySpec,
+    App, AppHandle, AppSpec, Key, KeyEvent, KeyPolicy, MenuItem, OverlayHandle, OverlayInput, OverlayOptions, OverlayPlacement, OverlaySpec,
     Titlebar, Tray, TrayEvent, TrayIcon, TrayItem, TraySpec, Tx,
 };
 
@@ -87,9 +87,9 @@ impl Live {
 fn under(place: &mac::Place) -> OverlayPlacement {
     const MARGIN: f32 = 8.0;
     let centre = (place.item[0] + place.item[1]) / 2.0;
-    let x = (centre - panel::WIDTH / 2.0).min(place.screen[1] - panel::WIDTH - MARGIN).max(place.screen[0] + MARGIN);
+    let x = (centre - panel::OUTER / 2.0).min(place.screen[1] - panel::OUTER + panel::ROOM - MARGIN).max(place.screen[0] - panel::ROOM + MARGIN);
     // The popover is as tall as its content, whatever height this says.
-    OverlayPlacement::Rect { x, y: place.item_bottom + 6.0, width: panel::WIDTH, height: 0.0 }
+    OverlayPlacement::Rect { x, y: place.item_bottom, width: panel::OUTER, height: 0.0 }
 }
 
 struct Outputs;
@@ -285,7 +285,7 @@ fn main() {
         ..AppSpec::new("SpO2", window::SIZE, sample, window::view)
     };
     if headless {
-        let popover = AppSpec { scenes: SCENES, fonts: CHICAGO, ..AppSpec::new("SpO2", (panel::WIDTH, 480.0), sample, panel::view) };
+        let popover = AppSpec { scenes: SCENES, fonts: CHICAGO, ..AppSpec::new("SpO2", (panel::OUTER, 520.0), sample, panel::view) };
         if has("--panel") { App::new(popover).fit_content_height().run() } else { App::new(window).titlebar(Titlebar::new(window::BAR)).run() }
         return;
     }
@@ -325,9 +325,9 @@ fn main() {
     if !first_run && !has("--window") {
         app = app.accessory().windowless();
     }
-    let popover = OverlaySpec::new("spo2-panel", (panel::WIDTH, 0.0), panel::view)
+    let popover = OverlaySpec::new("spo2-panel", (panel::OUTER, 0.0), panel::view)
         .interactive(true)
-        .options(OverlayOptions { keys: KeyPolicy::OnDemand, ..OverlayOptions::default() })
+        .options(OverlayOptions { keys: KeyPolicy::OnDemand, input: OverlayInput::Regions, ..OverlayOptions::default() })
         .fit_content_height()
         .on_key(on_panel_key);
     let panel = app.overlay(popover, Ui::new(config.clone(), commands.clone(), open_window));
