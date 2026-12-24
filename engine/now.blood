@@ -44,7 +44,7 @@ priv struct NowOneJson {
     largest: Vec<MemEntryJson>
 }
 
-pub fn now_cmd(args: Vec<str>) -> u8 needs { std.sys.Host, std.os.Libc, Proc, Kernel } fails { Failure } {
+pub fn now_cmd(args: Vec<str>) -> u8 needs { std.sys.Host, std.os.Libc, Machine, Posix } fails { Failure } {
     let span_ns: u64 = 1_000_000_000
     let pid: Option<i32> = .None
     let as_json: bool = false
@@ -64,16 +64,16 @@ pub fn now_cmd(args: Vec<str>) -> u8 needs { std.sys.Host, std.os.Libc, Proc, Ke
     if pid is .Some(p) { one(p, span_ns, as_json)? } else { whole(span_ns, as_json) }
 }
 
-priv fn whole(span_ns: u64, as_json: bool) -> u8 needs { std.sys.Host, std.os.Libc, Proc, Kernel } {
+priv fn whole(span_ns: u64, as_json: bool) -> u8 needs { std.sys.Host, std.os.Libc, Machine, Posix } {
     let st: State = new_state()
     let s: Snapshot = empty_snapshot()
-    sample(mut st, mut s, false)
+    Machine.sample(mut st, mut s, false)
     let began: u64 = std.sys.Clock.now()
-    let before: Vec<Process> = process_all()
+    let before: Vec<Process> = Machine.processes()
     std.sys.Clock.sleep(std.time.nanos(span_ns))
-    let after: Vec<Process> = process_all()
+    let after: Vec<Process> = Machine.processes()
     let secs: f64 = advance(std.sys.Clock.now(), began).to_f64() / 1_000_000_000.0
-    sample(mut st, mut s, true)
+    Machine.sample(mut st, mut s, true)
     let count: u64 = s.core_count.to_u64()
     let busy: f64 = s.cpu_usage.to_f64() / 100.0 * count.to_f64()
     let top: Vec<BusyGroup> = busiest(before, after, secs, |_: i32| -> bool { false })
@@ -121,12 +121,12 @@ priv fn whole(span_ns: u64, as_json: bool) -> u8 needs { std.sys.Host, std.os.Li
     0
 }
 
-priv fn one(pid: i32, span_ns: u64, as_json: bool) -> u8 needs { std.sys.Host, std.os.Libc, Proc, Kernel } fails { Failure } {
-    if process_find(pid) is .None {
+priv fn one(pid: i32, span_ns: u64, as_json: bool) -> u8 needs { std.sys.Host, std.os.Libc, Machine, Posix } fails { Failure } {
+    if Machine.process(pid) is .None {
         fail Failure.nothing("no process $pid that this user may inspect")
     }
     let tree: Tree = Tree.new(pid)
-    tree.update(process_all())
+    tree.update(Machine.processes())
     let began: u64 = std.sys.Clock.now()
     let cpu: f64 = tree.cpu_secs()
     let joules: f64 = tree.joules()
@@ -136,7 +136,7 @@ priv fn one(pid: i32, span_ns: u64, as_json: bool) -> u8 needs { std.sys.Host, s
         let elapsed: u64 = advance(std.sys.Clock.now(), began)
         let rem: u64 = advance(span_ns, elapsed)
         std.sys.Clock.sleep(std.time.nanos(std.num.min(250_000_000, rem)))
-        tree.update(process_all())
+        tree.update(Machine.processes())
         ended = !tree.contains(pid)
     }
     let secs: f64 = advance(std.sys.Clock.now(), began).to_f64() / 1_000_000_000.0

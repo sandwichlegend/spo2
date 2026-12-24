@@ -56,14 +56,14 @@ pub fn print_json<T: std.Json>(value: T) needs { std.sys.Stdio } {
 }
 
 /// Runs the command in `args` and returns its exit code.
-pub fn command(args: Vec<str>) -> u8 needs { std.sys.Host, std.os.Libc, Proc, Kernel } {
+pub fn command(args: Vec<str>) -> u8 needs { std.sys.Host, std.os.Libc, Machine, Posix } {
     let cmd: str = if args.len() > 0 { args[0].clone() } else { "help" }
     let rest: Vec<str> = if args.len() > 1 { args.slice(1, args.len()) } else { [] }
     if cmd == "run" {
         std.sys.Process.ignore_sigpipe()
     } else {
         // Ends quietly when the reader has seen enough, as with `| head`.
-        let _ = Proc.signal(13, 0)
+        let _ = Posix.signal(13, 0)
     }
     if is_known_command(cmd) && wants_help(rest) {
         println(HELP)
@@ -92,7 +92,7 @@ priv fn wants_help(rest: [str]) -> bool {
     false
 }
 
-priv fn dispatch(cmd: str, rest: Vec<str>) -> u8 needs { std.sys.Host, std.os.Libc, Proc, Kernel } fails { Failure } {
+priv fn dispatch(cmd: str, rest: Vec<str>) -> u8 needs { std.sys.Host, std.os.Libc, Machine, Posix } fails { Failure } {
     if cmd == "now" { return now_cmd(rest)? }
     if cmd == "run" { return run_cmd(rest)? }
     if cmd == "compare" { return compare_cmd(rest)? }

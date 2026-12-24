@@ -115,7 +115,7 @@ priv fn build_busiest(shown: [Minute]) -> Vec<BusiestCount> {
     out
 }
 
-pub fn history_cmd(args: Vec<str>) -> u8 needs { std.sys.Host, Kernel } fails { Failure } {
+pub fn history_cmd(args: Vec<str>) -> u8 needs { std.sys.Host, Machine } fails { Failure } {
     let since_ns: u64 = 3_600_000_000_000
     let show_minutes = false
     let as_json = false
@@ -145,14 +145,14 @@ pub fn history_cmd(args: Vec<str>) -> u8 needs { std.sys.Host, Kernel } fails { 
     let from_secs = ns_to_secs(from_ns)
     let since_secs = since_ns.to_f64() / 1_000_000_000.0
 
-    let (hist, rec) = Store.new(data_dir(home)).load(settings.history_hours, now_secs)
+    let (hist, rec) = Store.new(Machine.data_dir(home)).load(settings.history_hours, now_secs)
     let shown: Vec<Minute> = []
     for m in hist.minutes {
         if m.at.to_i64() * 1_000_000_000 >= from_ns { shown.push(m.clone()) }
     }
     if shown.is_empty() {
         let end = if !hist.minutes.is_empty() {
-            " It ends at ${short_time(hist.minutes[hist.minutes.len() - 1].at)}."
+            " It ends at ${Machine.short_time(hist.minutes[hist.minutes.len() - 1].at)}."
         } else {
             ""
         }
@@ -202,11 +202,11 @@ pub fn history_cmd(args: Vec<str>) -> u8 needs { std.sys.Host, Kernel } fails { 
 
     println("last ${engine.words.duration(since_secs)} · ${shown.len()} of $asked minutes saved")
     if stale {
-        println("note: nothing since ${short_time(last_at)}. The app isn't running, or the Mac was asleep.")
+        println("note: nothing since ${Machine.short_time(last_at)}. The app isn't running, or the Mac was asleep.")
     }
     for row in rows {
         let who = if row.kind == 0 && row.busiest_then is .Some(b) { " ($b)" } else { "" }
-        println("${pad_right(row.label, 8)}${reading_words(row.kind, row.average)} on average · ${reading_words(row.kind, row.peak)} at ${short_time(row.peak_at)}${who}")
+        println("${pad_right(row.label, 8)}${reading_words(row.kind, row.average)} on average · ${reading_words(row.kind, row.peak)} at ${Machine.short_time(row.peak_at)}${who}")
     }
     let parts: Vec<str> = []
     for b in busiest { parts.push("${b.name} in ${b.minutes}") }
@@ -216,16 +216,16 @@ pub fn history_cmd(args: Vec<str>) -> u8 needs { std.sys.Host, Kernel } fails { 
     }
     for inc in incidents {
         let who = if inc.culprit is .Some(c) { " · $c" } else { "" }
-        println("incident at ${short_time(inc.began)}: ${inc.trouble.label()} for ${engine.words.duration(inc.secs.to_f64())} · peak ${inc.trouble.peak_words(inc.peak)}${who}")
+        println("incident at ${Machine.short_time(inc.began)}: ${inc.trouble.label()} for ${engine.words.duration(inc.secs.to_f64())} · peak ${inc.trouble.peak_words(inc.peak)}${who}")
     }
     for r in runs {
-        println("run ${r.number} at ${short_time(r.began)}: ${engine.words.duration(r.secs.to_f64())} · CPU ${engine.words.fixed(r.cpu_average().to_f64(), 0)}% on average")
+        println("run ${r.number} at ${Machine.short_time(r.began)}: ${engine.words.duration(r.secs.to_f64())} · CPU ${engine.words.fixed(r.cpu_average().to_f64(), 0)}% on average")
     }
     if show_minutes {
         println("time  cpu%  peak%  gpu%  mem%  °C  W  busiest")
         for m in shown {
             let who = m.busiest ?? "–"
-            println("${short_time(m.at)}  ${table_cell(m.cpu)}  ${table_cell(m.cpu_peak)}  ${table_cell(m.gpu)}  ${table_cell(m.memory)}  ${table_cell(m.temperature)}  ${table_cell(m.watts)}  $who")
+            println("${Machine.short_time(m.at)}  ${table_cell(m.cpu)}  ${table_cell(m.cpu_peak)}  ${table_cell(m.gpu)}  ${table_cell(m.memory)}  ${table_cell(m.temperature)}  ${table_cell(m.watts)}  $who")
         }
     }
     0

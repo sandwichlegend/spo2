@@ -231,7 +231,7 @@ priv fn Server.accept(mut s: Server, listener: std.os.Fd, mut poller: std.sys.Po
     }
 }
 
-priv fn Server.handle_message(mut s: Server, ci: u64, line: str, mut poller: std.sys.Poller) needs { std.sys.Host, std.os.Libc } {
+priv fn Server.handle_message(mut s: Server, ci: u64, line: str, mut poller: std.sys.Poller) needs { std.sys.Host, std.os.Libc, Machine } {
     let .Some(cmd) = decode_client_cmd(line) else { return }
     match cmd {
         .Watch { on } => { s.clients[ci].watching = on }
@@ -245,7 +245,7 @@ priv fn Server.handle_message(mut s: Server, ci: u64, line: str, mut poller: std
     }
 }
 
-priv fn Server.on_client(mut s: Server, ci: u64, ev: std.sys.PollEvent, mut poller: std.sys.Poller) needs { std.sys.Host, std.os.Libc } {
+priv fn Server.on_client(mut s: Server, ci: u64, ev: std.sys.PollEvent, mut poller: std.sys.Poller) needs { std.sys.Host, std.os.Libc, Machine } {
     if ev.writable { s.clients[ci].flush(mut poller) }
     if ev.readable || ev.hangup || ev.error {
         let lines = s.clients[ci].read_lines()
@@ -266,7 +266,7 @@ priv fn Server.forget(s: Server) needs { std.sys.Fs, std.sys.Stdio } {
     }
 }
 
-priv fn Server.reload(mut s: Server, mut poller: std.sys.Poller) needs { std.sys.Host, std.os.Libc } {
+priv fn Server.reload(mut s: Server, mut poller: std.sys.Poller) needs { std.sys.Host, std.os.Libc, Machine } {
     let fresh = load_settings(s.cfg_path)
     if fresh.interval_secs != s.settings.interval_secs {
         s.due_ns = std.sys.Clock.now()
@@ -293,17 +293,17 @@ priv fn Server.reload(mut s: Server, mut poller: std.sys.Poller) needs { std.sys
             std.sys.IoError { path, .. } => report_io("update the saved history", path),
         }
     }
-    sync_login_agent(s.home, s.exe, after)
+    Machine.start_at_login(s.home, s.exe, after)
     if minutes_changed {
         s.broadcast(mut poller, encode_minutes_msg(s.history.minutes))
     }
 }
 
-priv fn Server.tick(mut s: Server, mut poller: std.sys.Poller) needs { std.sys.Host, std.os.Libc, Kernel } {
+priv fn Server.tick(mut s: Server, mut poller: std.sys.Poller) needs { std.sys.Host, std.os.Libc, Machine, Posix } {
     let with_tasks = s.any_watching() || s.recorder.curious() || (s.sample_count % IDLE_TASK_SAMPLES == 0)
     s.sample_count += 1
     let snap = empty_snapshot()
-    sample(mut s.engine_state, mut snap, with_tasks)
+    Machine.sample(mut s.engine_state, mut snap, with_tasks)
     if !with_tasks && s.has_sample {
         snap.top_cpu = s.last_sample.top_cpu
         snap.top_cpu_count = s.last_sample.top_cpu_count
@@ -377,11 +377,11 @@ priv fn resolve_self() -> (str, u64) needs { std.sys.Process, std.sys.Fs } {
     (exe, built)
 }
 
-pub fn serve() -> u8 needs { std.sys.Host, std.os.Libc, Kernel } {
+pub fn serve() -> u8 needs { std.sys.Host, std.os.Libc, Machine, Posix } {
     std.sys.Process.ignore_sigpipe()
 
     let home = home_dir()
-    let dir = data_dir(home)
+    let dir = Machine.data_dir(home)
     let cfg_path = config_path(home)
     let lock_path = std.path.join(dir, "server.lock")
     let sock_path = std.path.join(dir, "server.sock")
@@ -409,7 +409,7 @@ pub fn serve() -> u8 needs { std.sys.Host, std.os.Libc, Kernel } {
 
     let (exe, built) = resolve_self()
     let settings = load_settings(cfg_path)
-    sync_login_agent(home, exe, settings.save_history)
+    Machine.start_at_login(home, exe, settings.save_history)
 
     let signals = std.sys.Signals.open([std.sys.Signal.Term, std.sys.Signal.Int]) catch {
         std.sys.IoError { path, .. } => { report_io("watch signals", path); return 1 }
@@ -434,7 +434,7 @@ pub fn serve() -> u8 needs { std.sys.Host, std.os.Libc, Kernel } {
             std.sys.IoError { path, .. } => report_io("remove socket", path),
         }
     }
-    shim_chmod(sock_path, PRIVATE_MODE)
+    set_mode(sock_path, PRIVATE_MODE)
     std.os.set_nonblocking(listener) catch {
         std.os.Errno { code } => {
             std.sys.Stdio.eprintln("spo2: can't set listener nonblocking (errno $code)")
@@ -468,7 +468,7 @@ pub fn serve() -> u8 needs { std.sys.Host, std.os.Libc, Kernel } {
     let engine_state = new_state()
     let prime_snap = empty_snapshot()
     // Rates need two samples, so the first one only starts the clocks.
-    sample(mut engine_state, mut prime_snap, true)
+    Machine.sample(mut engine_state, mut prime_snap, true)
     let started_ns = std.sys.Clock.now()
     let last_record_json = encode_record_msg(recorder.record())
     let srv = Server {
