@@ -130,6 +130,8 @@ impl Watch {
         (ended, self.signalled)
     }
 
+    pub fn signalled(&self) -> bool { self.signalled }
+
     /// Exited and not yet reaped, so it can still be measured.
     fn has_exited(&self) -> bool {
         // SAFETY: zeroes are a valid `siginfo_t`, and the child isn't reaped.

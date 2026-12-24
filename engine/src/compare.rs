@@ -88,6 +88,8 @@ struct ReadingJson {
 #[derive(Serialize)]
 struct Comparison {
     schema: u32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    servers: Option<[Option<String>; 2]>,
     runs: [usize; 2],
     readings: BTreeMap<&'static str, ReadingJson>,
     notes: Vec<String>,
@@ -113,6 +115,11 @@ pub fn main(args: &[String]) -> Result<u8, Failure> {
     }
 
     let mut notes = Vec::new();
+    if let (Some(sa), Some(sb)) = (&first.server, &second.server)
+        && sa != sb
+    {
+        notes.push(format!("the two reports ran on different servers ({sa} and {sb})"));
+    }
     if first.command != second.command {
         notes.push("the two reports ran different commands".to_owned());
     }
@@ -133,6 +140,8 @@ pub fn main(args: &[String]) -> Result<u8, Failure> {
         ));
     }
 
+    let servers = (first.server.is_some() || second.server.is_some())
+        .then(|| [first.server.clone(), second.server.clone()]);
     let rows = READINGS.iter().filter_map(|r| Some((r, Side::of(&runs_a, r.read)?, Side::of(&runs_b, r.read)?)));
     let change = |a: Side, b: Side| (a.median > 0.0).then(|| (b.median / a.median - 1.0) * 100.0);
     if json {
@@ -140,10 +149,14 @@ pub fn main(args: &[String]) -> Result<u8, Failure> {
             let change_percent = change(a, b).and_then(|c| round(c, 1));
             (r.key, ReadingJson { a: a.json(), b: b.json(), change_percent, verdict: verdict(a, b) })
         });
-        say_json(&Comparison { schema: 1, runs: [runs_a.len(), runs_b.len()], readings: readings.collect(), notes });
+        say_json(&Comparison { schema: 1, servers, runs: [runs_a.len(), runs_b.len()], readings: readings.collect(), notes });
         return Ok(0);
     }
-    say(format!("a  {a}, {} runs\nb  {b}, {} runs", runs_a.len(), runs_b.len()));
+    let label = |file: &str, server: &Option<String>, count: usize| match server {
+        Some(s) => format!("{file} ({s}), {count} runs"),
+        None => format!("{file}, {count} runs"),
+    };
+    say(format!("a  {}\nb  {}", label(a, &first.server, runs_a.len()), label(b, &second.server, runs_b.len())));
     say("median, with the lowest and highest run");
     for (r, a, b) in rows {
         let change = change(a, b).map_or_else(|| MISSING.to_owned(), |c| format!("{c:+.1}%"));

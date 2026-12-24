@@ -19,9 +19,12 @@ mod processes;
 mod recorder;
 mod run;
 mod serve;
+mod servers;
 mod settings;
 mod skill;
 mod snapshot;
+mod ssh;
+mod stream;
 mod words;
 
 use std::process::ExitCode;

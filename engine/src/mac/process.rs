@@ -190,6 +190,8 @@ impl Watch {
         (Ended::reap(self.pid), self.signalled)
     }
 
+    pub fn signalled(&self) -> bool { self.signalled }
+
     /// Exited and not yet reaped, so it can still be measured.
     fn has_exited(&self) -> bool { self.wait(libc::WNOHANG).is_ok_and(|pid| pid == self.pid) }
 

@@ -7,6 +7,8 @@ use crate::history::Minute;
 use crate::recorder::{Record, Run, WireIncident};
 use crate::snapshot::Snapshot;
 
+pub const PROTOCOL: u32 = 1;
+
 #[derive(Debug, PartialEq, Deserialize)]
 #[serde(tag = "type", rename_all = "lowercase")]
 pub enum ClientMessage {

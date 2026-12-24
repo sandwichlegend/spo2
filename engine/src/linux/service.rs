@@ -18,7 +18,7 @@ use crate::settings::{LONGEST_HISTORY, Settings, config_path, home_dir, remove_i
 
 const UNIT: &str = "spo2.service";
 
-const POWER_STEP: &str = r#"  echo 'SUBSYSTEM=="powercap", KERNEL=="intel-rapl:*", ACTION=="add", RUN+="/bin/chown '"$(id -un)"' /sys%p/energy_uj"' | sudo tee /etc/udev/rules.d/70-spo2.rules
+pub const POWER_STEP: &str = r#"  echo 'SUBSYSTEM=="powercap", KERNEL=="intel-rapl:*", ACTION=="add", RUN+="/bin/chown '"$(id -un)"' /sys%p/energy_uj"' | sudo tee /etc/udev/rules.d/70-spo2.rules
   sudo udevadm control --reload && sudo udevadm trigger --action=add --subsystem-match=powercap"#;
 
 pub fn history_switch(on: bool, rest: &[String]) -> Result<u8, Failure> {
@@ -127,15 +127,21 @@ fn switch_off(home: &Path, settings: Settings) -> Result<(), Failure> {
     Ok(())
 }
 
+pub fn power_step_needed(sample: &crate::snapshot::Snapshot) -> Option<&'static str> {
+    let counter = Path::new("/sys/class/powercap/intel-rapl:0/energy_uj");
+    if !counter.exists() || fs::read(counter).is_ok() || sample.system_watts.is_finite() {
+        return None;
+    }
+    Some(POWER_STEP)
+}
+
 /// Only root may read the processor's energy counter, unless told otherwise after every boot.
 /// Says how, where nothing else gives the power.
 pub fn tell_power_step() {
-    let counter = Path::new("/sys/class/powercap/intel-rapl:0/energy_uj");
-    if !counter.exists() || fs::read(counter).is_ok() || Sampler::new().sample(false).system_watts.is_finite() {
-        return;
+    if let Some(step) = power_step_needed(&Sampler::new().sample(false)) {
+        say("Power needs one more step, as only root may read it. This lets your account, now and after each boot:");
+        say(step);
     }
-    say("Power needs one more step, as only root may read it. This lets your account, now and after each boot:");
-    say(POWER_STEP);
 }
 
 #[cfg(test)]

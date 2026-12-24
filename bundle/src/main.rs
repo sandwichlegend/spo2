@@ -78,6 +78,9 @@ fn mac(sign: &str) -> Done {
     fs::write(format!("{APP}/Contents/Info.plist"), plist)?;
     fs::copy("app/target/release/spo2", format!("{APP}/Contents/MacOS/SpO2"))?;
     fs::copy("engine/target/release/spo2", &helper)?;
+    if Path::new(LINUX_BIN).is_file() {
+        fs::copy(LINUX_BIN, format!("{APP}/Contents/Resources/spo2-linux-x86_64"))?;
+    }
 
     let icons = "dist/SpO2.iconset";
     remove(icons)?;

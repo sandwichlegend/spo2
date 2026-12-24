@@ -8,26 +8,35 @@ use std::time::Duration;
 use serde::Serialize;
 
 use crate::processes::Busy;
-use crate::{compare, history_command, install, now, run, skill};
+use crate::{compare, history_command, install, now, run, servers, skill, stream};
 
 const HELP: &str = r#"
 spo2: what this computer is doing, and what a command costs. Needs no root and no running app.
 
   spo2 now                          Is it busy, with what, and how much is free?
   spo2 now --pid 4218 --for 30s     Watch a running process and its children.
+  spo2 now --on NAME                Check an added server over SSH.
+  spo2 now --all                    Check this computer and every added server.
+  spo2 servers                      List added servers.
+  spo2 servers add NAME             Add a server (SSH alias or user@address).
+  spo2 servers remove NAME          Remove an added server.
   spo2 run -- cargo build           Run a command, then report its time, CPU, memory and energy.
+  spo2 run --on NAME -- make test   Run a command on a server; --report writes on this computer.
   spo2 run --warmup 1 --runs 5 --report a.json -- make test
   spo2 compare a.json b.json        Did a change make it faster? Needs 3 runs or more on each side.
   spo2 history --since 30m          What happened earlier. Needs history on.
+  spo2 history --on NAME            Read history from an added server without saving locally.
   spo2 history on --keep 7d         Start keeping history, on Linux. A Mac has a switch in the app.
   spo2 skill [install]              Print the skill that teaches agents all this, or install it.
   spo2 install                      Put spo2 on your PATH.
 
-now       --for TIME (1s)  --pid PID  --json
-run       --runs N  --warmup N  --timeout TIME  --report FILE
+servers   [--json] | add NAME [--label TEXT] [--icon ICON] [--color COLOR] | remove NAME
+now       --for TIME (1s)  --pid PID  --on NAME  --all  --json
+run       --on NAME  --dir DIR  --runs N  --warmup N  --timeout TIME  --report FILE
 compare   --json
-history   --since TIME (1h)  --minutes  --json
+history   --on NAME  --since TIME (1h)  --minutes  --json
           on [--keep TIME (24h)]  off, which deletes it
+stream    --interval SECS (2)  --once
 skill     install [--project]
 
 TIME is 500ms, 30s, 5m, 2h or 7d.
@@ -76,14 +85,16 @@ pub fn command(args: &[String]) -> u8 {
     };
     let done = match command {
         // Help on any command is the whole help. A command being measured keeps its own flags.
-        "now" | "run" | "compare" | "history" | "skill" | "install"
+        "now" | "run" | "compare" | "history" | "servers" | "skill" | "install" | "stream"
             if rest.iter().take_while(|a| *a != "--").any(|a| a == "--help" || a == "-h") => help(),
         "now" => now::main(rest),
         "run" => run::main(rest),
         "compare" => compare::main(rest),
         "history" => history_command::main(rest),
+        "servers" => servers::main(rest),
         "skill" => skill::main(rest),
         "install" => install::main(rest),
+        "stream" => stream::main(rest),
         "help" | "--help" | "-h" => help(),
         "--version" | "-V" => {
             say(concat!("spo2 ", env!("CARGO_PKG_VERSION")));
@@ -115,13 +126,20 @@ impl<'a> Args<'a> {
         value.parse().map_err(|_| Failure::misuse(format!("{flag} needs a whole number, not \"{value}\"")))
     }
 
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     pub fn time(&mut self, flag: &str) -> Result<Duration, Failure> {
+        Ok(self.time_raw(flag)?.0)
+    }
+
+    pub fn time_raw(&mut self, flag: &str) -> Result<(Duration, &'a str), Failure> {
         let value = self.value(flag)?;
-        time(value).ok_or_else(|| Failure::misuse(format!("{flag} needs a time such as 30s, 5m or 2h, not \"{value}\"")))
+        let parsed = parse_time(value)
+            .ok_or_else(|| Failure::misuse(format!("{flag} needs a time such as 30s, 5m or 2h, not \"{value}\"")))?;
+        Ok((parsed, value))
     }
 }
 
-fn time(words: &str) -> Option<Duration> {
+pub fn parse_time(words: &str) -> Option<Duration> {
     let at = words.find(|c: char| c.is_ascii_alphabetic())?;
     let unit = match &words[at..] {
         "ms" => 0.001,
@@ -158,10 +176,10 @@ mod tests {
     #[test]
     fn times_need_a_unit_and_a_length() {
         for (words, ms) in [("500ms", 500), ("1.5s", 1500), ("5m", 300_000), ("2h", 7_200_000), ("1d", 86_400_000)] {
-            assert_eq!(time(words), Some(Duration::from_millis(ms)));
+            assert_eq!(parse_time(words), Some(Duration::from_millis(ms)));
         }
         for words in ["0s", "-5s", "30", "30w", "s", "1e2s", "99999999999d"] {
-            assert_eq!(time(words), None, "{words}");
+            assert_eq!(parse_time(words), None, "{words}");
         }
     }
 
