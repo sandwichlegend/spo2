@@ -1,6 +1,7 @@
 //! What the popover and the window share: their state, theme and building blocks.
 
 mod aqua;
+mod aqua_pages;
 mod charts;
 mod general;
 mod icons;
@@ -16,6 +17,7 @@ mod welcome;
 pub mod window;
 
 use std::cell::Cell;
+use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::mpsc::Sender;
 
@@ -125,6 +127,11 @@ pub struct Ui {
     /// Each menu bar component in its look, and every look of the picked one.
     items: Vec<Preview>,
     looks: Vec<(Look, Preview)>,
+    /// How far each of Aqua's scroll bars is down, how far it can go, and how much is in view.
+    scrolls: HashMap<&'static str, [f32; 3]>,
+    /// The tab in front on Aqua's overview, and whether the window's toolbar is put away.
+    tab: Page,
+    toolbar_hidden: bool,
     pub open_window: fn(Page),
 }
 
@@ -168,6 +175,9 @@ impl Ui {
             compared: Vec::new(),
             items: Vec::new(),
             looks: Vec::new(),
+            scrolls: HashMap::new(),
+            tab: Page::Cpu,
+            toolbar_hidden: false,
             open_window,
         }
     }
@@ -232,6 +242,9 @@ impl Ui {
         self.config = config;
         self.refresh_previews();
     }
+
+    /// Brings one of the tabs on Aqua's overview to the front.
+    pub fn show_tab(&mut self, page: Page) { self.tab = page; }
 
     pub fn go(&mut self, page: Page) {
         self.page = page;

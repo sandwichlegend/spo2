@@ -15,9 +15,10 @@ unsafe extern "C" {
     fn spo2_on_outside_click(clicked: extern "C" fn());
     fn spo2_symbol_draw(rgba: *mut u8, width: c_int, height: c_int, scale: f64, name: *const c_char, size: f64);
     #[cfg(not(feature = "snapshots"))]
-    fn spo2_process_icon(pid: i32, rgba: *mut u8, side: c_int) -> bool;
+    fn spo2_process_icon(pid: i32, app_only: bool, rgba: *mut u8, side: c_int) -> bool;
     #[cfg(feature = "snapshots")]
     fn spo2_file_icon(path: *const c_char, rgba: *mut u8, side: c_int);
+    fn spo2_picture_draw(path: *const c_char, rgba: *mut u8, side: c_int) -> bool;
     fn spo2_square_window(square: bool);
     fn spo2_dark_popover(dark: bool);
     fn spo2_has_battery() -> bool;
@@ -127,19 +128,30 @@ pub fn symbol(name: &str, size: f32, [width, height]: [usize; 2], scale: f32) ->
     rgba
 }
 
-/// A process's icon as RGBA, `side` pixels square. `None` when the process has gone.
+/// The picture in a file as RGBA, `side` pixels square. `None` when there isn't one.
+pub fn picture(path: &str, side: usize) -> Option<Vec<u8>> {
+    let (path, mut rgba) = (c_text(path), vec![0; side * side * 4]);
+    // SAFETY: `rgba` holds `side * side` pixels, and `path` is NUL-terminated.
+    unsafe { spo2_picture_draw(path.as_ptr(), rgba.as_mut_ptr(), side as c_int) }.then_some(rgba)
+}
+
+/// A process's icon as RGBA, `side` pixels square. `None` when the process has gone, or is no app
+/// and `app_only` is set.
 #[cfg(not(feature = "snapshots"))]
-pub fn process_icon(pid: i32, _: &str, side: usize) -> Option<Vec<u8>> {
+pub fn process_icon(pid: i32, _: &str, app_only: bool, side: usize) -> Option<Vec<u8>> {
     let mut rgba = vec![0; side * side * 4];
     // SAFETY: `rgba` holds `side * side` pixels.
-    unsafe { spo2_process_icon(pid, rgba.as_mut_ptr(), side as c_int) }.then_some(rgba)
+    unsafe { spo2_process_icon(pid, app_only, rgba.as_mut_ptr(), side as c_int) }.then_some(rgba)
 }
 
 /// The made-up processes of a picture have the icons of the apps they are named after.
 #[cfg(feature = "snapshots")]
-pub fn process_icon(_: i32, name: &str, side: usize) -> Option<Vec<u8>> {
+pub fn process_icon(_: i32, name: &str, app_only: bool, side: usize) -> Option<Vec<u8>> {
     let homes = ["/System/Cryptexes/App/System/Applications", "/Applications", "/System/Applications", "/System/Applications/Utilities", "/System/Library/CoreServices"];
     let path = homes.iter().map(|home| format!("{home}/{name}.app")).find(|p| std::path::Path::new(p).exists());
+    if path.is_none() && app_only {
+        return None;
+    }
     let (path, mut rgba) = (c_text(path.as_deref().unwrap_or("/bin/ls")), vec![0; side * side * 4]);
     // SAFETY: `rgba` holds `side * side` pixels, and `path` is NUL-terminated.
     unsafe { spo2_file_icon(path.as_ptr(), rgba.as_mut_ptr(), side as c_int) };

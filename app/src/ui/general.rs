@@ -102,26 +102,30 @@ pub fn saving(ui: &Ui, skin: &Skin, on: bool, act: impl Fn(&mut Ui, &mut Tx) + '
 /// Opening at login, and what macOS had to say about it.
 pub fn login(ui: &Ui, skin: &Skin) -> Vec<El> {
     let on = ui.login.is_enabled();
-    let switch = toggle(skin, "login-switch", "Open at login", on, move |ui: &mut Ui, _: &mut Tx| {
-        match rune::set_login_item(!on) {
-            Ok(status) => {
-                ui.login = status;
-                ui.login_failed = false;
-            }
-            Err(e) => {
-                eprintln!("spo2: can't change the login item: {e}");
-                ui.login_failed = true;
-            }
-        }
-    });
+    let switch = toggle(skin, "login-switch", "Open at login", on, move |ui: &mut Ui, _: &mut Tx| set_login(ui, !on));
     let mut lines = vec![setting(skin, "login", "Open at login", switch)];
-    if ui.login == rune::LoginItemStatus::RequiresApproval {
-        lines.push(note(skin, "approval", "Allow SpO2 in System Settings, under Login Items."));
-    }
-    if ui.login_failed {
-        lines.push(note(skin, "login-failed", "macOS refused. Move SpO2.app to Applications and try again."));
-    }
+    lines.extend(login_trouble(ui).map(|words| note(skin, "login-trouble", words)));
     lines
+}
+
+pub fn set_login(ui: &mut Ui, on: bool) {
+    match rune::set_login_item(on) {
+        Ok(status) => {
+            ui.login = status;
+            ui.login_failed = false;
+        }
+        Err(e) => {
+            eprintln!("spo2: can't change the login item: {e}");
+            ui.login_failed = true;
+        }
+    }
+}
+
+pub fn login_trouble(ui: &Ui) -> Option<&'static str> {
+    if ui.login_failed {
+        return Some("macOS refused. Move SpO2.app to Applications and try again.");
+    }
+    (ui.login == rune::LoginItemStatus::RequiresApproval).then_some("Allow SpO2 in System Settings, under Login Items.")
 }
 
 pub fn page(ui: &Ui, skin: &Skin, dark: bool, accent: Color) -> El {

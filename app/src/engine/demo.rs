@@ -98,7 +98,9 @@ fn at(base: &Snapshot, t: f32) -> Snapshot {
     let task = |name: &str, cpu: f32, memory: u64| {
         let mut bytes = [0; 40];
         bytes[..name.len()].copy_from_slice(name.as_bytes());
-        Task { pid: 1, cpu, memory, name: bytes }
+        // Any number does, as long as it stays with the name.
+        let pid = name.bytes().fold(7, |sum, b| (sum * 31 + i32::from(b)) % 1900);
+        Task { pid, cpu, memory, name: bytes }
     };
     let of = |list: &[(&str, f32)], name: &str| list.iter().find(|(n, _)| *n == name).map_or(0.05, |(_, v)| *v);
     s.top_cpu = cpu.map(|(name, v)| task(name, v, gb(of(&memory, name))));

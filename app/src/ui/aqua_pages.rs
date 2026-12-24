@@ -1,0 +1,384 @@
+//! The pages as a Tiger app laid them out: Activity Monitor's table over a box of tabs, plain
+//! labels ending in colons, and preferences down the middle of the window.
+
+use rune::{Color, El, Shape, Tx, col, el, row, text};
+
+use super::aqua::{self, ROW};
+use super::charts::{Fit, graph};
+use super::pages::{by_cpu, glance, memory_parts, series, verdict};
+use super::parts::{button, note, swatch, toggle};
+use super::skin::{Skin, hex};
+use super::{Page, Ui, general, icons};
+use crate::config::{HISTORY_HOURS, INTERVALS, Theme};
+use crate::engine::{Snapshot, known};
+use crate::frame::{Series, degrees, duration, ghz, hours, memory, percent, rate, rpm, storage, watts};
+
+/// Greens and reds that can be read on grey, for readings a graph shows in brighter ones.
+const GREEN: u32 = 0x0b7a0b;
+const RED: u32 = 0xb01e12;
+
+/// A reading: its name, what it says, and the colour that stands for it in the picture beside it,
+/// as text and as a swatch.
+type Fact = (&'static str, String, Option<(u32, Color)>);
+
+fn per_second(v: f32) -> String { rate(v) + "/sec" }
+
+/// What a page's box says beside its graph, in two columns.
+fn facts(skin: &Skin, page: Page, s: &Snapshot) -> [Vec<Fact>; 2] {
+    let [green, red, _] = aqua::INKS.map(hex);
+    let plain = |name, value| (name, value, None);
+    match page {
+        Page::Cpu => [
+            vec![("% User", percent(s.cpu_user), Some((GREEN, green))), ("% System", percent(s.cpu_system), Some((RED, red))), ("% Idle", percent(100.0 - s.cpu_usage), Some((0, Color::BLACK)))],
+            vec![plain("Processes", s.task_total.to_string()), plain("Load", s.load.map(|v| format!("{v:.1}")).join("  ")), plain("Clock", ghz(s.cpu_mhz().unwrap_or(f32::NAN)))],
+        ],
+        Page::Gpu => [
+            vec![("% In use", percent(s.gpu_usage), Some((GREEN, green))), plain("Clock", if s.gpu_usage == 0.0 { "Off".into() } else { ghz(s.gpu_mhz) })],
+            vec![plain("Memory", memory(s.gpu_memory)), plain("Temperature", degrees(s.gpu_temp)), plain("Power", watts(s.gpu_watts))],
+        ],
+        Page::Memory => [
+            vec![("App", memory(s.memory_app), Some((0, skin.series[0]))), ("Wired", memory(s.memory_wired), Some((0, skin.series[1]))), ("Compressed", memory(s.memory_compressed), Some((0, skin.series[2])))],
+            vec![plain("Used", format!("{} of {}", memory(s.memory_used), memory(s.memory_total))), plain("Cached files", memory(s.memory_cached)), plain("Swap used", memory(s.swap_used))],
+        ],
+        Page::Sensors => [
+            vec![("CPU", degrees(s.cpu_temp), Some((GREEN, green))), plain("GPU", degrees(s.gpu_temp))],
+            vec![plain("Whole Mac", watts(s.system_watts)), plain("Fan", s.fans().iter().copied().reduce(f32::max).map_or("None".into(), |v| if v < 1.0 { "Off".into() } else { rpm(v) }))],
+        ],
+        Page::Network => [vec![("Data received", per_second(s.net_down), Some((GREEN, green))), ("Data sent", per_second(s.net_up), Some((RED, red)))], vec![]],
+        Page::Disk => [
+            vec![("Data read", per_second(s.disk_read), Some((GREEN, green))), ("Data written", per_second(s.disk_write), Some((RED, red)))],
+            vec![plain("Available", storage(s.disk_free)), plain("Capacity", storage(s.disk_total))],
+        ],
+        Page::Battery => {
+            let (charge, [state, left]) = glance(page, s);
+            [vec![plain("Charge", charge), plain("Status", state), plain("Time", if left.is_empty() { "–".into() } else { left })], vec![]]
+        }
+        Page::Overview | Page::Recorder | Page::MenuBar | Page::General => Default::default(),
+    }
+}
+
+/// A name and its colon, ending where every other one does.
+fn label(skin: &Skin, name: &str, wide: f32) -> El {
+    row().key("label").w(wide).justify_end().child(text(format!("{name}:")).key("words").font(skin.body()).color(Color::BLACK))
+}
+
+fn column(skin: &Skin, key: &'static str, facts: Vec<Fact>, [name, value]: [f32; 2]) -> El {
+    col().key(key).gap(7.0).children(facts.into_iter().map(|(title, words, mark)| {
+        let ink = mark.map_or(Color::BLACK, |(ink, _)| hex(ink));
+        row()
+            .key(title)
+            .h(15.0)
+            .center_y()
+            .gap(8.0)
+            .child(label(skin, title, name))
+            .child(row().key("value").w(value).child(text(words).key("words").font(skin.body()).color(ink)))
+            .children(mark.map(|(_, color)| swatch(skin, color)))
+    }))
+}
+
+/// A page's readings with its picture at the far end.
+fn readings(skin: &Skin, page: Page, s: &Snapshot, picture: El) -> El {
+    let [first, second] = facts(skin, page, s);
+    row()
+        .key("readings")
+        .w_full()
+        .center_y()
+        .gap(18.0)
+        .child(column(skin, "first", first, [92.0, 78.0]))
+        .children((!second.is_empty()).then(|| column(skin, "second", second, [80.0, 86.0])))
+        .child(el().key("picture-cell").grow(1.0).flex_basis(0.0).min_w(0.0).child(picture))
+}
+
+/// The top of a metric's own page: what it reads, then its graph across the whole box.
+pub fn hero(skin: &Skin, page: Page, s: &Snapshot, picture: El) -> El {
+    let [first, second] = facts(skin, page, s);
+    let both = row()
+        .key("facts")
+        .w_full()
+        .center()
+        .gap(36.0)
+        .child(column(skin, "first", first, [92.0, 78.0]))
+        .children((!second.is_empty()).then(|| column(skin, "second", second, [84.0, 90.0])))
+        .children((page == Page::Memory).then(|| aqua::pie(70.0, memory_parts(skin, s))));
+    col().key("hero").w_full().gap(14.0).child(both).child(picture)
+}
+
+/// Activity Monitor.
+pub fn overview(ui: &Ui, skin: &Skin, s: &Snapshot) -> El {
+    let status = ui.frame.as_ref().map_or(String::new(), |frame| {
+        if let Some(secs) = ui.ago_secs() {
+            return format!("Showing {} ago", duration(secs as f32));
+        }
+        let (_, words, detail) = verdict(frame);
+        let run = frame.record.run.as_ref().map_or(String::new(), |run| format!(". Measuring run {} for {}", run.number, duration(run.secs)));
+        format!("{words}. {detail}{run}")
+    });
+    col()
+        .key("overview")
+        .px(20.0)
+        .pt(18.0)
+        .pb(4.0)
+        .child(table(ui, skin, s))
+        .child(el().key("air").h(14.0))
+        .child(tabs(ui, skin, s))
+        .child(row().key("status").w_full().h(24.0).center().child(text(status).key("words").truncate().font(skin.small()).color(hex(0x3c3c3c))))
+}
+
+const COLUMNS: [f32; 2] = [96.0, 118.0];
+const ID: f32 = 84.0;
+
+fn table(ui: &Ui, skin: &Skin, s: &Snapshot) -> El {
+    let by_memory = ui.by_memory;
+    let [gone, bar] = aqua::scrolling(ui, "processes");
+    let tasks = if by_memory { s.top_memory() } else { s.top_cpu() };
+    let head = |name: &'static str, sorts: Option<bool>| {
+        let on = sorts == Some(by_memory);
+        let cell = aqua::head(skin, name, on);
+        match sorts {
+            Some(to) => cell.justify_end().role("button").label(format!("Sort by {name}")).focusable(true).press(Color::BLACK.alpha(0.12)).on_press(move |ui: &mut Ui, _: &mut Tx| ui.by_memory = to),
+            None => cell,
+        }
+    };
+    let header = row()
+        .key("head")
+        .w_full()
+        .h(17.0)
+        .child(head("Process ID", None).w(ID))
+        .child(head("Process Name", None).grow(1.0).flex_basis(0.0).min_w(0.0))
+        .child(head("% CPU", Some(false)).w(COLUMNS[0]))
+        .child(head("Real Memory", Some(true)).w(COLUMNS[1]))
+        .children((bar > 0.0).then(|| head("", None).w(bar)));
+    let words = |key: &'static str, words: String| text(words).key(key).truncate().font(skin.body()).color(Color::BLACK);
+    let rows = tasks.iter().enumerate().map(|(i, task)| {
+        row()
+            .key(format!("task{i}"))
+            .role("row")
+            .label(format!("{}, {}, {}", task.name(), by_cpu(task), memory(task.memory)))
+            .w_full()
+            .h(ROW)
+            .center_y()
+            .child(row().key("id").w(ID).px(8.0).child(words("words", task.pid.to_string())))
+            .child(
+                row()
+                    .key("name")
+                    .grow(1.0)
+                    .flex_basis(0.0)
+                    .min_w(0.0)
+                    .px(8.0)
+                    .center_y()
+                    .gap(6.0)
+                    .child(icons::process(task, true))
+                    .child(words("words", task.name()).grow(1.0).flex_basis(0.0).min_w(0.0)),
+            )
+            .child(row().key("cpu").w(COLUMNS[0]).px(8.0).justify_end().child(words("words", format!("{:.2}", task.cpu))))
+            .child(row().key("memory").w(COLUMNS[1]).px(8.0).justify_end().child(words("words", memory(task.memory))))
+    });
+    let rows = aqua::scrolled(ui, "processes", col().key("rows").w_full().children(rows)).shape_with(move |size, _| {
+        let name = size[0] - ID - COLUMNS[0] - COLUMNS[1] - bar;
+        aqua::striped(Shape::new(), size, ROW, gone, &[bar + COLUMNS[1], COLUMNS[0], name])
+    });
+    aqua::list_box(col().key("table").role("table").label("Busiest processes").w_full().grow(1.0).flex_basis(0.0).min_h(100.0).child(header).child(rows))
+}
+
+fn tabs(ui: &Ui, skin: &Skin, s: &Snapshot) -> El {
+    const TABS: [(Page, &str, &str); 6] = [
+        (Page::Cpu, "CPU", "CPU Usage"),
+        (Page::Memory, "System Memory", ""),
+        (Page::Gpu, "GPU", "GPU Usage"),
+        (Page::Sensors, "Temperature", "CPU Temperature"),
+        (Page::Disk, "Disk Activity", "Data read and written"),
+        (Page::Network, "Network", "Data received and sent"),
+    ];
+    let group = TABS.into_iter().fold(super::parts::choices(skin, "tabs", "What to show"), |group, (page, name, _)| {
+        group.child(super::parts::choice(skin, name, name, ui.tab == page, move |ui: &mut Ui, _: &mut Tx| ui.show_tab(page)))
+    });
+    let picture = if ui.tab == Page::Memory {
+        row().key("pie-cell").w_full().h(82.0).center().child(aqua::pie(82.0, memory_parts(skin, s)))
+    } else {
+        let caption = TABS.into_iter().find(|t| t.0 == ui.tab).map_or("", |t| t.2);
+        col()
+            .key("graph-cell")
+            .w_full()
+            .items_center()
+            .gap(4.0)
+            .child(text(caption).key("caption").font(skin.small()).color(Color::BLACK))
+            .child(graph(ui, skin, ui.tab.name(), series(ui.tab), Fit::Tile).h(66.0))
+    };
+    aqua::tab_view(group, readings(skin, ui.tab, s, picture))
+}
+
+/// A list with a heading over each of its `columns`, which are a name, a width and whether to keep
+/// to the right. The one without a width takes what is left.
+pub fn grid(skin: &Skin, key: &'static str, label: &str, columns: &[(&str, f32, bool)], rows: Vec<Vec<(String, Color)>>) -> El {
+    let place = |cell: El, &(_, wide, right): &(&str, f32, bool)| {
+        let cell = if wide > 0.0 { cell.w(wide) } else { cell.grow(1.0).flex_basis(0.0).min_w(0.0) };
+        if right { cell.justify_end() } else { cell }
+    };
+    let heads = columns.iter().map(|column| place(aqua::head(skin, column.0, false), column));
+    let widths: Vec<f32> = columns.iter().rev().map(|c| c.1).take_while(|&w| w > 0.0).collect();
+    let rows = rows.into_iter().enumerate().map(|(i, cells)| {
+        row().key(format!("row{i}")).role("row").w_full().h(ROW).center_y().children(cells.into_iter().zip(columns).enumerate().map(|(i, ((words, ink), column))| {
+            place(row().key(format!("cell{i}")).px(8.0).child(text(words).key("words").truncate().font(skin.body()).color(ink)), column)
+        }))
+    });
+    let body = col().key("rows").w_full().children(rows).shape_with(move |size, _| aqua::striped(Shape::new(), size, ROW, 0.0, &widths));
+    aqua::list_box(col().key(key).role("table").label(label.to_owned()).w_full().child(row().key("head").w_full().children(heads)).child(body))
+}
+
+/// A heading in plain type over something that has a frame of its own.
+pub fn titled(skin: &Skin, key: &'static str, title: &str, inside: Vec<El>) -> El {
+    let title = text(title.to_owned()).key("title").font(skin.font(13.0, 400.0)).color(hex(0x3c3c3c));
+    col().key(key).role("group").w_full().gap(6.0).child(title).children(inside)
+}
+
+/// What the run that is on has come to.
+pub fn running(skin: &Skin, number: u32, lasted: String, since: String) -> El {
+    col()
+        .key("running")
+        .gap(3.0)
+        .child(text(format!("Measuring run {number}: {lasted}")).key("words").font(skin.font(13.0, 400.0)).color(Color::BLACK))
+        .child(note(skin, "since", format!("Started at {since}.")))
+}
+
+/// The welcome window's switches.
+pub fn set_up(ui: &Ui, skin: &Skin) -> Vec<El> {
+    let (on, login) = (ui.save_choice, ui.login.is_enabled());
+    let about = |key: &'static str, words: String| row().key(key).w_full().pl(21.0).child(note(skin, "words", words));
+    let mut all = vec![
+        check(skin, "save", "Save history on this Mac", on, move |ui, _| ui.save_choice = !on),
+        about("save-about", format!("Keeps the last {}, with the names of busy processes. Nothing leaves your Mac.", hours(ui.config.history_hours))),
+        check(skin, "login", "Open SpO2 at login", login, move |ui, _| general::set_login(ui, !login)),
+    ];
+    all.extend(general::login_trouble(ui).map(|words| about("login-trouble", words.into())));
+    all
+}
+
+/// A line of preferences: what it is about, up to the middle, and the control after it.
+fn preference(skin: &Skin, key: &'static str, name: &str, control: El) -> El {
+    let name = if name.is_empty() { String::new() } else { format!("{name}:") };
+    row()
+        .key(key)
+        .w_full()
+        .items_start()
+        .gap(8.0)
+        .child(row().key("label").w(LABELS).min_h(21.0).center_y().justify_end().child(text(name).key("words").font(skin.font(13.0, 400.0)).color(Color::BLACK)))
+        .child(col().key("control").grow(1.0).flex_basis(0.0).min_w(0.0).min_h(21.0).justify_center().gap(4.0).child(control))
+}
+
+/// How far in a preference's control starts.
+const LABELS: f32 = 190.0;
+
+fn check(skin: &Skin, key: &'static str, name: &str, on: bool, act: impl Fn(&mut Ui, &mut Tx) + Clone + 'static) -> El {
+    let words = text(name.to_owned()).key("words").font(skin.font(13.0, 400.0)).color(Color::BLACK).a11y_hidden();
+    row().key(key).center_y().gap(7.0).child(toggle(skin, "box", name, on, act.clone())).child(row().key("name").on_press(act).child(words))
+}
+
+pub fn general(ui: &Ui, skin: &Skin) -> El {
+    let small = |key: &'static str, words: String| row().key(key).w_full().pl(LABELS + 8.0).child(note(skin, "words", words).max_w(330.0));
+    let line = |key: &'static str| el().key(key).w_full().h(1.0).fill(hex(0xb4b4b4));
+    let theme = Theme::ALL.iter().position(|&t| t == ui.config.theme).unwrap_or(0);
+    let themes = aqua::popup(skin, "theme", "Appearance", Theme::ALL.map(|t| t.name().to_owned()).to_vec(), theme, 170.0, |ui, at, tx| ui.set_theme(Theme::ALL[at], tx));
+    let on = ui.config.save_history == Some(true);
+    // Values set in the file are on offer too.
+    let with = |mut all: Vec<u32>, set: u32| {
+        if !all.contains(&set) {
+            all.push(set);
+            all.sort_unstable();
+        }
+        let at = all.iter().position(|&v| v == set).unwrap_or(0);
+        (all, at)
+    };
+    let (lengths, length) = with(HISTORY_HOURS.to_vec(), ui.config.history_hours);
+    let (paces, pace) = with(INTERVALS.to_vec(), ui.config.interval_secs);
+    let keep = aqua::popup(skin, "length", "Keep history for", lengths.iter().map(|&h| hours(h)).collect(), length, 170.0, move |ui, at, _| {
+        ui.edit(|c| c.history_hours = lengths[at]);
+        ui.rewind_day(None);
+    });
+    let names = paces.iter().map(|&secs| if secs == 1 { "1 second".into() } else { format!("{secs} seconds") }).collect();
+    let pace = aqua::popup(skin, "pace", "Update every", names, pace, 170.0, move |ui, at, _| ui.edit(|c| c.interval_secs = paces[at]));
+    let login = ui.login.is_enabled();
+    let mut form = vec![
+        preference(skin, "theme-row", "Appearance", themes),
+        line("line1"),
+        preference(skin, "save-row", "History", check(skin, "save", "Save history on this Mac", on, move |ui, _| ui.edit(|c| c.save_history = Some(!on)))),
+        small("save-about", format!(
+            "Includes the names of busy processes. Nothing leaves your Mac.{}",
+            if on { " Turning this off deletes what was saved." } else { "" },
+        )),
+        preference(skin, "keep-row", "Keep history for", keep),
+        line("line2"),
+        preference(skin, "pace-row", "Update every", pace),
+        small("pace-about", "A slower pace uses less power.".into()),
+        preference(skin, "login-row", "Startup", check(skin, "login", "Open SpO2 at login", login, move |ui, _| general::set_login(ui, !login))),
+    ];
+    form.extend(general::login_trouble(ui).map(|words| small("login-trouble", words.into())));
+    form.push(line("line3"));
+    let version = concat!("SpO2 ", env!("CARGO_PKG_VERSION"));
+    form.push(
+        row()
+            .key("foot")
+            .w_full()
+            .center_y()
+            .child(text(version).key("version").font(skin.body()).color(skin.dim))
+            .child(el().key("space").grow(1.0))
+            .child(button(skin, "quit", "Quit SpO2", |_: &mut Ui, tx: &mut Tx| tx.quit())),
+    );
+    col().key("general").w(560.0).self_center().pt(14.0).gap(14.0).children(form)
+}
+
+/// The popover: a menu, whose readings open their pages.
+pub fn menu(ui: &Ui, skin: &Skin, body: El, s: &Snapshot) -> El {
+    let (white, blue) = (Color::WHITE, hex(aqua::CHOSEN));
+    let words = |key: &'static str, words: String, ink: Color| text(words).key(key).truncate().font(skin.font(13.0, 400.0)).color(ink).group_color(white).a11y_hidden();
+    let item = |key: String, picture: Option<El>, name: &str, value: String| {
+        row()
+            .key(key)
+            .role("button")
+            .label(if value.is_empty() { name.to_owned() } else { format!("{name}: {value}") })
+            .focusable(true)
+            .hover_group()
+            .hover_fill(blue)
+            .w_full()
+            .h(20.0)
+            .px(14.0)
+            .center_y()
+            .gap(8.0)
+            .children(picture)
+            .child(words("name", name.to_owned(), Color::BLACK).grow(1.0).flex_basis(0.0).min_w(0.0))
+            .child(words("value", value, Color::BLACK))
+    };
+    let grey = |key: &'static str, said: String| row().key(key).w_full().h(20.0).px(14.0).center_y().child(text(said).key("words").truncate().font(skin.font(13.0, 400.0)).color(hex(0x707070)));
+    let Some(frame) = &ui.frame else { return body };
+    let (_, state, detail) = verdict(frame);
+    let state = ui.ago_secs().map_or(format!("{state}. {detail}"), |secs| format!("Showing {} ago", duration(secs as f32)));
+    let mut pages = vec![Page::Cpu, Page::Memory, Page::Gpu, Page::Sensors, Page::Network, Page::Disk];
+    pages.extend(Page::Battery.present(s).then_some(Page::Battery));
+    let readings = pages.into_iter().map(|page| {
+        let value = match page {
+            Page::Network => format!("↓ {}   ↑ {}", rate(s.net_down), rate(s.net_up)),
+            Page::Disk => format!("R {}   W {}", rate(s.disk_read), rate(s.disk_write)),
+            Page::Sensors => format!("{}, {}", degrees(s.cpu_temp), watts(s.system_watts)),
+            _ => glance(page, s).0,
+        };
+        let name = if page == Page::Sensors { "Heat" } else { page.name() };
+        item(name.to_owned(), Some(aqua::icon(page, 16.0)), name, value).on_press(move |ui: &mut Ui, _: &mut Tx| (ui.open_window)(page))
+    });
+    let tasks = s.top_cpu().iter().take(5).enumerate().filter(|(_, t)| known(t.cpu).is_some()).map(|(i, task)| {
+        item(format!("task{i}"), Some(icons::process(task, true)), &task.name(), by_cpu(task)).on_press(|ui: &mut Ui, _: &mut Tx| (ui.open_window)(Page::Overview))
+    });
+    let run = frame.record.run.as_ref();
+    let measuring = run.is_some();
+    let measure = item("measure".into(), None, if measuring { "Stop Measuring" } else { "Start Measuring" }, run.map_or(String::new(), |r| duration(r.secs)));
+    let body = body
+        .child(grey("state", state))
+        .child(row().key("graph-row").w_full().px(14.0).py(3.0).child(graph(ui, skin, "cpu", &[Series::Cpu], Fit::Tile).h(48.0)))
+        .children(readings)
+        .child(aqua::menu_line("line1"))
+        .child(grey("busiest", "Busiest Processes".into()))
+        .children(tasks)
+        .child(aqua::menu_line("line2"))
+        .child(measure.on_press(move |ui: &mut Ui, _: &mut Tx| ui.measure(!measuring)))
+        .child(item("open".into(), None, "Open SpO2", String::new()).on_press(|ui: &mut Ui, _: &mut Tx| (ui.open_window)(Page::Overview)))
+        .child(item("settings".into(), None, "Menu Bar Preferences…", String::new()).on_press(|ui: &mut Ui, _: &mut Tx| (ui.open_window)(Page::MenuBar)));
+    aqua::menu(body)
+}

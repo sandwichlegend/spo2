@@ -18,7 +18,8 @@ pub fn section(skin: &Skin, key: &'static str, title: &str, value: impl Into<Str
         return group_box(skin, Some(name), block.children(said).children(body));
     }
     if skin.aqua_look() {
-        return aqua::group_box(Some(name), said, block.children(body));
+        let name = name.font(skin.font(13.0, 400.0)).color(hex(0x3c3c3c));
+        return aqua::group_box(key, name, said, block.children(body));
     }
     let head = row().key("head").w_full().center_y().gap(12.0).child(name).child(el().key("space").grow(1.0)).children(said);
     card(skin, block.px(if skin.plastic.is_some() { 0.0 } else { 16.0 }).pt(12.0).pb(14.0)).children((!title.is_empty()).then_some(head)).children(body)

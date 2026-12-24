@@ -4,7 +4,7 @@ use rune::{Color, Cx, El, Key, KeyEvent, ScrollSpec, SystemMaterial, Titlebar, T
 
 use super::parts::{Mark, mark, pill};
 use super::skin::{Skin, hex};
-use super::{Page, Ui, aqua, general, icons, menu_bar, pages, platinum, recorder, welcome};
+use super::{Page, Ui, aqua, aqua_pages, general, icons, menu_bar, pages, platinum, recorder, welcome};
 use crate::frame::duration;
 
 pub const SIZE: (f32, f32) = (920.0, 660.0);
@@ -20,15 +20,34 @@ pub fn view(ui: &Ui, cx: &mut Cx<Ui>) -> El {
     cx.focus_ring(2.0, 1.0, skin.accent);
     // A frame of our own has its own buttons, so the traffic lights go.
     cx.set_titlebar(Titlebar::new(if framed { platinum::TITLE } else { BAR }).controls(!framed));
-    let frame = |inside: El| if skin.aqua_look() { aqua::window(&skin, "SpO2", inside) } else { platinum::window(ui, &skin, "SpO2", inside) };
     // Until the first questions are answered they are all there is.
     if ui.config.save_history.is_none() {
         let page = scroller("Welcome", 0.0).child(welcome::page(ui, &skin, cx.system_dark(), cx.accent()));
-        return if framed {
-            frame(col().key("welcome-page").child(page.pt(28.0)))
+        let inside = |page: El| col().key("welcome-page").child(page.pt(28.0));
+        return if skin.aqua_look() {
+            aqua::window(ui, &skin, "Welcome", None, inside(page))
+        } else if framed {
+            platinum::window(ui, &skin, "SpO2", inside(page))
         } else {
             made_of(ui, &skin, cx, col().key("window").fill(skin.window).child(el().key("bar").w_full().h(BAR).window_drag()).child(page))
         };
+    }
+    if skin.aqua_look() {
+        let (title, page) = match (ui.page, ui.shown()) {
+            (Page::Overview, Some(s)) => ("SpO2", aqua_pages::overview(ui, &skin, s)),
+            (page, s) => {
+                let made = match (page, &ui.frame, s) {
+                    (Page::General, ..) => aqua_pages::general(ui, &skin),
+                    (Page::MenuBar, ..) => menu_bar::page(ui, &skin),
+                    (Page::Recorder, Some(frame), _) => recorder::page(ui, &skin, frame),
+                    (page, Some(frame), Some(s)) => pages::metric(ui, &skin, page, frame, s),
+                    _ => pages::waiting(&skin),
+                };
+                let inside = col().key("page").w_full().px(20.0).pt(12.0).pb(20.0).child(made);
+                (page.name(), col().key("page-cell").child(aqua::scrolled(ui, page.name(), inside)))
+            }
+        };
+        return aqua::window(ui, &skin, title, Some(toolbar(ui, &skin)), page);
     }
     let page = match (ui.page, &ui.frame, ui.shown()) {
         (Page::General, ..) => general::page(ui, &skin, cx.system_dark(), cx.accent()),
@@ -46,9 +65,9 @@ pub fn view(ui: &Ui, cx: &mut Cx<Ui>) -> El {
             .w_full()
             .grow(1.0)
             .min_h(0.0)
-            .child(framed_list(ui, &skin))
+            .child(classic_list(ui, &skin))
             .child(scroller(ui.page.name(), 12.0).pt(7.0).child(page));
-        return frame(col().key("content").child(info_line(ui, &skin)).child(body));
+        return platinum::window(ui, &skin, "SpO2", col().key("content").child(info_line(ui, &skin)).child(body));
     }
     let main = col()
         .key("main")
@@ -91,13 +110,16 @@ fn groups(ui: &Ui) -> [(&'static str, Vec<Page>); 4] {
 pub fn pages(ui: &Ui) -> Vec<Page> { groups(ui).into_iter().flat_map(|(_, pages)| pages).collect() }
 
 /// The list of pages, whichever theme draws it. The arrows walk it, as they do a Finder list.
-fn list(key: &'static str) -> El {
-    col().key(key).role("tablist").label("Pages").on_key(|ui: &mut Ui, event: &KeyEvent, _: &mut Tx| {
+fn list(key: &'static str) -> El { walked(col().key(key)) }
+
+/// Lets the arrow keys walk the pages listed in `el`.
+fn walked(el: El) -> El {
+    el.role("tablist").label("Pages").on_key(|ui: &mut Ui, event: &KeyEvent, _: &mut Tx| {
         let all = pages(ui);
         let at = all.iter().position(|&p| p == ui.page).unwrap_or(0);
         let to = match event.key {
-            Key::Up => at.saturating_sub(1),
-            Key::Down => (at + 1).min(all.len() - 1),
+            Key::Up | Key::Left => at.saturating_sub(1),
+            Key::Down | Key::Right => (at + 1).min(all.len() - 1),
             _ => return false,
         };
         ui.go(all[to]);
@@ -119,6 +141,31 @@ fn entry(ui: &Ui, page: Page) -> El {
 
 /// What a page's row says at its end.
 fn reading(ui: &Ui, page: Page) -> String { ui.shown().map_or(String::new(), |s| pages::glance(page, s).0) }
+
+/// Aqua's pages: a picture and a name each across the top of the window.
+fn toolbar(ui: &Ui, skin: &Skin) -> El {
+    aqua::toolbar(walked(row().key("toolbar"))).children(pages(ui).into_iter().map(|page| {
+        let on = ui.page == page;
+        col()
+            // The page itself has the plain name.
+            .key(format!("{} item", page.name()))
+            .role("tab")
+            .label(page.name())
+            .checked(on)
+            .focusable(true)
+            .h_full()
+            .min_w(58.0)
+            .px(7.0)
+            .pt(4.0)
+            .gap(1.0)
+            .items_center()
+            .press(Color::BLACK.alpha(0.12))
+            .shape_with(move |size, _| if on { aqua::pressed_in(rune::Shape::new(), size) } else { rune::Shape::new() })
+            .on_press(move |ui: &mut Ui, _: &mut Tx| ui.go(page))
+            .child(aqua::icon(page, 32.0).opacity(if skin.active { 1.0 } else { 0.6 }))
+            .child(text(page.name()).key("name").font(skin.body()).color(if skin.active { Color::BLACK } else { skin.dim }).a11y_hidden())
+    }))
+}
 
 fn sidebar(ui: &Ui, skin: &Skin) -> El {
     let accent = if skin.active { skin.accent } else { skin.dim };
@@ -190,7 +237,7 @@ fn moment(ui: &Ui, skin: &Skin) -> El {
     if back { made.fill(skin.accent) } else { made }
 }
 
-/// The line under an old theme's title bar, as the Finder's windows had.
+/// The line under Classic's title bar, as the Finder's windows had.
 fn info_line(ui: &Ui, skin: &Skin) -> El {
     let mut line = row()
         .key("info")
@@ -198,7 +245,7 @@ fn info_line(ui: &Ui, skin: &Skin) -> El {
         .h(22.0)
         .center()
         .gap(22.0);
-    line = if skin.aqua_look() { aqua::toolbar(line) } else { line.border_sides([0.0, 0.0, 1.0, 0.0], Color::BLACK) };
+    line = line.border_sides([0.0, 0.0, 1.0, 0.0], Color::BLACK);
     let Some(frame) = &ui.frame else { return line };
     let mut words = pages::about(ui, ui.page, frame);
     if ui.page == Page::Overview {
@@ -216,14 +263,11 @@ fn info_line(ui: &Ui, skin: &Skin) -> El {
     line
 }
 
-/// The list of pages in the two old themes: Classic's sunken one, or Mail's blue one in Aqua.
-fn framed_list(ui: &Ui, skin: &Skin) -> El {
-    let aqua = skin.aqua_look();
-    let mut all = list("list").w_full().h_full().padding(if aqua { 0.0 } else { 1.0 });
+fn classic_list(ui: &Ui, skin: &Skin) -> El {
+    let mut all = list("list").w_full().h_full().padding(1.0);
     for (i, (_, group)) in groups(ui).into_iter().enumerate() {
         if i > 0 {
-            let line = if aqua { hex(0xc3cbd8) } else { hex(0xaaaaaa) };
-            all = all.child(row().key(format!("rule{i}")).w_full().h(9.0).px(4.0).center_y().child(el().key("line").w_full().h(1.0).fill(line)));
+            all = all.child(row().key(format!("rule{i}")).w_full().h(9.0).px(4.0).center_y().child(el().key("line").w_full().h(1.0).fill(hex(0xaaaaaa))));
         }
         for page in group {
             let on = ui.page == page;
@@ -236,18 +280,15 @@ fn framed_list(ui: &Ui, skin: &Skin) -> El {
             all = all.child(
                 entry(ui, page)
                     .h(24.0)
-                    .pl(if aqua { 10.0 } else { 5.0 })
-                    .pr(if aqua { 10.0 } else { 7.0 })
+                    .pl(5.0)
+                    .pr(7.0)
                     .gap(7.0)
                     .fill(face)
-                    .child(if aqua { icons::symbol(page.symbol(), 13.0, if on && skin.active { ink } else { hex(0x3d5a8c) }) } else { icons::art(page, 16.0) })
-                    .child(text(page.name()).key("name").grow(1.0).font(if on && aqua { skin.strong() } else { skin.body() }).color(ink).a11y_hidden())
+                    .child(icons::art(page, 16.0))
+                    .child(text(page.name()).key("name").grow(1.0).font(skin.body()).color(ink).a11y_hidden())
                     .child(text(reading(ui, page)).key("reading").font(skin.body()).color(ink).a11y_hidden()),
             );
         }
-    }
-    if aqua {
-        return el().key("list-cell").w(190.0).h_full().pt(6.0).fill(hex(0xe7edf6)).border_sides([0.0, 1.0, 0.0, 0.0], hex(0xa5a5a5)).child(all);
     }
     el().key("list-cell").w(190.0).h_full().pl(12.0).py(12.0).child(platinum::sunken(el().key("list-well").w_full().h_full().child(all)))
 }

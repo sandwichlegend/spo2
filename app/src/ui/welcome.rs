@@ -4,12 +4,15 @@ use rune::{Color, El, Tx, col, row, text};
 
 use super::parts::{main_button, note, section};
 use super::skin::Skin;
-use super::{Page, Ui, general};
+use super::{Page, Ui, aqua_pages, general};
 
 pub fn page(ui: &Ui, skin: &Skin, dark: bool, accent: Color) -> El {
     let on = ui.save_choice;
     let mut choices = general::saving(ui, skin, on, move |ui: &mut Ui, _: &mut Tx| ui.save_choice = !on);
     choices.extend(general::login(ui, skin));
+    if skin.aqua_look() {
+        choices = aqua_pages::set_up(ui, skin);
+    }
     let done = main_button(skin, "start", "Get started", |ui: &mut Ui, _: &mut Tx| {
         let save = ui.save_choice;
         ui.edit(|c| c.save_history = Some(save));

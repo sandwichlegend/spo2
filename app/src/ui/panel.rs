@@ -7,8 +7,8 @@ use super::pages::{by_cpu, glance, heat, memory_parts, process_name, verdict};
 use super::parts::{Mark, button, main_button, mark, meter};
 use super::platinum::{sunken, windoid};
 use super::recorder::measure_button;
-use super::skin::{Skin, hex};
-use super::{Page, Ui, aqua, icons, pages};
+use super::skin::Skin;
+use super::{Page, Ui, aqua, aqua_pages, icons, pages};
 use crate::engine::{Snapshot, known};
 use crate::frame::{Series, duration, percent, rate, watts};
 
@@ -36,11 +36,15 @@ fn surface(ui: &Ui, skin: &Skin, cx: &mut Cx<Ui>) -> El {
     let body = col().key("panel").role("dialog").label("SpO2").w_full();
     let body = match ui.shown() {
         None => body.padding(14.0).child(pages::waiting(skin)),
-        Some(s) if skin.framed() => framed(ui, skin, body, s),
+        Some(s) if skin.aqua_look() => return aqua_pages::menu(ui, skin, body, s),
+        Some(s) if skin.classic_look() => classic(ui, skin, body, s),
         Some(s) => native(ui, skin, body, s),
     };
-    if skin.framed() {
-        return if skin.aqua_look() { aqua::panel(body) } else { windoid(skin, body) };
+    if skin.aqua_look() {
+        return aqua::menu(body);
+    }
+    if skin.classic_look() {
+        return windoid(skin, body);
     }
     if let Some(plastic) = skin.plastic {
         return plastic.behind(body.clip_rounded(16.0), 16.0, ui.load(), cx.system_reduced_transparency());
@@ -58,7 +62,7 @@ fn head(ui: &Ui, skin: &Skin, sign: impl Fn(bool) -> El) -> El {
     let Some(frame) = &ui.frame else { return row() };
     let (calm, words, detail) = verdict(frame);
     let label = format!("{words}, {detail}. Open the recorder");
-    let title = text(words).key("words").truncate().font(skin.display(if skin.framed() { 12.0 } else { 14.0 }, 600.0)).color(skin.text).a11y_hidden();
+    let title = text(words).key("words").truncate().font(skin.display(if skin.classic_look() { 12.0 } else { 14.0 }, 600.0)).color(skin.text).a11y_hidden();
     let said = col().key("said").grow(1.0).flex_basis(0.0).min_w(0.0).gap(1.0).child(title).child(text(detail).key("detail").truncate().font(skin.small()).color(skin.dim).a11y_hidden());
     let ago = ui.ago_secs().map(|secs| {
         let chip = row().key("moment").role("status").h(22.0).px(9.0).center().gap(5.0).fill(skin.accent).radius(if skin.classic_look() { 0.0 } else { 11.0 });
@@ -158,11 +162,8 @@ fn native(ui: &Ui, skin: &Skin, body: El, s: &Snapshot) -> El {
         .child(foot)
 }
 
-/// The two old themes' popover: bars, then graphs, then a list.
-fn framed(ui: &Ui, skin: &Skin, body: El, s: &Snapshot) -> El {
+fn classic(ui: &Ui, skin: &Skin, body: El, s: &Snapshot) -> El {
     let used = |v: f32| vec![(known(v).unwrap_or(0.0) / 100.0, skin.series[0])];
-    let aqua = skin.aqua_look();
-    let icon = |page: Page| if aqua { icons::symbol(page.symbol(), 13.0, hex(0x3d5a8c)) } else { icons::art(page, 16.0) };
     let (level, color, _) = heat(skin, s);
     let mut bars = vec![
         (Page::Cpu, "CPU", used(s.cpu_usage)),
@@ -176,7 +177,7 @@ fn framed(ui: &Ui, skin: &Skin, body: El, s: &Snapshot) -> El {
     let bars = bars.into_iter().map(|(page, name, parts)| {
         let value = glance(page, s).0;
         opens(row().key(name).w_full().h(20.0).center_y().gap(7.0), page, format!("{name}: {value}"))
-            .child(icon(page))
+            .child(icons::art(page, 16.0))
             .child(text(name).key("name").w(48.0).font(skin.body()).color(skin.text))
             .child(el().key("bar-cell").grow(1.0).flex_basis(0.0).min_w(0.0).child(meter(skin, "bar", parts)))
             .child(row().key("value").w(36.0).justify_end().child(text(value).key("words").font(skin.display(12.0, 400.0)).color(skin.text)))
@@ -188,8 +189,7 @@ fn framed(ui: &Ui, skin: &Skin, body: El, s: &Snapshot) -> El {
             .child(row().key("words").w_full().justify_between().child(text(a).key("a").font(skin.small()).color(skin.dim)).child(text(b).key("b").font(skin.small()).color(skin.dim)))
     };
     let tasks = s.top_cpu().iter().take(BUSIEST).enumerate().map(|(i, task)| {
-        let face = if aqua && i % 2 == 1 { hex(0xedf3fe) } else { Color::TRANSPARENT };
-        row().key(format!("task{i}")).w_full().h(18.0).px(7.0).center_y().fill(face).child(process_name(skin, task)).child(text(by_cpu(task)).key("cpu").font(skin.body()).color(skin.text))
+        row().key(format!("task{i}")).w_full().h(18.0).px(7.0).center_y().child(process_name(skin, task)).child(text(by_cpu(task)).key("cpu").font(skin.body()).color(skin.text))
     });
     let foot = row()
         .key("foot")
@@ -204,14 +204,10 @@ fn framed(ui: &Ui, skin: &Skin, body: El, s: &Snapshot) -> El {
         .child(main_button(skin, "open", "Open", |ui: &mut Ui, _: &mut Tx| (ui.open_window)(Page::Overview)));
     body.padding(10.0)
         .gap(8.0)
-        .child(head(ui, skin, |calm| match (aqua, calm) {
-            (true, true) => mark(Mark::Dot, skin.good),
-            (true, false) => mark(Mark::Alert, skin.bad),
-            (false, _) => icons::art(Page::Overview, 32.0),
-        }))
+        .child(head(ui, skin, |_| icons::art(Page::Overview, 32.0)))
         .child(col().key("bars").w_full().children(bars))
         .child(opens(el().key("cpu-cell").w_full(), Page::Cpu, "CPU".into()).child(graph(ui, skin, "cpu", &[Series::Cpu], Fit::Tile).h(48.0)))
         .child(row().key("traffic").w_full().gap(8.0).child(traffic(Page::Network, "Network", NET, arrows(["↓", "↑"], [s.net_down, s.net_up]))).child(traffic(Page::Disk, "Disk", DISK, arrows(["R", "W"], [s.disk_read, s.disk_write]))))
-        .child(if aqua { aqua::list_box(col().key("tasks").w_full().children(tasks)) } else { sunken(col().key("tasks").w_full().children(tasks)) })
+        .child(sunken(col().key("tasks").w_full().children(tasks)))
         .child(foot)
 }

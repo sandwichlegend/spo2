@@ -27,10 +27,15 @@ pub enum Fit {
 /// History over the last [`HISTORY`] samples. The first series has a wash under its line. Pointing
 /// at any graph takes every reading on screen back to that moment, and all of them mark it.
 pub fn graph(ui: &Ui, skin: &Skin, key: &'static str, series: &'static [Series], fit: Fit) -> El {
-    let lines: Vec<Vec<f32>> = ui.frame.iter().flat_map(|f| series.iter().map(|&s| f.line(s, HISTORY))).collect();
+    let mut lines: Vec<Vec<f32>> = ui.frame.iter().flat_map(|f| series.iter().map(|&s| f.line(s, HISTORY))).collect();
     let bounds = scale(series, lines.iter().flatten().copied());
+    // Activity Monitor's own graph: the system's share in red, at the foot of the columns.
+    let stacked = skin.aqua_look() && series == [Series::Cpu];
+    if stacked {
+        lines.extend(ui.frame.iter().map(|f| (0..f.samples().min(HISTORY)).rev().map(|back| f.back(back).cpu_system).collect()));
+    }
     let name = series.iter().map(|s| s.name()).collect::<Vec<_>>().join(" and ");
-    plot(skin, key, lines, bounds, HISTORY, ui.back, fit)
+    plot(skin, key, lines, bounds, HISTORY, ui.back, fit, stacked)
         .role("img")
         .label(format!("{name} over the last {HISTORY} readings"))
         .on_pointer_move_local(|ui: &mut Ui, at, _: &mut Tx| ui.rewind(Some(points_back(at.x, at.w, HISTORY))))
@@ -48,7 +53,7 @@ pub fn day_graph(ui: &Ui, skin: &Skin, series: &[Series], points: &[Option<&Minu
         series.iter().map(|&s| points.iter().map(|m| m.map_or(f32::NAN, |m| m.read(s))).collect()).collect();
     let bounds = scale(series, lines.iter().flatten().copied());
     let count = points.len();
-    plot(skin, "day-graph", lines, bounds, count, ui.day_back, Fit::Page)
+    plot(skin, "day-graph", lines, bounds, count, ui.day_back, Fit::Page, false)
         .role("img")
         .label(label)
         .on_pointer_move_local(move |ui: &mut Ui, at, _: &mut Tx| ui.rewind_day(Some(points_back(at.x, at.w, count))))
@@ -64,11 +69,12 @@ fn points_back(x: f32, width: f32, count: usize) -> usize {
     ((1.0 - x / width.max(1.0)).clamp(0.0, 1.0) * (count - 1) as f32).round() as usize
 }
 
-fn plot(skin: &Skin, key: &'static str, lines: Vec<Vec<f32>>, bounds: (f32, f32), span: usize, back: Option<usize>, fit: Fit) -> El {
+#[allow(clippy::too_many_arguments)]
+fn plot(skin: &Skin, key: &'static str, lines: Vec<Vec<f32>>, bounds: (f32, f32), span: usize, back: Option<usize>, fit: Fit, stacked: bool) -> El {
     let look = *skin;
     el().key(key).w_full().shape_with(move |size, _| {
         match look.theme {
-            Theme::Aqua => aqua::blocks(size, &lines, bounds, span, back),
+            Theme::Aqua => aqua::blocks(size, &lines, bounds, span, back, stacked),
             Theme::Classic => stepped(size, &lines, bounds, span, back, fit),
             Theme::Native | Theme::Bondi => smooth(&look, size, &lines, bounds, span, back, fit),
         }
@@ -262,7 +268,7 @@ pub fn ring(skin: &Skin, key: &'static str, size: f32, dial: bool, parts: Vec<(f
 }
 
 /// Points along a circle from one angle to another, in radians clockwise from three o'clock.
-fn arc(centre: [f32; 2], r: f32, from: f32, to: f32) -> Vec<[f32; 2]> {
+pub fn arc(centre: [f32; 2], r: f32, from: f32, to: f32) -> Vec<[f32; 2]> {
     // A point for every two points of arc keeps the curve smooth.
     let steps = (((to - from).abs() * r / 2.0).ceil() as usize).max(2);
     (0..=steps)
