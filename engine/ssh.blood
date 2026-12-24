@@ -16,11 +16,15 @@ priv const PROBE_SPO2: str = r#"printf '__SPO2_VER__\t'; "$SPO2" --version 2>&1 
 "$SPO2" stream --once 2>&1"#
 
 /// Checks the copy before it replaces a working one, as a lost connection leaves half a file.
-priv const INSTALL_SPO2: str = r#"mkdir -p "$HOME/.local/bin" &&
-cat > "$HOME/.local/bin/spo2.part" &&
-chmod 0755 "$HOME/.local/bin/spo2.part" &&
-"$HOME/.local/bin/spo2.part" --version &&
-mv -f "$HOME/.local/bin/spo2.part" "$HOME/.local/bin/spo2""#
+priv const INSTALL_SPO2: str = r#"dir="$HOME/.local/bin"
+part="$dir/spo2.part.$$"
+mkdir -p "$dir" &&
+cat > "$part" &&
+[ $(wc -c < "$part") -eq SIZE ] &&
+chmod 0755 "$part" &&
+version=$("$part" --version) &&
+mv -f "$part" "$dir/spo2" || { rm -f "$part"; exit 1; }
+printf '%s\n' "$version""#
 
 priv const NO_SPO2: str = "__SPO2_MISSING__"
 
@@ -387,7 +391,7 @@ pub fn install_remote(home: str, target: str, system: System) -> str needs { std
     let bytes = std.sys.Fs.read(binary) catch {
         std.sys.IoError { kind, .. } => fail Failure.nothing("can't read $binary: ${std.sys.IoKind.message(kind)}"),
     }
-    let child = start_script(home, target, INSTALL_SPO2, .Pipe, .Capture)?
+    let child = start_script(home, target, INSTALL_SPO2.replace("SIZE", "${bytes.len()}"), .Pipe, .Capture)?
     // When the other end stops reading, what it said is worth more than this.
     let _ = try { std.sys.IoChild.write_all(mut child, bytes.view_of())?; true } catch { std.sys.IoError { .. } => false }
     let out = finish(move child, "ssh")?
