@@ -406,46 +406,36 @@ fn day(ui: &Ui, skin: &Skin, page: Page, frame: &Frame) -> El {
     let points = points(&frame.day, end, length, plotted[0]);
     let read = |m: &Minute| plotted.iter().map(|&s| s.words(m.read(s))).collect::<Vec<_>>().join(", ");
     let picked = ui.day_back.and_then(|back| points.len().checked_sub(back + 1)).and_then(|at| points[at]);
+    let peak = points.iter().flatten().filter(|m| m.read(plotted[0]).is_finite()).max_by(|a, b| a.read(plotted[0]).total_cmp(&b.read(plotted[0])));
     let words = match ui.day_back.and_then(|back| points.len().checked_sub(back + 1)) {
         Some(_) => picked.map_or("Nothing was recorded then".into(), |m| {
             let who = m.busiest.iter().filter(|_| page == Page::Cpu).map(|name| format!(" · {name}")).collect::<String>();
             format!("{} · {}{who}", short_time(time_of(m.at)), read(m))
         }),
-        None => {
-            let peak = points.iter().flatten().filter(|m| m.read(plotted[0]).is_finite()).max_by(|a, b| a.read(plotted[0]).total_cmp(&b.read(plotted[0])));
-            peak.map_or("Nothing recorded yet".into(), |m| format!("Peak {} at {}", plotted[0].words(m.read(plotted[0])), short_time(time_of(m.at))))
-        }
+        None => peak.map_or("Nothing recorded yet".into(), |m| format!("Peak {} at {}", plotted[0].words(m.read(plotted[0])), short_time(time_of(m.at)))),
     };
     let shown = points.iter().flatten().flat_map(|m| plotted.iter().map(|&s| m.read(s)));
     let bounds = scale(plotted, shown);
     let title = format!("Last {}", hours(length));
     let graph = day_graph(ui, skin, plotted, &points, format!("{}, {}", page.name(), title.to_lowercase()));
     let mut body = vec![framed(skin, 56.0, graph, bounds, plotted[0], hours_foot(skin, end, length))];
-    if page == Page::Network
-        && let Some(m) = picked
-        && !m.apps.is_empty()
-    {
-        body.push(minute_apps_line(skin, &m.apps));
+    // The line stays while the pointer moves, so the page below keeps still.
+    if page == Page::Network && points.iter().flatten().any(|m| !m.apps.is_empty()) {
+        let told = if ui.day_back.is_some() { picked } else { peak.copied() };
+        body.push(minute_apps_line(skin, told.map_or(&[], |m| &m.apps)));
     }
     section(skin, "day", &title, words, body)
 }
 
-/// The apps active in one minute, with their rates, wrapping cleanly between apps.
+/// The three busiest apps of one minute, on one line.
 fn minute_apps_line(skin: &Skin, apps: &[AppRate]) -> El {
-    let mut line = row().key("minute-apps").w_full().flex_wrap().gap(4.0);
-    for (i, app) in apps.iter().enumerate() {
-        let (down, up) = (app.down >= 500.0, app.up >= 500.0);
-        let words = match (down, up) {
-            (true, false) => format!("{} ↓ {}", app.name, per_second(app.down)),
-            (false, true) => format!("{} ↑ {}", app.name, per_second(app.up)),
-            _ => format!("{} ↓ {} ↑ {}", app.name, per_second(app.down), per_second(app.up)),
-        };
-        if i > 0 {
-            line = line.child(text("·").key(format!("sep{i}")).font(skin.small()).color(skin.dim).a11y_hidden());
-        }
-        line = line.child(text(words).key(format!("app{i}")).font(skin.small()).color(skin.dim));
-    }
-    line
+    let told = apps.iter().take(3).map(|app| match (app.down >= 500.0, app.up >= 500.0) {
+        (true, false) => format!("{} ↓ {}", app.name, per_second(app.down)),
+        (false, true) => format!("{} ↑ {}", app.name, per_second(app.up)),
+        _ => format!("{} ↓ {} ↑ {}", app.name, per_second(app.down), per_second(app.up)),
+    });
+    let words = if apps.is_empty() { "No app traffic recorded".into() } else { told.collect::<Vec<_>>().join(" · ") };
+    text(words).key("minute-apps").w_full().truncate().font(skin.small()).color(skin.dim)
 }
 
 /// A small disclosure triangle pointing right when closed and down when open.
