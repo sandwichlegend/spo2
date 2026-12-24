@@ -29,7 +29,7 @@ pub struct Connection {
     pub down: u64,
     #[serde(deserialize_with = "or_default")]
     pub up: u64,
-    /// When the app was first and last seen connected to it, in seconds since 1970.
+    /// When the app first and last connected to it or exchanged bytes with it, in seconds since 1970.
     #[serde(deserialize_with = "or_default")]
     pub first: u64,
     #[serde(deserialize_with = "or_default")]
