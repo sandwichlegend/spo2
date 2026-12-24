@@ -9,7 +9,7 @@ use super::skin::{Skin, hex};
 use super::{Page, Ui, aqua_pages, icons};
 use crate::engine::{Snapshot, Task, known};
 use crate::frame::{
-    Frame, HISTORY, Series, degrees, duration, ghz, hours, memory, memory_percent, percent, rate, rpm, scale, storage, uptime, watts,
+    Frame, HISTORY, Series, degrees, duration, ghz, hours, memory, memory_percent, per_second, percent, rpm, scale, storage, uptime, watts,
 };
 use crate::history::{Minute, minute_of, points, time_of};
 use crate::mac::{chip, short_time};
@@ -57,8 +57,6 @@ pub fn verdict(frame: &Frame) -> (bool, String, String) {
     };
     (true, "All clear".into(), detail)
 }
-
-fn per_second(v: f32) -> String { rate(v) + "/s" }
 
 /// What a page's metric reads now: the one number, and two things about it.
 pub fn glance(page: Page, s: &Snapshot) -> (String, [String; 2]) {
@@ -282,14 +280,25 @@ pub fn metric(ui: &Ui, skin: &Skin, page: Page, frame: &Frame, s: &Snapshot) -> 
             ]);
         }
         Page::Sensors => {
-            let mut list = if aqua { vec![] } else { vec![("CPU", degrees(s.cpu_temp)), ("GPU", degrees(s.gpu_temp))] };
+            let mut list: Vec<(String, String)> = if aqua && s.temps().is_empty() {
+                vec![]
+            } else {
+                s.temperatures().into_iter().map(|(name, v)| (name.to_owned(), degrees(v))).collect()
+            };
             let names = ["Fan 1", "Fan 2", "Fan 3", "Fan 4", "Fan 5", "Fan 6", "Fan 7", "Fan 8"];
             let many = s.fans().len() > 1;
-            for (&speed, name) in s.fans().iter().zip(names) {
-                list.push((if many { name } else { "Fan" }, if speed < 1.0 { "Off".into() } else { rpm(speed) }));
-            }
             if !aqua || many {
-                fact(if aqua { "Fans" } else { "Temperatures and fans" }, vec![], list);
+                for (&speed, name) in s.fans().iter().zip(names) {
+                    list.push((if many { name } else { "Fan" }.to_owned(), if speed < 1.0 { "Off".into() } else { rpm(speed) }));
+                }
+            }
+            if !list.is_empty() {
+                let title = match (aqua, s.temps().is_empty(), many) {
+                    (true, true, _) => "Fans",
+                    (true, false, false) => "Temperatures",
+                    _ => "Temperatures and fans",
+                };
+                body.push(section(skin, "details", title, String::new(), vec![facts(skin, list)]));
             }
             let mut list = vec![("Whole Mac", watts(s.system_watts)), ("GPU", watts(s.gpu_watts))];
             if known(s.cpu_watts).is_some() {

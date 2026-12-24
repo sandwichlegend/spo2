@@ -116,8 +116,11 @@ fn native(ui: &Ui, skin: &Skin, body: El, s: &Snapshot) -> El {
             .children((!name.is_empty()).then(|| text(name.to_owned()).key("name").font(skin.body()).color(skin.dim)))
             .child(text(value).key("value").font(skin.strong()).color(ink))
     };
-    let temps = [("CPU", s.cpu_temp), ("GPU", s.gpu_temp)].into_iter().filter(|(_, v)| known(*v).is_some());
-    let mut sensors: Vec<(String, El)> = temps.map(|(name, v)| (format!("{name} {}", degrees(v)), reading(name.into(), "thermometer.medium", name, degrees(v), heat_ink(skin, v, skin.text)))).collect();
+    let temps = s.temperatures().into_iter().filter(|(_, v)| known(*v).is_some());
+    let mut sensors: Vec<(String, El)> = temps
+        .enumerate()
+        .map(|(i, (name, v))| (format!("{name} {}", degrees(v)), reading(format!("temp{i}"), "thermometer.medium", name, degrees(v), heat_ink(skin, v, skin.text))))
+        .collect();
     sensors.extend(s.fans().iter().enumerate().filter(|(_, v)| known(**v).is_some()).map(|(i, &v)| {
         let value = if v < 1.0 { "Off".into() } else { rpm(v) };
         (format!("fan {value}"), reading(format!("fan{i}"), "fan", "", value, skin.text))
