@@ -120,16 +120,6 @@ pub struct Snapshot {
     top_network: Vec<Task>
 }
 
-/// One process at the previous sample. `start` tells a reused pid from the process that had it.
-@derive(Copy)
-@repr(C)
-pub struct TaskMark {
-    pid: i32
-    pad: u32
-    start: u64
-    ticks: u64
-}
-
 pub fn empty_sensor_groups() -> Vec<Vec<u32>> {
     [[], [], [], [], [], []]
 }
@@ -153,12 +143,11 @@ pub struct State {
     interface_traffic: Map<str, Traffic>
     disk_read: u64
     disk_write: u64
-    mark_count: u64
     kinds: [u8; 64]
     ticks: [u32; 256]
     clocks: [u32; 96]
     sensors: Vec<Vec<u32>>
-    marks: [TaskMark; 4096]
+    marks: Map<i32, ProcessCounters>
     /// macOS: the IOReport subscription and SMC connection the first sample opens.
     handles: darwin.Handles
     linux: LinuxState
@@ -169,9 +158,9 @@ pub fn new_state() -> State {
     State {
         ready: 0, host: 0, cpus: 0, timebase_numer: 0, timebase_denom: 0, fan_count: 0,
         taken_ns: 0, tasks_ns: 0, net_down: 0, net_up: 0, interface_traffic: Map.new(),
-        disk_read: 0, disk_write: 0, mark_count: 0,
+        disk_read: 0, disk_write: 0,
         kinds: [0u8; 64], ticks: [0u32; 256], clocks: [0u32; 96], sensors: empty_sensor_groups(),
-        marks: [TaskMark { pid: 0, pad: 0, start: 0, ticks: 0 }; 4096],
+        marks: Map.new(),
         handles: darwin.Handles {},
         linux: new_linux_state(),
     }

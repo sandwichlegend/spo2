@@ -78,12 +78,6 @@ priv struct LinuxMemory {
     swap_used: u64
 }
 
-@derive(Copy, Eq)
-priv struct DiskIO {
-    read: u64
-    written: u64
-}
-
 priv fn is_digits(s: str) -> bool {
     if s.is_empty() { return false }
     for i in 0..s.len() {
@@ -298,8 +292,25 @@ priv fn total_traffic(by_name: Map<str, Traffic>, allowed: Set<str>) -> Traffic 
     sum
 }
 
-priv fn parse_diskstats(text: str, disks: Set<str>) -> DiskIO {
-    let sum = DiskIO { read: 0, written: 0 }
+priv fn parse_process_io(text: str) -> Option<Disk> {
+    let read_bytes: Option<u64> = .None
+    let write_bytes: Option<u64> = .None
+    for line in text.lines() {
+        if line.starts_with("read_bytes:") {
+            read_bytes = parse_opt_u64(line[11..line.len()])
+        } else if line.starts_with("write_bytes:") {
+            write_bytes = parse_opt_u64(line[12..line.len()])
+        }
+    }
+    if read_bytes is .Some(read) && write_bytes is .Some(written) {
+        .Some(Disk { read, written })
+    } else {
+        .None
+    }
+}
+
+priv fn parse_diskstats(text: str, disks: Set<str>) -> Disk {
+    let sum = Disk { read: 0, written: 0 }
     for line in text.lines() {
         let w = fields(line.trim())
         if w.len() < 10 { continue }
@@ -651,27 +662,32 @@ priv fn read_tasks_linux(mut st: State, mut out: Snapshot, now: u64) needs { std
     st.tasks_ns = now
     let procs = processes_linux()
     out.task_total = procs.len()
-    let before: Map<i32, TaskMark> = Map.new()
-    for m in st.marks[0..st.mark_count] { before.insert(m.pid, m) }
-    st.mark_count = 0
+    let next_marks: Map<i32, ProcessCounters> = Map.new()
     for p in procs {
-        let mark = TaskMark { pid: p.pid, pad: 0, start: p.start, ticks: p.cpu_ns }
-        let cpu: f32 = 0.0
-        if !first && span_ns > 0 && before.get_view(p.pid) is .Some(old) && old.start == mark.start {
-            cpu = (advance(mark.ticks, old.ticks).to_f64() * 100.0 / span_ns.to_f64()).to_f32()
+        let disk: Option<Disk> = if read_optional_text("/proc/${p.pid}/io") is .Some(io_text) {
+            parse_process_io(io_text)
+        } else {
+            .None
         }
-        if st.mark_count < MAX_TASKS {
-            st.marks[st.mark_count] = mark
-            st.mark_count += 1
-        }
+        let counters = ProcessCounters { start: p.start, cpu_ns: p.cpu_ns, disk, net: .None }
+        let before: Option<ProcessCounters> = if first { .None } else { st.marks.lookup(p.pid) }
+        let r = process_rates(counters, before, span_ns)
+        next_marks.insert(p.pid, counters)
         let t = empty_task()
         t.pid = p.pid
-        t.cpu = cpu
+        t.cpu = r.cpu
         t.memory = p.memory
+        t.disk_read = r.disk_read
+        t.disk_write = r.disk_write
+        t.net_down = r.net_down
+        t.net_up = r.net_up
         for i in 0..32u64 { t.name[i] = p.name[i] }
         keep_top(mut out.top_cpu, TOP_TASKS, t, |t: Task| -> f64 { t.cpu.to_f64() })
         keep_top(mut out.top_memory, TOP_TASKS, t, |t: Task| -> f64 { t.memory.to_f64() })
+        keep_top(mut out.top_disk, TOP_TASKS, t, |t: Task| -> f64 { t.disk_read.to_f64() + t.disk_write.to_f64() })
+        keep_top(mut out.top_network, TOP_TASKS, t, |t: Task| -> f64 { t.net_down.to_f64() + t.net_up.to_f64() })
     }
+    st.marks = next_marks
 }
 
 priv fn sample_linux(mut st: State, mut out: Snapshot, with_tasks: bool) needs { LinuxCalls, Posix, std.sys.Fs, std.sys.Clock } {
@@ -741,7 +757,12 @@ test "linux: diskstats ignores partitions and virtual devices" {
     let text = " 259 0 nvme0n1 1 0 100 0 2 0 200 0 0 0 0\n 259 1 nvme0n1p1 1 0 100 0 2 0 200 0 0 0 0\n 253 0 dm-0 1 0 100 0 2 0 200 0 0 0 0\n"
     let disks: Set<str> = Set.new()
     disks.insert("nvme0n1")
-    assert parse_diskstats(text, disks) == DiskIO { read: 51200, written: 102400 }
+    assert parse_diskstats(text, disks) == Disk { read: 51200, written: 102400 }
+}
+
+test "linux: process io reads read_bytes and write_bytes" {
+    assert parse_process_io("rchar: 99\nwchar: 88\nread_bytes: 4096\nwrite_bytes: 8192\n") == .Some(Disk { read: 4096, written: 8192 })
+    assert parse_process_io("") is .None
 }
 
 test "linux: rapl energy delta handles wrap and missing max range" {

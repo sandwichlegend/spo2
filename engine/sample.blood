@@ -7,7 +7,10 @@ priv const VM_WORDS: u64 = 104
 priv const CTL_NET: i32 = 4
 priv const PF_ROUTE: i32 = 17
 priv const NET_RT_IFLIST2: i32 = 6
-priv const RUSAGE_SIZE: u64 = 96
+priv const RUSAGE_INFO_V6: i32 = 6
+priv const RUSAGE_V6_SIZE: u64 = 464
+priv const RUSAGE_DISK_READ: u64 = 144
+priv const RUSAGE_DISK_WRITTEN: u64 = 152
 priv const STATFS_SIZE: u64 = 2168
 
 pub shareable extern service Kernel {
@@ -46,7 +49,6 @@ pub struct Hardware {
 }
 
 /// One process this user may inspect.
-@derive(Copy)
 pub struct RawTask {
     pid: i32
     /// Tells a reused pid from the process that had it.
@@ -54,6 +56,8 @@ pub struct RawTask {
     /// CPU time in Mach ticks.
     ticks: u64
     memory: u64
+    disk: Option<Disk> = .None
+    net: Option<Traffic> = .None
 }
 
 @derive(Copy)
@@ -98,7 +102,7 @@ pub struct Raw {
     task_total: u64 = 0
 }
 
-pub layer Counters.Live: Counters needs { Kernel, darwin.Apple, Posix } {
+pub layer Counters.Live: Counters needs { Kernel, darwin.Apple, Posix, std.sys.Process } {
     fn discover(mut handles: darwin.Handles) -> Hardware { discover_live(mut handles) }
     fn read(mut st: State, with_tasks: bool) -> Raw { read_live(mut st, with_tasks) }
     fn name(pid: i32, mut out: [u8]) { let _ = Kernel.name(pid, mut out, out.len().to_u32()) }
@@ -150,7 +154,21 @@ priv fn read_traffic() -> (Traffic, Map<str, Traffic>) needs { Kernel } {
     (Traffic { down: 0, up: 0 }, Map.new())
 }
 
-priv fn read_live(mut st: State, with_tasks: bool) -> Raw needs { Kernel, darwin.Apple, Posix } {
+/// One-shot per-process socket totals from `/usr/bin/nettop`. None when missing or failing.
+priv fn read_nettop() -> Option<Map<i32, Traffic>> needs { std.sys.Process } {
+    let cmd = std.sys.Command {
+        program: "/usr/bin/nettop",
+        args: ["-P", "-L", "1", "-n", "-x", "-J", "bytes_in,bytes_out"],
+        cwd: "",
+        stdout: .Capture,
+        stderr: .Null,
+        timeout_ns: 0,
+    }
+    let done = std.sys.Process.run_status(cmd) catch { std.sys.IoError { .. } => return .None }
+    if done.status is .Code(0) { .Some(parse_nettop(done.stdout)) } else { .None }
+}
+
+priv fn read_live(mut st: State, with_tasks: bool) -> Raw needs { Kernel, darwin.Apple, Posix, std.sys.Process } {
     let raw: Raw = Raw { now_ns: darwin.now_ns() }
     let ticks: [u32; 256] = [0u32; 256]
     let cpus: u64 = std.num.min(darwin.cpu_ticks(st.host, mut ticks), MAX_CPUS)
@@ -213,12 +231,25 @@ priv fn read_live(mut st: State, with_tasks: bool) -> Raw needs { Kernel, darwin
         let answered: i32 = Kernel.pids(mut pids, (MAX_TASKS * 4).to_i32())
         let n: u64 = if answered > 0 { std.num.min(answered.to_u64(), MAX_TASKS) } else { 0 }
         raw.task_total = n
-        let use: std.bytes.Bytes = std.bytes.Bytes.zeroed(RUSAGE_SIZE)
+        let net: Option<Map<i32, Traffic>> = read_nettop()
+        let use: std.bytes.Bytes = std.bytes.Bytes.zeroed(RUSAGE_V6_SIZE)
         for pid in pids.view_of()[0..n] {
-            let use_slice: [u8] = use.slice_mut(0, RUSAGE_SIZE)
-            if pid <= 0 || Kernel.usage(pid, 0, mut use_slice) != 0 { continue }
+            let use_slice: [u8] = use.slice_mut(0, RUSAGE_V6_SIZE)
+            if pid <= 0 || Kernel.usage(pid, RUSAGE_INFO_V6, mut use_slice) != 0 { continue }
             let r: [u8] = use.view_of()
-            raw.tasks.push(RawTask { pid, start: le_u64(r, 80), ticks: le_u64(r, 16) + le_u64(r, 24), memory: le_u64(r, 72) })
+            let proc_net: Option<Traffic> = if net is .Some(by_pid) {
+                .Some(by_pid.lookup(pid) ?? Traffic { down: 0, up: 0 })
+            } else {
+                .None
+            }
+            raw.tasks.push(RawTask {
+                pid,
+                start: le_u64(r, 80),
+                ticks: le_u64(r, 16) + le_u64(r, 24),
+                memory: le_u64(r, 72),
+                disk: .Some(Disk { read: le_u64(r, RUSAGE_DISK_READ), written: le_u64(r, RUSAGE_DISK_WRITTEN) }),
+                net: proc_net,
+            })
         }
     }
     raw
@@ -341,34 +372,37 @@ priv fn take_devices(mut out: Snapshot, raw: Raw) {
     if raw.battery is .Some(b) { decode_battery(mut out, b[0..11]) }
 }
 
-/// Ranks processes by CPU and by memory footprint. macOS refuses the details of other users'
-/// processes, so those are counted in `task_total` and not ranked.
+/// Ranks processes by CPU, memory footprint, disk and network. macOS refuses the details of
+/// other users' processes, so those are counted in `task_total` and not ranked.
 priv fn take_tasks(mut st: State, mut out: Snapshot, raw: Raw) {
     // Tasks may be sampled less often than everything else, so they keep their own clock.
     let first: bool = st.tasks_ns == 0
     let span_ns: u64 = advance(raw.now_ns, st.tasks_ns)
     st.tasks_ns = raw.now_ns
     out.task_total = raw.task_total
-    let before: Map<i32, TaskMark> = Map.new()
-    for m in st.marks[0..st.mark_count] { before.insert(m.pid, m) }
-    st.mark_count = 0
+    let numer: u64 = st.timebase_numer.to_u64()
+    let denom: u64 = if st.timebase_denom == 0 { 1 } else { st.timebase_denom.to_u64() }
+    let next_marks: Map<i32, ProcessCounters> = Map.new()
     for p in raw.tasks {
-        if st.mark_count >= MAX_TASKS { break }
-        let mark: TaskMark = TaskMark { pid: p.pid, pad: 0, start: p.start, ticks: p.ticks }
-        let cpu: f32 = 0.0
-        if !first && span_ns > 0 && before.get_view(p.pid) is .Some(old) && old.start == mark.start {
-            let ns: f64 = advance(mark.ticks, old.ticks).to_f64() * st.timebase_numer.to_f64() / st.timebase_denom.to_f64()
-            cpu = (ns * 100.0 / span_ns.to_f64()).to_f32()
-        }
-        st.marks[st.mark_count] = mark
-        st.mark_count += 1
+        let cpu_ns: u64 = p.ticks / denom * numer + p.ticks % denom * numer / denom
+        let counters: ProcessCounters = ProcessCounters { start: p.start, cpu_ns, disk: p.disk, net: p.net }
+        let before: Option<ProcessCounters> = if first { .None } else { st.marks.lookup(p.pid) }
+        let r: ProcessRates = process_rates(counters, before, span_ns)
+        next_marks.insert(p.pid, counters)
         let t: Task = empty_task()
         t.pid = p.pid
-        t.cpu = cpu
+        t.cpu = r.cpu
         t.memory = p.memory
+        t.disk_read = r.disk_read
+        t.disk_write = r.disk_write
+        t.net_down = r.net_down
+        t.net_up = r.net_up
         keep_top(mut out.top_cpu, TOP_TASKS, t, |t: Task| -> f64 { t.cpu.to_f64() })
         keep_top(mut out.top_memory, TOP_TASKS, t, |t: Task| -> f64 { t.memory.to_f64() })
+        keep_top(mut out.top_disk, TOP_TASKS, t, |t: Task| -> f64 { t.disk_read.to_f64() + t.disk_write.to_f64() })
+        keep_top(mut out.top_network, TOP_TASKS, t, |t: Task| -> f64 { t.net_down.to_f64() + t.net_up.to_f64() })
     }
+    st.marks = next_marks
 }
 
 priv fn sample_mac(mut st: State, mut out: Snapshot, with_tasks: bool) needs { Counters } {
@@ -388,6 +422,8 @@ priv fn sample_mac(mut st: State, mut out: Snapshot, with_tasks: bool) needs { C
         take_tasks(mut st, mut out, raw)
         for t in mut out.top_cpu { Counters.name(t.pid, mut t.name) }
         for t in mut out.top_memory { Counters.name(t.pid, mut t.name) }
+        for t in mut out.top_disk { Counters.name(t.pid, mut t.name) }
+        for t in mut out.top_network { Counters.name(t.pid, mut t.name) }
     }
     st.taken_ns = raw.now_ns
 }

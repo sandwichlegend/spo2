@@ -120,6 +120,55 @@ test "the busiest and largest processes are ranked and named" {
     assert after.top_memory[0].pid == 2 && after.top_memory[1].pid == 3 && after.top_memory[2].pid == 1
 }
 
+test "process disk and network rates rank and handle vanished or uncounted pids" {
+    let st: State = new_state()
+    let first = sample_with(mut st, two_cores(), Raw {
+        now_ns: seconds(10),
+        tasks: [
+            RawTask { pid: 10, start: 1, ticks: 0, memory: 100, disk: .Some(Disk { read: 1000, written: 500 }), net: .Some(Traffic { down: 200, up: 400 }) },
+            RawTask { pid: 11, start: 2, ticks: 0, memory: 100, disk: .Some(Disk { read: 0, written: 0 }), net: .Some(Traffic { down: 5000, up: 100 }) },
+            RawTask { pid: 12, start: 3, ticks: 0, memory: 100, disk: .Some(Disk { read: 100, written: 100 }), net: .Some(Traffic { down: 100, up: 100 }) },
+        ],
+    })
+    assert first.top_disk.is_empty() && first.top_network.is_empty()
+    assert std.f32.is_nan(first.top_memory[0].disk_read) && std.f32.is_nan(first.top_memory[0].net_down)
+
+    // Pid 12 vanished; pid 13 is new; pid 11 closed a connection so its net down dropped.
+    let second = sample_with(mut st, two_cores(), Raw {
+        now_ns: seconds(12),
+        tasks: [
+            RawTask { pid: 10, start: 1, ticks: 0, memory: 100, disk: .Some(Disk { read: 5000, written: 1500 }), net: .Some(Traffic { down: 600, up: 400 }) },
+            RawTask { pid: 11, start: 2, ticks: 0, memory: 100, disk: .Some(Disk { read: 0, written: 1000 }), net: .Some(Traffic { down: 1000, up: 1100 }) },
+            RawTask { pid: 13, start: 4, ticks: 0, memory: 100, disk: .Some(Disk { read: 9000, written: 9000 }), net: .Some(Traffic { down: 9000, up: 9000 }) },
+        ],
+    })
+    assert second.top_disk.len() == 2
+    assert second.top_disk[0].pid == 10 && second.top_disk[0].disk_read == 2000.0 && second.top_disk[0].disk_write == 500.0 && second.top_disk[0].display_name() == "p10"
+    assert second.top_disk[1].pid == 11 && second.top_disk[1].disk_read == 0.0 && second.top_disk[1].disk_write == 500.0 && second.top_disk[1].display_name() == "p11"
+    assert second.top_network.len() == 2
+    assert second.top_network[0].pid == 11 && second.top_network[0].net_down == 0.0 && second.top_network[0].net_up == 500.0 && second.top_network[0].display_name() == "p11"
+    assert second.top_network[1].pid == 10 && second.top_network[1].net_down == 200.0 && second.top_network[1].net_up == 0.0 && second.top_network[1].display_name() == "p10"
+    let found_newbie: bool = false
+    for t in second.top_memory {
+        if t.pid == 13 {
+            assert std.f32.is_nan(t.disk_read) && std.f32.is_nan(t.net_down)
+            found_newbie = true
+        }
+    }
+    assert found_newbie
+
+    // Without nettop, every network rate is null and top_network is empty, while disk stays.
+    let no_net = sample_with(mut st, two_cores(), Raw {
+        now_ns: seconds(14),
+        tasks: [
+            RawTask { pid: 10, start: 1, ticks: 0, memory: 100, disk: .Some(Disk { read: 9000, written: 1500 }), net: .None },
+        ],
+    })
+    assert no_net.top_network.is_empty()
+    assert no_net.top_disk.len() == 1 && no_net.top_disk[0].disk_read == 2000.0
+    assert std.f32.is_nan(no_net.top_disk[0].net_down) && std.f32.is_nan(no_net.top_disk[0].net_up)
+}
+
 test "missing sensors, fans, GPU and battery read as missing, never zero" {
     let st: State = new_state()
     let bare: Hardware = Hardware { kinds: ['P'] }
