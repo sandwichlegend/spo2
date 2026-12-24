@@ -1,0 +1,3 @@
+# Rust brings its own linker and C library for this target, so a Mac needs nothing else.
+[target.x86_64-unknown-linux-musl]
+linker = "rust-lld"

@@ -1,0 +1,20 @@
+[package]
+name = "spo2-engine"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+description = "The spo2 server and command line"
+
+[[bin]]
+name = "spo2"
+path = "src/main.rs"
+
+[dependencies]
+libc = "0.2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+[profile.release]
+lto = true
+codegen-units = 1
+strip = true

@@ -1,0 +1,94 @@
+//! The settings the server and `spo2 history` read from `config.json`, and small file helpers.
+
+use std::fs::{self, OpenOptions};
+use std::io::{self, Write};
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+use std::path::{Path, PathBuf};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use serde::Deserialize;
+
+use crate::machine;
+
+pub const LONGEST_HISTORY: u32 = 30 * 24;
+/// Only the user may read what names their processes.
+pub const PRIVATE: u32 = 0o600;
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Settings {
+    pub interval_secs: u32,
+    pub save_history: bool,
+    pub history_hours: u32,
+}
+
+#[derive(Deserialize)]
+#[serde(default)]
+struct Raw {
+    interval_secs: u32,
+    save_history: Option<bool>,
+    history_hours: u32,
+}
+
+impl Default for Raw {
+    fn default() -> Self { Self { interval_secs: 2, save_history: None, history_hours: 24 } }
+}
+
+impl Settings {
+    /// Reads `config.json` text, ignoring what the server doesn't use. Invalid JSON or wrong types
+    /// give the defaults.
+    fn parse(text: &str) -> Self {
+        let raw: Raw = serde_json::from_str(text).unwrap_or_default();
+        Self {
+            interval_secs: raw.interval_secs.clamp(1, 60),
+            save_history: raw.save_history.unwrap_or(false),
+            history_hours: raw.history_hours.clamp(1, LONGEST_HISTORY),
+        }
+    }
+
+    /// Missing or bad files give the defaults, and are never touched.
+    pub fn load(path: &Path) -> Self { Self::parse(&fs::read_to_string(path).unwrap_or_default()) }
+}
+
+pub fn home_dir() -> PathBuf { std::env::var_os("HOME").map(PathBuf::from).unwrap_or_default() }
+
+pub fn config_path(home: &Path) -> PathBuf { machine::data_dir(home).join("config.json") }
+
+pub fn wall_secs() -> u64 { secs_of(SystemTime::now()) }
+
+pub fn secs_of(at: SystemTime) -> u64 { at.duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs()) }
+
+pub fn remove_if_exists(path: &Path) -> io::Result<()> {
+    match fs::remove_file(path) {
+        Err(e) if e.kind() != io::ErrorKind::NotFound => Err(e),
+        _ => Ok(()),
+    }
+}
+
+/// Writes a file beside `path` and renames it into place, so a reader never sees half of one.
+pub fn replace(path: &Path, bytes: &[u8], mode: u32) -> io::Result<()> {
+    if let Some(folder) = path.parent() {
+        fs::create_dir_all(folder)?;
+    }
+    let part = path.with_extension("part");
+    let mut file = OpenOptions::new().write(true).create(true).truncate(true).mode(mode).open(&part)?;
+    // The mode above is only for a new file.
+    file.set_permissions(fs::Permissions::from_mode(mode))?;
+    file.write_all(bytes)?;
+    fs::rename(part, path)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn settings_clamp_and_ignore_unknown_fields() {
+        let s = Settings::parse(r#"{"theme":"glass","interval_secs":0,"save_history":true,"history_hours":9999}"#);
+        assert_eq!(s, Settings { interval_secs: 1, save_history: true, history_hours: 720 });
+        let s = Settings::parse(r#"{"save_history":null,"interval_secs":100}"#);
+        assert_eq!(s, Settings { interval_secs: 60, save_history: false, history_hours: 24 });
+        let default = Settings { interval_secs: 2, save_history: false, history_hours: 24 };
+        assert_eq!(Settings::parse("{not json"), default);
+        assert_eq!(Settings::parse(r#"{"interval_secs":"two","save_history":true}"#), default);
+    }
+}
