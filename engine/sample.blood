@@ -31,6 +31,19 @@ pub shareable extern service Kernel {
     priv fn pids(@ptr mut out: [i32], bytes: i32) -> i32 = "proc_listallpids";
     priv fn usage(pid: i32, flavor: i32, @ptr mut out: [u8]) -> i32 = "proc_pid_rusage";
     priv fn name(pid: i32, @ptr mut out: [u8], size: u32) -> i32 = "proc_name";
+    priv fn short_time(unix_secs: f64, mut out: [u8]) = "spo2_short_time";
+    priv fn chmod(path: std.ffi.CStr, mode: u32) -> i32 fails { std.os.Errno } = "chmod";
+}
+
+priv fn shim_short_time(unix_secs: f64, mut out: [u8]) needs { Kernel } {
+    Kernel.short_time(unix_secs, mut out)
+}
+
+priv fn shim_chmod(path: str, mode: u32) needs { Kernel } {
+    provide { std.mem.Arena } {
+        let cpath = std.ffi.CStr.from_str(path) catch { std.Malformed { .. } => return }
+        let _ = Kernel.chmod(cpath, mode) catch { std.os.Errno { .. } => 0 }
+    }
 }
 
 pub fn empty_snapshot() -> Snapshot {
@@ -150,9 +163,9 @@ priv fn read_report(st: State, mut out: Snapshot, first: bool, span_ns: u64) nee
 
 priv fn read_sensors(st: State, mut out: Snapshot) needs { Kernel } {
     let cpu: Mean = Mean {}
-    for i in 0..st.cpu_sensor_count.to_u64() { cpu.add_celsius(smc_number(st.cpu_sensors[i])) }
+    for key in st.cpu_sensors[0..st.cpu_sensor_count.to_u64()] { cpu.add_celsius(smc_number(key)) }
     let gpu: Mean = Mean {}
-    for i in 0..st.gpu_sensor_count.to_u64() { gpu.add_celsius(smc_number(st.gpu_sensors[i])) }
+    for key in st.gpu_sensors[0..st.gpu_sensor_count.to_u64()] { gpu.add_celsius(smc_number(key)) }
     out.cpu_temp = cpu.value()
     out.gpu_temp = gpu.value()
     out.system_watts = smc_number(smc_code("PSTR"))
@@ -249,11 +262,10 @@ priv fn read_tasks(mut st: State, mut out: Snapshot, now: u64) needs { Kernel } 
     let n: u64 = if answered > 0 { std.num.min(answered.to_u64(), MAX_TASKS) } else { 0 }
     out.task_total = n
     let before: Map<i32, TaskMark> = Map.new()
-    for i in 0..st.mark_count { before.insert(st.marks[i].pid, st.marks[i]) }
+    for m in st.marks[0..st.mark_count] { before.insert(m.pid, m) }
     let raw: std.bytes.Bytes = std.bytes.Bytes.zeroed(RUSAGE_SIZE)
     st.mark_count = 0
-    for i in 0..n {
-        let pid: i32 = pids[i]
+    for pid in pids.view_of()[0..n] {
         let slice: [u8] = raw.slice_mut(0, RUSAGE_SIZE)
         if pid <= 0 || Kernel.usage(pid, 0, mut slice) != 0 { continue }
         let r: [u8] = raw.view_of()

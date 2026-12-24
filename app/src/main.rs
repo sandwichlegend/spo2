@@ -1,18 +1,17 @@
-//! SpO2: a system monitor for the menu bar and the desktop. The Blood engine reads the machine,
-//! one thread samples it, and Rune draws the results.
+//! SpO2: a system monitor for the menu bar and the desktop. A client thread talks to the `spo2`
+//! server, and Rune draws the results.
 
-mod cli;
 mod config;
 mod engine;
 mod frame;
 mod history;
 mod mac;
 mod monitor;
-mod processes;
 mod recorder;
 mod strip;
 mod ui;
 
+use std::os::unix::process::CommandExt;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Sender, channel};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
@@ -28,6 +27,11 @@ use frame::Frame;
 use monitor::{Command, Surfaces};
 use strip::Strip;
 use ui::{Page, Ui, panel, window};
+
+/// Commands that older links to `SpO2` passed to the app directly.
+const COMMANDS: &[&str] = &[
+    "now", "run", "compare", "history", "skill", "install", "help", "--help", "-h", "--version", "-V",
+];
 
 /// The live app, for callbacks that carry no state of their own.
 struct Live {
@@ -173,16 +177,10 @@ fn on_reopen(_: &mut Ui, window_visible: bool, _: &mut Tx) -> bool {
     !window_visible
 }
 
-/// Two seconds of real readings, for tests.
+/// An empty frame for tests that don't build the snapshot scenes.
 #[cfg(not(feature = "snapshots"))]
 fn sample_frame() -> Arc<Frame> {
-    let mut engine = engine::Engine::new();
-    engine.sample(true);
-    let past = (0..40).map(|_| {
-        std::thread::sleep(Duration::from_millis(50));
-        Arc::from(engine.sample(true))
-    });
-    Arc::new(Frame::new(past.collect(), recorder::Record::default(), Arc::default()))
+    Arc::new(Frame::new(std::collections::VecDeque::from([Arc::new(engine::Snapshot::default())]), recorder::Record::default(), Arc::default()))
 }
 
 /// Four made-up minutes, so pictures of the app show no one's processes.
@@ -269,14 +267,27 @@ const SCENES: &[Scene] = &[
 /// Built in, because no Mac has it now. Its author put it in the public domain.
 const CHICAGO: &[&[u8]] = &[include_bytes!("../assets/ChicagoFLF.ttf")];
 
-fn main() {
-    let args: Vec<String> = std::env::args().skip(1).collect();
+/// Keeps links made by older versions working by handing CLI invocations to the `spo2` helper.
+fn forward_to_helper(args: &[String]) {
     // The installed link is `spo2` and the app is `SpO2`. A development build is no link.
     let called = std::env::args_os().next().is_some_and(|name| std::path::Path::new(&name).ends_with("spo2"));
-    let named = called && std::env::current_exe().and_then(std::fs::canonicalize).is_ok_and(|exe| exe.ends_with("SpO2"));
-    if let Some(code) = cli::main(&args, named) {
-        std::process::exit(code);
+    let linked = called && std::env::current_exe().and_then(std::fs::canonicalize).is_ok_and(|exe| exe.ends_with("SpO2"));
+    let command = args.first().is_some_and(|a| COMMANDS.contains(&a.as_str()));
+    if !linked && !command {
+        return;
     }
+    let Some(helper) = monitor::helper() else {
+        eprintln!("spo2: can't find the spo2 helper");
+        std::process::exit(127);
+    };
+    let err = std::process::Command::new(&helper).args(std::env::args_os().skip(1)).exec();
+    eprintln!("spo2: can't run {}: {err}", helper.display());
+    std::process::exit(127);
+}
+
+fn main() {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    forward_to_helper(&args);
     rune::set_app_id("dev.spo2.SpO2");
     let has = |name: &str| args.iter().any(|a| a == name);
     // Rune's own headless commands. `--panel` draws the popover instead of the window.

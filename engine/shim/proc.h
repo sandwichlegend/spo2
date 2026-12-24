@@ -20,8 +20,12 @@ size_t spo2_processes(Spo2Process *out, size_t room);
 void spo2_forward_signals(int32_t pid);
 // The signal last received, or 0.
 int32_t spo2_signalled(void);
-// Blocks until the child `pid` exits, and leaves it unreaped so it can still be measured.
-void spo2_await_exit(int32_t pid);
+// Watches `pid` for exit without reaping it. Returns a kqueue fd, or -1 if already gone.
+int32_t spo2_watch_exit(int32_t pid);
+// Waits up to `timeout_ns` for `pid` to exit, leaving it unreaped. True once it has exited.
+bool spo2_poll_exit(int32_t kq, int32_t pid, uint64_t timeout_ns);
+// Closes the handle returned by `spo2_watch_exit`.
+void spo2_unwatch_exit(int32_t kq);
 // Reaps `pid`. CPU time and the largest process count everything it started and waited for.
 // Returns its exit code, or 128 and the signal that ended it.
 int32_t spo2_reap(int32_t pid, uint64_t *cpu_ns, uint64_t *largest);
