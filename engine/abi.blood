@@ -1,0 +1,15 @@
+/// The C ABI the app calls. The caller owns both records and must not call from
+/// two threads at once; the first call on a zeroed `State` discovers the hardware and has no rates yet.
+namespace engine
+
+@export("spo2_state_size") pub fn c_state_size() -> u64 { std.mem.size_of<State>() }
+
+@export("spo2_snapshot_size") pub fn c_snapshot_size() -> u64 { std.mem.size_of<Snapshot>() }
+
+/// Returns 0, or -1 when either record is missing.
+@export("spo2_sample")
+pub fn c_sample(mut state: [State], mut out: [Snapshot], with_tasks: bool) -> i32 needs { Kernel } {
+    if state.len() == 0 || out.len() == 0 { return -1 }
+    sample(mut state[0], mut out[0], with_tasks)
+    0
+}
