@@ -125,15 +125,19 @@ pub fn series(page: Page) -> &'static [Series] {
     }
 }
 
-/// How far up its dial the CPU's temperature is, the colour that goes with it, and where on the
-/// dial [`HOT`] is. The dial spans what the temperature's graph does.
-pub fn heat(skin: &Skin, s: &Snapshot) -> (f32, Color, f32) {
-    let color = match known(s.cpu_temp) {
+/// The colour of a temperature: `cool` until it nears [`HOT`].
+pub fn heat_ink(skin: &Skin, temp: f32, cool: Color) -> Color {
+    match known(temp) {
         Some(v) if v >= HOT => skin.bad,
         Some(v) if v >= HOT - 10.0 => skin.warn,
-        _ => skin.series[0],
-    };
-    (crate::config::Metric::Temperature.fraction(s), color, (HOT - 20.0) / 80.0)
+        _ => cool,
+    }
+}
+
+/// How far along its bar the CPU's temperature is, and the colour that goes with it. The bar spans
+/// what the temperature's graph does.
+pub fn heat(skin: &Skin, s: &Snapshot) -> (f32, Color) {
+    (crate::config::Metric::Temperature.fraction(s), heat_ink(skin, s.cpu_temp, skin.series[0]))
 }
 
 /// What fills the memory, as shares of all of it.

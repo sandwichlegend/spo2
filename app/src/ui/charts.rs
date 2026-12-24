@@ -1,8 +1,6 @@
-//! Readings as pictures: graphs of the last minutes and of the day, rings, and columns of cores.
+//! Readings as pictures: graphs of the last minutes and of the day, and columns of cores.
 
-use std::f32::consts::{FRAC_PI_2, PI, TAU};
-
-use rune::{Color, El, LineCap, Shape, ShapeGradient, Tx, col, el, row, text};
+use rune::{Color, El, Shape, ShapeGradient, Tx, col, el, row, text};
 
 use super::{Ui, aqua};
 use super::platinum::{column, well};
@@ -229,42 +227,6 @@ pub fn hours_foot(skin: &Skin, end: u64, hours: u32) -> El {
         }
     }
     foot
-}
-
-/// Parts of a whole round a ring, with a reading in the middle. A dial is a ring open at the bottom,
-/// and `limit` marks where on it trouble starts.
-pub fn ring(skin: &Skin, key: &'static str, size: f32, dial: bool, parts: Vec<(f32, Color)>, limit: Option<f32>, middle: El) -> El {
-    let (track, ink) = (skin.track, skin.text);
-    let thick = (size * 0.1).max(4.0);
-    let face = col().key(key).size(size, size).center().child(middle);
-    // A whole ring's track is the element's own border, which has no seam.
-    let face = if dial { face } else { face.radius(size / 2.0).border(thick, track) };
-    face.shape_with(move |[w, h], _| {
-        let (centre, radius) = ([w / 2.0, h / 2.0], (w.min(h) - thick) / 2.0);
-        let (start, sweep) = if dial { (0.75 * PI, 1.5 * PI) } else { (-FRAC_PI_2, TAU) };
-        let arc = |r: f32, from: f32, to: f32| arc(centre, r, start + from * sweep, start + to * sweep);
-        let band = |shape: Shape, from: f32, to: f32, color: Color| {
-            // In halves that overlap a little: a band that closes on itself is no simple outline.
-            let middle = (from + to) / 2.0;
-            [(from, middle + 0.002), (middle, to)].into_iter().fold(shape, |shape, (from, to)| {
-                let outer = arc(radius + thick / 2.0, from, to).into_iter();
-                shape.fill(outer.chain(arc(radius - thick / 2.0, from, to).into_iter().rev()).collect::<Vec<_>>(), color)
-            })
-        };
-        let mut shape = if dial { band(Shape::new(), 0.0, 1.0, track) } else { Shape::new() };
-        // Neighbours keep a sliver of track between them.
-        let gap = if parts.len() > 1 { 1.5 / (radius * sweep) } else { 0.0 };
-        let mut from = 0.0;
-        for &(share, color) in &parts {
-            let to = (from + share.clamp(0.0, 1.0)).min(1.0);
-            if to - from > gap + 0.004 {
-                shape = band(shape, from, to - gap, color);
-            }
-            from = to;
-        }
-        let Some(limit) = limit else { return shape };
-        shape.line(arc(radius - thick / 2.0 - 2.0, limit, limit)[0], arc(radius + thick / 2.0 + 1.0, limit, limit)[0], 1.5, LineCap::Butt, ink)
-    })
 }
 
 /// Points along a circle from one angle to another, in radians clockwise from three o'clock.
