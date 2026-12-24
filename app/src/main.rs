@@ -106,6 +106,10 @@ impl Surfaces for Outputs {
         LIVE.get().is_some_and(|l| l.app.is_visible() || l.panel_open.load(Ordering::Relaxed))
     }
 
+    fn window_visible(&self) -> bool {
+        LIVE.get().is_some_and(|l| l.app.is_visible())
+    }
+
     fn show(&self, frame: &Arc<Frame>) {
         let Some(live) = LIVE.get() else { return };
         let (a, b) = (frame.clone(), frame.clone());
@@ -193,6 +197,7 @@ fn on_panel_key(_: &mut Ui, event: &KeyEvent, _: &mut Tx) -> bool {
 fn on_window_close(_: &mut Ui, _: &mut Tx) {
     if let Some(live) = LIVE.get() {
         live.app.set_dock_icon(false);
+        live.commands.send(Command::Connections(None)).ok();
     }
 }
 
