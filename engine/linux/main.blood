@@ -2,5 +2,5 @@
 namespace engine.linux
 
 pub fn main() -> u8 needs { std.sys.Host, std.os.Libc } {
-    provide { engine.LinuxCalls, engine.Linux, engine.Posix } { engine.program() }
+    provide { engine.Posix, engine.LinuxCalls, engine.Linux } { engine.program() }
 }

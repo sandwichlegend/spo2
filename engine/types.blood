@@ -150,6 +150,7 @@ pub struct State {
     tasks_ns: u64
     net_down: u64
     net_up: u64
+    interface_traffic: Map<str, Traffic>
     disk_read: u64
     disk_write: u64
     mark_count: u64
@@ -167,7 +168,8 @@ pub struct State {
 pub fn new_state() -> State {
     State {
         ready: 0, host: 0, cpus: 0, timebase_numer: 0, timebase_denom: 0, fan_count: 0,
-        taken_ns: 0, tasks_ns: 0, net_down: 0, net_up: 0, disk_read: 0, disk_write: 0, mark_count: 0,
+        taken_ns: 0, tasks_ns: 0, net_down: 0, net_up: 0, interface_traffic: Map.new(),
+        disk_read: 0, disk_write: 0, mark_count: 0,
         kinds: [0u8; 64], ticks: [0u32; 256], clocks: [0u32; 96], sensors: empty_sensor_groups(),
         marks: [TaskMark { pid: 0, pad: 0, start: 0, ticks: 0 }; 4096],
         handles: darwin.Handles {},

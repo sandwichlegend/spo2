@@ -165,25 +165,56 @@ pub struct Traffic {
     up: u64
 }
 
-/// Totals an `NET_RT_IFLIST2` dump over the physical (`en`) and cellular (`pdp_ip`) interfaces.
-/// Tunnels, bridges and AirDrop's links carry bytes those already counted.
-pub fn traffic(dump: [u8]) -> Traffic {
+/// Totals an `NET_RT_IFLIST2` dump over the physical (`en`) and cellular (`pdp_ip`) interfaces,
+/// and records every interface's counters. Tunnels, bridges and AirDrop's links carry bytes those
+/// already counted.
+pub fn traffic(dump: [u8]) -> (Traffic, Map<str, Traffic>) {
     let sum: Traffic = Traffic { down: 0, up: 0 }
+    let by_name: Map<str, Traffic> = Map.new()
     let at: u64 = 0
     while at + 4 <= dump.len() {
         let size: u64 = dump[at].to_u64() | (dump[at + 1].to_u64() << 8)
         if size < 4 || at + size > dump.len() { break }
-        if dump[at + MSG_TYPE] == IFINFO2 && size > NAME_DATA + 2 && dump[at + NAME_LEN] >= 2 {
-            let a: u8 = dump[at + NAME_DATA]
-            let b: u8 = dump[at + NAME_DATA + 1]
-            if (a == 'e' && b == 'n') || (a == 'p' && b == 'd') {
-                sum.down += le_u64(dump, at + MSG_IN_BYTES)
-                sum.up += le_u64(dump, at + MSG_OUT_BYTES)
+        if dump[at + MSG_TYPE] == IFINFO2 && size >= NAME_DATA {
+            let nlen: u64 = dump[at + NAME_LEN].to_u64()
+            if NAME_DATA + nlen <= size {
+                let link: Traffic = Traffic { down: le_u64(dump, at + MSG_IN_BYTES), up: le_u64(dump, at + MSG_OUT_BYTES) }
+                if nlen >= 2 {
+                    let a: u8 = dump[at + NAME_DATA]
+                    let b: u8 = dump[at + NAME_DATA + 1]
+                    if (a == 'e' && b == 'n') || (a == 'p' && b == 'd') {
+                        sum.down += link.down
+                        sum.up += link.up
+                    }
+                }
+                let name: str = std.text.from_utf8_lossy(dump[at + NAME_DATA..at + NAME_DATA + nlen])
+                by_name.insert(move name, link)
             }
         }
         at += size
     }
-    sum
+    (sum, by_name)
+}
+
+/// Combines active interfaces and their addresses with per-interface byte counters.
+pub fn interface_rates(
+    active: [ActiveInterface],
+    now: Map<str, Traffic>,
+    has_before: bool,
+    before: Map<str, Traffic>,
+    span_ns: u64,
+) -> Vec<Interface> {
+    let out: Vec<Interface> = []
+    for iface in active {
+        let down: f32 = std.f32.NAN
+        let up: f32 = std.f32.NAN
+        if has_before && now.lookup(iface.name) is .Some(n) && before.lookup(iface.name) is .Some(p) {
+            down = per_second(advance(n.down, p.down), span_ns)
+            up = per_second(advance(n.up, p.up), span_ns)
+        }
+        out.push(Interface { name: iface.name.clone(), addresses: iface.addresses.clone(), down, up })
+    }
+    out
 }
 
 @derive(Copy)

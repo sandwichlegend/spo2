@@ -69,10 +69,34 @@ test "network traffic counts physical links once" {
     push_interface(mut dump, "en0", 100, 20)
     push_interface(mut dump, "utun3", 90, 15)
     push_interface(mut dump, "en7", 5, 1)
-    assert traffic(dump.view_of()) == Traffic { down: 105, up: 21 }
+    let (total, by_name) = traffic(dump.view_of())
+    assert total == Traffic { down: 105, up: 21 }
+    assert by_name.lookup("utun3") == .Some(Traffic { down: 90, up: 15 })
+    assert by_name.lookup("en0") == .Some(Traffic { down: 100, up: 20 })
     // A record cut short ends the walk instead of reading past it.
     dump.truncate(400)
-    assert traffic(dump.view_of()) == Traffic { down: 100, up: 20 }
+    let (cut_total, _) = traffic(dump.view_of())
+    assert cut_total == Traffic { down: 100, up: 20 }
+}
+
+test "interface rates are null without a prior reading" {
+    let active: Vec<ActiveInterface> = [
+        ActiveInterface { name: "en0", addresses: ["192.168.1.5"] },
+        ActiveInterface { name: "utun0", addresses: [] },
+    ]
+    let before: Map<str, Traffic> = Map.new()
+    before.insert("en0", Traffic { down: 1000, up: 500 })
+    let now: Map<str, Traffic> = Map.new()
+    now.insert("en0", Traffic { down: 5000, up: 400 })
+    now.insert("utun0", Traffic { down: 900, up: 100 })
+    let empty_map: Map<str, Traffic> = Map.new()
+    let first = interface_rates(active.view_of(), now, false, empty_map, 0)
+    assert std.f32.is_nan(first[0].down) && std.f32.is_nan(first[0].up)
+    assert std.f32.is_nan(first[1].down) && std.f32.is_nan(first[1].up)
+
+    let second = interface_rates(active.view_of(), now, true, before, 2_000_000_000)
+    assert second[0].down == 2000.0 && second[0].up == 0.0
+    assert std.f32.is_nan(second[1].down) && std.f32.is_nan(second[1].up)
 }
 
 priv fn task(pid: i32, cpu: f32) -> Task {

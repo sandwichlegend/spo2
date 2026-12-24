@@ -272,8 +272,8 @@ priv fn parse_memory_pressure(text: str) -> u32 {
     if full10 >= 10.0 { 4 } else if some10 >= 10.0 { 2 } else { 1 }
 }
 
-priv fn parse_net_dev(text: str, allowed: Set<str>) -> Traffic {
-    let sum = Traffic { down: 0, up: 0 }
+priv fn parse_interface_traffic(text: str) -> Map<str, Traffic> {
+    let by_name: Map<str, Traffic> = Map.new()
     for line in text.lines() {
         // Interface names may hold a colon (alias) and large counters touch the trailing colon.
         let .Some(colon) = last_byte(line, ':') else { continue }
@@ -281,13 +281,19 @@ priv fn parse_net_dev(text: str, allowed: Set<str>) -> Traffic {
         if name.is_empty() { continue }
         let w = fields(line[colon + 1..line.len()].trim())
         if w.len() < 9 { continue }
-        if allowed.is_empty() {
-            if name == "lo" { continue }
-        } else if !allowed.contains(name) {
-            continue
+        by_name.insert(name, Traffic { down: number(w[0]), up: number(w[8]) })
+    }
+    by_name
+}
+
+priv fn total_traffic(by_name: Map<str, Traffic>, allowed: Set<str>) -> Traffic {
+    let sum = Traffic { down: 0, up: 0 }
+    by_name.for_each { name, link =>
+        let keep = if allowed.is_empty() { name != "lo" } else { allowed.contains(name) }
+        if keep {
+            sum.down += link.down
+            sum.up += link.up
         }
-        sum.down += number(w[0])
-        sum.up += number(w[8])
     }
     sum
 }
@@ -538,15 +544,21 @@ priv fn read_memory_linux(mut out: Snapshot) needs { std.sys.Fs } {
     }
 }
 
-priv fn read_flows_linux(mut st: State, mut out: Snapshot, first: bool, span: u64) needs { LinuxCalls, std.sys.Fs } {
+priv fn read_flows_linux(mut st: State, mut out: Snapshot, first: bool, span: u64) needs { LinuxCalls, Posix, std.sys.Fs } {
+    let active = active_interfaces()
     if read_optional_text("/proc/net/dev") is .Some(text) {
-        let net = parse_net_dev(text, st.linux.net_devs)
+        let by_iface = parse_interface_traffic(text)
+        let net = total_traffic(by_iface, st.linux.net_devs)
+        out.interfaces = interface_rates(active.view_of(), by_iface, !first, st.interface_traffic, span)
         if !first {
             out.net_down = per_second(advance(net.down, st.net_down), span)
             out.net_up = per_second(advance(net.up, st.net_up), span)
         }
         st.net_down = net.down
         st.net_up = net.up
+        st.interface_traffic = by_iface
+    } else {
+        out.interfaces = interface_rates(active.view_of(), Map.new(), false, st.interface_traffic, 0)
     }
     if read_optional_text("/proc/diskstats") is .Some(text) {
         let disk = parse_diskstats(text, st.linux.disks)
@@ -662,7 +674,7 @@ priv fn read_tasks_linux(mut st: State, mut out: Snapshot, now: u64) needs { std
     }
 }
 
-priv fn sample_linux(mut st: State, mut out: Snapshot, with_tasks: bool) needs { LinuxCalls, std.sys.Fs, std.sys.Clock } {
+priv fn sample_linux(mut st: State, mut out: Snapshot, with_tasks: bool) needs { LinuxCalls, Posix, std.sys.Fs, std.sys.Clock } {
     out = empty_snapshot()
     let first = st.ready == 0
     let now = std.sys.Clock.now()
@@ -716,11 +728,13 @@ test "linux: memory pressure thresholds and missing lines" {
 
 test "linux: net dev handles colons in names, jammed counters and fallback filtering" {
     let text = "Inter-|   Receive | Transmit\n face |bytes packets\n    lo: 999 1 0 0 0 0 0 0 888 1 0 0 0 0 0 0\neth0:0:12345 1 0 0 0 0 0 0 67890 1 0 0 0 0 0 0\ndocker0: 500 1 0 0 0 0 0 0 600 1 0 0 0 0 0 0\n"
+    let all = parse_interface_traffic(text)
     let allowed: Set<str> = Set.new()
     allowed.insert("eth0:0")
-    assert parse_net_dev(text, allowed) == Traffic { down: 12345, up: 67890 }
+    assert total_traffic(all, allowed) == Traffic { down: 12345, up: 67890 }
     let none: Set<str> = Set.new()
-    assert parse_net_dev(text, none) == Traffic { down: 12845, up: 68490 }
+    assert total_traffic(all, none) == Traffic { down: 12845, up: 68490 }
+    assert all.lookup("docker0") == .Some(Traffic { down: 500, up: 600 })
 }
 
 test "linux: diskstats ignores partitions and virtual devices" {

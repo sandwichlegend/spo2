@@ -9,6 +9,7 @@ Package {
             "sysctl", "sysctlbyname", "host_statistics64", "statfs", "getloadavg",
             "proc_listallpids", "proc_pid_rusage", "proc_pidinfo", "proc_name", "mach_timebase_info",
             "chmod", "kill", "signal", "close", "kqueue", "kevent", "waitid", "wait4", "getpgid", "getpgrp", "tcgetpgrp",
+            "getifaddrs", "freeifaddrs", "strnlen",
             "memcpy", "dlsym", "mach_host_self", "mach_task_self", "host_processor_info", "vm_deallocate",
             "clock_gettime_nsec_np", "CF*", "IO*",
             "syscall", "sigprocmask", "signalfd", "localtime_r",

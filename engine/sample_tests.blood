@@ -31,28 +31,40 @@ priv fn seconds(n: u64) -> u64 { n * 1000000000 }
 
 test "the first sample has no rates and the second has them" {
     let st: State = new_state()
+    let iface1: Map<str, Traffic> = Map.new()
+    iface1.insert("en0", Traffic { down: 1000, up: 500 })
+    let active: Vec<ActiveInterface> = [ActiveInterface { name: "en0", addresses: ["192.168.1.5"] }]
     let first = sample_with(mut st, two_cores(), Raw {
         now_ns: seconds(10),
         ticks: [100, 100, 800, 0, 500, 0, 500, 0],
         traffic: Traffic { down: 1000, up: 500 },
+        interface_traffic: iface1,
+        active_interfaces: active.clone(),
         disk_read: 4096,
         disk_written: 0,
     })
     assert first.core_count == 2 && first.cores[0].kind == 'E' && first.cores[1].kind == 'P'
     assert std.f32.is_nan(first.cpu_usage) && std.f32.is_nan(first.cores[1].usage)
     assert std.f32.is_nan(first.net_down) && std.f32.is_nan(first.disk_read)
+    assert first.interfaces.len() == 1 && first.interfaces[0].name == "en0"
+    assert std.f32.is_nan(first.interfaces[0].down) && std.f32.is_nan(first.interfaces[0].up)
 
+    let iface2: Map<str, Traffic> = Map.new()
+    iface2.insert("en0", Traffic { down: 5000, up: 500 })
     let second = sample_with(mut st, two_cores(), Raw {
         now_ns: seconds(12),
         // E core: 10 user, 10 system, 80 idle. P core: 50 user, 50 idle.
         ticks: [110, 110, 880, 0, 550, 0, 550, 0],
         traffic: Traffic { down: 5000, up: 500 },
+        interface_traffic: iface2,
+        active_interfaces: active,
         disk_read: 8192,
         disk_written: 0,
     })
     assert second.cores[0].usage == 20.0 && second.cores[1].usage == 50.0
     assert second.cpu_user == 30.0 && second.cpu_system == 5.0 && second.cpu_usage == 35.0
     assert second.net_down == 2000.0 && second.net_up == 0.0
+    assert second.interfaces.len() == 1 && second.interfaces[0].down == 2000.0 && second.interfaces[0].up == 0.0
     assert second.disk_read == 2048.0
     assert second.uptime_secs == 12
 }
