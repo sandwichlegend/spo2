@@ -4,6 +4,7 @@ use std::io::{self, ErrorKind, Write};
 use std::os::unix::process::CommandExt;
 use std::process::Command;
 use std::sync::atomic::{AtomicI32, Ordering};
+use std::sync::mpsc;
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -127,7 +128,7 @@ impl<'a> Options<'a> {
                 }
                 "--report" => options.report = Some(args.value(flag)?),
                 "--report-tag" => options.report_tag = Some(args.value(flag)?),
-                "--stop-on-disconnect" => options.stop_on_disconnect = true,
+                "--stdio-v1" => options.stop_on_disconnect = true,
                 "--" => {
                     options.command = args.rest();
                     break;
@@ -166,7 +167,7 @@ pub fn main(args: &[String]) -> Result<u8, Failure> {
     if let Some(target) = options.on {
         return run_on(target, &options);
     }
-    let client = options.stop_on_disconnect.then(Client::listen).transpose();
+    let client = options.stop_on_disconnect.then(|| Client::listen(options.report_tag)).transpose();
     let client = client.map_err(|e| Failure { code: 125, words: format!("can't listen to the client: {e}") })?;
     let mut report = Report {
         schema: 1,
@@ -236,7 +237,7 @@ fn run_on(target: &str, options: &Options) -> Result<u8, Failure> {
     let nanos = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_nanos());
     let tag = format!("__SPO2_REPORT_{}_{nanos}__", std::process::id());
 
-    let mut remote_args = vec!["run".to_owned(), "--stop-on-disconnect".to_owned()];
+    let mut remote_args = vec!["run".to_owned(), "--stdio-v1".to_owned()];
     if options.runs != 1 {
         remote_args.push("--runs".to_owned());
         remote_args.push(options.runs.to_string());
@@ -259,9 +260,10 @@ fn run_on(target: &str, options: &Options) -> Result<u8, Failure> {
     }
 
     let mut child = ssh::spawn_remote_run(&home, target, &remote_args, options.dir)?;
-    link::send_input(child.stdin.take().expect("stdin is piped"));
+    let (took, taken) = mpsc::channel();
+    link::send_input(child.stdin.take().expect("stdin is piped"), taken);
     let stderr = child.stderr.take().expect("stderr is piped");
-    let reader = thread::spawn(move || ssh::drain_tagged_stderr(stderr, Some(&tag)));
+    let reader = thread::spawn(move || ssh::drain_tagged_stderr(stderr, &tag, &took));
 
     let mut cancel_started: Option<(i32, Instant)> = None;
     let status = loop {
@@ -298,12 +300,12 @@ fn run_on(target: &str, options: &Options) -> Result<u8, Failure> {
             words: format!("spo2 isn't installed on {target}. Run: spo2 servers add {target}"),
         });
     }
-    if code == 125
-        && (captured_err.contains("\"--report-tag\"") || captured_err.contains("\"--stop-on-disconnect\""))
+    if code == 125 && tagged.is_none()
+        && (captured_err.contains("\"--report-tag\"") || captured_err.contains("\"--stdio-v1\""))
     {
         return Err(Failure {
             code: 125,
-            words: format!("{target} has an older spo2 that doesn't support remote runs. Update spo2 on {target}."),
+            words: format!("{target} has an older spo2 that doesn't support this remote run protocol. Update spo2 on {target}."),
         });
     }
     if code == 255 {

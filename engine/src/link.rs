@@ -2,7 +2,8 @@
 //!
 //! A network can go away without closing anything, and sshd then waits for hours. So the client sends
 //! a beat, and the server ends a command whose client has gone silent. ssh's input is the only way
-//! in, so the beat shares it with the command's own input, as `docs/server.md` describes.
+//! in, so the beat shares it with the command's own input, as `docs/server.md` describes. Input that the
+//! command leaves unread must not hold up the beats behind it, so only so much may be under way.
 
 use std::collections::HashSet;
 use std::fs::File;
@@ -10,6 +11,7 @@ use std::io::{self, BufReader, ErrorKind, PipeReader, PipeWriter, Read, Write};
 use std::os::fd::{AsFd, AsRawFd};
 use std::process::{ChildStdin, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{self, Receiver};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -22,11 +24,14 @@ const BEAT: Duration = Duration::from_secs(5);
 /// Longer than the client's ssh takes to give up, so that a command never ends under a client that is
 /// still waiting for it.
 const SILENCE: Duration = Duration::from_secs(30);
+/// How many pieces of input, of 64 KB at most, may be on their way to the command at once.
+const AHEAD: usize = 32;
 /// How long processes get to end by themselves, and again once asked to.
 const GRACE: Duration = Duration::from_secs(2);
 
-/// Passes this program's input to the server, with a beat until ssh ends.
-pub fn send_input(ssh: ChildStdin) {
+/// Passes this program's input to the server, with a beat until ssh ends. `taken` gets a message for
+/// each piece the command takes.
+pub fn send_input(ssh: ChildStdin, taken: Receiver<()>) {
     let ssh = Arc::new(Mutex::new(ssh));
     let send = |ssh: &Mutex<ChildStdin>, frame: &[u8]| ssh.lock().unwrap().write_all(frame);
     let beating = Arc::clone(&ssh);
@@ -37,7 +42,14 @@ pub fn send_input(ssh: ChildStdin) {
     });
     thread::spawn(move || {
         let mut frame = vec![0; 3 + usize::from(u16::MAX)];
+        let mut ahead = 0;
         loop {
+            if ahead == AHEAD {
+                if taken.recv().is_err() {
+                    return;
+                }
+                ahead -= 1;
+            }
             let sent = match io::stdin().read(&mut frame[3..]) {
                 Err(e) if e.kind() == ErrorKind::Interrupted => continue,
                 Ok(0) | Err(_) => {
@@ -53,6 +65,7 @@ pub fn send_input(ssh: ChildStdin) {
             if sent.is_err() {
                 return;
             }
+            ahead += 1;
         }
     });
 }
@@ -67,8 +80,9 @@ pub struct Client {
 }
 
 impl Client {
-    /// Takes over this program's input.
-    pub fn listen() -> io::Result<Self> {
+    /// Takes over this program's input. `tag` marks what stderr carries for the client.
+    pub fn listen(tag: Option<&str>) -> io::Result<Self> {
+        let took = tag.map(|tag| format!("{tag}+\n")).unwrap_or_default();
         let (input, command) = io::pipe()?;
         let ssh = Listening(File::from(io::stdin().as_fd().try_clone_to_owned()?));
         let lost = Arc::new(AtomicBool::new(false));
@@ -81,7 +95,7 @@ impl Client {
                 libc::sigfillset(&mut all);
                 libc::pthread_sigmask(libc::SIG_BLOCK, &all, std::ptr::null_mut());
             }
-            receive(BufReader::new(ssh), command).ok();
+            receive(BufReader::new(ssh), command, took).ok();
             tell.store(true, Ordering::Relaxed);
         });
         Ok(Self { input, lost, before: machine::processes().iter().map(|p| (p.pid, p.start)).collect() })
@@ -135,27 +149,42 @@ impl Client {
     }
 }
 
-/// Passes the command its input, until the client is lost. While the command leaves its input unread
-/// nothing more arrives, beats included, and that is no silence.
-fn receive(mut ssh: impl Read, command: PipeWriter) -> io::Result<()> {
-    let mut command = Some(command);
-    let mut data = Vec::new();
+/// Reads what the client sends, until the client is lost. It never waits for the command, as the
+/// client sends no more than the queue holds.
+fn receive(mut ssh: impl Read, command: PipeWriter, took: String) -> io::Result<()> {
+    let (queue, queued) = mpsc::sync_channel(AHEAD);
+    thread::spawn(move || pass_on(queued, command, &took));
+    let mut queue = Some(queue);
     loop {
         let mut kind = [0];
         ssh.read_exact(&mut kind)?;
         match &kind {
             b"." => {}
-            b"-" => command = None,
+            b"-" => queue = None,
             b"+" => {
                 let mut len = [0; 2];
                 ssh.read_exact(&mut len)?;
-                data.resize(u16::from_be_bytes(len).into(), 0);
+                let mut data = vec![0; u16::from_be_bytes(len).into()];
                 ssh.read_exact(&mut data)?;
-                if let Some(command) = &mut command {
-                    command.write_all(&data)?;
+                if let Some(queue) = &queue {
+                    queue.send(data).ok();
                 }
             }
             _ => return Err(ErrorKind::InvalidData.into()),
+        }
+    }
+}
+
+/// Passes the command its input, and tells the client of each piece it took.
+fn pass_on(queued: Receiver<Vec<u8>>, mut command: PipeWriter, took: &str) {
+    for data in queued {
+        if command.write_all(&data).is_err() {
+            return;
+        }
+        // The command shares stderr. It may have left half a line there, and may have set the pipe not
+        // to wait when it is full. A pipe takes a line this short whole or not at all.
+        while io::stderr().write_all(took.as_bytes()).is_err_and(|e| e.kind() == ErrorKind::WouldBlock) {
+            thread::sleep(Duration::from_millis(10));
         }
     }
 }

@@ -1,4 +1,4 @@
-use std::fs;
+use std::fs::{self, File};
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::os::unix::fs::PermissionsExt;
@@ -243,16 +243,24 @@ Host offline-box\n\
         )
     }
 
-    fn start_cli(&self, args: &[&str]) -> Child {
+    fn start_cli(&self, args: &[&str], input: impl Into<Stdio>) -> Child {
         Command::new(spo2_bin())
             .args(args)
             .env("HOME", &self.client_home)
             .current_dir(&self.client_home)
-            .stdin(Stdio::null())
+            .stdin(input)
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .spawn()
             .unwrap()
+    }
+
+    /// Every kind of byte, and more of them than the client, ssh and the server hold between them.
+    fn big_input(&self) -> (File, Vec<u8>) {
+        let bytes: Vec<u8> = (0..8_u32 << 20).map(|i| (i.wrapping_mul(2_654_435_761) >> 24) as u8).collect();
+        let file = self.root.join("input");
+        fs::write(&file, &bytes).unwrap();
+        (File::open(file).unwrap(), bytes)
     }
 
     fn run_cli_pty(&self, args: &[&str], input: &str) -> (i32, String) {
@@ -541,7 +549,7 @@ fn remote_run_stops_command_and_children_on_sigint_and_lost_connection() {
     for (mode, sig) in [("sigint", libc::SIGINT), ("lost-conn", libc::SIGKILL)] {
         let pid_file = fx.remote_home.join(format!("pids-{mode}.txt"));
         let script = format!("sleep 30 & p1=$!; sleep 30 & echo $p1 $! > {}; wait", pid_file.display());
-        let mut child = fx.start_cli(&["run", "--on", "box", "--", "sh", "-c", &script]);
+        let mut child = fx.start_cli(&["run", "--on", "box", "--", "sh", "-c", &script], Stdio::null());
         let pids = wait_for_pids(&pid_file, 2);
         assert!(pids.iter().all(|&pid| alive(pid)), "{mode}: {pids:?} not alive");
 
@@ -585,14 +593,41 @@ fn remote_run_stops_command_when_the_network_goes_silent() {
     fs::write(&config, relayed).unwrap();
     assert_eq!(fx.run_cli(&["servers", "add", "box"]).0, 0);
 
-    let pid_file = fx.remote_home.join("pids.txt");
-    let script = format!("sleep 90 & echo $$ $! > {}; wait", pid_file.display());
-    let mut child = fx.start_cli(&["run", "--on", "box", "--", "sh", "-c", &script]);
-    let pids = wait_for_pids(&pid_file, 2);
+    let (unread, _) = fx.big_input();
+    let start = |name: &str, input: Stdio| {
+        let pid_file = fx.remote_home.join(name);
+        let script = format!("sleep 90 & echo $$ $! > {}; wait", pid_file.display());
+        let child = fx.start_cli(&["run", "--on", "box", "--", "sh", "-c", &script], input);
+        (name.to_owned(), child, wait_for_pids(&pid_file, 2))
+    };
+    let jobs = [start("no-input", Stdio::null()), start("unread-input", unread.into())];
     silent.store(true, Ordering::Relaxed);
-    let ended = all_end(&pids, Duration::from_secs(45));
-    assert_eq!(child.wait().unwrap().code(), Some(125));
-    assert!(ended, "remote children {pids:?} outlived the connection");
+    let ended = jobs.map(|(name, mut child, pids)| {
+        let ended = all_end(&pids, Duration::from_secs(45));
+        assert_eq!(child.wait().unwrap().code(), Some(125), "{name}");
+        (name, ended)
+    });
+    assert!(ended.iter().all(|(_, ended)| *ended), "which jobs ended with the connection: {ended:?}");
+}
+
+#[test]
+fn remote_run_passes_on_input_that_is_read_late() {
+    let Some(fx) = LocalSshFixture::start("late", true) else { return };
+    fx.trust_box();
+    assert_eq!(fx.run_cli(&["servers", "add", "box"]).0, 0);
+
+    let (file, input) = fx.big_input();
+    let out = Command::new(spo2_bin())
+        // Longer than a client may be silent.
+        .args(["run", "--on", "box", "--", "sh", "-c", "sleep 35; tee /dev/stderr"])
+        .env("HOME", &fx.client_home)
+        .stdin(file)
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(0));
+    assert!(out.stdout == input, "{} of {} bytes came back", out.stdout.len(), input.len());
+    assert!(out.stderr.starts_with(&input), "stderr is not what the command wrote");
+    assert!(!String::from_utf8_lossy(&out.stderr).contains("__SPO2_"), "the client showed what was meant for it");
 }
 
 #[test]
@@ -627,7 +662,7 @@ time.sleep(5)
     for (on, code) in [(&["--on", "box"][..], 130), (&[], 0)] {
         let starts = fx.root.join(format!("starts-{code}"));
         let run = [&["run", "--runs", "3"], on, &["--", "python3", "-c", command, starts.to_str().unwrap()]].concat();
-        let mut child = fx.start_cli(&run);
+        let mut child = fx.start_cli(&run, Stdio::null());
         wait_for_pids(&starts, 1);
         // SAFETY: sending a signal to our own child.
         unsafe { libc::kill(child.id() as i32, libc::SIGINT) };

@@ -4,6 +4,7 @@ use std::io::{self, BufRead, BufReader, Write};
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
+use std::sync::mpsc::Sender;
 
 use serde::Deserialize;
 
@@ -514,24 +515,28 @@ pub fn spawn_remote_run(
     cmd.spawn().map_err(|e| Failure { code: 125, words: format!("can't run ssh: {e}") })
 }
 
-pub fn drain_tagged_stderr(
-    stderr: impl io::Read,
-    tag: Option<&str>,
-) -> (Option<String>, String) {
+/// Shows what the server writes to stderr, but for the lines with the tag. Those are the report, which
+/// this returns with the start of the rest, and word that the command took some input, which goes to `took`.
+pub fn drain_tagged_stderr(stderr: impl io::Read, tag: &str, took: &Sender<()>) -> (Option<String>, String) {
     let mut reader = BufReader::new(stderr);
     let mut buf = Vec::new();
     let mut tagged = None;
     let mut captured = String::new();
-    let prefix = tag.map(|t| format!("{t}:"));
+    let report = format!("{tag}:");
+    let took_line = format!("{tag}+\n");
     let mut err_out = io::stderr().lock();
     loop {
         buf.clear();
         match reader.read_until(b'\n', &mut buf) {
             Ok(0) | Err(_) => break,
             Ok(_) => {
-                if let Some(p) = &prefix
-                    && let Ok(text) = std::str::from_utf8(&buf)
-                    && let Some(payload) = text.strip_prefix(p.as_str())
+                // It may come after half a line of the command's.
+                if buf.ends_with(took_line.as_bytes()) {
+                    buf.truncate(buf.len() - took_line.len());
+                    took.send(()).ok();
+                }
+                if let Ok(text) = std::str::from_utf8(&buf)
+                    && let Some(payload) = text.strip_prefix(report.as_str())
                 {
                     tagged = Some(payload.trim().to_owned());
                     continue;
