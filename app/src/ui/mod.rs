@@ -17,7 +17,7 @@ mod welcome;
 pub mod window;
 
 use std::cell::Cell;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::sync::mpsc::Sender;
 
@@ -25,6 +25,7 @@ use rune::{ColorScheme, Cx, Pixels, Tx};
 use rune_kit::SortableState;
 
 use crate::config::{Config, Item, Look, Metric, Theme};
+use crate::connections::Period;
 use crate::engine::Snapshot;
 use crate::frame::Frame;
 use crate::mac;
@@ -134,6 +135,9 @@ pub struct Ui {
     /// The tab in front on Aqua's overview, and whether the window's toolbar is put away.
     tab: Page,
     side_hidden: bool,
+    /// How far back the Network page's Apps section looks, and which apps are opened.
+    pub connections_period: Period,
+    pub open_apps: HashSet<String>,
     pub open_window: fn(Page),
 }
 
@@ -182,6 +186,8 @@ impl Ui {
             scrolls: HashMap::new(),
             tab: Page::Cpu,
             side_hidden: false,
+            connections_period: Period::default(),
+            open_apps: HashSet::new(),
             open_window,
         }
     }
@@ -268,11 +274,43 @@ impl Ui {
     pub fn show_tab(&mut self, page: Page) { self.tab = page; }
 
     pub fn go(&mut self, page: Page) {
+        let was_network = self.page == Page::Network;
         self.page = page;
         self.back = None;
         self.day_back = None;
         self.by_memory = page == Page::Memory;
+        if page != Page::Network {
+            self.open_apps.clear();
+        }
+        if self.config.save_history.is_some() {
+            if page == Page::Network {
+                let period = self.connections_period.clamp(self.config.history_hours);
+                self.connections_period = period;
+                self.commands.send(Command::Connections(Some(period))).ok();
+            } else if was_network {
+                self.commands.send(Command::Connections(None)).ok();
+            }
+        }
         self.refresh_previews();
+    }
+
+    /// Picks the period for the Network page's Apps section and asks the server for it.
+    pub fn set_connections_period(&mut self, period: Period) {
+        let period = period.clamp(self.config.history_hours);
+        if self.connections_period != period {
+            self.connections_period = period;
+            if self.page == Page::Network && self.config.save_history.is_some() {
+                self.commands.send(Command::Connections(Some(period))).ok();
+            }
+        }
+    }
+
+    /// Opens or closes an app's servers in the Network page's Apps section.
+    pub fn toggle_app(&mut self, name: impl Into<String>) {
+        let name = name.into();
+        if !self.open_apps.remove(&name) {
+            self.open_apps.insert(name);
+        }
     }
 
     /// Opens the page at `at` in the window's list, if there is one.

@@ -2,11 +2,12 @@
 
 use std::collections::HashMap;
 use std::sync::Arc;
-use std::time::{Duration, SystemTime};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use super::{Core, Interface, Snapshot, Task, Temp, known};
+use crate::connections::Connection;
 use crate::frame::{Frame, HISTORY};
-use crate::history::{Minute, minute_of};
+use crate::history::{AppRate, Minute, minute_of};
 use crate::recorder::{Incident, Record, Run, Trouble};
 
 pub fn frame() -> Arc<Frame> {
@@ -33,7 +34,12 @@ pub fn frame() -> Arc<Frame> {
         run: Some(measure(3, &base, 100..HISTORY)),
         runs: vec![measure(2, &base, 44..80), measure(1, &base, 40..90)],
     };
-    Arc::new(Frame::new((0..HISTORY).map(|t| Arc::new(at(&base, t as f32))).collect(), record, Arc::new(day())))
+    Arc::new(Frame::new(
+        (0..HISTORY).map(|t| Arc::new(at(&base, t as f32))).collect(),
+        record,
+        Arc::new(day()),
+        Some(Arc::new(connections())),
+    ))
 }
 
 fn measure(number: u32, base: &Snapshot, range: std::ops::Range<usize>) -> Run {
@@ -71,15 +77,97 @@ fn day() -> Vec<Minute> {
         let burst = |centre: f32, width: f32| (-((t - centre) / width).powi(2)).exp();
         let busy = burst(360.0, 26.0) + 0.7 * burst(150.0, 14.0) + 0.8 * burst(1200.0, 40.0) + 0.5 * burst(1330.0, 12.0);
         let cpu = 9.0 + 9.0 * noise(1.0) + 62.0 * busy;
+        let down_burst = burst(420.0, 9.0);
+        let up_burst = burst(300.0, 7.0);
+        let net_down = 4e5 * noise(5.0) + 9e6 * down_burst;
+        let net_up = 1e5 * noise(6.0) + 2e6 * up_burst;
+        let app = |name: &str, down: f32, up: f32| AppRate { name: name.into(), down, up };
+        let apps = if down_burst > 0.1 {
+            vec![
+                app("Xcode", net_down * 0.68, net_up * 0.15),
+                app("Safari", net_down * 0.18, net_up * 0.35),
+                app("Dropbox", net_down * 0.08, net_up * 0.25),
+                app("Mail", net_down * 0.04, net_up * 0.10),
+                app("Music", net_down * 0.02, 0.0),
+            ]
+        } else if up_burst > 0.1 {
+            vec![
+                app("Photos", net_down * 0.12, net_up * 0.72),
+                app("Dropbox", net_down * 0.22, net_up * 0.18),
+                app("Safari", net_down * 0.48, net_up * 0.08),
+            ]
+        } else {
+            vec![
+                app("Safari", net_down * 0.52, net_up * 0.45),
+                app("Music", net_down * 0.24, net_up * 0.05),
+                app("Mail", net_down * 0.14, net_up * 0.30),
+            ]
+        };
         Minute {
             at: now - back as u64 * 60,
             cpu: Some(cpu), cpu_peak: Some((cpu * 1.3 + 6.0).min(100.0)), gpu: Some(6.0 + 8.0 * noise(2.0) + 30.0 * busy),
             memory: Some(48.0 + 4.0 * (t * 0.01).sin() + 18.0 * busy), temperature: Some(45.0 + 3.0 * noise(3.0) + 36.0 * busy),
-            watts: Some(9.0 + 3.0 * noise(4.0) + 38.0 * busy), net_down: Some(4e5 * noise(5.0) + 9e6 * burst(420.0, 9.0)),
-            net_up: Some(1e5 * noise(6.0) + 2e6 * burst(300.0, 7.0)), disk_read: Some(3e6 * noise(7.0) + 9e7 * busy),
+            watts: Some(9.0 + 3.0 * noise(4.0) + 38.0 * busy), net_down: Some(net_down),
+            net_up: Some(net_up), disk_read: Some(3e6 * noise(7.0) + 9e7 * busy),
             disk_write: Some(2e6 * noise(8.0) + 5e7 * busy), busiest: Some(if busy > 0.2 { "clang" } else { "Safari" }.into()),
+            apps,
         }
     }).collect()
+}
+
+/// Hourly per-app connections over the last day, covering IPv6, common ports, long names and cuts.
+fn connections() -> Vec<Connection> {
+    let now = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs());
+    let hour = now / 3600 * 3600;
+    let mut rows = Vec::new();
+    let mut add = |hours_back: u64, app: &str, remote: &str, port: u16, protocol: &str, count: u64, down: u64, up: u64, first_off: u64, last_off: u64| {
+        let at = hour.saturating_sub(hours_back * 3600);
+        rows.push(Connection {
+            at,
+            app: app.into(),
+            remote: remote.into(),
+            port,
+            protocol: protocol.into(),
+            count,
+            down,
+            up,
+            first: at + first_off,
+            last: at + last_off,
+        });
+    };
+
+    // Safari: top app, 14 servers across multiple hours including a 39-char IPv6, common ports and Other traffic.
+    add(0, "Safari", "17.253.144.10", 443, "tcp", 12, 48_200_000, 3_400_000, 120, 1840);
+    add(4, "Safari", "17.253.144.10", 443, "tcp", 18, 62_800_000, 4_100_000, 300, 3200);
+    add(1, "Safari", "2606:2800:0220:0001:0248:1893:25c8:1946", 443, "udp", 9, 34_600_000, 2_900_000, 60, 2900);
+    add(16, "Safari", "2606:2800:0220:0001:0248:1893:25c8:1946", 443, "udp", 4, 12_100_000, 1_100_000, 900, 2400);
+    add(0, "Safari", "104.18.32.7", 80, "tcp", 6, 8_400_000, 620_000, 210, 1600);
+    add(2, "Safari", "198.51.100.42", 8443, "tcp", 3, 5_200_000, 480_000, 400, 1500);
+    add(0, "Safari", "1.1.1.1", 53, "udp", 42, 2_400_000, 380_000, 15, 1920);
+    add(0, "Safari", "", 0, "udp", 0, 2_100_000, 340_000, 30, 1890);
+    for i in 1..=9 {
+        add(3, "Safari", &format!("151.101.{i}.69"), 443, "tcp", 2, 1_900_000 - i * 140_000, 120_000, 500, 2200);
+    }
+
+    add(7, "Xcode", "17.253.144.20", 443, "tcp", 8, 94_000_000, 2_100_000, 600, 3100);
+    add(1, "Xcode", "140.82.114.4", 22, "tcp", 3, 12_400_000, 4_800_000, 400, 2600);
+    add(0, "Dropbox", "162.125.6.1", 443, "tcp", 14, 18_500_000, 24_200_000, 20, 1800);
+    add(5, "Dropbox", "162.125.19.131", 443, "tcp", 6, 4_300_000, 9_600_000, 100, 3400);
+    add(1, "com.apple.WebKit.Networking.VeryLongHelper", "23.215.0.138", 443, "tcp", 11, 28_400_000, 1_900_000, 80, 3100);
+    add(2, "com.apple.WebKit.Networking.VeryLongHelper", "2001:db8:4a12::18", 443, "udp", 5, 6_200_000, 410_000, 240, 2100);
+    add(5, "Photos", "17.248.192.44", 443, "tcp", 9, 4_100_000, 26_500_000, 120, 3300);
+    add(0, "Music", "23.52.160.12", 443, "tcp", 4, 24_600_000, 320_000, 90, 1750);
+    add(0, "Mail", "17.57.144.8", 443, "tcp", 7, 8_200_000, 1_400_000, 50, 1900);
+    add(1, "Slack", "34.212.14.90", 443, "tcp", 5, 5_800_000, 1_100_000, 100, 3400);
+    add(0, "apsd", "17.57.144.2", 5223, "tcp", 2, 1_400_000, 480_000, 10, 1950);
+    add(1, "Terminal", "192.0.2.15", 22, "tcp", 2, 860_000, 420_000, 600, 2400);
+    add(2, "Notes", "17.248.200.12", 443, "tcp", 3, 640_000, 280_000, 300, 1800);
+    add(0, "mDNSResponder", "", 0, "udp", 0, 510_000, 240_000, 5, 1940);
+    add(3, "Calendar", "17.248.201.4", 443, "tcp", 2, 320_000, 110_000, 400, 1200);
+    add(2, "Finder", "192.168.1.50", 445, "tcp", 1, 210_000, 95_000, 500, 900);
+    add(4, "bird", "17.248.198.11", 443, "tcp", 2, 160_000, 82_000, 200, 800);
+    add(6, "cloudd", "17.248.199.7", 443, "tcp", 1, 92_000, 48_000, 100, 600);
+    rows
 }
 
 fn at(base: &Snapshot, t: f32) -> Snapshot {

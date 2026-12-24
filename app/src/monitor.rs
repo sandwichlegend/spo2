@@ -13,9 +13,10 @@ use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use serde::Deserialize;
+use serde::{Deserialize, Deserializer};
 
 use crate::config::Config;
+use crate::connections::{Connection, Period};
 use crate::engine::Snapshot;
 use crate::frame::{Frame, HISTORY};
 use crate::history::{Minute, minute_of};
@@ -34,16 +35,24 @@ pub enum Command {
     Shown,
     /// Starts or stops measuring a run.
     Measure(bool),
+    /// The Network page is on screen for this period, or has left the screen.
+    Connections(Option<Period>),
 }
 
 /// Where frames go.
 pub trait Surfaces: Send + 'static {
     /// Whether anything besides the menu bar is on screen.
     fn watched(&self) -> bool;
+    /// Whether the main window is on screen.
+    fn window_visible(&self) -> bool { self.watched() }
     fn show(&self, frame: &Arc<Frame>);
     fn configure(&self, config: &Config);
     fn set_strip(&self, strip: &Strip);
     fn notify(&self, _incident: &Incident) {}
+}
+
+fn or_default<'de, T: Default + Deserialize<'de>, D: Deserializer<'de>>(from: D) -> Result<T, D::Error> {
+    Ok(Option::deserialize(from)?.unwrap_or_default())
 }
 
 #[derive(Deserialize)]
@@ -61,6 +70,12 @@ enum Message {
     },
     Minute {
         minute: Minute,
+    },
+    Connections {
+        #[serde(default, deserialize_with = "or_default")]
+        since: u64,
+        #[serde(default, deserialize_with = "or_default")]
+        connections: Vec<Connection>,
     },
     Record(Record),
     Sample(Box<Snapshot>),
@@ -112,6 +127,10 @@ impl Link {
     fn reload(&mut self) -> bool { self.send(r#"{"type":"reload"}"#) }
 
     fn forget(&mut self) -> bool { self.send(r#"{"type":"forget"}"#) }
+
+    fn connections(&mut self, since: u64) -> bool {
+        self.send(&format!(r#"{{"type":"connections","since":{since}}}"#))
+    }
 
     fn close(&mut self) {
         if let Some(c) = self.conn.take() {
@@ -165,6 +184,7 @@ fn run_with(
 
     let mut past: VecDeque<Arc<Snapshot>> = VecDeque::new();
     let mut minutes: Arc<Vec<Minute>> = Arc::default();
+    let mut connections: Option<Arc<Vec<Connection>>> = None;
     let mut record: Option<Record> = None;
     let mut frame: Option<Arc<Frame>> = None;
     let mut strip: Option<Strip> = None;
@@ -174,10 +194,25 @@ fn run_with(
     let mut sent_watch = false;
     let mut need_reload = false;
     let mut need_forget = false;
+    let mut network_period: Option<Period> = None;
+    let mut was_network_visible = false;
+    let mut need_connections = false;
+    let mut asked_since: Option<u64> = None;
     let mut warned_start = false;
     let mut link = Link { conn: None, retry_at: Some(Instant::now()), backoff: INITIAL_BACKOFF };
     let mut starting_until: Option<Instant> = None;
     let mut children: Vec<Child> = Vec::new();
+
+    let ask_connections = |link: &mut Link, period: Period, history_hours: u32, asked: &mut Option<u64>| -> bool {
+        let now = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs());
+        let since = period.since(now, history_hours);
+        if link.connections(since) {
+            *asked = Some(since);
+            true
+        } else {
+            false
+        }
+    };
 
     loop {
         reap(&mut children);
@@ -189,6 +224,11 @@ fn run_with(
                     sent_watch = surfaces.watched() && link.watch(true);
                     need_reload = need_reload && !link.reload();
                     need_forget = need_forget && !link.forget();
+                    if let Some(period) = network_period.filter(|_| need_connections || surfaces.window_visible()) {
+                        let sent = ask_connections(&mut link, period, config.history_hours, &mut asked_since);
+                        need_connections = !sent;
+                        was_network_visible = sent;
+                    }
                 }
                 Err(_) if starting_until.is_some_and(|until| Instant::now() < until && !children.is_empty()) => {
                     link.retry_at = Some(Instant::now() + START_POLL);
@@ -235,18 +275,28 @@ fn run_with(
                 if new.interval_secs != config.interval_secs {
                     past.clear();
                 }
-                if new.history_hours != config.history_hours {
+                let hours_changed = new.history_hours != config.history_hours;
+                if hours_changed {
                     let (now, secs) = (minute_of(SystemTime::now()), u64::from(new.history_hours) * 3600);
                     Arc::make_mut(&mut minutes).retain(|m| m.at + secs > now);
                 }
                 let (before, after) = (config.save_history == Some(true), new.save_history == Some(true));
                 need_forget = !after && (before || need_forget);
+                if need_forget {
+                    connections = None;
+                }
                 config = new;
                 if let Err(e) = config.save(&path) {
                     eprintln!("spo2: can't save {}: {e}", path.display());
                 }
                 need_reload = !link.reload();
                 need_forget = need_forget && !link.forget();
+                if hours_changed
+                    && let Some(period) = network_period
+                    && surfaces.window_visible()
+                {
+                    need_connections = !ask_connections(&mut link, period, config.history_hours, &mut asked_since);
+                }
                 surfaces.configure(&config);
                 redraw = true;
             }
@@ -259,10 +309,29 @@ fn run_with(
             Event::Command(Command::Measure(on)) => {
                 link.measure(on);
             }
+            Event::Command(Command::Connections(period)) => {
+                network_period = period;
+                match period {
+                    Some(period) => {
+                        let sent = ask_connections(&mut link, period, config.history_hours, &mut asked_since);
+                        need_connections = !sent;
+                        was_network_visible = sent;
+                    }
+                    None => {
+                        need_connections = false;
+                        was_network_visible = false;
+                    }
+                }
+            }
             Event::Closed(id) => {
                 let Some(replacing) = link.conn.as_ref().filter(|c| c.id == id).map(|c| c.replacing) else { continue };
                 link.close();
                 sent_watch = false;
+                was_network_visible = false;
+                asked_since = None;
+                if network_period.is_none() {
+                    connections = None;
+                }
                 if replacing { link.retry_now() } else { link.retry_later() }
             }
             Event::Message(id, msg) => {
@@ -295,6 +364,28 @@ fn run_with(
                         // If the clock was set back, what it says now replaces what it said before.
                         list.retain(|m| m.at < minute.at && m.at + secs > minute.at);
                         list.push(minute);
+                        if let Some(period) = network_period
+                            && surfaces.window_visible()
+                        {
+                            need_connections = !ask_connections(&mut link, period, config.history_hours, &mut asked_since);
+                        }
+                    }
+                    Message::Connections { since, connections: rows } => {
+                        if asked_since.is_none_or(|want| want == since) {
+                            connections = Some(Arc::new(rows));
+                            if !past.is_empty() {
+                                let new = Arc::new(Frame::new(
+                                    past.clone(),
+                                    record.clone().unwrap_or_default(),
+                                    minutes.clone(),
+                                    connections.clone(),
+                                ));
+                                if surfaces.watched() {
+                                    surfaces.show(&new);
+                                }
+                                frame = Some(new);
+                            }
+                        }
                     }
                     Message::Record(new) => {
                         if config.notify_trouble {
@@ -309,7 +400,12 @@ fn run_with(
                             past.pop_front();
                         }
                         past.push_back(Arc::from(now));
-                        let new = Arc::new(Frame::new(past.clone(), record.clone().unwrap_or_default(), minutes.clone()));
+                        let new = Arc::new(Frame::new(
+                            past.clone(),
+                            record.clone().unwrap_or_default(),
+                            minutes.clone(),
+                            connections.clone(),
+                        ));
                         let watched = surfaces.watched();
                         if watched {
                             surfaces.show(&new);
@@ -317,6 +413,13 @@ fn run_with(
                         if watched != sent_watch && link.watch(watched) {
                             sent_watch = watched;
                         }
+                        let network_visible = network_period.is_some() && surfaces.window_visible();
+                        if network_visible && !was_network_visible
+                            && let Some(period) = network_period
+                        {
+                            need_connections = !ask_connections(&mut link, period, config.history_hours, &mut asked_since);
+                        }
+                        was_network_visible = network_visible;
                         frame = Some(new);
                         redraw = true;
                     }
@@ -768,6 +871,185 @@ except FileNotFoundError:
         let _ = frames.recv_timeout(WAIT).expect("final frame");
         assert_eq!(notices.recv_timeout(WAIT).expect("heat notice"), (recorder::Trouble::Heat, Some("ffmpeg".into())));
         assert!(notices.try_recv().is_err());
+
+        drop(commands);
+        client.join().unwrap();
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn connections_are_asked_only_while_network_page_is_on_screen() {
+        let dir = TempDir::new();
+        let listener = UnixListener::bind(dir.path("server.sock")).unwrap();
+        let (asked_tx, asked_rx) = channel::<u64>();
+        let (tick_tx, tick_rx) = channel::<&'static str>();
+        let server = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            assert_eq!(read_line(&mut reader).trim(), r#"{"type":"watch","on":true}"#);
+            stream
+                .write_all(concat!(
+                    "{\"type\":\"hello\",\"protocol\":1,\"exe\":\"/fake\",\"built\":1}\n",
+                    "{\"type\":\"minutes\",\"minutes\":[]}\n",
+                    "{\"type\":\"record\",\"incidents\":[],\"runs\":[],\"run\":null}\n",
+                    "{\"type\":\"sample\",\"cpu_usage\":20.0}\n",
+                ).as_bytes())
+                .unwrap();
+
+            // Send a minute while away from the Network page: must not ask for connections.
+            let _ = tick_rx.recv_timeout(WAIT).unwrap();
+            stream
+                .write_all(b"{\"type\":\"minute\",\"minute\":{\"at\":1800000060,\"net_down\":500.0,\"apps\":[{\"name\":\"Safari\",\"down\":400.0,\"up\":20.0}]}}\n")
+                .unwrap();
+            stream.write_all(b"{\"type\":\"sample\",\"cpu_usage\":21.0}\n").unwrap();
+
+            // Wait for 3 requests: open Network (Hour), change period (Day), and minute tick while on Network.
+            for expected in 0..3 {
+                let line = read_line(&mut reader);
+                let msg: serde_json::Value = serde_json::from_str(line.trim()).unwrap();
+                assert_eq!(msg["type"], "connections");
+                let since = msg["since"].as_u64().unwrap();
+                asked_tx.send(since).unwrap();
+                let reply = format!(
+                    "{{\"type\":\"connections\",\"since\":{since},\"connections\":[{{\"at\":{since},\"app\":\"App{expected}\",\"remote\":\"1.1.1.1\",\"port\":443,\"protocol\":\"tcp\",\"count\":1,\"down\":1024,\"up\":512,\"first\":{since},\"last\":{since},\"extra\":true}}],\"unknown\":1}}\n"
+                );
+                stream.write_all(reply.as_bytes()).unwrap();
+                if expected == 1 {
+                    // Wait for signal to emit a minute tick while on Network page.
+                    let _ = tick_rx.recv_timeout(WAIT).unwrap();
+                    stream
+                        .write_all(b"{\"type\":\"minute\",\"minute\":{\"at\":1800000120,\"net_down\":600.0}}\n")
+                        .unwrap();
+                }
+            }
+
+            // Leave Network page, wait for the fence so Connections(None) has been handled,
+            // then send another minute + sample and verify no further connections request arrives.
+            assert_eq!(read_line(&mut reader).trim(), r#"{"type":"measure","on":false}"#);
+            stream
+                .write_all(b"{\"type\":\"minute\",\"minute\":{\"at\":1800000180,\"net_down\":700.0}}\n{\"type\":\"sample\",\"cpu_usage\":22.0}\n")
+                .unwrap();
+            let mut rest = String::new();
+            while reader.read_line(&mut rest).unwrap_or(0) > 0 {
+                if rest.contains("\"connections\"") {
+                    let _ = asked_tx.send(0);
+                }
+                rest.clear();
+            }
+        });
+
+        let (commands, inbox) = channel();
+        let (spy, _, frames, _) = spy(true);
+        let path = dir.path("config.json");
+        let client = thread::spawn(move || run_with(Config::default(), path, None, inbox, spy));
+
+        let first = frames.recv_timeout(WAIT).expect("initial frame");
+        assert!(first.connections.is_none());
+
+        // Minute arrives while away from Network page.
+        tick_tx.send("away-minute").unwrap();
+        let after_minute = frames.recv_timeout(WAIT).expect("frame after away minute");
+        assert_eq!(after_minute.day[0].apps[0].name, "Safari");
+        assert!(after_minute.connections.is_none());
+        assert!(asked_rx.try_recv().is_err());
+
+        // Open Network page for Period::Hour.
+        commands.send(Command::Connections(Some(Period::Hour))).unwrap();
+        let since_hour = asked_rx.recv_timeout(WAIT).expect("hour request");
+        let f_hour = frames.recv_timeout(WAIT).expect("frame with hour connections");
+        assert_eq!(f_hour.connections.as_ref().unwrap()[0].app, "App0");
+
+        // Switch period to Period::Day: since moves back 23 hours.
+        commands.send(Command::Connections(Some(Period::Day))).unwrap();
+        let since_day = asked_rx.recv_timeout(WAIT).expect("day request");
+        assert!(since_day < since_hour);
+        let f_day = frames.recv_timeout(WAIT).expect("frame with day connections");
+        assert_eq!(f_day.connections.as_ref().unwrap()[0].app, "App1");
+
+        // Minute arrives while on Network page: asks again.
+        tick_tx.send("on-network-minute").unwrap();
+        let _ = asked_rx.recv_timeout(WAIT).expect("minute beat request");
+        let f_tick = frames.recv_timeout(WAIT).expect("frame after minute beat");
+        assert_eq!(f_tick.connections.as_ref().unwrap()[0].app, "App2");
+
+        // Leave Network page: fence with Measure(false), then another minute must not ask.
+        commands.send(Command::Connections(None)).unwrap();
+        commands.send(Command::Measure(false)).unwrap();
+        let f_left = frames.recv_timeout(WAIT).expect("frame after leaving");
+        assert_eq!(f_left.now().cpu_usage, 22.0);
+
+        drop(commands);
+        client.join().unwrap();
+        server.join().unwrap();
+        assert!(asked_rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn connections_ask_again_after_reconnect_and_older_server_leaves_none() {
+        let dir = TempDir::new();
+        let listener = UnixListener::bind(dir.path("server.sock")).unwrap();
+        let (drop_tx, drop_rx) = channel();
+        let server = thread::spawn(move || {
+            // Older server: never answers `connections`.
+            let (mut first, _) = listener.accept().unwrap();
+            let mut reader = BufReader::new(first.try_clone().unwrap());
+            assert_eq!(read_line(&mut reader).trim(), r#"{"type":"watch","on":true}"#);
+            first
+                .write_all(concat!(
+                    "{\"type\":\"hello\",\"protocol\":1,\"exe\":\"/fake\",\"built\":1}\n",
+                    "{\"type\":\"minutes\",\"minutes\":[]}\n",
+                    "{\"type\":\"record\",\"incidents\":[],\"runs\":[],\"run\":null}\n",
+                    "{\"type\":\"sample\",\"cpu_usage\":10.0}\n",
+                ).as_bytes())
+                .unwrap();
+            let req = read_line(&mut reader);
+            assert!(req.contains("\"type\":\"connections\""));
+            first.write_all(b"{\"type\":\"sample\",\"cpu_usage\":12.0}\n").unwrap();
+            drop_rx.recv_timeout(WAIT).unwrap();
+            drop(reader);
+            drop(first);
+
+            // Newer server after reconnect: client must ask immediately and get fresh rows.
+            let (mut second, _) = listener.accept().unwrap();
+            let mut reader = BufReader::new(second.try_clone().unwrap());
+            assert_eq!(read_line(&mut reader).trim(), r#"{"type":"watch","on":true}"#);
+            let req = read_line(&mut reader);
+            let msg: serde_json::Value = serde_json::from_str(req.trim()).unwrap();
+            assert_eq!(msg["type"], "connections");
+            let since = msg["since"].as_u64().unwrap();
+            second
+                .write_all(format!(
+                    concat!(
+                        "{{\"type\":\"hello\",\"protocol\":1,\"exe\":\"/fake\",\"built\":1}}\n",
+                        "{{\"type\":\"minutes\",\"minutes\":[]}}\n",
+                        "{{\"type\":\"record\",\"incidents\":[],\"runs\":[],\"run\":null}}\n",
+                        "{{\"type\":\"connections\",\"since\":{since},\"connections\":[{{\"at\":{since},\"app\":\"Dropbox\",\"remote\":\"162.125.6.1\",\"port\":443,\"protocol\":\"tcp\",\"count\":2,\"down\":5000,\"up\":1000,\"first\":{since},\"last\":{since}}}]}}\n",
+                        "{{\"type\":\"sample\",\"cpu_usage\":30.0}}\n",
+                    ),
+                    since = since,
+                ).as_bytes())
+                .unwrap();
+            let mut discard = String::new();
+            while reader.read_line(&mut discard).unwrap_or(0) > 0 {
+                discard.clear();
+            }
+        });
+
+        let (commands, inbox) = channel();
+        let (spy, _, frames, _) = spy(true);
+        let path = dir.path("config.json");
+        let client = thread::spawn(move || run_with(Config::default(), path, None, inbox, spy));
+
+        let _ = frames.recv_timeout(WAIT).expect("first frame");
+        commands.send(Command::Connections(Some(Period::Day))).unwrap();
+        let older = frames.recv_timeout(WAIT).expect("second frame from older server");
+        assert!(older.connections.is_none());
+
+        drop_tx.send(()).unwrap();
+        let reconnected = frames.recv_timeout(WAIT).expect("frame after reconnect");
+        let rows = reconnected.connections.as_ref().expect("connections from new server");
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].app, "Dropbox");
 
         drop(commands);
         client.join().unwrap();

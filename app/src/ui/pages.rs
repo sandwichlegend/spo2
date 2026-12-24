@@ -1,19 +1,26 @@
 //! The overview and a page per metric: what each says about a sample.
 
-use rune::{Color, El, Tx, col, el, row, text};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use rune::{Color, El, Shape, Tx, col, el, row, text};
 
 use super::charts::{Fit, cores, day_graph, framed, graph, hours_foot, minutes_foot};
-use super::parts::{card, figure, keyed, meter, pair, section, swatch};
-use super::platinum::sunken;
+use super::parts::{card, choice, choices, figure, keyed, meter, note, pair, section, swatch};
+use super::platinum::{group_box, sunken};
 use super::skin::{Skin, hex};
-use super::{Page, Ui, aqua_pages, icons};
+use super::{Page, Ui, aqua, aqua_pages, icons};
+use crate::connections::{AppSummary, Period, ServerSummary, summarize, traffic};
 use crate::engine::{Interface, Snapshot, Task, known};
 use crate::frame::{
     Frame, HISTORY, Series, degrees, duration, ghz, hours, memory, memory_percent, per_second, percent, rpm, scale, storage, uptime, watts,
 };
-use crate::history::{Minute, minute_of, points, time_of};
+use crate::history::{AppRate, Minute, minute_of, points, time_of};
 use crate::mac::{chip, short_time};
 use crate::recorder::Trouble;
+
+/// The most apps and servers shown at once before summarizing the rest.
+const MAX_APPS: usize = 12;
+const MAX_SERVERS: usize = 10;
 
 /// The recorder calls it heat at this temperature.
 const HOT: f32 = 90.0;
@@ -332,6 +339,11 @@ pub fn metric(ui: &Ui, skin: &Skin, page: Page, frame: &Frame, s: &Snapshot) -> 
     if !series(page).is_empty() {
         body.push(day(ui, skin, page, frame));
     }
+    if page == Page::Network
+        && let Some(list) = apps(ui, skin, frame)
+    {
+        body.push(list);
+    }
     // Aqua's overview has the whole list.
     if matches!(page, Page::Cpu | Page::Memory) && !skin.aqua_look() {
         body.push(processes(ui, skin, s, 12));
@@ -393,8 +405,9 @@ fn day(ui: &Ui, skin: &Skin, page: Page, frame: &Frame) -> El {
     let end = minute_of(std::time::SystemTime::now());
     let points = points(&frame.day, end, length, plotted[0]);
     let read = |m: &Minute| plotted.iter().map(|&s| s.words(m.read(s))).collect::<Vec<_>>().join(", ");
+    let picked = ui.day_back.and_then(|back| points.len().checked_sub(back + 1)).and_then(|at| points[at]);
     let words = match ui.day_back.and_then(|back| points.len().checked_sub(back + 1)) {
-        Some(at) => points[at].map_or("Nothing was recorded then".into(), |m| {
+        Some(_) => picked.map_or("Nothing was recorded then".into(), |m| {
             let who = m.busiest.iter().filter(|_| page == Page::Cpu).map(|name| format!(" · {name}")).collect::<String>();
             format!("{} · {}{who}", short_time(time_of(m.at)), read(m))
         }),
@@ -407,7 +420,380 @@ fn day(ui: &Ui, skin: &Skin, page: Page, frame: &Frame) -> El {
     let bounds = scale(plotted, shown);
     let title = format!("Last {}", hours(length));
     let graph = day_graph(ui, skin, plotted, &points, format!("{}, {}", page.name(), title.to_lowercase()));
-    section(skin, "day", &title, words, vec![framed(skin, 56.0, graph, bounds, plotted[0], hours_foot(skin, end, length))])
+    let mut body = vec![framed(skin, 56.0, graph, bounds, plotted[0], hours_foot(skin, end, length))];
+    if page == Page::Network
+        && let Some(m) = picked
+        && !m.apps.is_empty()
+    {
+        body.push(minute_apps_line(skin, &m.apps));
+    }
+    section(skin, "day", &title, words, body)
+}
+
+/// The apps active in one minute, with their rates, wrapping cleanly between apps.
+fn minute_apps_line(skin: &Skin, apps: &[AppRate]) -> El {
+    let mut line = row().key("minute-apps").w_full().flex_wrap().gap(4.0);
+    for (i, app) in apps.iter().enumerate() {
+        let (down, up) = (app.down >= 500.0, app.up >= 500.0);
+        let words = match (down, up) {
+            (true, false) => format!("{} ↓ {}", app.name, per_second(app.down)),
+            (false, true) => format!("{} ↑ {}", app.name, per_second(app.up)),
+            _ => format!("{} ↓ {} ↑ {}", app.name, per_second(app.down), per_second(app.up)),
+        };
+        if i > 0 {
+            line = line.child(text("·").key(format!("sep{i}")).font(skin.small()).color(skin.dim).a11y_hidden());
+        }
+        line = line.child(text(words).key(format!("app{i}")).font(skin.small()).color(skin.dim));
+    }
+    line
+}
+
+/// A small disclosure triangle pointing right when closed and down when open.
+pub fn disclosure(open: bool, color: Color) -> El {
+    let points = if open {
+        vec![[1.0, 2.5], [8.0, 2.5], [4.5, 7.5]]
+    } else {
+        vec![[2.0, 1.0], [7.0, 4.5], [2.0, 8.0]]
+    };
+    el().key("arrow").size(9.0, 9.0).a11y_hidden().shape(Shape::new().fill(points, color))
+}
+
+/// When a server was first and last seen, without repeating the same minute or day prefix.
+pub fn seen_range(first: u64, last: u64) -> Option<String> {
+    match (first, last) {
+        (0, 0) => None,
+        (t, 0) | (0, t) => Some(short_time(time_of(t))),
+        (a, b) => {
+            let (start, end) = (short_time(time_of(a)), short_time(time_of(b)));
+            if start == end {
+                return Some(start);
+            }
+            let end = match (start.split_once(", "), end.split_once(", ")) {
+                (Some((d1, _)), Some((d2, t2))) if d1 == d2 => t2,
+                _ => end.as_str(),
+            };
+            Some(format!("{start} – {end}"))
+        }
+    }
+}
+
+/// Protocol and time range under a server's address.
+pub fn server_meta(server: &ServerSummary) -> String {
+    let proto = server.protocol.to_ascii_uppercase();
+    match (proto.is_empty(), seen_range(server.first, server.last)) {
+        (false, Some(seen)) => format!("{proto} · {seen}"),
+        (false, None) => proto,
+        (true, Some(seen)) => seen,
+        (true, None) => String::new(),
+    }
+}
+
+/// Count of hidden items past a list's cut.
+pub fn more_count(rest: usize, one: &str, many: &str) -> String {
+    if rest == 1 { format!("and 1 more {one}") } else { format!("and {rest} more {many}") }
+}
+
+/// Period selector for the Network page's Apps section.
+fn period_picker(ui: &Ui, skin: &Skin) -> Option<El> {
+    let history = ui.config.history_hours;
+    let periods = Period::available(history);
+    if periods.len() <= 1 {
+        return None;
+    }
+    let chosen = ui.connections_period.clamp(history);
+    if skin.aqua_look() {
+        let names: Vec<&'static str> = periods.iter().map(|p| p.label()).collect();
+        let at = periods.iter().position(|&p| p == chosen).unwrap_or(0);
+        return Some(aqua::segments(skin, "period", "Period", &names, at, move |ui, at, _| {
+            ui.set_connections_period(periods[at]);
+        }));
+    }
+    let group = periods.into_iter().fold(choices(skin, "period", "Period"), |group, period| {
+        let on = period == chosen;
+        group.child(
+            choice(skin, period.label(), period.label(), on, move |ui: &mut Ui, _: &mut Tx| {
+                ui.set_connections_period(period);
+            })
+            .label(period.describe(history)),
+        )
+    });
+    Some(group)
+}
+
+/// Safe element key for an app name.
+pub fn app_key(name: &str) -> String {
+    format!("app-{}", name.replace('/', "-"))
+}
+
+/// Which apps used the network over the chosen period, and which servers each contacted.
+fn apps(ui: &Ui, skin: &Skin, frame: &Frame) -> Option<El> {
+    let rows = frame.connections.as_ref()?;
+    let now = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs());
+    let since = ui.connections_period.since(now, ui.config.history_hours);
+    let list = summarize(rows, since);
+    let picker = period_picker(ui, skin);
+    if skin.aqua_look() {
+        return Some(aqua_pages::apps(ui, skin, &list, picker, MAX_APPS, MAX_SERVERS));
+    }
+    if skin.classic_look() {
+        return Some(classic_apps(ui, skin, &list, picker));
+    }
+    const SERVERS: f32 = 84.0;
+    const BYTES: f32 = 84.0;
+    let calm = skin.plastic.is_some();
+    let pad = if calm { 0.0 } else { 6.0 };
+    let head = row()
+        .key("head")
+        .w_full()
+        .px(pad)
+        .center_y()
+        .gap(12.0)
+        .child(text("Apps").key("title").font(skin.strong()).color(skin.text))
+        .child(el().key("space").grow(1.0))
+        .children(picker);
+    let body = if list.is_empty() {
+        vec![note(skin, "empty", "No connections recorded in this period.").px(pad)]
+    } else {
+        let col_head = |key: &'static str, words: &'static str, wide: f32| {
+            let cell = row().key(key).child(text(words).key("words").font(skin.small()).color(skin.dim));
+            if wide > 0.0 { cell.w(wide).justify_end() } else { cell.grow(1.0).flex_basis(0.0).min_w(0.0) }
+        };
+        let header = row()
+            .key("cols")
+            .w_full()
+            .h(20.0)
+            .px(pad)
+            .center_y()
+            .gap(12.0)
+            .border_sides([0.0, 0.0, 0.5, 0.0], skin.hairline)
+            .child(col_head("app", "App", 0.0))
+            .child(col_head("servers", "Servers", SERVERS))
+            .child(col_head("down", "Down", BYTES))
+            .child(col_head("up", "Up", BYTES));
+        let mut items = vec![header];
+        for app in list.iter().take(MAX_APPS) {
+            let open = ui.open_apps.contains(&app.name);
+            let name = app.name.clone();
+            let servers_text = app.server_words();
+            let (down, up) = (traffic(app.down), traffic(app.up));
+            let label = format!("{}, {servers_text}, {down} down, {up} up", app.name);
+            let app_row = row()
+                .key(app_key(&app.name))
+                .role("button")
+                .label(label)
+                .checked(open)
+                .focusable(true)
+                .w_full()
+                .h(26.0)
+                .px(pad)
+                .center_y()
+                .gap(12.0)
+                .radius(if calm { 0.0 } else { 5.0 })
+                .hover(skin.hover)
+                .on_press(move |ui: &mut Ui, _: &mut Tx| ui.toggle_app(name.clone()))
+                .child(
+                    row()
+                        .key("name")
+                        .grow(1.0)
+                        .flex_basis(0.0)
+                        .min_w(0.0)
+                        .center_y()
+                        .gap(7.0)
+                        .child(disclosure(open, skin.dim))
+                        .child(text(app.name.clone()).key("words").grow(1.0).flex_basis(0.0).min_w(0.0).truncate().font(if open { skin.strong() } else { skin.body() }).color(skin.text).a11y_hidden()),
+                )
+                .child(row().key("servers").w(SERVERS).justify_end().child(text(servers_text).key("words").font(skin.small()).color(skin.dim).a11y_hidden()))
+                .child(row().key("down").w(BYTES).justify_end().child(text(down).key("words").font(skin.body()).color(skin.text).a11y_hidden()))
+                .child(row().key("up").w(BYTES).justify_end().child(text(up).key("words").font(skin.body()).color(skin.text).a11y_hidden()));
+            items.push(app_row);
+            if open {
+                items.push(native_servers(skin, app, pad, BYTES, calm));
+            }
+        }
+        if list.len() > MAX_APPS {
+            items.push(note(skin, "more-apps", more_count(list.len() - MAX_APPS, "app", "apps")).px(pad).pt(4.0));
+        }
+        vec![col().key("list").role("table").label("Apps").w_full().children(items)]
+    };
+    let block = col().key("apps").role("group").label("Apps").w_full().gap(8.0);
+    Some(card(skin, block.px(if calm { 0.0 } else { 10.0 }).pt(12.0).pb(14.0)).child(head).children(body))
+}
+
+fn native_servers(skin: &Skin, app: &AppSummary, pad: f32, bytes_w: f32, calm: bool) -> El {
+    let mut rows = Vec::new();
+    for (j, server) in app.servers.iter().take(MAX_SERVERS).enumerate() {
+        let addr = server.address();
+        let meta = server_meta(server);
+        let (down, up) = (traffic(server.down), traffic(server.up));
+        let left = col()
+            .key("server")
+            .grow(1.0)
+            .flex_basis(0.0)
+            .min_w(0.0)
+            .gap(1.0)
+            .child(text(addr.clone()).key("addr").truncate().font(skin.body()).color(skin.text))
+            .children((!meta.is_empty()).then(|| text(meta.clone()).key("meta").truncate().font(skin.small()).color(skin.dim)));
+        let server_row = row()
+            .key(format!("srv{j}"))
+            .role("row")
+            .label(format!("{addr}, {meta}, {down} down, {up} up"))
+            .w_full()
+            .py(4.0)
+            .items_start()
+            .gap(12.0)
+            .border_sides([if j > 0 { 0.5 } else { 0.0 }, 0.0, 0.0, 0.0], skin.hairline)
+            .child(left)
+            .child(row().key("down").w(bytes_w).justify_end().child(text(down).key("words").font(skin.body()).color(skin.text)))
+            .child(row().key("up").w(bytes_w).justify_end().child(text(up).key("words").font(skin.body()).color(skin.text)));
+        rows.push(server_row);
+    }
+    if app.servers.len() > MAX_SERVERS {
+        rows.push(note(skin, "more-servers", format!("and {} more", app.servers.len() - MAX_SERVERS)).pt(2.0));
+    }
+    let block = col()
+        .key(format!("{}-servers", app_key(&app.name)))
+        .w_full()
+        .pl(pad + 16.0)
+        .pr(pad)
+        .py(4.0)
+        .mb(4.0)
+        .children(rows);
+    if calm {
+        block.border_sides([0.0, 0.0, 0.5, 0.0], skin.hairline)
+    } else {
+        block.radius(6.0).fill(skin.track.alpha(skin.track.a * 0.45))
+    }
+}
+
+/// Classic (Mac OS 8 Platinum) Apps section: period buttons above a sunken list with disclosure triangles.
+fn classic_apps(ui: &Ui, skin: &Skin, list: &[AppSummary], picker: Option<El>) -> El {
+    const SERVERS: f32 = 84.0;
+    const BYTES: f32 = 84.0;
+    const PAD: f32 = 7.0;
+    let mut body = Vec::new();
+    if let Some(picker) = picker {
+        body.push(row().key("bar").w_full().justify_end().child(picker));
+    }
+    if list.is_empty() {
+        body.push(note(skin, "empty", "No connections recorded in this period."));
+    } else {
+        let head = |name: &'static str, right: bool| {
+            let cell = row().key(name).h_full().px(PAD).center_y().child(text(name).key("words").font(skin.small()).color(skin.text));
+            let cell = if right { cell.justify_end() } else { cell };
+            cell.fill(hex(0xdddddd)).shape_with(|[w, h], _| {
+                super::platinum::bevel(Shape::new(), [0.0, 0.0, w - 1.0, h], Color::WHITE, hex(0xaaaaaa)).rect([w - 1.0, 0.0, 1.0, h], Color::BLACK)
+            })
+        };
+        let header = row()
+            .key("head")
+            .w_full()
+            .h(18.0)
+            .border_sides([0.0, 0.0, 1.0, 0.0], Color::BLACK)
+            .child(head("Name", false).grow(1.0).flex_basis(0.0).min_w(0.0))
+            .child(head("Servers", true).w(SERVERS))
+            .child(head("Down", true).w(BYTES))
+            .child(head("Up", true).w(BYTES));
+        let mut rows = vec![header];
+        for app in list.iter().take(MAX_APPS) {
+            let open = ui.open_apps.contains(&app.name);
+            let name = app.name.clone();
+            let servers_text = app.server_words();
+            let (down, up) = (traffic(app.down), traffic(app.up));
+            let label = format!("{}, {servers_text}, {down} down, {up} up", app.name);
+            let app_row = row()
+                .key(app_key(&app.name))
+                .role("button")
+                .label(label)
+                .checked(open)
+                .focusable(true)
+                .w_full()
+                .h(20.0)
+                .center_y()
+                .press_fill(skin.accent)
+                .press_color(Color::WHITE)
+                .on_press(move |ui: &mut Ui, _: &mut Tx| ui.toggle_app(name.clone()))
+                .child(
+                    row()
+                        .key("name")
+                        .grow(1.0)
+                        .flex_basis(0.0)
+                        .min_w(0.0)
+                        .px(PAD)
+                        .center_y()
+                        .gap(6.0)
+                        .child(disclosure(open, Color::BLACK))
+                        .child(text(app.name.clone()).key("words").grow(1.0).flex_basis(0.0).min_w(0.0).truncate().font(skin.body()).color(skin.text).a11y_hidden()),
+                )
+                .child(row().key("servers").w(SERVERS).px(PAD).justify_end().child(text(servers_text).key("words").font(skin.small()).color(skin.dim).a11y_hidden()))
+                .child(row().key("down").w(BYTES).px(PAD).justify_end().child(text(down).key("words").font(skin.body()).color(skin.text).a11y_hidden()))
+                .child(row().key("up").w(BYTES).px(PAD).justify_end().child(text(up).key("words").font(skin.body()).color(skin.text).a11y_hidden()));
+            rows.push(app_row);
+            if open {
+                let mut sub = Vec::new();
+                for (j, server) in app.servers.iter().take(MAX_SERVERS).enumerate() {
+                    let addr = server.address();
+                    let meta = server_meta(server);
+                    let (s_down, s_up) = (traffic(server.down), traffic(server.up));
+                    let left = col()
+                        .key("server")
+                        .grow(1.0)
+                        .flex_basis(0.0)
+                        .min_w(0.0)
+                        .pl(22.0)
+                        .pr(PAD)
+                        .gap(1.0)
+                        .child(text(addr.clone()).key("addr").truncate().font(skin.body()).color(skin.text))
+                        .children((!meta.is_empty()).then(|| text(meta.clone()).key("meta").truncate().font(skin.small()).color(skin.dim)));
+                    sub.push(
+                        row()
+                            .key(format!("srv{j}"))
+                            .role("row")
+                            .label(format!("{addr}, {meta}, {s_down} down, {s_up} up"))
+                            .w_full()
+                            .py(3.0)
+                            .items_start()
+                            .border_sides([if j > 0 { 1.0 } else { 0.0 }, 0.0, 0.0, 0.0], hex(0xdddddd))
+                            .child(left)
+                            .child(row().key("down").w(BYTES).px(PAD).justify_end().child(text(s_down).key("words").font(skin.body()).color(skin.text)))
+                            .child(row().key("up").w(BYTES).px(PAD).justify_end().child(text(s_up).key("words").font(skin.body()).color(skin.text))),
+                    );
+                }
+                if app.servers.len() > MAX_SERVERS {
+                    sub.push(
+                        row()
+                            .key("more-servers")
+                            .w_full()
+                            .pl(22.0)
+                            .pr(PAD)
+                            .py(3.0)
+                            .child(note(skin, "words", format!("and {} more", app.servers.len() - MAX_SERVERS))),
+                    );
+                }
+                rows.push(
+                    col()
+                        .key(format!("{}-servers", app_key(&app.name)))
+                        .w_full()
+                        .fill(hex(0xf2f2f2))
+                        .border_sides([1.0, 0.0, 1.0, 0.0], hex(0xcccccc))
+                        .children(sub),
+                );
+            }
+        }
+        if list.len() > MAX_APPS {
+            rows.push(
+                row()
+                    .key("more-apps")
+                    .w_full()
+                    .px(PAD)
+                    .py(3.0)
+                    .border_sides([1.0, 0.0, 0.0, 0.0], hex(0xdddddd))
+                    .child(note(skin, "words", more_count(list.len() - MAX_APPS, "app", "apps"))),
+            );
+        }
+        body.push(sunken(col().key("list").role("table").label("Apps").w_full().children(rows)));
+    }
+    let title = text("Apps").key("title").font(skin.strong()).color(skin.text);
+    group_box(skin, Some(title), col().key("apps").role("group").label("Apps").w_full().gap(8.0).children(body))
 }
 
 /// An interface's first two addresses, and how many more it has. IPv6 gives one a dozen.

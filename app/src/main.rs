@@ -2,6 +2,7 @@
 //! server, and Rune draws the results.
 
 mod config;
+mod connections;
 mod engine;
 mod frame;
 mod history;
@@ -105,6 +106,10 @@ impl Surfaces for Outputs {
         LIVE.get().is_some_and(|l| l.app.is_visible() || l.panel_open.load(Ordering::Relaxed))
     }
 
+    fn window_visible(&self) -> bool {
+        LIVE.get().is_some_and(|l| l.app.is_visible())
+    }
+
     fn show(&self, frame: &Arc<Frame>) {
         let Some(live) = LIVE.get() else { return };
         let (a, b) = (frame.clone(), frame.clone());
@@ -192,6 +197,7 @@ fn on_panel_key(_: &mut Ui, event: &KeyEvent, _: &mut Tx) -> bool {
 fn on_window_close(_: &mut Ui, _: &mut Tx) {
     if let Some(live) = LIVE.get() {
         live.app.set_dock_icon(false);
+        live.commands.send(Command::Connections(None)).ok();
     }
 }
 
@@ -206,7 +212,12 @@ fn on_reopen(_: &mut Ui, window_visible: bool, _: &mut Tx) -> bool {
 /// An empty frame for tests that don't build the snapshot scenes.
 #[cfg(not(feature = "snapshots"))]
 fn sample_frame() -> Arc<Frame> {
-    Arc::new(Frame::new(std::collections::VecDeque::from([Arc::new(engine::Snapshot::default())]), recorder::Record::default(), Arc::default()))
+    Arc::new(Frame::new(
+        std::collections::VecDeque::from([Arc::new(engine::Snapshot::default())]),
+        recorder::Record::default(),
+        Arc::default(),
+        None,
+    ))
 }
 
 /// Four made-up minutes, so pictures of the app show no one's processes.
@@ -283,6 +294,20 @@ const SCENES: &[Scene] = &[
     ("classic-welcome", |ui| { theme(ui, Theme::Classic); ui.config.save_history = None }),
     // The pointer on the saved history, six hours back.
     ("cpu-day", |ui| { ui.go(Page::Cpu); ui.rewind_day(Some(360)) }),
+    ("network-open", |ui| { ui.go(Page::Network); ui.toggle_app("Safari") }),
+    ("bondi-network-open", |ui| { theme(ui, Theme::Bondi); ui.go(Page::Network); ui.toggle_app("Safari") }),
+    ("aqua-network-open", |ui| { theme(ui, Theme::Aqua); ui.go(Page::Network); ui.toggle_app("Safari") }),
+    ("classic-network-open", |ui| { theme(ui, Theme::Classic); ui.go(Page::Network); ui.toggle_app("Safari") }),
+    ("network-day", |ui| { ui.go(Page::Network); ui.rewind_day(Some(420)) }),
+    ("bondi-network-day", |ui| { theme(ui, Theme::Bondi); ui.go(Page::Network); ui.rewind_day(Some(420)) }),
+    ("aqua-network-day", |ui| { theme(ui, Theme::Aqua); ui.go(Page::Network); ui.rewind_day(Some(420)) }),
+    ("classic-network-day", |ui| { theme(ui, Theme::Classic); ui.go(Page::Network); ui.rewind_day(Some(420)) }),
+    ("network-no-connections", |ui| {
+        ui.go(Page::Network);
+        if let Some(frame) = ui.frame.as_mut().and_then(Arc::get_mut) {
+            frame.connections = None;
+        }
+    }),
     ("week", |ui| { ui.config.history_hours = 7 * 24; ui.go(Page::Cpu) }),
     // The pointer on a graph, 42 seconds back.
     ("time-travel", |ui| ui.rewind(Some(21))),

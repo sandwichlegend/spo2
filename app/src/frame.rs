@@ -4,6 +4,7 @@ use std::collections::VecDeque;
 use std::sync::Arc;
 
 use crate::config::Metric;
+use crate::connections::Connection;
 use crate::engine::{Snapshot, known};
 use crate::history::Minute;
 use crate::recorder::Record;
@@ -18,12 +19,19 @@ pub struct Frame {
     pub record: Record,
     /// The last day by the minute, oldest first.
     pub day: Arc<Vec<Minute>>,
+    /// Hourly per-app connections, once the server has answered a request for them.
+    pub connections: Option<Arc<Vec<Connection>>>,
 }
 
 impl Frame {
-    pub fn new(past: VecDeque<Arc<Snapshot>>, record: Record, day: Arc<Vec<Minute>>) -> Self {
+    pub fn new(
+        past: VecDeque<Arc<Snapshot>>,
+        record: Record,
+        day: Arc<Vec<Minute>>,
+        connections: Option<Arc<Vec<Connection>>>,
+    ) -> Self {
         assert!(!past.is_empty(), "a frame needs a sample");
-        Self { past, record, day }
+        Self { past, record, day, connections }
     }
 
     pub fn now(&self) -> &Snapshot { self.back(0) }
