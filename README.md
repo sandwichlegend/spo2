@@ -1,4 +1,6 @@
-# SpO2
+# SpO2, the Blood version
+
+> This branch keeps the server and the `spo2` command written in [Blood](https://github.com/anomalyco/blood), to experiment with and compare. The version to run every day is the Rust one on [`main`](https://github.com/sandwichlegend/spo2). Both share the socket protocol, the saved files and what the commands print, and `engine/tests/parity.rs` on `main` compares them.
 
 An open-source system monitor for the Mac menu bar and desktop. It shows CPU per core, GPU, memory, clocks, temperatures, power, fans, network, disk, battery and the busiest processes.
 
