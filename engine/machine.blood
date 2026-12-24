@@ -5,6 +5,18 @@ namespace engine
 pub service Machine {
     /// Takes one sample, comparing it with the previous one in `st`. Ranks processes if asked.
     fn sample(mut st: State, mut out: Snapshot, with_tasks: bool);
+    /// Takes one sample using externally supplied cumulative per-pid network totals when `has_net`.
+    fn sample_with_net(mut st: State, mut out: Snapshot, with_tasks: bool, has_net: bool, net: Map<i32, Traffic>);
+    /// Starts the long-lived connection follower, or returns `.None` where unsupported or unavailable.
+    fn follower_open() -> Option<Follower>;
+    /// Drains follower output. Returns `true` when the follower exited and needs deregister + reset.
+    fn follower_poll(mut f: Follower, mut tracker: Tracker, mut connections: Connections) -> bool;
+    /// Tears down an exited follower and schedules its restart.
+    fn follower_reset(mut f: Follower, mut tracker: Tracker, mut connections: Connections);
+    /// Restarts an exited follower once its delay elapses. Returns `true` when a new fd opened.
+    fn follower_restart(mut f: Follower, mut tracker: Tracker) -> bool;
+    /// Stops the follower and reaps its child on server shutdown.
+    fn follower_stop(mut f: Follower);
     fn process(pid: i32) -> Option<Process>;
     /// Every process this user may inspect.
     fn processes() -> Vec<Process>;
@@ -27,7 +39,128 @@ pub service Machine {
 pub shareable extern service Posix {
     fn chmod(path: std.ffi.CStr, mode: u32) -> i32 fails { std.os.Errno } = "chmod";
     fn kill(pid: i32, sig: i32) -> i32 = "kill";
+    fn kill_check(pid: i32, sig: i32) -> i32 fails { std.os.Errno } = "kill";
     fn signal(sig: i32, handler: u64) -> u64 = "signal";
+    fn getifaddrs(mut head: u64) -> i32 = "getifaddrs";
+    fn freeifaddrs(head: u64) = "freeifaddrs";
+    fn memcpy(@ptr mut dst: [u8], src: u64, n: u64) -> u64 = "memcpy";
+    fn strnlen(src: u64, max: u64) -> u64 = "strnlen";
+}
+
+priv const IFF_UP: u32 = 1
+priv const IFF_LOOPBACK: u32 = 8
+priv const AF_INET: u32 = 2
+
+priv fn af_inet6() -> u32 { if std.os.target() is .MacOs { 30 } else { 10 } }
+
+priv fn be_u64(b: [u8], at: u64) -> u64 {
+    let v: u64 = 0
+    for i in 0..8u64 { v = (v << 8) | b[at + i].to_u64() }
+    v
+}
+
+priv fn read_c_name(ptr: u64) -> str needs { Posix } {
+    let n: u64 = Posix.strnlen(ptr, 64)
+    if n == 0 { return "" }
+    let buf: [u8; 64] = [0u8; 64]
+    let _ = Posix.memcpy(mut buf, ptr, n)
+    std.text.from_utf8_lossy(buf[0..n])
+}
+
+priv fn sockaddr_ip(addr: u64) -> Option<std.sys.IpAddr> needs { Posix } {
+    let head: [u8; 2] = [0u8; 2]
+    let _ = Posix.memcpy(mut head, addr, 2)
+    let family: u32 = if std.os.target() is .MacOs {
+        head[1].to_u32()
+    } else {
+        head[0].to_u32() | (head[1].to_u32() << 8)
+    }
+    if family == AF_INET {
+        let sin: [u8; 8] = [0u8; 8]
+        let _ = Posix.memcpy(mut sin, addr, 8)
+        let raw: u32 = (sin[4].to_u32() << 24) | (sin[5].to_u32() << 16) | (sin[6].to_u32() << 8) | sin[7].to_u32()
+        return .Some(.V4(std.sys.Ipv4Addr { addr: raw }))
+    }
+    if family == af_inet6() {
+        let sin6: [u8; 24] = [0u8; 24]
+        let _ = Posix.memcpy(mut sin6, addr, 24)
+        return .Some(.V6(std.sys.Ipv6Addr { hi: be_u64(sin6[0..24], 8), lo: be_u64(sin6[0..24], 16) }))
+    }
+    .None
+}
+
+priv fn is_link_local(ip: std.sys.IpAddr) -> bool {
+    match ip {
+        .V4(v4) => (v4.addr >> 16) == 0xa9fe,
+        .V6(v6) => ((v6.hi >> 48) & 0xffc0) == 0xfe80,
+    }
+}
+
+priv struct AddrEntry {
+    name: str
+    flags: u32
+    ip: Option<std.sys.IpAddr>
+}
+
+priv struct GroupedAddrs {
+    v4: Vec<str> = []
+    v6: Vec<str> = []
+}
+
+priv fn group_addresses(entries: [AddrEntry]) -> Vec<ActiveInterface> {
+    let by_name: Map<str, GroupedAddrs> = Map.new()
+    for entry in entries {
+        let .Some(ip) = entry.ip else { continue }
+        if (entry.flags & IFF_UP) == 0 || (entry.flags & IFF_LOOPBACK) != 0 { continue }
+        if is_link_local(ip) { continue }
+        let group: GroupedAddrs = by_name.lookup(entry.name) ?? GroupedAddrs {}
+        let text: str = std.text.show(ip)
+        match ip {
+            .V4(_) => if !group.v4.contains(text) { group.v4.push(move text) },
+            .V6(_) => if !group.v6.contains(text) { group.v6.push(move text) },
+        }
+        by_name.insert(entry.name.clone(), move group)
+    }
+    let names: Vec<str> = []
+    for k in by_name.keys_view() { names.push(k.clone()) }
+    names.sort()
+    let out: Vec<ActiveInterface> = []
+    for name in names {
+        let .Some(group) = by_name.lookup(name) else { continue }
+        let addrs: Vec<str> = []
+        for a in group.v4 { addrs.push(a.clone()) }
+        for a in group.v6 { addrs.push(a.clone()) }
+        if !addrs.is_empty() {
+            out.push(ActiveInterface { name: name.clone(), addresses: addrs })
+        }
+    }
+    out
+}
+
+/// Every up, non-loopback network interface that has a non-link-local IP address, sorted by name.
+/// Link-local addresses are left out and IPv4 comes first.
+pub fn active_interfaces() -> Vec<ActiveInterface> needs { Posix } {
+    let head: u64 = 0
+    if Posix.getifaddrs(mut head) != 0 || head == 0 { return [] }
+    defer Posix.freeifaddrs(head)
+    let entries: Vec<AddrEntry> = []
+    let cur: u64 = head
+    while cur != 0 {
+        let node: [u8; 32] = [0u8; 32]
+        let _ = Posix.memcpy(mut node, cur, 32)
+        let next: u64 = le_u64(node[0..32], 0)
+        let name_ptr: u64 = le_u64(node[0..32], 8)
+        let flags: u32 = le_u32(node[0..32], 16)
+        let addr_ptr: u64 = le_u64(node[0..32], 24)
+        if name_ptr != 0 && addr_ptr != 0 {
+            let ip = sockaddr_ip(addr_ptr)
+            if ip is .Some(_) {
+                entries.push(AddrEntry { name: read_c_name(name_ptr), flags, ip })
+            }
+        }
+        cur = next
+    }
+    group_addresses(entries.view_of())
 }
 
 @derive(Copy)
@@ -62,4 +195,28 @@ priv fn set_mode(path: str, mode: u32) needs { Posix } {
         let cpath = std.ffi.CStr.from_str(path) catch { std.Malformed { .. } => return }
         let _ = Posix.chmod(cpath, mode) catch { std.os.Errno { .. } => 0 }
     }
+}
+
+priv fn parse_ip_opt(s: str) -> Option<std.sys.IpAddr> {
+    (try std.sys.IpAddr.parse(s)).ok()
+}
+
+test "interfaces keep up non-loopback, order v4 first, and drop link-local" {
+    let lo: u32 = IFF_UP | IFF_LOOPBACK
+    let entries: Vec<AddrEntry> = [
+        AddrEntry { name: "lo0", flags: lo, ip: parse_ip_opt("127.0.0.1") },
+        AddrEntry { name: "down0", flags: 0, ip: parse_ip_opt("10.0.0.1") },
+        AddrEntry { name: "bare0", flags: IFF_UP, ip: .None },
+        AddrEntry { name: "utun0", flags: IFF_UP, ip: parse_ip_opt("fe80::1") },
+        AddrEntry { name: "en1", flags: IFF_UP, ip: parse_ip_opt("10.0.0.2") },
+        AddrEntry { name: "en0", flags: IFF_UP, ip: parse_ip_opt("2001:db8::1") },
+        AddrEntry { name: "en0", flags: IFF_UP, ip: parse_ip_opt("fe80::25") },
+        AddrEntry { name: "en0", flags: IFF_UP, ip: parse_ip_opt("169.254.1.2") },
+        AddrEntry { name: "en0", flags: IFF_UP, ip: parse_ip_opt("192.168.1.5") },
+        AddrEntry { name: "en0", flags: IFF_UP, ip: parse_ip_opt("192.168.1.5") },
+    ]
+    let got = group_addresses(entries.view_of())
+    assert got.len() == 2
+    assert got[0] == ActiveInterface { name: "en0", addresses: ["192.168.1.5", "2001:db8::1"] }
+    assert got[1] == ActiveInterface { name: "en1", addresses: ["10.0.0.2"] }
 }

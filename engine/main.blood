@@ -2,7 +2,9 @@
 namespace engine
 
 pub fn main() -> u8 needs { std.sys.Host, std.os.Libc } {
-    provide { Kernel, darwin.Apple, Counters.Live, darwin.Proc, MacOs, Posix } { program() }
+    provide { std.Unsafe } {
+        provide { Posix, Kernel, darwin.Apple, Counters.Live, darwin.Proc, darwin.Net, Resolver = darwin.LiveResolver, MacOs } { program() }
+    }
 }
 
 pub fn program() -> u8 needs { std.sys.Host, std.os.Libc, Machine, Posix } {

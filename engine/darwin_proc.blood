@@ -50,6 +50,22 @@ priv fn nanoseconds(ticks: u64) -> u64 needs { Proc } {
     if base[1] == 0 { ticks } else { ticks / base[1].to_u64() * base[0].to_u64() + ticks % base[1].to_u64() * base[0].to_u64() / base[1].to_u64() }
 }
 
+/// A live process's start timestamp from `proc_pid_rusage`, or `.None` when gone or inaccessible.
+pub fn process_start(pid: i32) -> Option<u64> needs { Proc } {
+    let use: [u8; 464] = [0u8; 464]
+    if pid <= 0 || Proc.usage(pid, RUSAGE_INFO_V6, mut use) != 0 { return .None }
+    .Some(engine.le_u64(use[0..464], 80))
+}
+
+/// A live process's name from `proc_name`, or `.None` when gone or empty.
+pub fn live_process_name(pid: i32) -> Option<str> needs { Proc } {
+    let out: [u8; 64] = [0u8; 64]
+    let n: i32 = Proc.name(pid, mut out, 64)
+    if n <= 0 { return .None }
+    let len = std.num.min(n.to_u64(), 64)
+    .Some(std.text.from_utf8_lossy(out[0..len]))
+}
+
 /// One process, or nothing when it's gone or belongs to another user. An exited child still has
 /// its totals, though no longer a parent or a name.
 pub fn find_process(pid: i32) -> Option<engine.Process> needs { Proc } {

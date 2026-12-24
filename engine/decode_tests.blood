@@ -30,11 +30,14 @@ test "the average clock ignores idle time and refuses unknown states" {
     assert std.f32.is_nan(average_mhz(beyond[0..4], clocks[0..2]))
 }
 
-test "smc keys sort into cpu and gpu sensors" {
-    assert sensor_of(smc_code("Tp05")) == .Cpu
-    assert sensor_of(smc_code("Te0c")) == .Cpu
+test "smc keys sort into sensor groups" {
+    assert sensor_of(smc_code("Tp05")) == .PCores
+    assert sensor_of(smc_code("Te0c")) == .ECores
     assert sensor_of(smc_code("Tg0a")) == .Gpu
-    assert sensor_of(smc_code("TW0P")) == .Other
+    assert sensor_of(smc_code("TH0a")) == .Ssd
+    assert sensor_of(smc_code("TB1T")) == .Battery
+    assert sensor_of(smc_code("TW0P")) == .Wifi
+    assert sensor_of(smc_code("Ts0P")) == .Other
     assert sensor_of(smc_code("Fp05")) == .Other
 }
 
@@ -66,22 +69,79 @@ test "network traffic counts physical links once" {
     push_interface(mut dump, "en0", 100, 20)
     push_interface(mut dump, "utun3", 90, 15)
     push_interface(mut dump, "en7", 5, 1)
-    assert traffic(dump.view_of()) == Traffic { down: 105, up: 21 }
+    let (total, by_name) = traffic(dump.view_of())
+    assert total == Traffic { down: 105, up: 21 }
+    assert by_name.lookup("utun3") == .Some(Traffic { down: 90, up: 15 })
+    assert by_name.lookup("en0") == .Some(Traffic { down: 100, up: 20 })
     // A record cut short ends the walk instead of reading past it.
     dump.truncate(400)
-    assert traffic(dump.view_of()) == Traffic { down: 100, up: 20 }
+    let (cut_total, _) = traffic(dump.view_of())
+    assert cut_total == Traffic { down: 100, up: 20 }
 }
 
-priv fn task(pid: i32, cpu: f32) -> Task { Task { pid, cpu, memory: 0, name: [0u8; 40] } }
+test "interface rates are null without a prior reading" {
+    let active: Vec<ActiveInterface> = [
+        ActiveInterface { name: "en0", addresses: ["192.168.1.5"] },
+        ActiveInterface { name: "utun0", addresses: [] },
+    ]
+    let before: Map<str, Traffic> = Map.new()
+    before.insert("en0", Traffic { down: 1000, up: 500 })
+    let now: Map<str, Traffic> = Map.new()
+    now.insert("en0", Traffic { down: 5000, up: 400 })
+    now.insert("utun0", Traffic { down: 900, up: 100 })
+    let empty_map: Map<str, Traffic> = Map.new()
+    let first = interface_rates(active.view_of(), now, false, empty_map, 0)
+    assert std.f32.is_nan(first[0].down) && std.f32.is_nan(first[0].up)
+    assert std.f32.is_nan(first[1].down) && std.f32.is_nan(first[1].up)
 
-test "the top list stays sorted and drops the smallest" {
-    let list: [Task; 3] = [task(0, 0.0); 3]
-    let count: u32 = 0
-    for t in [task(1, 5.0), task(2, 50.0), task(3, 0.0), task(4, 20.0), task(5, 30.0), task(6, 1.0)] {
-        keep_top(mut list, mut count, t, |t: Task| -> f64 { t.cpu.to_f64() })
+    let second = interface_rates(active.view_of(), now, true, before, 2_000_000_000)
+    assert second[0].down == 2000.0 && second[0].up == 0.0
+    assert std.f32.is_nan(second[1].down) && std.f32.is_nan(second[1].up)
+}
+
+priv fn task(pid: i32, cpu: f32) -> Task {
+    let t = empty_task()
+    t.pid = pid
+    t.cpu = cpu
+    t
+}
+
+test "the top list stays sorted and drops the smallest and NaN" {
+    let list: Vec<Task> = []
+    for t in [task(1, 5.0), task(2, 50.0), task(3, 0.0), task(4, 20.0), task(5, 30.0), task(6, 1.0), task(7, std.f32.NAN)] {
+        keep_top(mut list, 3, t, |t: Task| -> f64 { t.cpu.to_f64() })
     }
-    assert count == 3
+    assert list.len() == 3
     assert list[0].pid == 2 && list[1].pid == 5 && list[2].pid == 4
+}
+
+test "process rates require a matching previous sample" {
+    let before = ProcessCounters {
+        start: 10,
+        cpu_ns: 1_000_000_000,
+        disk: .Some(Disk { read: 1000, written: 500 }),
+        net: .Some(Traffic { down: 2000, up: 1000 }),
+    }
+    let now = ProcessCounters {
+        start: 10,
+        cpu_ns: 2_000_000_000,
+        disk: .Some(Disk { read: 5000, written: 300 }),
+        net: .Some(Traffic { down: 1500, up: 3000 }),
+    }
+    let r = process_rates(now, .Some(before), 2_000_000_000)
+    assert r.cpu == 50.0 && r.disk_read == 2000.0 && r.disk_write == 0.0 && r.net_down == 0.0 && r.net_up == 1000.0
+
+    let reused = ProcessCounters { start: 99, cpu_ns: before.cpu_ns, disk: before.disk, net: before.net }
+    for other in [Option<ProcessCounters>.None, .Some(reused)] {
+        let m = process_rates(now, other, 2_000_000_000)
+        assert m.cpu == 0.0
+        assert std.f32.is_nan(m.disk_read) && std.f32.is_nan(m.disk_write) && std.f32.is_nan(m.net_down) && std.f32.is_nan(m.net_up)
+    }
+
+    let no_net = ProcessCounters { start: now.start, cpu_ns: now.cpu_ns, disk: now.disk, net: .None }
+    let r2 = process_rates(no_net, .Some(before), 2_000_000_000)
+    assert r2.disk_read == 2000.0 && r2.disk_write == 0.0
+    assert std.f32.is_nan(r2.net_down) && std.f32.is_nan(r2.net_up)
 }
 
 test "a discharging laptop battery" {

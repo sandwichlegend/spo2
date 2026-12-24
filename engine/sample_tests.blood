@@ -3,7 +3,7 @@ namespace engine
 /// A Mac that reports what the test says. Every process is named after its pid.
 layer Counters.Fake(hw: Hardware, raw: Raw): Counters {
     fn discover(mut handles: darwin.Handles) -> Hardware { hw.clone() }
-    fn read(mut st: State, with_tasks: bool) -> Raw { raw.clone() }
+    fn read(mut st: State, with_tasks: bool, _has_net: bool, _net: Map<i32, Traffic>) -> Raw { raw.clone() }
     fn name(pid: i32, mut out: [u8]) {
         let name = "p$pid"
         for i in 0..std.num.min(name.len(), out.len()) { out[i] = name.byte(i) }
@@ -12,7 +12,8 @@ layer Counters.Fake(hw: Hardware, raw: Raw): Counters {
 
 priv fn sample_with(mut st: State, hw: Hardware, raw: Raw) -> Snapshot {
     let out: Snapshot = empty_snapshot()
-    provide { Counters.Fake(hw, raw) } { sample_mac(mut st, mut out, true) }
+    let empty: Map<i32, Traffic> = Map.new()
+    provide { Counters.Fake(hw, raw) } { sample_mac(mut st, mut out, true, false, empty) }
     out
 }
 
@@ -31,28 +32,40 @@ priv fn seconds(n: u64) -> u64 { n * 1000000000 }
 
 test "the first sample has no rates and the second has them" {
     let st: State = new_state()
+    let iface1: Map<str, Traffic> = Map.new()
+    iface1.insert("en0", Traffic { down: 1000, up: 500 })
+    let active: Vec<ActiveInterface> = [ActiveInterface { name: "en0", addresses: ["192.168.1.5"] }]
     let first = sample_with(mut st, two_cores(), Raw {
         now_ns: seconds(10),
         ticks: [100, 100, 800, 0, 500, 0, 500, 0],
         traffic: Traffic { down: 1000, up: 500 },
+        interface_traffic: iface1,
+        active_interfaces: active.clone(),
         disk_read: 4096,
         disk_written: 0,
     })
     assert first.core_count == 2 && first.cores[0].kind == 'E' && first.cores[1].kind == 'P'
     assert std.f32.is_nan(first.cpu_usage) && std.f32.is_nan(first.cores[1].usage)
     assert std.f32.is_nan(first.net_down) && std.f32.is_nan(first.disk_read)
+    assert first.interfaces.len() == 1 && first.interfaces[0].name == "en0"
+    assert std.f32.is_nan(first.interfaces[0].down) && std.f32.is_nan(first.interfaces[0].up)
 
+    let iface2: Map<str, Traffic> = Map.new()
+    iface2.insert("en0", Traffic { down: 5000, up: 500 })
     let second = sample_with(mut st, two_cores(), Raw {
         now_ns: seconds(12),
         // E core: 10 user, 10 system, 80 idle. P core: 50 user, 50 idle.
         ticks: [110, 110, 880, 0, 550, 0, 550, 0],
         traffic: Traffic { down: 5000, up: 500 },
+        interface_traffic: iface2,
+        active_interfaces: active,
         disk_read: 8192,
         disk_written: 0,
     })
     assert second.cores[0].usage == 20.0 && second.cores[1].usage == 50.0
     assert second.cpu_user == 30.0 && second.cpu_system == 5.0 && second.cpu_usage == 35.0
     assert second.net_down == 2000.0 && second.net_up == 0.0
+    assert second.interfaces.len() == 1 && second.interfaces[0].down == 2000.0 && second.interfaces[0].up == 0.0
     assert second.disk_read == 2048.0
     assert second.uptime_secs == 12
 }
@@ -83,7 +96,7 @@ test "a reused pid doesn't show as a CPU spike" {
         task_total: 3,
     })
     assert after.task_total == 3
-    assert after.top_cpu_count == 1
+    assert after.top_cpu.len() == 1
     assert after.top_cpu[0].pid == 8 && after.top_cpu[0].cpu == 50.0
 }
 
@@ -101,11 +114,60 @@ test "the busiest and largest processes are ranked and named" {
         RawTask { pid: 3, start: 1, ticks: 6000000, memory: 600 },
     ]
     let after = sample_with(mut st, two_cores(), Raw { now_ns: seconds(2), tasks: busy })
-    assert after.top_cpu_count == 2
+    assert after.top_cpu.len() == 2
     assert after.top_cpu[0].display_name() == "p1" && after.top_cpu[0].cpu == 100.0
     assert after.top_cpu[1].display_name() == "p3" && after.top_cpu[1].cpu == 25.0
-    assert after.top_memory_count == 3
+    assert after.top_memory.len() == 3
     assert after.top_memory[0].pid == 2 && after.top_memory[1].pid == 3 && after.top_memory[2].pid == 1
+}
+
+test "process disk and network rates rank and handle vanished or uncounted pids" {
+    let st: State = new_state()
+    let first = sample_with(mut st, two_cores(), Raw {
+        now_ns: seconds(10),
+        tasks: [
+            RawTask { pid: 10, start: 1, ticks: 0, memory: 100, disk: .Some(Disk { read: 1000, written: 500 }), net: .Some(Traffic { down: 200, up: 400 }) },
+            RawTask { pid: 11, start: 2, ticks: 0, memory: 100, disk: .Some(Disk { read: 0, written: 0 }), net: .Some(Traffic { down: 5000, up: 100 }) },
+            RawTask { pid: 12, start: 3, ticks: 0, memory: 100, disk: .Some(Disk { read: 100, written: 100 }), net: .Some(Traffic { down: 100, up: 100 }) },
+        ],
+    })
+    assert first.top_disk.is_empty() && first.top_network.is_empty()
+    assert std.f32.is_nan(first.top_memory[0].disk_read) && std.f32.is_nan(first.top_memory[0].net_down)
+
+    // Pid 12 vanished; pid 13 is new; pid 11 closed a connection so its net down dropped.
+    let second = sample_with(mut st, two_cores(), Raw {
+        now_ns: seconds(12),
+        tasks: [
+            RawTask { pid: 10, start: 1, ticks: 0, memory: 100, disk: .Some(Disk { read: 5000, written: 1500 }), net: .Some(Traffic { down: 600, up: 400 }) },
+            RawTask { pid: 11, start: 2, ticks: 0, memory: 100, disk: .Some(Disk { read: 0, written: 1000 }), net: .Some(Traffic { down: 1000, up: 1100 }) },
+            RawTask { pid: 13, start: 4, ticks: 0, memory: 100, disk: .Some(Disk { read: 9000, written: 9000 }), net: .Some(Traffic { down: 9000, up: 9000 }) },
+        ],
+    })
+    assert second.top_disk.len() == 2
+    assert second.top_disk[0].pid == 10 && second.top_disk[0].disk_read == 2000.0 && second.top_disk[0].disk_write == 500.0 && second.top_disk[0].display_name() == "p10"
+    assert second.top_disk[1].pid == 11 && second.top_disk[1].disk_read == 0.0 && second.top_disk[1].disk_write == 500.0 && second.top_disk[1].display_name() == "p11"
+    assert second.top_network.len() == 2
+    assert second.top_network[0].pid == 11 && second.top_network[0].net_down == 0.0 && second.top_network[0].net_up == 500.0 && second.top_network[0].display_name() == "p11"
+    assert second.top_network[1].pid == 10 && second.top_network[1].net_down == 200.0 && second.top_network[1].net_up == 0.0 && second.top_network[1].display_name() == "p10"
+    let found_newbie: bool = false
+    for t in second.top_memory {
+        if t.pid == 13 {
+            assert std.f32.is_nan(t.disk_read) && std.f32.is_nan(t.net_down)
+            found_newbie = true
+        }
+    }
+    assert found_newbie
+
+    // Without nettop, every network rate is null and top_network is empty, while disk stays.
+    let no_net = sample_with(mut st, two_cores(), Raw {
+        now_ns: seconds(14),
+        tasks: [
+            RawTask { pid: 10, start: 1, ticks: 0, memory: 100, disk: .Some(Disk { read: 9000, written: 1500 }), net: .None },
+        ],
+    })
+    assert no_net.top_network.is_empty()
+    assert no_net.top_disk.len() == 1 && no_net.top_disk[0].disk_read == 2000.0
+    assert std.f32.is_nan(no_net.top_disk[0].net_down) && std.f32.is_nan(no_net.top_disk[0].net_up)
 }
 
 test "missing sensors, fans, GPU and battery read as missing, never zero" {
@@ -123,10 +185,33 @@ test "missing sensors, fans, GPU and battery read as missing, never zero" {
 test "unpowered sensors are left out of the temperature" {
     let st: State = new_state()
     let hw: Hardware = two_cores()
-    hw.cpu_sensors = [smc_code("Tp01"), smc_code("Tp02"), smc_code("Tp03")]
-    let out = sample_with(mut st, hw, Raw { now_ns: seconds(1), cpu_temps: [0.0, 40.0, 50.0], fan_rpm: [1200.0] })
+    hw.sensors[0] = [smc_code("Tp01"), smc_code("Tp02"), smc_code("Tp03")]
+    let temps = empty_temp_groups()
+    temps[0] = [0.0, 40.0, 50.0]
+    let out = sample_with(mut st, hw, Raw { now_ns: seconds(1), temps, fan_rpm: [1200.0] })
     assert out.cpu_temp == 45.0
     assert out.fan_count == 1 && out.fan_rpm[0] == 1200.0
+}
+
+test "temps group in order, skip unpowered, and keep cpu_temp combined" {
+    let st: State = new_state()
+    let temps = empty_temp_groups()
+    temps[0] = [60.0, 60.0, 60.0, 0.0]
+    temps[1] = [40.0]
+    temps[2] = [50.0, std.f32.NAN]
+    temps[3] = [35.0, 39.0]
+    // Battery has only an unpowered reading and must be left out.
+    temps[4] = [0.0]
+    temps[5] = [42.0]
+    let out = sample_with(mut st, two_cores(), Raw { now_ns: seconds(1), temps })
+    assert out.temps.len() == 5
+    assert out.temps[0] == Temp { name: "P cores", celsius: 60.0 }
+    assert out.temps[1] == Temp { name: "E cores", celsius: 40.0 }
+    assert out.temps[2] == Temp { name: "GPU", celsius: 50.0 }
+    assert out.temps[3] == Temp { name: "SSD", celsius: 37.0 }
+    assert out.temps[4] == Temp { name: "Wi-Fi", celsius: 42.0 }
+    // Three P-core sensors at 60 and one E-core at 40 average to 55, not (60 + 40) / 2.
+    assert out.cpu_temp == 55.0 && out.gpu_temp == 50.0
 }
 
 test "clocks, GPU use and power come from IOReport's time in each state" {

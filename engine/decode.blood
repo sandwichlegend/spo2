@@ -90,14 +90,47 @@ pub fn smc_value(kind: u32, bytes: [u8]) -> f32 {
     std.f32.NAN
 }
 
-@derive(Copy, Eq)
-pub enum Sensor { Cpu, Gpu, Other }
+pub const SENSOR_GROUPS: u64 = 6
 
-/// Which die an SMC temperature key measures. `Tp` and `Te` are performance and efficiency core
-/// sensors and `Tg` the GPU's, from the M1 on.
+@derive(Copy, Eq)
+pub enum Sensor { PCores, ECores, Gpu, Ssd, Battery, Wifi, Other }
+
+pub fn Sensor.index(s: Sensor) -> Option<u64> {
+    match s {
+        .PCores => .Some(0),
+        .ECores => .Some(1),
+        .Gpu => .Some(2),
+        .Ssd => .Some(3),
+        .Battery => .Some(4),
+        .Wifi => .Some(5),
+        .Other => .None,
+    }
+}
+
+pub fn sensor_group_name(i: u64) -> str {
+    match i {
+        0 => "P cores",
+        1 => "E cores",
+        2 => "GPU",
+        3 => "SSD",
+        4 => "Battery",
+        5 => "Wi-Fi",
+        _ => "",
+    }
+}
+
+/// Which part of the Mac an SMC temperature key measures, from Apple Silicon's SMC prefixes.
 pub fn sensor_of(code: u32) -> Sensor {
     if smc_letter(code, 0) != 'T' { return .Other }
-    match smc_letter(code, 1) { 'p' => .Cpu, 'e' => .Cpu, 'g' => .Gpu, _ => .Other }
+    match smc_letter(code, 1) {
+        'p' => .PCores,
+        'e' => .ECores,
+        'g' => .Gpu,
+        'H' => .Ssd,
+        'B' => .Battery,
+        'W' => .Wifi,
+        _ => .Other,
+    }
 }
 
 /// A running mean that ignores readings no working chip would give; unpowered sensors answer 0.
@@ -108,7 +141,7 @@ pub struct Mean {
 }
 
 pub fn Mean.add_celsius(mut m: Mean, c: f32) {
-    if c > 5.0 && c < 130.0 {
+    if c >= 5.0 && c < 130.0 {
         m.sum += c.to_f64()
         m.count += 1
     }
@@ -132,25 +165,56 @@ pub struct Traffic {
     up: u64
 }
 
-/// Totals an `NET_RT_IFLIST2` dump over the physical (`en`) and cellular (`pdp_ip`) interfaces.
-/// Tunnels, bridges and AirDrop's links carry bytes those already counted.
-pub fn traffic(dump: [u8]) -> Traffic {
+/// Totals an `NET_RT_IFLIST2` dump over the physical (`en`) and cellular (`pdp_ip`) interfaces,
+/// and records every interface's counters. Tunnels, bridges and AirDrop's links carry bytes those
+/// already counted.
+pub fn traffic(dump: [u8]) -> (Traffic, Map<str, Traffic>) {
     let sum: Traffic = Traffic { down: 0, up: 0 }
+    let by_name: Map<str, Traffic> = Map.new()
     let at: u64 = 0
     while at + 4 <= dump.len() {
         let size: u64 = dump[at].to_u64() | (dump[at + 1].to_u64() << 8)
         if size < 4 || at + size > dump.len() { break }
-        if dump[at + MSG_TYPE] == IFINFO2 && size > NAME_DATA + 2 && dump[at + NAME_LEN] >= 2 {
-            let a: u8 = dump[at + NAME_DATA]
-            let b: u8 = dump[at + NAME_DATA + 1]
-            if (a == 'e' && b == 'n') || (a == 'p' && b == 'd') {
-                sum.down += le_u64(dump, at + MSG_IN_BYTES)
-                sum.up += le_u64(dump, at + MSG_OUT_BYTES)
+        if dump[at + MSG_TYPE] == IFINFO2 && size >= NAME_DATA {
+            let nlen: u64 = dump[at + NAME_LEN].to_u64()
+            if NAME_DATA + nlen <= size {
+                let link: Traffic = Traffic { down: le_u64(dump, at + MSG_IN_BYTES), up: le_u64(dump, at + MSG_OUT_BYTES) }
+                if nlen >= 2 {
+                    let a: u8 = dump[at + NAME_DATA]
+                    let b: u8 = dump[at + NAME_DATA + 1]
+                    if (a == 'e' && b == 'n') || (a == 'p' && b == 'd') {
+                        sum.down += link.down
+                        sum.up += link.up
+                    }
+                }
+                let name: str = std.text.from_utf8_lossy(dump[at + NAME_DATA..at + NAME_DATA + nlen])
+                by_name.insert(move name, link)
             }
         }
         at += size
     }
-    sum
+    (sum, by_name)
+}
+
+/// Combines active interfaces and their addresses with per-interface byte counters.
+pub fn interface_rates(
+    active: [ActiveInterface],
+    now: Map<str, Traffic>,
+    has_before: bool,
+    before: Map<str, Traffic>,
+    span_ns: u64,
+) -> Vec<Interface> {
+    let out: Vec<Interface> = []
+    for iface in active {
+        let down: f32 = std.f32.NAN
+        let up: f32 = std.f32.NAN
+        if has_before && now.lookup(iface.name) is .Some(n) && before.lookup(iface.name) is .Some(p) {
+            down = per_second(advance(n.down, p.down), span_ns)
+            up = per_second(advance(n.up, p.up), span_ns)
+        }
+        out.push(Interface { name: iface.name.clone(), addresses: iface.addresses.clone(), down, up })
+    }
+    out
 }
 
 @derive(Copy)
@@ -188,20 +252,70 @@ pub fn decode_battery(mut out: Snapshot, v: [i64]) {
     out.battery_minutes = if v[10] > 0 && v[10] < 65535 { v[10].to_u32() } else { 0 }
 }
 
-/// Keeps `list[0..count]` as the largest tasks seen by `rank`, largest first.
-pub fn keep_top(mut list: [Task], mut count: u32, t: Task, rank: |Task| -> f64) {
-    let n: u64 = count.to_u64()
+@derive(Copy, Eq)
+pub struct Disk {
+    read: u64
+    written: u64
+}
+
+/// One process's cumulative counters at a single sample.
+@derive(Copy, Eq)
+pub struct ProcessCounters {
+    /// Tells a reused pid from the process that had it.
+    start: u64
+    cpu_ns: u64
+    disk: Option<Disk> = .None
+    net: Option<Traffic> = .None
+}
+
+/// One process's rates between two samples.
+@derive(Copy)
+pub struct ProcessRates {
+    cpu: f32
+    disk_read: f32
+    disk_write: f32
+    net_down: f32
+    net_up: f32
+}
+
+/// Rates for one process over `span_ns`. A process first seen in this sample, with a reused pid,
+/// or whose counters weren't read gets NaN for its I/O rates and 0 for CPU.
+pub fn process_rates(now: ProcessCounters, before: Option<ProcessCounters>, span_ns: u64) -> ProcessRates {
+    let none: f32 = std.f32.NAN
+    let .Some(b) = before else {
+        return ProcessRates { cpu: 0.0, disk_read: none, disk_write: none, net_down: none, net_up: none }
+    }
+    if b.start != now.start || span_ns == 0 {
+        return ProcessRates { cpu: 0.0, disk_read: none, disk_write: none, net_down: none, net_up: none }
+    }
+    let cpu: f32 = (advance(now.cpu_ns, b.cpu_ns).to_f64() * 100.0 / span_ns.to_f64()).to_f32()
+    let disk_read: f32 = none
+    let disk_write: f32 = none
+    if now.disk is .Some(n) && b.disk is .Some(p) {
+        disk_read = per_second(advance(n.read, p.read), span_ns)
+        disk_write = per_second(advance(n.written, p.written), span_ns)
+    }
+    let net_down: f32 = none
+    let net_up: f32 = none
+    if now.net is .Some(n) && b.net is .Some(p) {
+        net_down = per_second(advance(n.down, p.down), span_ns)
+        net_up = per_second(advance(n.up, p.up), span_ns)
+    }
+    ProcessRates { cpu, disk_read, disk_write, net_down, net_up }
+}
+
+/// Keeps `list` as the `limit` largest tasks seen by `rank`, largest first.
+pub fn keep_top(mut list: Vec<Task>, limit: u64, t: Task, rank: |Task| -> f64) {
     let value: f64 = rank(t)
-    if value <= 0.0 { return }
-    let at: u64 = n
+    if !(value > 0.0) { return }
+    let at: u64 = list.len()
     while at > 0 && rank(list[at - 1]) < value { at -= 1 }
-    if at >= list.len() { return }
-    let last: u64 = if n < list.len() { n } else { list.len() - 1 }
-    let i: u64 = last
+    if at >= limit { return }
+    list.push(t.clone())
+    let i: u64 = list.len() - 1
     while i > at {
-        list[i] = list[i - 1]
+        list.swap(i - 1, i)
         i -= 1
     }
-    list[at] = t
-    if n < list.len() { count += 1 }
+    if list.len() > limit { list.truncate(limit) }
 }

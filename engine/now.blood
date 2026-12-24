@@ -79,7 +79,7 @@ priv fn whole(span_ns: u64, as_json: bool) -> u8 needs { std.sys.Host, std.os.Li
     let top: Vec<BusyGroup> = busiest(before, after, secs, |_: i32| -> bool { false })
     let free: u64 = advance(s.memory_total, s.memory_used)
     let large: Vec<MemEntryJson> = []
-    for t in s.top_memory[0..std.num.min(s.top_memory_count.to_u64(), 3)] {
+    for t in s.top_memory.view_of()[0..std.num.min(s.top_memory.len(), 3)] {
         large.push(MemEntryJson { name: t.display_name(), pid: t.pid, bytes: t.memory })
     }
     if as_json {

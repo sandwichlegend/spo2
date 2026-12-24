@@ -7,6 +7,7 @@ pub enum ClientCmd {
     Watch { on: bool }
     Measure { on: bool }
     Reload
+    Connections { since: u64 }
     Forget
     Quit
 }
@@ -27,6 +28,10 @@ priv struct TaskJson {
     pid: i32
     cpu: f32
     memory: u64
+    disk_read: f32
+    disk_write: f32
+    net_down: f32
+    net_up: f32
     name: str
 }
 
@@ -41,12 +46,14 @@ priv struct SampleJson {
     gpu_mhz: f32
     cpu_temp: f32
     gpu_temp: f32
+    temps: Vec<Temp>
     fans: Vec<f32>
     system_watts: f32
     cpu_watts: f32
     gpu_watts: f32
     net_down: f32
     net_up: f32
+    interfaces: Vec<Interface>
     disk_read: f32
     disk_write: f32
     battery_present: u32
@@ -72,6 +79,8 @@ priv struct SampleJson {
     task_total: u64
     top_cpu: Vec<TaskJson>
     top_memory: Vec<TaskJson>
+    top_disk: Vec<TaskJson>
+    top_network: Vec<TaskJson>
 }
 
 @derive(std.Json)
@@ -80,6 +89,7 @@ priv enum ServerMsg {
     Hello { protocol: u32, exe: str, built: u64 }
     Minutes { minutes: Vec<Minute> }
     Minute { minute: Minute }
+    Connections { since: u64, connections: Vec<ConnectionRow> }
     Record { incidents: Vec<WireIncident>, runs: Vec<Run>, run: Option<Run> }
     Sample { @std.Json(flatten) snap: SampleJson }
 }
@@ -98,6 +108,10 @@ pub fn encode_minute_msg(minute: Minute) -> str {
     encode_msg(ServerMsg.Minute { minute: minute.clone() })
 }
 
+pub fn encode_connections_msg(since: u64, move connections: Vec<ConnectionRow>) -> str {
+    encode_msg(ServerMsg.Connections { since, connections })
+}
+
 pub fn encode_record_msg(rec: Record) -> str {
     encode_msg(ServerMsg.Record { incidents: rec.incidents.clone(), runs: rec.runs.clone(), run: rec.run.clone() })
 }
@@ -106,10 +120,15 @@ priv fn core_kind_letter(kind: u32) -> str {
     if kind >= 'A' && kind <= 'Z' { std.text.from_utf8_lossy([kind.to_u8()]) } else { "P" }
 }
 
-priv fn tasks_json(tasks: [Task], count: u32) -> Vec<TaskJson> {
+priv fn tasks_json(tasks: [Task]) -> Vec<TaskJson> {
     let out: Vec<TaskJson> = []
-    for t in tasks[0..std.num.min(count.to_u64(), TOP_TASKS)] {
-        out.push(TaskJson { pid: t.pid, cpu: t.cpu, memory: t.memory, name: t.display_name() })
+    for t in tasks[0..std.num.min(tasks.len(), TOP_TASKS)] {
+        out.push(TaskJson {
+            pid: t.pid, cpu: t.cpu, memory: t.memory,
+            disk_read: t.disk_read, disk_write: t.disk_write,
+            net_down: t.net_down, net_up: t.net_up,
+            name: t.display_name(),
+        })
     }
     out
 }
@@ -127,9 +146,12 @@ pub fn encode_sample_msg(s: Snapshot) -> str {
             load: [s.load[0], s.load[1], s.load[2]],
             cores,
             gpu_usage: s.gpu_usage, gpu_mhz: s.gpu_mhz, cpu_temp: s.cpu_temp, gpu_temp: s.gpu_temp,
+            temps: s.temps.clone(),
             fans,
             system_watts: s.system_watts, cpu_watts: s.cpu_watts, gpu_watts: s.gpu_watts,
-            net_down: s.net_down, net_up: s.net_up, disk_read: s.disk_read, disk_write: s.disk_write,
+            net_down: s.net_down, net_up: s.net_up,
+            interfaces: s.interfaces.clone(),
+            disk_read: s.disk_read, disk_write: s.disk_write,
             battery_present: s.battery_present, battery_percent: s.battery_percent,
             battery_health: s.battery_health, battery_watts: s.battery_watts,
             battery_cycles: s.battery_cycles, battery_charging: s.battery_charging,
@@ -140,8 +162,10 @@ pub fn encode_sample_msg(s: Snapshot) -> str {
             swap_total: s.swap_total, swap_used: s.swap_used,
             disk_total: s.disk_total, disk_free: s.disk_free,
             uptime_secs: s.uptime_secs, task_total: s.task_total,
-            top_cpu: tasks_json(s.top_cpu[0..TOP_TASKS], s.top_cpu_count),
-            top_memory: tasks_json(s.top_memory[0..TOP_TASKS], s.top_memory_count),
+            top_cpu: tasks_json(s.top_cpu.view_of()),
+            top_memory: tasks_json(s.top_memory.view_of()),
+            top_disk: tasks_json(s.top_disk.view_of()),
+            top_network: tasks_json(s.top_network.view_of()),
         },
     })
 }
@@ -175,9 +199,30 @@ test "derived json matches wire and disk contract" {
     s.cpu_usage = 25.5
     s.core_count = 1
     s.cores[0] = Core { kind: 'P', usage: 25.5, mhz: std.f32.NAN }
+    s.temps.push(Temp { name: "P cores", celsius: 44.5 })
+    s.interfaces.push(Interface { name: "en0", addresses: ["192.168.1.5"], down: std.f32.NAN, up: 80.0 })
+    let disk_task = empty_task()
+    disk_task.pid = 7
+    disk_task.cpu = 1.5
+    disk_task.memory = 1024
+    disk_task.disk_read = 4096.0
+    disk_task.disk_write = 0.0
+    for i in 0..3u64 { disk_task.name[i] = "tar".byte(i) }
+    s.top_disk.push(move disk_task)
     let snap_line = encode_sample_msg(s)
     assert snap_line.contains("\"type\":\"sample\"") && snap_line.contains("\"cpu_usage\":25.5")
     assert snap_line.contains("\"cpu_temp\":null") && snap_line.contains("{\"kind\":\"P\",\"usage\":25.5,\"mhz\":null}")
+    assert snap_line.contains("\"temps\":[{\"name\":\"P cores\",\"celsius\":44.5}]")
+    assert snap_line.contains("\"interfaces\":[{\"name\":\"en0\",\"addresses\":[\"192.168.1.5\"],\"down\":null,\"up\":80")
+    assert snap_line.contains("\"top_disk\":[{\"pid\":7,\"cpu\":1.5,\"memory\":1024,\"disk_read\":4096")
+    assert snap_line.contains("\"disk_write\":0") && snap_line.contains("\"net_down\":null,\"net_up\":null,\"name\":\"tar\"}]")
     assert decode_client_cmd("{\"type\":\"watch\",\"on\":true,\"extra\":1}") == .Some(.Watch { on: true })
+    assert decode_client_cmd("{\"type\":\"connections\",\"since\":1800000000}") == .Some(.Connections { since: 1_800_000_000 })
     assert decode_client_cmd("{\"type\":\"future\"}") is .None
+
+    let conn_line = encode_connections_msg(1_800_001_234, [ConnectionRow {
+        at: 1_800_000_000, app: "Dropbox", remote: "162.125.6.1", port: 443, protocol: .Tcp,
+        count: 3, down: 18_230, up: 4_200, first: 1_800_000_012, last: 1_800_003_011,
+    }])
+    assert conn_line == "{\"type\":\"connections\",\"since\":1800001234,\"connections\":[{\"at\":1800000000,\"app\":\"Dropbox\",\"remote\":\"162.125.6.1\",\"port\":443,\"protocol\":\"tcp\",\"count\":3,\"down\":18230,\"up\":4200,\"first\":1800000012,\"last\":1800003011}]}\n"
 }

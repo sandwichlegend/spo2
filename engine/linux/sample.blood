@@ -12,6 +12,11 @@ priv struct RaplDomain {
     has_prev: bool
 }
 
+priv struct TempSensor {
+    name: str
+    path: str
+}
+
 pub struct LinuxState {
     looked_ns: u64
     has_cpu_total: bool
@@ -21,6 +26,7 @@ pub struct LinuxState {
     net_devs: Set<str>
     disks: Set<str>
     cpu_temps: Vec<str>
+    temps: Vec<TempSensor>
     fans: Vec<str>
     gpu_busy: str
     gpu_vram: str
@@ -39,6 +45,7 @@ pub fn new_linux_state() -> LinuxState {
         net_devs: Set.new(),
         disks: Set.new(),
         cpu_temps: [],
+        temps: [],
         fans: [],
         gpu_busy: "",
         gpu_vram: "",
@@ -69,12 +76,6 @@ priv struct LinuxMemory {
     cached: u64
     swap_total: u64
     swap_used: u64
-}
-
-@derive(Copy, Eq)
-priv struct DiskIO {
-    read: u64
-    written: u64
 }
 
 priv fn is_digits(s: str) -> bool {
@@ -265,8 +266,8 @@ priv fn parse_memory_pressure(text: str) -> u32 {
     if full10 >= 10.0 { 4 } else if some10 >= 10.0 { 2 } else { 1 }
 }
 
-priv fn parse_net_dev(text: str, allowed: Set<str>) -> Traffic {
-    let sum = Traffic { down: 0, up: 0 }
+priv fn parse_interface_traffic(text: str) -> Map<str, Traffic> {
+    let by_name: Map<str, Traffic> = Map.new()
     for line in text.lines() {
         // Interface names may hold a colon (alias) and large counters touch the trailing colon.
         let .Some(colon) = last_byte(line, ':') else { continue }
@@ -274,19 +275,42 @@ priv fn parse_net_dev(text: str, allowed: Set<str>) -> Traffic {
         if name.is_empty() { continue }
         let w = fields(line[colon + 1..line.len()].trim())
         if w.len() < 9 { continue }
-        if allowed.is_empty() {
-            if name == "lo" { continue }
-        } else if !allowed.contains(name) {
-            continue
+        by_name.insert(name, Traffic { down: number(w[0]), up: number(w[8]) })
+    }
+    by_name
+}
+
+priv fn total_traffic(by_name: Map<str, Traffic>, allowed: Set<str>) -> Traffic {
+    let sum = Traffic { down: 0, up: 0 }
+    by_name.for_each { name, link =>
+        let keep = if allowed.is_empty() { name != "lo" } else { allowed.contains(name) }
+        if keep {
+            sum.down += link.down
+            sum.up += link.up
         }
-        sum.down += number(w[0])
-        sum.up += number(w[8])
     }
     sum
 }
 
-priv fn parse_diskstats(text: str, disks: Set<str>) -> DiskIO {
-    let sum = DiskIO { read: 0, written: 0 }
+priv fn parse_process_io(text: str) -> Option<Disk> {
+    let read_bytes: Option<u64> = .None
+    let write_bytes: Option<u64> = .None
+    for line in text.lines() {
+        if line.starts_with("read_bytes:") {
+            read_bytes = parse_opt_u64(line[11..line.len()])
+        } else if line.starts_with("write_bytes:") {
+            write_bytes = parse_opt_u64(line[12..line.len()])
+        }
+    }
+    if read_bytes is .Some(read) && write_bytes is .Some(written) {
+        .Some(Disk { read, written })
+    } else {
+        .None
+    }
+}
+
+priv fn parse_diskstats(text: str, disks: Set<str>) -> Disk {
+    let sum = Disk { read: 0, written: 0 }
     for line in text.lines() {
         let w = fields(line.trim())
         if w.len() < 10 { continue }
@@ -323,6 +347,52 @@ priv fn sorted_names(dir: str) -> Vec<str> needs { std.sys.Fs } {
 
 priv fn path_exists(path: str) -> bool needs { std.sys.Fs } {
     std.sys.Fs.exists(path) catch { std.sys.IoError { .. } => false }
+}
+
+priv struct NumberedFile {
+    num: u64
+    name: str
+}
+
+priv fn folder_basename(path: str) -> str {
+    let trimmed = if path.ends_with("/") { path[0..path.len() - 1].clone() } else { path.clone() }
+    if last_byte(trimmed, '/') is .Some(slash) { trimmed[slash + 1..trimmed.len()].clone() } else { trimmed }
+}
+
+/// Every readable temperature sensor in one `/sys/class/hwmon/hwmonN` folder, named by its label
+/// or by the chip's name when it has none.
+priv fn hwmon_sensors(folder: str) -> Vec<TempSensor> needs { std.sys.Fs } {
+    let chip = text_of("$folder/name").trim()
+    let numbered: Vec<NumberedFile> = []
+    for f in sorted_names(folder) {
+        if f.starts_with("temp") && f.ends_with("_input") && f.len() > 10 {
+            let mid = f[4..f.len() - 6]
+            if is_digits(mid) {
+                if parse_opt_u64(mid) is .Some(num) {
+                    numbered.push(NumberedFile { num, name: f.clone() })
+                }
+            }
+        }
+    }
+    numbered.sort_by { a, b => if a.num < b.num { .Less } else if a.num > b.num { .Greater } else { .Equal } }
+    let out: Vec<TempSensor> = []
+    let fallback = folder_basename(folder)
+    for item in numbered {
+        let input = "$folder/${item.name}"
+        if parse_opt_i64(text_of(input)) is .None { continue }
+        let label = text_of("$folder/temp${item.num}_label").trim()
+        let name = if !label.is_empty() {
+            label
+        } else if !chip.is_empty() {
+            chip.clone()
+        } else if !fallback.is_empty() {
+            fallback.clone()
+        } else {
+            "temp"
+        }
+        out.push(TempSensor { name, path: input })
+    }
+    out
 }
 
 priv fn discover_hwmon(mut l: LinuxState) needs { std.sys.Fs } {
@@ -371,6 +441,7 @@ priv fn discover_hwmon(mut l: LinuxState) needs { std.sys.Fs } {
                 l.fans.push("$dir/$f")
             }
         }
+        for s in hwmon_sensors(dir) { l.temps.push(s.clone()) }
     }
 }
 
@@ -484,15 +555,21 @@ priv fn read_memory_linux(mut out: Snapshot) needs { std.sys.Fs } {
     }
 }
 
-priv fn read_flows_linux(mut st: State, mut out: Snapshot, first: bool, span: u64) needs { LinuxCalls, std.sys.Fs } {
+priv fn read_flows_linux(mut st: State, mut out: Snapshot, first: bool, span: u64) needs { LinuxCalls, Posix, std.sys.Fs } {
+    let active = active_interfaces()
     if read_optional_text("/proc/net/dev") is .Some(text) {
-        let net = parse_net_dev(text, st.linux.net_devs)
+        let by_iface = parse_interface_traffic(text)
+        let net = total_traffic(by_iface, st.linux.net_devs)
+        out.interfaces = interface_rates(active.view_of(), by_iface, !first, st.interface_traffic, span)
         if !first {
             out.net_down = per_second(advance(net.down, st.net_down), span)
             out.net_up = per_second(advance(net.up, st.net_up), span)
         }
         st.net_down = net.down
         st.net_up = net.up
+        st.interface_traffic = by_iface
+    } else {
+        out.interfaces = interface_rates(active.view_of(), Map.new(), false, st.interface_traffic, 0)
     }
     if read_optional_text("/proc/diskstats") is .Some(text) {
         let disk = parse_diskstats(text, st.linux.disks)
@@ -525,6 +602,11 @@ priv fn read_sensors_linux(mut st: State, mut out: Snapshot, first: bool, span: 
         }
     }
     if has_temp { out.cpu_temp = peak_temp }
+    for sensor in st.linux.temps {
+        if parse_opt_i64(text_of(sensor.path)) is .Some(mc) {
+            out.temps.push(Temp { name: sensor.name.clone(), celsius: (mc.to_f64() / 1000.0).to_f32() })
+        }
+    }
 
     let fan_count: u64 = 0
     for path in st.linux.fans {
@@ -580,27 +662,35 @@ priv fn read_tasks_linux(mut st: State, mut out: Snapshot, now: u64) needs { std
     st.tasks_ns = now
     let procs = processes_linux()
     out.task_total = procs.len()
-    let before: Map<i32, TaskMark> = Map.new()
-    for m in st.marks[0..st.mark_count] { before.insert(m.pid, m) }
-    st.mark_count = 0
+    let next_marks: Map<i32, ProcessCounters> = Map.new()
     for p in procs {
-        let mark = TaskMark { pid: p.pid, pad: 0, start: p.start, ticks: p.cpu_ns }
-        let cpu: f32 = 0.0
-        if !first && span_ns > 0 && before.get_view(p.pid) is .Some(old) && old.start == mark.start {
-            cpu = (advance(mark.ticks, old.ticks).to_f64() * 100.0 / span_ns.to_f64()).to_f32()
+        let disk: Option<Disk> = if read_optional_text("/proc/${p.pid}/io") is .Some(io_text) {
+            parse_process_io(io_text)
+        } else {
+            .None
         }
-        if st.mark_count < MAX_TASKS {
-            st.marks[st.mark_count] = mark
-            st.mark_count += 1
-        }
-        let t = Task { pid: p.pid, cpu, memory: p.memory, name: [0u8; 40] }
+        let counters = ProcessCounters { start: p.start, cpu_ns: p.cpu_ns, disk, net: .None }
+        let before: Option<ProcessCounters> = if first { .None } else { st.marks.lookup(p.pid) }
+        let r = process_rates(counters, before, span_ns)
+        next_marks.insert(p.pid, counters)
+        let t = empty_task()
+        t.pid = p.pid
+        t.cpu = r.cpu
+        t.memory = p.memory
+        t.disk_read = r.disk_read
+        t.disk_write = r.disk_write
+        t.net_down = r.net_down
+        t.net_up = r.net_up
         for i in 0..32u64 { t.name[i] = p.name[i] }
-        keep_top(mut out.top_cpu, mut out.top_cpu_count, t, |t: Task| -> f64 { t.cpu.to_f64() })
-        keep_top(mut out.top_memory, mut out.top_memory_count, t, |t: Task| -> f64 { t.memory.to_f64() })
+        keep_top(mut out.top_cpu, TOP_TASKS, t, |t: Task| -> f64 { t.cpu.to_f64() })
+        keep_top(mut out.top_memory, TOP_TASKS, t, |t: Task| -> f64 { t.memory.to_f64() })
+        keep_top(mut out.top_disk, TOP_TASKS, t, |t: Task| -> f64 { t.disk_read.to_f64() + t.disk_write.to_f64() })
+        keep_top(mut out.top_network, TOP_TASKS, t, |t: Task| -> f64 { t.net_down.to_f64() + t.net_up.to_f64() })
     }
+    st.marks = next_marks
 }
 
-priv fn sample_linux(mut st: State, mut out: Snapshot, with_tasks: bool) needs { LinuxCalls, std.sys.Fs, std.sys.Clock } {
+priv fn sample_linux(mut st: State, mut out: Snapshot, with_tasks: bool) needs { LinuxCalls, Posix, std.sys.Fs, std.sys.Clock } {
     out = empty_snapshot()
     let first = st.ready == 0
     let now = std.sys.Clock.now()
@@ -654,22 +744,51 @@ test "linux: memory pressure thresholds and missing lines" {
 
 test "linux: net dev handles colons in names, jammed counters and fallback filtering" {
     let text = "Inter-|   Receive | Transmit\n face |bytes packets\n    lo: 999 1 0 0 0 0 0 0 888 1 0 0 0 0 0 0\neth0:0:12345 1 0 0 0 0 0 0 67890 1 0 0 0 0 0 0\ndocker0: 500 1 0 0 0 0 0 0 600 1 0 0 0 0 0 0\n"
+    let all = parse_interface_traffic(text)
     let allowed: Set<str> = Set.new()
     allowed.insert("eth0:0")
-    assert parse_net_dev(text, allowed) == Traffic { down: 12345, up: 67890 }
+    assert total_traffic(all, allowed) == Traffic { down: 12345, up: 67890 }
     let none: Set<str> = Set.new()
-    assert parse_net_dev(text, none) == Traffic { down: 12845, up: 68490 }
+    assert total_traffic(all, none) == Traffic { down: 12845, up: 68490 }
+    assert all.lookup("docker0") == .Some(Traffic { down: 500, up: 600 })
 }
 
 test "linux: diskstats ignores partitions and virtual devices" {
     let text = " 259 0 nvme0n1 1 0 100 0 2 0 200 0 0 0 0\n 259 1 nvme0n1p1 1 0 100 0 2 0 200 0 0 0 0\n 253 0 dm-0 1 0 100 0 2 0 200 0 0 0 0\n"
     let disks: Set<str> = Set.new()
     disks.insert("nvme0n1")
-    assert parse_diskstats(text, disks) == DiskIO { read: 51200, written: 102400 }
+    assert parse_diskstats(text, disks) == Disk { read: 51200, written: 102400 }
+}
+
+test "linux: process io reads read_bytes and write_bytes" {
+    assert parse_process_io("rchar: 99\nwchar: 88\nread_bytes: 4096\nwrite_bytes: 8192\n") == .Some(Disk { read: 4096, written: 8192 })
+    assert parse_process_io("") is .None
 }
 
 test "linux: rapl energy delta handles wrap and missing max range" {
     assert energy_delta(500, 200, 1000) == 300
     assert energy_delta(100, 950, 1000) == 150
     assert energy_delta(100, 950, 0) == 0
+}
+
+test "linux: hwmon uses labels, falls back to chip, and skips broken inputs" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("spo2-hwmon-")?
+        defer tmp.close()?
+        let dir = tmp.path()
+        std.sys.write_text("$dir/name", "nvme\n")?
+        std.sys.write_text("$dir/temp1_input", "38000\n")?
+        std.sys.write_text("$dir/temp1_label", "Composite\n")?
+        std.sys.write_text("$dir/temp2_input", "41000\n")?
+        std.sys.write_text("$dir/temp2_label", "   \n")?
+        std.sys.write_text("$dir/temp10_input", "45000\n")?
+        std.sys.write_text("$dir/temp3_input", "bad\n")?
+        std.sys.write_text("$dir/fan1_input", "1200\n")?
+
+        let sensors = hwmon_sensors(dir)
+        assert sensors.len() == 3
+        assert sensors[0].name == "Composite" && sensors[0].path.ends_with("/temp1_input")
+        assert sensors[1].name == "nvme" && sensors[1].path.ends_with("/temp2_input")
+        assert sensors[2].name == "nvme" && sensors[2].path.ends_with("/temp10_input")
+    }
 }

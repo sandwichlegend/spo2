@@ -1,7 +1,6 @@
-/// The flat records that cross the C ABI. `app/src/engine.rs` mirrors `Core`, `Task` and
-/// `Snapshot` field for field and checks their sizes at startup; `State` is opaque to it.
+/// Records for one sample and the state carried between samples.
 ///
-/// An `f32` reading the Mac doesn't provide is NaN, never 0.
+/// An `f32` reading the computer doesn't provide is NaN, never 0.
 namespace engine
 
 pub const MAX_CPUS: u64 = 64
@@ -10,11 +9,9 @@ pub const TOP_TASKS: u64 = 12
 pub const NAME_BYTES: u64 = 40
 /// Slots per row of clock tables and state residencies (`engine.darwin.report`).
 pub const STATES: u64 = 32
-pub const MAX_SENSORS: u64 = 128
 pub const MAX_TASKS: u64 = 4096
 
 @derive(Copy)
-@repr(C)
 pub struct Core {
     /// The device tree's cluster letter: `E`, `P` or `M`.
     kind: u32
@@ -22,17 +19,48 @@ pub struct Core {
     mhz: f32
 }
 
-@derive(Copy)
-@repr(C)
+@derive(Eq, std.Json)
+pub struct Temp {
+    pub name: str
+    pub celsius: f32
+}
+
+@derive(Eq, std.Json)
+pub struct Interface {
+    pub name: str
+    pub addresses: Vec<str>
+    pub down: f32
+    pub up: f32
+}
+
+@derive(Eq)
+pub struct ActiveInterface {
+    pub name: str
+    pub addresses: Vec<str>
+}
+
 pub struct Task {
     pid: i32
     /// Percent of one core, so a busy two-threaded process reads 200.
     cpu: f32
     memory: u64
+    /// Bytes per second, like the three after it.
+    disk_read: f32
+    disk_write: f32
+    net_down: f32
+    net_up: f32
     name: [u8; 40]
 }
 
-@repr(C)
+pub fn empty_task() -> Task {
+    let none: f32 = std.f32.NAN
+    Task {
+        pid: 0, cpu: 0.0, memory: 0,
+        disk_read: none, disk_write: none, net_down: none, net_up: none,
+        name: [0u8; 40],
+    }
+}
+
 pub struct Snapshot {
     cpu_usage: f32
     cpu_user: f32
@@ -46,6 +74,7 @@ pub struct Snapshot {
 
     cpu_temp: f32
     gpu_temp: f32
+    temps: Vec<Temp>
     fan_count: u32
     fan_rpm: [f32; 8]
     system_watts: f32
@@ -54,6 +83,7 @@ pub struct Snapshot {
 
     net_down: f32
     net_up: f32
+    interfaces: Vec<Interface>
     disk_read: f32
     disk_write: f32
 
@@ -69,8 +99,6 @@ pub struct Snapshot {
 
     /// 1 normal, 2 warning, 4 critical; 0 when unknown.
     memory_pressure: u32
-    top_cpu_count: u32
-    top_memory_count: u32
 
     gpu_memory: u64
     memory_total: u64
@@ -86,18 +114,18 @@ pub struct Snapshot {
     uptime_secs: u64
     task_total: u64
 
-    top_cpu: [Task; 12]
-    top_memory: [Task; 12]
+    top_cpu: Vec<Task>
+    top_memory: Vec<Task>
+    top_disk: Vec<Task>
+    top_network: Vec<Task>
 }
 
-/// One process at the previous sample. `start` tells a reused pid from the process that had it.
-@derive(Copy)
-@repr(C)
-pub struct TaskMark {
-    pid: i32
-    pad: u32
-    start: u64
-    ticks: u64
+pub fn empty_sensor_groups() -> Vec<Vec<u32>> {
+    [[], [], [], [], [], []]
+}
+
+pub fn empty_temp_groups() -> Vec<Vec<f32>> {
+    [[], [], [], [], [], []]
 }
 
 /// What one sample leaves for the next. The caller owns it, zeroed before the first call.
@@ -108,21 +136,18 @@ pub struct State {
     timebase_numer: u32
     timebase_denom: u32
     fan_count: u32
-    cpu_sensor_count: u32
-    gpu_sensor_count: u32
     taken_ns: u64
     tasks_ns: u64
     net_down: u64
     net_up: u64
+    interface_traffic: Map<str, Traffic>
     disk_read: u64
     disk_write: u64
-    mark_count: u64
     kinds: [u8; 64]
     ticks: [u32; 256]
     clocks: [u32; 96]
-    cpu_sensors: [u32; 128]
-    gpu_sensors: [u32; 128]
-    marks: [TaskMark; 4096]
+    sensors: Vec<Vec<u32>>
+    marks: Map<i32, ProcessCounters>
     /// macOS: the IOReport subscription and SMC connection the first sample opens.
     handles: darwin.Handles
     linux: LinuxState
@@ -131,10 +156,11 @@ pub struct State {
 /// What the first sample starts from.
 pub fn new_state() -> State {
     State {
-        ready: 0, host: 0, cpus: 0, timebase_numer: 0, timebase_denom: 0, fan_count: 0, cpu_sensor_count: 0, gpu_sensor_count: 0,
-        taken_ns: 0, tasks_ns: 0, net_down: 0, net_up: 0, disk_read: 0, disk_write: 0, mark_count: 0,
-        kinds: [0u8; 64], ticks: [0u32; 256], clocks: [0u32; 96], cpu_sensors: [0u32; 128], gpu_sensors: [0u32; 128],
-        marks: [TaskMark { pid: 0, pad: 0, start: 0, ticks: 0 }; 4096],
+        ready: 0, host: 0, cpus: 0, timebase_numer: 0, timebase_denom: 0, fan_count: 0,
+        taken_ns: 0, tasks_ns: 0, net_down: 0, net_up: 0, interface_traffic: Map.new(),
+        disk_read: 0, disk_write: 0,
+        kinds: [0u8; 64], ticks: [0u32; 256], clocks: [0u32; 96], sensors: empty_sensor_groups(),
+        marks: Map.new(),
         handles: darwin.Handles {},
         linux: new_linux_state(),
     }
@@ -143,18 +169,18 @@ pub fn new_state() -> State {
 /// Every reading missing.
 pub fn empty_snapshot() -> Snapshot {
     let none: f32 = std.f32.NAN
-    let task: Task = Task { pid: 0, cpu: 0.0, memory: 0, name: [0u8; 40] }
     Snapshot {
         cpu_usage: none, cpu_user: none, cpu_system: none, load: [none; 3],
         core_count: 0, cores: [Core { kind: 0, usage: none, mhz: none }; 64],
-        gpu_usage: none, gpu_mhz: none, cpu_temp: none, gpu_temp: none, fan_count: 0, fan_rpm: [none; 8],
+        gpu_usage: none, gpu_mhz: none, cpu_temp: none, gpu_temp: none, temps: [],
+        fan_count: 0, fan_rpm: [none; 8],
         system_watts: none, cpu_watts: none, gpu_watts: none,
-        net_down: none, net_up: none, disk_read: none, disk_write: none,
+        net_down: none, net_up: none, interfaces: [], disk_read: none, disk_write: none,
         battery_present: 0, battery_percent: none, battery_health: none, battery_watts: none,
         battery_cycles: 0, battery_charging: 0, battery_minutes: 0,
-        memory_pressure: 0, top_cpu_count: 0, top_memory_count: 0,
+        memory_pressure: 0,
         gpu_memory: 0, memory_total: 0, memory_used: 0, memory_app: 0, memory_wired: 0, memory_compressed: 0,
         memory_cached: 0, swap_total: 0, swap_used: 0, disk_total: 0, disk_free: 0, uptime_secs: 0, task_total: 0,
-        top_cpu: [task; 12], top_memory: [task; 12],
+        top_cpu: [], top_memory: [], top_disk: [], top_network: [],
     }
 }

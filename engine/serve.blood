@@ -4,13 +4,17 @@ namespace engine
 /// With nothing on screen, processes are ranked once in this many samples.
 priv const IDLE_TASK_SAMPLES: u64 = 5
 /// Clients that stop reading are dropped once this many bytes wait for them.
-priv const MAX_CLIENT_WRITE_BUF: u64 = 16 * 1024 * 1024
+priv const MAX_CLIENT_WRITE_BUF: u64 = 64 * 1024 * 1024
 priv const MAX_CLIENT_READ_BUF: u64 = 1024 * 1024
 priv const IDLE_EXIT_NS: u64 = 10 * 1_000_000_000
 priv const PRIMING_DELAY_NS: u64 = 500_000_000
+priv const CONNECTIONS_APPEND_NS: u64 = 5 * 60 * 1_000_000_000
+priv const CONNECTIONS_REWRITE_NS: u64 = 60 * 60 * 1_000_000_000
+priv const EPERM: i32 = 1
 
 priv const TOKEN_LISTENER: u64 = 1
 priv const TOKEN_SIGNAL: u64 = 2
+priv const TOKEN_NETTOP: u64 = 3
 priv const TOKEN_CLIENT_BASE: u64 = 100
 
 priv struct Client {
@@ -32,15 +36,21 @@ priv struct Server {
     settings: Settings
     store: Store
     history: History
+    connections: Connections
+    tracker: Tracker
+    follower: Option<Follower>
+    net_fd: i32 = -1
     recorder: Recorder
     engine_state: State
     started_ns: u64
     sampled_ns: u64
     due_ns: u64
+    connections_appended_ns: u64
+    connections_rewritten_ns: u64
+    last_hour: u64
     has_sample: bool = false
     last_sample: Snapshot = empty_snapshot()
-    last_sample_json: str = ""
-    last_record_json: str
+    last_record_json: str = ""
     sample_count: u64 = 0
     pending_measure: Option<bool> = .None
     ever_had_client: bool = false
@@ -223,11 +233,50 @@ priv fn Server.accept(mut s: Server, listener: std.os.Fd, mut poller: std.sys.Po
         }
         let c = Client { id: cid, fd: raw_fd }
         s.ever_had_client = true
+        let rec_json = encode_record_msg(s.recorder.record())
+        if s.clients.is_empty() { s.last_record_json = rec_json.clone() }
         c.queue(mut poller, s.hello_msg)
         c.queue(mut poller, encode_minutes_msg(s.history.minutes))
-        c.queue(mut poller, s.last_record_json)
-        if s.has_sample { c.queue(mut poller, s.last_sample_json) }
+        c.queue(mut poller, rec_json)
+        if s.has_sample { c.queue(mut poller, encode_sample_msg(s.last_sample)) }
         s.clients.push(move c)
+    }
+}
+
+priv fn Server.sync_connections(mut s: Server, mut poller: std.sys.Poller) needs { std.sys.Poll, std.sys.Stdio, Machine } {
+    let .Some(f) = std.mem.replace(mut s.follower, .None) else { return }
+    if f.master_fd >= 0 {
+        let exited = Machine.follower_poll(mut f, mut s.tracker, mut s.connections)
+        if exited {
+            if s.net_fd >= 0 {
+                std.sys.Poll.deregister(mut poller, s.net_fd) catch {
+                    std.sys.IoError { path, .. } => report_io("deregister nettop", path),
+                }
+                s.net_fd = -1
+            }
+            Machine.follower_reset(mut f, mut s.tracker, mut s.connections)
+        }
+    } else if Machine.follower_restart(mut f, mut s.tracker) {
+        if f.master_fd >= 0 {
+            let readable = std.sys.Interest.of(.Readable)
+            std.sys.Poll.register(mut poller, f.master_fd, std.sys.Token { raw: TOKEN_NETTOP }, readable) catch {
+                std.sys.IoError { path, .. } => report_io("register nettop", path),
+            }
+            s.net_fd = f.master_fd
+        }
+    }
+    s.follower = .Some(move f)
+}
+
+priv fn Server.stop_follower(mut s: Server, mut poller: std.sys.Poller) needs { std.sys.Poll, std.sys.Stdio, Machine } {
+    if s.net_fd >= 0 {
+        std.sys.Poll.deregister(mut poller, s.net_fd) catch {
+            std.sys.IoError { path, .. } => report_io("deregister nettop", path),
+        }
+        s.net_fd = -1
+    }
+    if std.mem.replace(mut s.follower, .None) is .Some(f) {
+        Machine.follower_stop(mut f)
     }
 }
 
@@ -240,6 +289,12 @@ priv fn Server.handle_message(mut s: Server, ci: u64, line: str, mut poller: std
             s.due_ns = std.sys.Clock.now()
         }
         .Reload => s.reload(mut poller),
+        .Connections { since } => {
+            s.sync_connections(mut poller)
+            s.connections.keep(s.settings.history_hours, wall_secs())
+            let rows = s.connections.since(since)
+            s.clients[ci].queue(mut poller, encode_connections_msg(since, move rows))
+        }
         .Forget => s.forget(),
         .Quit => { s.running = false }
     }
@@ -267,48 +322,62 @@ priv fn Server.forget(s: Server) needs { std.sys.Fs, std.sys.Stdio } {
 }
 
 priv fn Server.reload(mut s: Server, mut poller: std.sys.Poller) needs { std.sys.Host, std.os.Libc, Machine } {
+    let old = s.settings
     let fresh = load_settings(s.cfg_path)
-    if fresh.interval_secs != s.settings.interval_secs {
+    s.settings = fresh
+    if fresh.interval_secs != old.interval_secs {
         s.due_ns = std.sys.Clock.now()
     }
-    let before = s.settings.save_history
-    let after = fresh.save_history
-    let minutes_changed = false
-    if fresh.history_hours != s.settings.history_hours {
-        let old_len = s.history.minutes.len()
-        s.history.keep(fresh.history_hours, wall_secs())
-        if s.history.minutes.len() != old_len { minutes_changed = true }
-        if before && after {
-            s.store.save_minutes(s.history) catch {
-                std.sys.IoError { path, .. } => report_io("update the saved history", path),
-            }
-        }
+    let old_len = s.history.minutes.len()
+    let now = wall_secs()
+    if fresh.history_hours != old.history_hours {
+        s.history.keep(fresh.history_hours, now)
+        s.connections.keep(fresh.history_hours, now)
     }
-    s.settings = fresh
-    if after && !before {
-        try {
-            s.store.save_minutes(s.history)?
-            s.store.save_events(s.recorder)?
-        } catch {
+    if fresh.save_history && (!old.save_history || fresh.history_hours != old.history_hours) {
+        s.sync_connections(mut poller)
+        s.store.save_minutes(s.history) catch {
             std.sys.IoError { path, .. } => report_io("update the saved history", path),
         }
+        if s.store.has_connections_file() || !s.connections.is_empty() {
+            s.store.save_connections(mut s.connections) catch {
+                std.sys.IoError { path, .. } => report_io("update the saved connections", path),
+            }
+        }
+        let at_ns = std.sys.Clock.now()
+        s.connections_appended_ns = at_ns
+        s.connections_rewritten_ns = at_ns
     }
-    Machine.start_at_login(s.home, s.exe, after)
-    if minutes_changed {
+    if fresh.save_history && !old.save_history {
+        s.store.save_events(s.recorder) catch {
+            std.sys.IoError { path, .. } => report_io("save runs and incidents", path),
+        }
+    }
+    Machine.start_at_login(s.home, s.exe, fresh.save_history)
+    if s.history.minutes.len() != old_len {
         s.broadcast(mut poller, encode_minutes_msg(s.history.minutes))
     }
+}
+
+priv fn pid_alive(pid: i32) -> bool needs { Posix } {
+    if pid <= 0 { return false }
+    let r = Posix.kill_check(pid, 0) catch {
+        std.os.Errno { code } => return code == EPERM,
+    }
+    r == 0
 }
 
 priv fn Server.tick(mut s: Server, mut poller: std.sys.Poller) needs { std.sys.Host, std.os.Libc, Machine, Posix } {
     let with_tasks = s.any_watching() || s.recorder.curious() || (s.sample_count % IDLE_TASK_SAMPLES == 0)
     s.sample_count += 1
+    s.sync_connections(mut poller)
     let snap = empty_snapshot()
-    Machine.sample(mut s.engine_state, mut snap, with_tasks)
+    Machine.sample_with_net(mut s.engine_state, mut snap, with_tasks, s.follower is .Some(_), s.tracker.by_pid)
     if !with_tasks && s.has_sample {
-        snap.top_cpu = s.last_sample.top_cpu
-        snap.top_cpu_count = s.last_sample.top_cpu_count
-        snap.top_memory = s.last_sample.top_memory
-        snap.top_memory_count = s.last_sample.top_memory_count
+        snap.top_cpu = s.last_sample.top_cpu.clone()
+        snap.top_memory = s.last_sample.top_memory.clone()
+        snap.top_disk = s.last_sample.top_disk.clone()
+        snap.top_network = s.last_sample.top_network.clone()
     }
 
     let interval_ns = s.settings.interval_secs.to_u64() * 1_000_000_000
@@ -318,8 +387,24 @@ priv fn Server.tick(mut s: Server, mut poller: std.sys.Poller) needs { std.sys.H
     let now_wall = wall_secs()
 
     let ended = s.recorder.add(snap, secs, now_wall)
-    let minute_done = s.history.add(snap, secs, now_wall)
+    let apps: Vec<AppTraffic> = if s.history.ending_minute(now_wall) is .Some(ended_at) {
+        s.tracker.take_minute_apps(ended_at)
+    } else {
+        []
+    }
+    let minute_done = s.history.add(snap, secs, now_wall, move apps)
     s.sampled_ns = after_sample_ns
+
+    let hour = hour_of(now_wall)
+    if hour != s.last_hour {
+        s.last_hour = hour
+        s.connections.keep(s.settings.history_hours, now_wall)
+        let dead: Vec<i32> = []
+        for pid in s.tracker.stale_pids() {
+            if !pid_alive(pid) { dead.push(pid) }
+        }
+        s.tracker.drop_pids(dead.view_of())
+    }
 
     if std.mem.replace(mut s.pending_measure, .None) is .Some(on) {
         if on {
@@ -340,20 +425,39 @@ priv fn Server.tick(mut s: Server, mut poller: std.sys.Poller) needs { std.sys.H
             std.sys.IoError { path, .. } => report_io("save runs and incidents", path),
         }
     }
+    if s.settings.save_history {
+        let now_mono = std.sys.Clock.now()
+        if advance(now_mono, s.connections_rewritten_ns) >= CONNECTIONS_REWRITE_NS {
+            s.connections.keep(s.settings.history_hours, now_wall)
+            if s.store.has_connections_file() || !s.connections.is_empty() {
+                s.store.save_connections(mut s.connections) catch {
+                    std.sys.IoError { path, .. } => report_io("rewrite connections", path),
+                }
+            }
+            let at_ns = std.sys.Clock.now()
+            s.connections_appended_ns = at_ns
+            s.connections_rewritten_ns = at_ns
+        } else if advance(now_mono, s.connections_appended_ns) >= CONNECTIONS_APPEND_NS {
+            s.store.append_connections(mut s.connections) catch {
+                std.sys.IoError { path, .. } => report_io("save connections", path),
+            }
+            s.connections_appended_ns = std.sys.Clock.now()
+        }
+    }
 
     // Order on a tick: record, minute, sample (sample always last).
-    let rec_json = encode_record_msg(s.recorder.record())
-    if rec_json != s.last_record_json {
-        s.broadcast(mut poller, rec_json)
-        s.last_record_json = rec_json
+    if !s.clients.is_empty() {
+        let rec_json = encode_record_msg(s.recorder.record())
+        if rec_json != s.last_record_json {
+            s.broadcast(mut poller, rec_json)
+            s.last_record_json = rec_json
+        }
+        if minute_done {
+            s.broadcast(mut poller, encode_minute_msg(s.history.minutes[s.history.minutes.len() - 1]))
+        }
+        s.broadcast(mut poller, encode_sample_msg(snap))
     }
-    if minute_done {
-        s.broadcast(mut poller, encode_minute_msg(s.history.minutes[s.history.minutes.len() - 1]))
-    }
-    let sample_json = encode_sample_msg(snap)
-    s.broadcast(mut poller, sample_json)
     s.last_sample = snap
-    s.last_sample_json = sample_json
     s.has_sample = true
 
     s.prune_clients(mut poller)
@@ -460,23 +564,44 @@ pub fn serve() -> u8 needs { std.sys.Host, std.os.Libc, Machine, Posix } {
     }
 
     let store = Store.new(dir)
+    let now_wall = wall_secs()
     let (history, recorder) = if settings.save_history {
-        store.load(settings.history_hours, wall_secs())
+        store.load(settings.history_hours, now_wall)
     } else {
         (History.new(settings.history_hours), Recorder.new())
     }
+    let connections = if settings.save_history {
+        store.load_connections(settings.history_hours, now_wall)
+    } else {
+        Connections.new(settings.history_hours)
+    }
+    if settings.save_history && (store.has_connections_file() || !connections.is_empty()) {
+        store.save_connections(mut connections) catch {
+            std.sys.IoError { path, .. } => report_io("rewrite connections", path),
+        }
+    }
+    let follower = Machine.follower_open()
+    let tracker = Tracker.new()
+    let net_fd: i32 = -1
+    if follower is .Some(f) && f.master_fd >= 0 {
+        std.sys.Poll.register(mut poller, f.master_fd, std.sys.Token { raw: TOKEN_NETTOP }, readable) catch {
+            std.sys.IoError { path, .. } => report_io("register nettop", path),
+        }
+        net_fd = f.master_fd
+    }
     let engine_state = new_state()
-    let prime_snap = empty_snapshot()
-    // Rates need two samples, so the first one only starts the clocks.
-    Machine.sample(mut engine_state, mut prime_snap, true)
     let started_ns = std.sys.Clock.now()
-    let last_record_json = encode_record_msg(recorder.record())
     let srv = Server {
         home, cfg_path, exe: exe.clone(), hello_msg: encode_hello_msg(exe, built),
-        settings, store, history, recorder, engine_state,
+        settings, store, history, connections, tracker, follower, net_fd, recorder, engine_state,
         started_ns, sampled_ns: started_ns, due_ns: started_ns + PRIMING_DELAY_NS,
-        last_record_json,
+        connections_appended_ns: started_ns, connections_rewritten_ns: started_ns,
+        last_hour: hour_of(now_wall),
     }
+    srv.sync_connections(mut poller)
+    let prime_snap = empty_snapshot()
+    // Rates need two samples, so the first one only starts the clocks.
+    Machine.sample_with_net(mut srv.engine_state, mut prime_snap, true, srv.follower is .Some(_), srv.tracker.by_pid)
     let events: Vec<std.sys.PollEvent> = Vec.with_capacity(64)
 
     while srv.running {
@@ -486,6 +611,11 @@ pub fn serve() -> u8 needs { std.sys.Host, std.os.Libc, Machine, Posix } {
         let wake_ns = srv.due_ns
         if !srv.settings.save_history && srv.clients.is_empty() && !srv.ever_had_client {
             wake_ns = std.num.min(wake_ns, srv.started_ns + IDLE_EXIT_NS)
+        }
+        if srv.follower is .Some(f) {
+            if f.next_wake_ns() is .Some(net_wake) {
+                wake_ns = std.num.min(wake_ns, net_wake)
+            }
         }
         let timeout_ns: u64 = if wake_ns > now_ns { wake_ns - now_ns } else { 0 }
 
@@ -506,6 +636,7 @@ pub fn serve() -> u8 needs { std.sys.Host, std.os.Libc, Machine, Posix } {
             if !srv.running { break }
         }
 
+        srv.sync_connections(mut poller)
         srv.prune_clients(mut poller)
         if !srv.running { break }
 
@@ -514,6 +645,13 @@ pub fn serve() -> u8 needs { std.sys.Host, std.os.Libc, Machine, Posix } {
         if tick_now >= srv.due_ns { srv.tick(mut poller) }
     }
 
+    if srv.settings.save_history {
+        srv.sync_connections(mut poller)
+        srv.store.append_connections(mut srv.connections) catch {
+            std.sys.IoError { path, .. } => report_io("save connections", path),
+        }
+    }
+    srv.stop_follower(mut poller)
     srv.close_clients()
     0
 }

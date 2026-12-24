@@ -1,0 +1,472 @@
+/// Pure `nettop` stream parsing and macOS app-path naming. Shared across platforms and tested natively.
+namespace engine
+
+priv const NETTOP_HEADER: str = "time,,bytes_in,bytes_out,"
+/// Reports stream in ~2 ms with 2 s pauses between them; flush the last process after this quiet gap.
+pub const QUIET_FLUSH_NS: u64 = 150_000_000
+
+/// Name of the outermost `.app` bundle in `path`, without the `.app` ending.
+pub fn outermost_app(path: str) -> Option<str> {
+    let start: u64 = 0
+    for i in 0..=path.len() {
+        if i == path.len() || path.byte(i) == '/' {
+            if i > start {
+                let part: view str = path[start..i]
+                if part.len() > 4 && part.ends_with(".app") {
+                    return .Some(part[0..part.len() - 4].clone())
+                }
+            }
+            start = i + 1
+        }
+    }
+    .None
+}
+
+pub fn file_name_of(path: str) -> Option<str> {
+    let end: u64 = path.len()
+    while end > 0 && path.byte(end - 1) == '/' { end -= 1 }
+    if end == 0 { return .None }
+    let start: u64 = end
+    while start > 0 && path.byte(start - 1) != '/' { start -= 1 }
+    let base = path[start..end]
+    if base.is_empty() || base == "." || base == ".." { .None } else { .Some(base.clone()) }
+}
+
+pub fn name_from_path(path: str) -> Option<str> {
+    // Xcode carries `git`, `python3` and compilers, which people run on their own.
+    if !path.contains(".app/Contents/Developer/") {
+        if outermost_app(path) is .Some(app) { return .Some(move app) }
+    }
+    file_name_of(path)
+}
+
+@derive(Eq)
+pub enum NettopLine {
+    Header,
+    Process { pid: i32, name: str, down: u64, up: u64 },
+    Socket(SocketReport),
+    Skip,
+}
+
+priv fn find_byte(s: str, target: u8, from: u64) -> Option<u64> {
+    for i in from..s.len() {
+        if s.byte(i) == target { return .Some(i) }
+    }
+    .None
+}
+
+priv fn rfind_byte_before(s: str, target: u8, before: u64) -> Option<u64> {
+    let i: u64 = before
+    while i > 0 {
+        i -= 1
+        if s.byte(i) == target { return .Some(i) }
+    }
+    .None
+}
+
+priv fn find_arrow(s: str) -> Option<u64> {
+    if s.len() < 3 { return .None }
+    for i in 0..s.len() - 2 {
+        if s.byte(i) == '<' && s.byte(i + 1) == '-' && s.byte(i + 2) == '>' { return .Some(i) }
+    }
+    .None
+}
+
+priv fn parse_bytes(s: str) -> Option<u64> {
+    if s.is_empty() { return .Some(0) }
+    let v = std.num.parse_u64(s) catch { std.Malformed { .. } | std.Overflow { .. } => return .None }
+    .Some(v)
+}
+
+@derive(Eq)
+priv struct Endpoint {
+    remote: str
+    port: u16
+    loopback: bool
+}
+
+/// Parses an IPv4 endpoint (`ip:port` or `*:*`).
+priv fn parse_v4(ep: str) -> Option<Endpoint> {
+    let .Some(colon) = rfind_byte_before(ep, ':', ep.len()) else { return .None }
+    let host = ep[0..colon]
+    let port_s = ep[colon + 1..ep.len()]
+    if host == "*" || port_s == "*" {
+        return .Some(Endpoint { remote: "", port: 0, loopback: false })
+    }
+    let ip = (try std.sys.Ipv4Addr.parse(host)).ok()
+    let .Some(v4) = ip else { return .None }
+    let port = std.num.parse_u16(port_s) catch { std.Malformed { .. } | std.Overflow { .. } => return .None }
+    if v4.addr == 0 {
+        return .Some(Endpoint { remote: "", port: 0, loopback: false })
+    }
+    .Some(Endpoint { remote: v4.text(), port, loopback: (v4.addr >> 24) == 127 })
+}
+
+/// Parses an IPv6 endpoint (`ip.port`, `ip%zone.port`, or `*.*`).
+priv fn parse_v6(ep: str) -> Option<Endpoint> {
+    let .Some(dot) = rfind_byte_before(ep, '.', ep.len()) else { return .None }
+    let raw_host = ep[0..dot]
+    let port_s = ep[dot + 1..ep.len()]
+    if raw_host == "*" || port_s == "*" {
+        return .Some(Endpoint { remote: "", port: 0, loopback: false })
+    }
+    let host = if find_byte(raw_host, '%', 0) is .Some(pct) { raw_host[0..pct] } else { raw_host }
+    let ip = (try std.sys.Ipv6Addr.parse(host)).ok()
+    let .Some(v6) = ip else { return .None }
+    let port = std.num.parse_u16(port_s) catch { std.Malformed { .. } | std.Overflow { .. } => return .None }
+    // IPv4-mapped IPv6 (`::ffff:a.b.c.d`) prints as IPv4.
+    if v6.hi == 0 && (v6.lo >> 32) == 0xffff {
+        let v4 = std.sys.Ipv4Addr { addr: (v6.lo & 0xffffffff).to_u32() }
+        if v4.addr == 0 {
+            return .Some(Endpoint { remote: "", port: 0, loopback: false })
+        }
+        return .Some(Endpoint { remote: v4.text(), port, loopback: (v4.addr >> 24) == 127 })
+    }
+    if v6.hi == 0 && v6.lo == 0 {
+        return .Some(Endpoint { remote: "", port: 0, loopback: false })
+    }
+    let is_lo = v6.hi == 0 && v6.lo == 1
+    .Some(Endpoint { remote: v6.text(), port, loopback: is_lo })
+}
+
+priv fn parse_socket(move field: str, down: u64, up: u64) -> Option<NettopLine> from {} {
+    let .Some(sp) = find_byte(field, ' ', 0) else { return .None }
+    let tag = field[0..sp]
+    let rest = field[sp + 1..field.len()]
+    let protocol: Protocol = .Unknown
+    let v6 = false
+    if tag == "tcp4" { protocol = .Tcp; v6 = false }
+    else if tag == "tcp6" { protocol = .Tcp; v6 = true }
+    else if tag == "udp4" { protocol = .Udp; v6 = false }
+    else if tag == "udp6" { protocol = .Udp; v6 = true }
+    else if tag == "quic4" { protocol = .Quic; v6 = false }
+    else if tag == "quic6" { protocol = .Quic; v6 = true }
+    else { return .None }
+
+    let .Some(arrow) = find_arrow(rest) else { return .None }
+    let local_s = rest[0..arrow]
+    let remote_s = rest[arrow + 3..rest.len()]
+    let local = if v6 { parse_v6(local_s) } else { parse_v4(local_s) }
+    let .Some(loc) = local else { return .None }
+    let remote = if v6 { parse_v6(remote_s) } else { parse_v4(remote_s) }
+    let .Some(rem) = remote else { return .None }
+    // Listening or unbound TCP sockets (`*:*` / `*.*` remote) don't count.
+    if protocol == .Tcp && rem.remote.is_empty() { return .Some(.Skip) }
+    .Some(.Socket(SocketReport {
+        protocol,
+        key: field,
+        remote: rem.remote,
+        port: rem.port,
+        down,
+        up,
+        loopback: loc.loopback || rem.loopback,
+    }))
+}
+
+/// Parses one line of `nettop -n -x -t external -J bytes_in,bytes_out -L 0 -s 2` from the right so
+/// process names containing spaces, dots, parentheses, or commas stay intact.
+pub fn parse_nettop_line(raw: str) -> Option<NettopLine> {
+    let end: u64 = raw.len()
+    while end > 0 && raw.byte(end - 1) == '\r' { end -= 1 }
+    let line = raw[0..end]
+    if line.is_empty() { return .Some(.Skip) }
+    if line == NETTOP_HEADER { return .Some(.Header) }
+    if line.byte(line.len() - 1) != ',' { return .None }
+    let without_tail = line.len() - 1
+    let .Some(c_up) = rfind_byte_before(line, ',', without_tail) else { return .None }
+    let .Some(c_down) = rfind_byte_before(line, ',', c_up) else { return .None }
+    let .Some(c_time) = find_byte(line, ',', 0) else { return .None }
+    if c_time >= c_down { return .None }
+
+    let field = line[c_time + 1..c_down]
+    let down_s = line[c_down + 1..c_up]
+    let up_s = line[c_up + 1..without_tail]
+    let .Some(down) = parse_bytes(down_s) else { return .None }
+    let .Some(up) = parse_bytes(up_s) else { return .None }
+    if parse_socket(field.clone(), down, up) is .Some(sock) { return .Some(move sock) }
+
+    let .Some(dot) = rfind_byte_before(field, '.', field.len()) else { return .None }
+    let pid = std.num.parse_i32(field[dot + 1..field.len()]) catch { std.Malformed { .. } | std.Overflow { .. } => return .None }
+    if pid < 0 { return .None }
+    .Some(.Process { pid, name: field[0..dot].clone(), down, up })
+}
+
+pub struct StreamParser {
+    buf: std.bytes.Bytes = std.bytes.Bytes.new()
+    in_report: bool = false
+    report_now: u64 = 0
+    current: Option<ProcessReport> = .None
+    last_activity_ns: u64 = 0
+    has_activity: bool = false
+}
+
+pub fn StreamParser.push(
+    mut p: StreamParser,
+    bytes: [u8],
+    now: u64,
+    at_ns: u64,
+    mut tracker: Tracker,
+    mut connections: Connections,
+) needs { Resolver } {
+    if bytes.is_empty() { return }
+    p.buf.push_bytes(bytes)
+    p.last_activity_ns = at_ns
+    p.has_activity = true
+    let start: u64 = 0
+    let raw = p.buf.view_of()
+    for i in 0..raw.len() {
+        if raw[i] == '\n' {
+            let line = std.text.from_utf8_lossy(raw[start..i])
+            if parse_nettop_line(line) is .Some(parsed) {
+                p.feed(move parsed, now, mut tracker, mut connections)
+            }
+            start = i + 1
+        }
+    }
+    if start > 0 {
+        if start >= p.buf.len() {
+            p.buf.clear()
+        } else {
+            let tail = std.bytes.Bytes.with_capacity(p.buf.len() - start)
+            tail.push_bytes(p.buf.view_of()[start..p.buf.len()])
+            p.buf = tail
+        }
+    }
+}
+
+priv fn StreamParser.feed(
+    mut p: StreamParser,
+    move parsed: NettopLine,
+    now: u64,
+    mut tracker: Tracker,
+    mut connections: Connections,
+) needs { Resolver } {
+    match move parsed {
+        .Header => {
+            if std.mem.replace(mut p.current, .None) is .Some(proc) {
+                tracker.apply_process(proc, p.report_now, mut connections)
+            }
+            tracker.begin_report()
+            p.in_report = true
+            p.report_now = now
+        },
+        .Process { pid, name, down, up } => {
+            if !p.in_report { return }
+            if std.mem.replace(mut p.current, .None) is .Some(proc) {
+                tracker.apply_process(proc, p.report_now, mut connections)
+            }
+            p.current = .Some(ProcessReport { pid, fallback_name: name, down, up, sockets: [] })
+        },
+        .Socket(sock) => {
+            if std.mem.replace(mut p.current, .None) is .Some(proc) {
+                proc.sockets.push(move sock)
+                p.current = .Some(move proc)
+            }
+        },
+        .Skip => {},
+    }
+}
+
+pub fn StreamParser.flush_if_quiet(
+    mut p: StreamParser,
+    at_ns: u64,
+    mut tracker: Tracker,
+    mut connections: Connections,
+) needs { Resolver } {
+    if p.current is .Some(_) && p.buf.is_empty() && p.has_activity && advance(at_ns, p.last_activity_ns) >= QUIET_FLUSH_NS {
+        if std.mem.replace(mut p.current, .None) is .Some(proc) {
+            tracker.apply_process(proc, p.report_now, mut connections)
+        }
+        p.has_activity = false
+    }
+}
+
+pub fn StreamParser.flush_pending(
+    mut p: StreamParser,
+    mut tracker: Tracker,
+    mut connections: Connections,
+) needs { Resolver } {
+    if p.buf.is_empty() {
+        if std.mem.replace(mut p.current, .None) is .Some(proc) {
+            tracker.apply_process(proc, p.report_now, mut connections)
+        }
+    }
+    p.has_activity = false
+}
+
+pub fn StreamParser.next_flush_ns(p: StreamParser) -> Option<u64> {
+    if p.current is .Some(_) && p.buf.is_empty() && p.has_activity {
+        .Some(p.last_activity_ns + QUIET_FLUSH_NS)
+    } else {
+        .None
+    }
+}
+
+/// Long-lived connection follower state (macOS runs `/usr/bin/nettop` on a pty; Linux is unused).
+pub struct Follower {
+    pub pid: i32 = -1
+    pub master_fd: i32 = -1
+    pub restart_at_ns: u64 = 0
+    pub parser: StreamParser = StreamParser {}
+}
+
+pub fn Follower.next_wake_ns(f: Follower) -> Option<u64> {
+    if f.parser.next_flush_ns() is .Some(t) { return .Some(t) }
+    if f.restart_at_ns > 0 { .Some(f.restart_at_ns) } else { .None }
+}
+
+test "outermost app and path names" {
+    assert name_from_path("/Applications/Dia.app/Contents/Frameworks/ArcCore.framework/Versions/A/Helpers/Browser Helper (Aperitif).app/Contents/MacOS/Browser Helper (Aperitif)") == .Some("Dia")
+    assert name_from_path("/Applications/Grok Bot.app/Contents/Frameworks/Grok Bot Helper.app/Contents/MacOS/Grok Bot Helper") == .Some("Grok Bot")
+    assert name_from_path("/Applications/1Password.app/Contents/Library/LoginItems/1Password Browser Helper.app/Contents/MacOS/1Password-BrowserSupport") == .Some("1Password")
+    assert name_from_path("/Applications/Xcode.app/Contents/Developer/usr/bin/git") == .Some("git")
+    assert name_from_path("/Applications/Xcode.app/Contents/MacOS/Xcode") == .Some("Xcode")
+    assert name_from_path("/usr/sbin/mDNSResponder") == .Some("mDNSResponder")
+    assert name_from_path("/Library/SystemExtensions/uuid/io.tailscale.ipn.macsys.network-extension.systemextension/Contents/MacOS/io.tailscale.ipn.macsys.network-extension") == .Some("io.tailscale.ipn.macsys.network-extension")
+}
+
+test "parses real nettop lines including special names, ipv6 zones, mapped v4, quic and listening" {
+    assert parse_nettop_line("time,,bytes_in,bytes_out,\r") == .Some(.Header)
+    assert parse_nettop_line("11:34:44.104489,Browser Helper (Aperitif, v1.2).2702,68107941,7695,\r") == .Some(.Process {
+        pid: 2702, name: "Browser Helper (Aperitif, v1.2)", down: 68_107_941, up: 7_695,
+    })
+    assert parse_nettop_line("11:34:44.103419,tcp6 fd00::1.8944<->*.*,,,") == .Some(.Skip)
+    assert parse_nettop_line("11:34:44.103400,tcp4 100.64.0.1:8944<->*:*,,,") == .Some(.Skip)
+    assert parse_nettop_line("11:34:44.103953,tcp6 fe80::5:6:7:8%en0.49187<->fe80::1:2:3:4%en0.61922,4074,3959,") == .Some(.Socket(SocketReport {
+        protocol: .Tcp,
+        key: "tcp6 fe80::5:6:7:8%en0.49187<->fe80::1:2:3:4%en0.61922",
+        remote: "fe80::1:2:3:4",
+        port: 61922,
+        down: 4074,
+        up: 3959,
+        loopback: false,
+    }))
+    // IPv4-mapped IPv6 prints as IPv4.
+    assert parse_nettop_line("11:34:44.103953,tcp6 ::ffff:192.168.1.5.50000<->::ffff:1.1.1.1.443,100,200,") == .Some(.Socket(SocketReport {
+        protocol: .Tcp,
+        key: "tcp6 ::ffff:192.168.1.5.50000<->::ffff:1.1.1.1.443",
+        remote: "1.1.1.1",
+        port: 443,
+        down: 100,
+        up: 200,
+        loopback: false,
+    }))
+    assert parse_nettop_line("11:34:44.102772,quic6 2001:db8:1:2:3:4:5:6.52066<->2620:149:a41:880::2:3.443,20390,13427,") == .Some(.Socket(SocketReport {
+        protocol: .Quic,
+        key: "quic6 2001:db8:1:2:3:4:5:6.52066<->2620:149:a41:880::2:3.443",
+        remote: "2620:149:a41:880::2:3",
+        port: 443,
+        down: 20_390,
+        up: 13_427,
+        loopback: false,
+    }))
+    assert parse_nettop_line("11:38:14.897089,quic4 192.168.1.24:63929<->1.1.1.1:443,10044,5641,") == .Some(.Socket(SocketReport {
+        protocol: .Quic,
+        key: "quic4 192.168.1.24:63929<->1.1.1.1:443",
+        remote: "1.1.1.1",
+        port: 443,
+        down: 10_044,
+        up: 5_641,
+        loopback: false,
+    }))
+    assert parse_nettop_line("11:34:44.102827,udp6 *.5353<->*.*,212291024,18313289,") == .Some(.Socket(SocketReport {
+        protocol: .Udp,
+        key: "udp6 *.5353<->*.*",
+        remote: "",
+        port: 0,
+        down: 212_291_024,
+        up: 18_313_289,
+        loopback: false,
+    }))
+    assert parse_nettop_line("11:34:44.102827,tcp4 127.0.0.1:50000<->127.0.0.1:8080,1000,500,") == .Some(.Socket(SocketReport {
+        protocol: .Tcp,
+        key: "tcp4 127.0.0.1:50000<->127.0.0.1:8080",
+        remote: "127.0.0.1",
+        port: 8080,
+        down: 1000,
+        up: 500,
+        loopback: true,
+    }))
+    assert parse_nettop_line("11:34:44.102827,tcp6 ::1.50000<->::1.8080,1000,500,") == .Some(.Socket(SocketReport {
+        protocol: .Tcp,
+        key: "tcp6 ::1.50000<->::1.8080",
+        remote: "::1",
+        port: 8080,
+        down: 1000,
+        up: 500,
+        loopback: true,
+    }))
+    assert parse_nettop_line("11:35:") is .None
+}
+
+priv layer Resolver.StreamSample: Resolver {
+    fn resolve(pid: i32, fallback: str) -> ProcessIdentity {
+        ProcessIdentity { app: if pid == 2702 { "Dia" } else { fallback.clone() }, start: .Some(pid.to_u64()) }
+    }
+}
+
+test "streams multi-report sample matching real nettop output" {
+    provide { Resolver = Resolver.StreamSample } {
+        let raw = std.bytes.Bytes.new()
+        raw.push_str("time,,bytes_in,bytes_out,\r\n")
+        raw.push_str("11:34:44.104456,mDNSResponder.681,434711171,49202046,\r\n")
+        raw.push_str("11:34:44.102827,udp6 *.5353<->*.*,212291024,18313289,\r\n")
+        raw.push_str("11:34:44.102814,udp4 *:5353<->*:*,222420147,30888757,\r\n")
+        raw.push_str("11:34:44.104459,syspolicyd.727,20390,13427,\r\n")
+        raw.push_str("11:34:44.102772,quic6 2001:db8:1:2:3:4:5:6.52066<->2620:149:a41:880::2:3.443,20390,13427,\r\n")
+        raw.push_str("11:34:44.104489,Browser Helper .2702,68107941,7695,\r\n")
+        raw.push_str("11:34:44.102939,udp4 *:5353<->*:*,23694787,0,\r\n")
+        raw.push_str("11:34:44.102926,udp6 *.5353<->*.*,20709392,0,\r\n")
+        raw.push_str("11:34:44.102913,udp4 *:5353<->*:*,23694787,0,\r\n")
+        raw.push_str("time,,bytes_in,bytes_out,\r\n")
+        raw.push_str("11:34:46.113582,mDNSResponder.681,434714409,49202116,\r\n")
+        raw.push_str("11:34:46.106269,udp6 *.5353<->*.*,212292516,18313289,\r\n")
+        raw.push_str("11:34:46.106207,udp4 *:5353<->*:*,222421723,30888757,\r\n")
+        raw.push_str("11:34:46.113597,syspolicyd.727,21340,13954,\r\n")
+        raw.push_str("11:34:46.105961,quic6 2001:db8:1:2:3:4:5:6.52066<->2620:149:a41:880::2:3.443,21340,13954,\r\n")
+        raw.push_str("11:34:46.113726,Browser Helper .2702,68112585,7695,\r\n")
+        raw.push_str("11:34:46.106817,udp4 *:5353<->*:*,23696363,0,\r\n")
+        raw.push_str("11:34:46.106751,udp6 *.5353<->*.*,20710884,0,\r\n")
+        raw.push_str("11:34:46.106684,udp4 *:5353<->*:*,23696363,0,\r\n")
+        raw.push_str("11:34:46.113839,dlh2.9999,6015000,45000,\r\n")
+        let parser = StreamParser {}
+        let tracker = Tracker.new()
+        let conns = Connections.new(24)
+        let view = raw.view_of()
+        let t0: u64 = 1_000_000_000
+        let off: u64 = 0
+        while off < view.len() {
+            let end = std.num.min(off + 37, view.len())
+            parser.push(view[off..end], TEST_HOUR + 10, t0, mut tracker, mut conns)
+            off = end
+        }
+        parser.flush_if_quiet(t0 + QUIET_FLUSH_NS, mut tracker, mut conns)
+
+        assert tracker.by_pid.lookup(681) == .Some(Traffic { down: 3_238, up: 70 })
+        assert tracker.by_pid.lookup(2702) == .Some(Traffic { down: 4_644, up: 0 })
+        assert tracker.by_pid.lookup(9999) == .Some(Traffic { down: 6_015_000, up: 45_000 })
+
+        let mdns: Vec<ConnectionRow> = []
+        let sysp: Vec<ConnectionRow> = []
+        let dia: Vec<ConnectionRow> = []
+        let dlh2: Vec<ConnectionRow> = []
+        for r in conns.all() {
+            if r.app == "mDNSResponder" { mdns.push(r.clone()) }
+            else if r.app == "syspolicyd" { sysp.push(r.clone()) }
+            else if r.app == "Dia" { dia.push(r.clone()) }
+            else if r.app == "dlh2" { dlh2.push(r.clone()) }
+        }
+        assert mdns.len() == 2
+        assert mdns[0] == ConnectionRow {
+            at: TEST_HOUR, app: "mDNSResponder", remote: "", port: 0, protocol: .Unknown,
+            count: 0, down: 170, up: 70, first: TEST_HOUR + 10, last: TEST_HOUR + 10,
+        }
+        assert mdns[1] == ConnectionRow {
+            at: TEST_HOUR, app: "mDNSResponder", remote: "", port: 0, protocol: .Udp,
+            count: 0, down: 3_068, up: 0, first: TEST_HOUR + 10, last: TEST_HOUR + 10,
+        }
+        assert sysp.len() == 1 && sysp[0].protocol == .Quic && sysp[0].count == 0 && sysp[0].down == 950 && sysp[0].up == 527
+        assert dia.len() == 1 && dia[0].protocol == .Udp && dia[0].down == 4_644
+        assert dlh2.len() == 1 && dlh2[0].remote == "" && dlh2[0].protocol == .Unknown && dlh2[0].count == 0 && dlh2[0].down == 6_015_000
+    }
+}

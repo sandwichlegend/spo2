@@ -10,6 +10,7 @@ Everything lives in one folder: `~/Library/Application Support/SpO2` on macOS, `
 | --- | --- | --- |
 | `config.json` | the app, or `spo2 history on` and `off` on Linux | The server reads `interval_secs`, `save_history` and `history_hours`, and ignores the rest. |
 | `history.jsonl`, `events.json` | the server | Mode 0600. Commands read them. |
+| `connections.jsonl` | the server | Mode 0600. See [Connections](#connections). |
 | `server.sock` | the server | Mode 0600. |
 | `server.lock` | the server | Held for its whole life, so there is one server per user. |
 
@@ -33,6 +34,7 @@ The client sends:
 | `{"type":"watch","on":true}` | Something is on screen, so rank processes in every sample. Off until said, and forgotten when the client leaves. |
 | `{"type":"measure","on":true}` | Start a run, or stop it with `false`. The server samples at once, which ends the stretch before the change. |
 | `{"type":"reload"}` | `config.json` changed. With `save_history` now off, the server stops saving but keeps the files. |
+| `{"type":"connections","since":1800000000}` | Send the connections from the hour that `since` falls in up to now, to this client only. |
 | `{"type":"forget"}` | The user switched history off, so delete the saved files. Sent after `reload`, and ignored while `save_history` is on. |
 | `{"type":"quit"}` | Exit now. An app uses it to replace a server from another build. |
 
@@ -43,16 +45,60 @@ The server sends `hello`, `minutes` and `record` when a client connects, then th
 | `hello` | `protocol` (1), `exe` (its own path, links resolved), `built` (that file's modification time when the server started, seconds since 1970) |
 | `minutes` | `minutes`: every saved minute, oldest first, each as in `history.jsonl`. Sent again when `reload` changes them. |
 | `minute` | `minute`: the one that just ended. The client drops what is older than `history_hours`. |
+| `connections` | `since`, as asked; `connections`: the rows described under [Connections](#connections). Sent only when asked for. |
 | `record` | `incidents`, `runs` as in `events.json`, newest first, each incident with `ongoing`; `run`: the one under way, or null. Sent when any of it changed. |
 | `sample` | See below. |
 
-A `sample` has the fields of `Snapshot` in `engine/types.blood`, by the same names, except:
+A `sample` has the fields of `Snapshot` in `engine/types.blood`, by the same names except where noted. Among them:
 
 - `cores` is a list of `{"kind":"P","usage":12.5,"mhz":3200}`, and replaces `core_count`.
 - `fans` is a list of rpm, and replaces `fan_count` and `fan_rpm`.
-- `top_cpu` and `top_memory` are lists of `{"pid","cpu","memory","name"}`, and replace the counts. A process without a name is called `pid N`. A sample that didn't rank processes repeats the last ranking.
+- `temps` is a list of `{"name":"P cores","celsius":44.2}`, one for each kind of temperature the computer reports, in the order below. A kind with several sensors gives their mean, as `cpu_temp` does. A kind with no working sensor is left out.
+- `interfaces` is a list of `{"name":"en0","addresses":["192.168.1.5"],"down":1200.0,"up":80.0}`, sorted by name: every interface that is up and has an address that isn't link-local, but not the loopback. `addresses` leaves out the link-local ones, and IPv4 comes first. `down` and `up` are bytes per second, and `null` in the first sample.
+- `top_cpu`, `top_memory`, `top_disk` and `top_network` are lists of `{"pid","cpu","memory","disk_read","disk_write","net_down","net_up","name"}`, twelve at most. The four rates are bytes per second, and `null` for a process first seen in this sample or one the system doesn't count. `top_disk` ranks by `disk_read` plus `disk_write`, and `top_network` by `net_down` plus `net_up`. A process without a name is called `pid N`. A sample that didn't rank processes repeats the last ranking.
 
-A client that stops reading is dropped once 16 MB wait for it. It never holds up a sample.
+The names in `temps` on macOS, each from the SMC keys that begin with the letters given:
+
+| Name | Keys |
+| --- | --- |
+| `P cores` | `Tp` |
+| `E cores` | `Te` |
+| `GPU` | `Tg` |
+| `SSD` | `TH` |
+| `Battery` | `TB` |
+| `Wi-Fi` | `TW` |
+
+`cpu_temp` stays the mean of `Tp` and `Te` together.
+
+A process's network rates on macOS come from the counts described under [Connections](#connections). They leave out the loopback, and include connections that opened and closed between two samples. A process that moved nothing has rates of 0.
+
+A client that stops reading is dropped once 64 MB wait for it. It never holds up a sample.
+
+## Connections
+
+On macOS one `nettop` runs for as long as the server does, whether or not anything is on screen, and reports every two seconds. The server reads it for network rates, `apps` and connections, and starts it again when it stops. It is the only source that sees everything: macOS shows connections made through its own networking libraries, which most apps use, only to tools with a permission Apple keeps to itself. Without `nettop` there are no network rates, no `apps` and no connections. Loopback connections, and sockets that only listen, don't count. What had moved before the server started doesn't either.
+
+`nettop` gives totals for each process, which include connections that opened and closed between two reports, and for each connection open at the time of a report. Bytes a process moved that no open connection explains go to its row with `remote` `""`, port 0 and protocol `""`. So no bytes are lost, but a server an app spoke to for less than two seconds may not be named.
+
+An app's name is that of the outermost `.app` its program is in, without the ending: a browser's helpers count as the browser. What is under an app's `Contents/Developer`, such as Xcode's `git`, goes by its own name. WebKit's processes count as the app they work for. Any other process goes by its own name. `top_network` still ranks processes.
+
+Each `minute` has `apps`: a list of `{"name":"Dropbox","down":1200.0,"up":80.0}`, the five that moved the most in that minute, most first. The rates are bytes per second over the whole minute, rounded to a tenth. One that moved less than 1 KB is left out. The field is left out when the list is empty, and a reader takes a missing one as empty.
+
+A row of `connections` adds up what one app exchanged with one server in one hour:
+
+```json
+{"at":1800000000,"app":"Dropbox","remote":"162.125.6.1","port":443,"protocol":"tcp","count":3,"down":18230,"up":4200,"first":1800000012,"last":1800003011}
+```
+
+- `at` is when the hour began, a multiple of 3600. `first` and `last` are when the app was first and last seen to connect to it or exchange bytes with it in that hour. A connection that stays open and quiet does not move `last`. All are seconds since 1970.
+- `count` is how many connections were first seen in that hour. One still open from the hour before adds bytes but no count, so `count` may be 0. It is always 0 for bytes that no open connection explains.
+- `down` and `up` are bytes, whole numbers.
+- `protocol` is `tcp`, `udp`, `quic`, or `""` where it is not known.
+- `remote` is an IP address, never a name: the server looks nothing up. It is `""`, with port 0, for traffic that has no single other end, such as an unconnected UDP socket, or whose other end was not seen. Those rows are left out while they have moved no bytes.
+- An app keeps 200 rows in an hour. Past that, what is new goes to one row with `remote` `""` and port 0 for each protocol.
+- Rows are sorted by `at`, then `app`, `remote`, `port` and `protocol`.
+
+They are kept for `history_hours`, and at most 50,000 rows, dropping whole hours from the oldest. With `save_history` on, every five minutes and on a clean exit the server appends to `connections.jsonl` what each row gained since the last time. Rows with the same `at`, `app`, `remote`, `port` and `protocol` are therefore parts of one: a reader adds up `count`, `down` and `up`, and takes the earliest `first` and latest `last`. The server writes the file afresh, with whole rows and without what is too old, when it starts and once an hour. `forget` deletes it.
 
 ## What Linux reads differently
 
@@ -60,4 +106,6 @@ A client that stops reading is dropped once 16 MB wait for it. It never holds up
 - A process's memory leaves out what it shares, so a group of them adds up.
 - There is no energy for a single process.
 - `gpu_usage` is there for AMD only. Clocks and the battery aren't read.
+- `temps` has one entry for each temperature under `/sys/class/hwmon`, named by its label, or by its chip when it has none.
+- A process's disk rates come from `/proc/PID/io`, which only the user's own processes show. Its network rates are always `null`, and `top_network` is empty. It follows no connections: `apps` is left out and `connections` is empty.
 - `memory_pressure` comes from `/proc/pressure/memory`: 2 when some work waited for memory in 10% of the last ten seconds, and 4 when all of it did.

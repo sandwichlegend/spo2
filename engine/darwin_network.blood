@@ -1,0 +1,268 @@
+/// macOS connection follower driven by one long-lived `/usr/bin/nettop` on a pty.
+///
+/// `nettop` holds the private `NetworkStatistics` entitlement, so it sees Apple user-space
+/// networking (`URLSession`, `Network.framework`) as well as BSD sockets. Giving it a pty as its
+/// controlling terminal (own session, with `SIGHUP` reset to `SIG_DFL`) both keeps stdout
+/// line-buffered and ensures the kernel kills it immediately if this server dies by `SIGKILL`.
+namespace engine.darwin
+
+priv const RTLD_DEFAULT_NET: i64 = -2
+priv const TIOCSCTTY: u64 = 0x20007461
+priv const SIG_SETMASK_MAC: i32 = 3
+priv const O_WRONLY: i32 = 1
+priv const SIGHUP_NET: i32 = 1
+priv const SIGINT_NET: i32 = 2
+priv const SIGKILL_NET: i32 = 9
+priv const SIGPIPE_NET: i32 = 13
+priv const SIGTERM_NET: i32 = 15
+priv const WNOHANG_NET: i32 = 1
+priv const RESTART_DELAY_NS: u64 = 5_000_000_000
+priv const STOP_WAIT_NS: u64 = 1_000_000_000
+
+pub shareable extern service Net {
+    priv fn dlsym(handle: i64, name: std.ffi.CStr) -> u64 = "dlsym";
+    @indirect
+    priv fn call_responsible(fp: u64, pid: i32) -> i32;
+    priv fn proc_pidpath(pid: i32, @ptr mut out: [u8], size: u32) -> i32 = "proc_pidpath";
+    priv fn openpty(mut master: i32, mut slave: i32, name: u64, termp: u64, winp: u64) -> i32 = "openpty";
+    priv fn fork() -> i32 = "fork";
+    priv fn setsid() -> i32 = "setsid";
+    priv fn ioctl(fd: i32, req: u64, arg: u64) -> i32 = "ioctl";
+    priv fn dup2(oldfd: i32, newfd: i32) -> i32 = "dup2";
+    priv fn open(path: std.ffi.CStr, flags: i32) -> i32 = "open";
+    priv fn close(fd: i32) -> i32 = "close";
+    priv fn signal(sig: i32, handler: u64) -> u64 = "signal";
+    priv fn sigprocmask(how: i32, @ptr set: [u32], old: u64) -> i32 = "sigprocmask";
+    priv fn execv(path: std.ffi.CStr, @ptr argv: [u64]) -> i32 = "execv";
+    priv fn _exit(code: i32) = "_exit";
+    priv fn kill(pid: i32, sig: i32) -> i32 = "kill";
+    priv fn waitpid(pid: i32, mut status: i32, options: i32) -> i32 fails { std.os.Errno } = "waitpid";
+}
+
+priv fn process_path(pid: i32) -> Option<str> needs { Net } {
+    if pid <= 0 { return .None }
+    let buf = std.bytes.Bytes.zeroed(4096)
+    let slice = buf.slice_mut(0, 4096)
+    let n: i32 = Net.proc_pidpath(pid, mut slice, 4096)
+    if n <= 0 { return .None }
+    let len = std.num.min(n.to_u64(), 4096)
+    .Some(std.text.from_utf8_lossy(buf.view_of()[0..len]))
+}
+
+priv fn live_app_name(pid: i32) -> Option<str> needs { Net, Proc } {
+    if process_path(pid) is .Some(path) {
+        if engine.name_from_path(path) is .Some(name) { return .Some(move name) }
+    }
+    live_process_name(pid)
+}
+
+priv fn resolve_mac_process(pid: i32, fallback: str) -> engine.ProcessIdentity needs { Net, Proc } {
+    let start = process_start(pid)
+    if process_path(pid) is .Some(path) {
+        if engine.file_name_of(path) is .Some(base) && base.starts_with("com.apple.WebKit.") {
+            let resp_fp = Net.dlsym(RTLD_DEFAULT_NET, c"responsibility_get_pid_responsible_for_pid")
+            if resp_fp != 0 {
+                let owner = Net.call_responsible(resp_fp, pid)
+                if owner > 0 && owner != pid {
+                    if live_app_name(owner) is .Some(app) {
+                        return engine.ProcessIdentity { app, start }
+                    }
+                }
+            }
+        }
+        if engine.name_from_path(path) is .Some(app) {
+            return engine.ProcessIdentity { app, start }
+        }
+    }
+    if live_process_name(pid) is .Some(live) {
+        return engine.ProcessIdentity { app: live, start }
+    }
+    let app = if fallback.is_empty() { "pid $pid" } else { fallback.clone() }
+    engine.ProcessIdentity { app, start }
+}
+
+pub layer LiveResolver: engine.Resolver needs { Net, Proc } {
+    fn resolve(pid: i32, fallback: str) -> engine.ProcessIdentity {
+        resolve_mac_process(pid, fallback)
+    }
+}
+
+@derive(Copy)
+priv struct Spawned {
+    pid: i32
+    master_fd: i32
+}
+
+priv fn spawn_nettop() -> Option<Spawned> needs { Net, std.os.Libc } {
+    let master: i32 = -1
+    let slave: i32 = -1
+    if Net.openpty(mut master, mut slave, 0, 0, 0) != 0 { return .None }
+    // Through `std.os`, as `fcntl` is variadic and takes its last argument on the stack here.
+    let owned = std.os.from_raw(master)
+    std.os.set_nonblocking(owned) catch {
+        std.os.Errno { .. } => {
+            std.os.close_quiet(move owned)
+            let _ = Net.close(slave)
+            return .None
+        }
+    }
+    master = std.os.into_raw(move owned)
+
+    // Build argv and the empty signal mask before fork so the child performs zero allocations
+    // and only invokes async-signal-safe C calls prior to execv.
+    let a0 = c"/usr/bin/nettop"
+    let a1 = c"-n"
+    let a2 = c"-x"
+    let a3 = c"-t"
+    let a4 = c"external"
+    let a5 = c"-J"
+    let a6 = c"bytes_in,bytes_out"
+    let a7 = c"-L"
+    let a8 = c"0"
+    let a9 = c"-s"
+    let a10 = c"2"
+    let argv: [u64; 12] = [
+        a0.as_ptr(), a1.as_ptr(), a2.as_ptr(), a3.as_ptr(),
+        a4.as_ptr(), a5.as_ptr(), a6.as_ptr(), a7.as_ptr(),
+        a8.as_ptr(), a9.as_ptr(), a10.as_ptr(), 0u64,
+    ]
+    let empty_mask: [u32; 1] = [0u32]
+
+    let pid = Net.fork()
+    if pid < 0 {
+        let _ = Net.close(master)
+        let _ = Net.close(slave)
+        return .None
+    }
+    if pid == 0 {
+        let _ = Net.sigprocmask(SIG_SETMASK_MAC, empty_mask, 0)
+        let _ = Net.signal(SIGHUP_NET, 0)
+        let _ = Net.signal(SIGINT_NET, 0)
+        let _ = Net.signal(SIGTERM_NET, 0)
+        let _ = Net.signal(SIGPIPE_NET, 0)
+        if Net.setsid() < 0 { Net._exit(127) }
+        if Net.ioctl(slave, TIOCSCTTY, 0) < 0 { Net._exit(127) }
+        if Net.dup2(slave, 0) < 0 || Net.dup2(slave, 1) < 0 { Net._exit(127) }
+        let devnull = Net.open(c"/dev/null", O_WRONLY)
+        if devnull >= 0 {
+            let _ = Net.dup2(devnull, 2)
+            if devnull > 2 { let _ = Net.close(devnull) }
+        }
+        if slave > 2 { let _ = Net.close(slave) }
+        let _ = Net.close(master)
+        let _ = Net.execv(a0, argv)
+        Net._exit(127)
+    }
+
+    let _ = Net.close(slave)
+    .Some(Spawned { pid, master_fd: master })
+}
+
+priv fn stop_running(pid: i32, master_fd: i32) needs { Net, std.sys.Clock } {
+    // Closing the pty master sends SIGHUP to nettop's session immediately.
+    if master_fd >= 0 { let _ = Net.close(master_fd) }
+    if pid <= 0 { return }
+    let _ = Net.kill(pid, SIGTERM_NET)
+    let deadline = std.sys.Clock.now() + STOP_WAIT_NS
+    let status: i32 = 0
+    while true {
+        let r = Net.waitpid(pid, mut status, WNOHANG_NET) catch { std.os.Errno { .. } => return }
+        if r != 0 { return }
+        if std.sys.Clock.now() >= deadline { break }
+        std.sys.Clock.sleep(std.time.millis(10))
+    }
+    let _ = Net.kill(pid, SIGKILL_NET)
+    while true {
+        let _ = Net.waitpid(pid, mut status, 0) catch {
+            std.os.Errno { code } => if code == std.os.EINTR { continue } else { return },
+        }
+        return
+    }
+}
+
+pub fn follower_open_mac() -> Option<engine.Follower> needs { Net, std.os.Libc } {
+    let .Some(s) = spawn_nettop() else { return .None }
+    .Some(engine.Follower {
+        pid: s.pid,
+        master_fd: s.master_fd,
+        restart_at_ns: 0,
+        parser: engine.StreamParser {},
+    })
+}
+
+/// Drains available output without blocking and flushes quiet reports. Returns `true` if `nettop`
+/// exited and the caller should deregister `f.master_fd` before calling `follower_reset_mac`.
+pub fn follower_poll_mac(
+    mut f: engine.Follower,
+    mut tracker: engine.Tracker,
+    mut connections: engine.Connections,
+) -> bool needs { engine.Resolver, std.os.Libc, std.sys.Clock } {
+    let at_ns = std.sys.Clock.now()
+    let now_wall = engine.ns_to_secs(std.sys.Clock.wall().ns)
+    if f.master_fd < 0 { return false }
+
+    let buf = std.bytes.Bytes.zeroed(16384)
+    let exited = false
+    while true {
+        let slice = buf.slice_mut(0, 16384)
+        let n = std.os.Libc.read(f.master_fd, mut slice) catch {
+            std.os.Errno { code } => {
+                if code == std.os.EINTR { continue }
+                if code == std.os.EAGAIN { break }
+                // macOS returns EIO on the pty master once the slave side closes.
+                exited = true
+                break
+            }
+        }
+        if n > 0 {
+            f.parser.push(buf.view_of()[0..n.to_u64()], now_wall, at_ns, mut tracker, mut connections)
+        } else {
+            exited = true
+            break
+        }
+    }
+    if !exited {
+        f.parser.flush_if_quiet(at_ns, mut tracker, mut connections)
+    }
+    exited
+}
+
+/// Flushes any completed process, closes the pty master, reaps `nettop`, and schedules restart.
+pub fn follower_reset_mac(
+    mut f: engine.Follower,
+    mut tracker: engine.Tracker,
+    mut connections: engine.Connections,
+) needs { Net, engine.Resolver, std.sys.Clock } {
+    f.parser.flush_pending(mut tracker, mut connections)
+    stop_running(f.pid, f.master_fd)
+    f.pid = -1
+    f.master_fd = -1
+    f.parser = engine.StreamParser {}
+    f.restart_at_ns = std.sys.Clock.now() + RESTART_DELAY_NS
+}
+
+/// Restarts `nettop` once its backoff delay has elapsed. Returns `true` if a new fd was opened.
+pub fn follower_restart_mac(mut f: engine.Follower, mut tracker: engine.Tracker) -> bool needs { Net, std.os.Libc, std.sys.Clock } {
+    if f.master_fd >= 0 || f.restart_at_ns == 0 { return false }
+    let at_ns = std.sys.Clock.now()
+    if at_ns < f.restart_at_ns { return false }
+    if spawn_nettop() is .Some(s) {
+        f.pid = s.pid
+        f.master_fd = s.master_fd
+        f.restart_at_ns = 0
+        f.parser = engine.StreamParser {}
+        tracker.reset_baseline()
+        true
+    } else {
+        f.restart_at_ns = at_ns + RESTART_DELAY_NS
+        false
+    }
+}
+
+/// Tears down `nettop` and closes the pty master cleanly on server exit.
+pub fn follower_stop_mac(mut f: engine.Follower) needs { Net, std.sys.Clock } {
+    stop_running(f.pid, f.master_fd)
+    f.pid = -1
+    f.master_fd = -1
+    f.restart_at_ns = 0
+}
