@@ -284,6 +284,8 @@ fn main() {
     let (state, sender) = (config.clone(), commands.clone());
     let mut app = App::new(window)
         .titlebar(Titlebar::new(window::BAR))
+        // Or nothing behind the window can show through it.
+        .transparent(true)
         .color_scheme(config.theme.scheme())
         .init(move || {
             let mut ui = Ui::new(state, sender, open_window);
