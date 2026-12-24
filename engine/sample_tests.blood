@@ -123,10 +123,33 @@ test "missing sensors, fans, GPU and battery read as missing, never zero" {
 test "unpowered sensors are left out of the temperature" {
     let st: State = new_state()
     let hw: Hardware = two_cores()
-    hw.cpu_sensors = [smc_code("Tp01"), smc_code("Tp02"), smc_code("Tp03")]
-    let out = sample_with(mut st, hw, Raw { now_ns: seconds(1), cpu_temps: [0.0, 40.0, 50.0], fan_rpm: [1200.0] })
+    hw.sensors[0] = [smc_code("Tp01"), smc_code("Tp02"), smc_code("Tp03")]
+    let temps = empty_temp_groups()
+    temps[0] = [0.0, 40.0, 50.0]
+    let out = sample_with(mut st, hw, Raw { now_ns: seconds(1), temps, fan_rpm: [1200.0] })
     assert out.cpu_temp == 45.0
     assert out.fan_count == 1 && out.fan_rpm[0] == 1200.0
+}
+
+test "temps group in order, skip unpowered, and keep cpu_temp combined" {
+    let st: State = new_state()
+    let temps = empty_temp_groups()
+    temps[0] = [60.0, 60.0, 60.0, 0.0]
+    temps[1] = [40.0]
+    temps[2] = [50.0, std.f32.NAN]
+    temps[3] = [35.0, 39.0]
+    // Battery has only an unpowered reading and must be left out.
+    temps[4] = [0.0]
+    temps[5] = [42.0]
+    let out = sample_with(mut st, two_cores(), Raw { now_ns: seconds(1), temps })
+    assert out.temps.len() == 5
+    assert out.temps[0] == Temp { name: "P cores", celsius: 60.0 }
+    assert out.temps[1] == Temp { name: "E cores", celsius: 40.0 }
+    assert out.temps[2] == Temp { name: "GPU", celsius: 50.0 }
+    assert out.temps[3] == Temp { name: "SSD", celsius: 37.0 }
+    assert out.temps[4] == Temp { name: "Wi-Fi", celsius: 42.0 }
+    // Three P-core sensors at 60 and one E-core at 40 average to 55, not (60 + 40) / 2.
+    assert out.cpu_temp == 55.0 && out.gpu_temp == 50.0
 }
 
 test "clocks, GPU use and power come from IOReport's time in each state" {

@@ -40,8 +40,7 @@ pub struct Hardware {
     clocks: [u32; 96] = [0u32; 96]
     /// Mach ticks to nanoseconds: numerator, denominator.
     timebase: [u32; 2] = [1, 1]
-    cpu_sensors: Vec<u32> = []
-    gpu_sensors: Vec<u32> = []
+    sensors: Vec<Vec<u32>> = empty_sensor_groups()
     fans: u32 = 0
     host: u32 = 0
 }
@@ -75,9 +74,8 @@ pub struct Raw {
     states: Vec<u64> = []
     /// CPU and GPU energy in nanojoules since the previous read, or -1.
     energy: [i64; 2] = [-1; 2]
-    /// Every sensor's reading, unpowered ones included.
-    cpu_temps: Vec<f32> = []
-    gpu_temps: Vec<f32> = []
+    /// Every sensor's reading by group, unpowered ones included.
+    temps: Vec<Vec<f32>> = empty_temp_groups()
     system_watts: f32 = std.f32.NAN
     fan_rpm: Vec<f32> = []
     memory: Option<Memory> = .None
@@ -131,11 +129,7 @@ priv fn discover_live(mut handles: darwin.Handles) -> Hardware needs { Kernel, d
     for i in 0..8192u32 {
         let key: u32 = darwin.smc_name(handles.smc, i)
         if key == 0 { break }
-        match sensor_of(key) {
-            .Cpu => hw.cpu_sensors.push(key),
-            .Gpu => hw.gpu_sensors.push(key),
-            .Other => {}
-        }
+        if sensor_of(key).index() is .Some(group) { hw.sensors[group].push(key) }
     }
     hw
 }
@@ -168,8 +162,9 @@ priv fn read_live(mut st: State, with_tasks: bool) -> Raw needs { Kernel, darwin
     for _ in 0..(st.cpus.to_u64() + 1) * STATES { times.push(0) }
     if darwin.report(mut st.handles, st.kinds[0..64], st.cpus.to_u64(), mut times, mut raw.energy) { raw.states = times }
 
-    for key in st.cpu_sensors[0..st.cpu_sensor_count.to_u64()] { raw.cpu_temps.push(smc_number(st.handles.smc, key)) }
-    for key in st.gpu_sensors[0..st.gpu_sensor_count.to_u64()] { raw.gpu_temps.push(smc_number(st.handles.smc, key)) }
+    for g in 0..std.num.min(st.sensors.len(), SENSOR_GROUPS) {
+        for key in st.sensors[g] { raw.temps[g].push(smc_number(st.handles.smc, key)) }
+    }
     raw.system_watts = smc_number(st.handles.smc, smc_code("PSTR"))
     // "F0Ac": fan 0's actual speed.
     for i in 0..st.fan_count { raw.fan_rpm.push(smc_number(st.handles.smc, smc_code("F0Ac") + (i << 16))) }
@@ -233,17 +228,9 @@ priv fn learn(mut st: State, hw: Hardware) {
     st.timebase_numer = hw.timebase[0]
     st.timebase_denom = if hw.timebase[1] == 0 { 1 } else { hw.timebase[1] }
     st.fan_count = std.num.min(hw.fans, MAX_FANS.to_u32())
-    for key in hw.cpu_sensors {
-        if st.cpu_sensor_count.to_u64() < MAX_SENSORS {
-            st.cpu_sensors[st.cpu_sensor_count.to_u64()] = key
-            st.cpu_sensor_count += 1
-        }
-    }
-    for key in hw.gpu_sensors {
-        if st.gpu_sensor_count.to_u64() < MAX_SENSORS {
-            st.gpu_sensors[st.gpu_sensor_count.to_u64()] = key
-            st.gpu_sensor_count += 1
-        }
+    st.sensors = empty_sensor_groups()
+    for g in 0..std.num.min(hw.sensors.len(), SENSOR_GROUPS) {
+        st.sensors[g] = hw.sensors[g].clone()
     }
     st.ready = 1
 }
@@ -307,11 +294,19 @@ priv fn take_flows(mut st: State, mut out: Snapshot, raw: Raw, first: bool, span
 
 priv fn take_sensors(st: State, mut out: Snapshot, raw: Raw) {
     let cpu: Mean = Mean {}
-    for c in raw.cpu_temps { cpu.add_celsius(c) }
-    let gpu: Mean = Mean {}
-    for c in raw.gpu_temps { gpu.add_celsius(c) }
+    for g in 0..std.num.min(raw.temps.len(), SENSOR_GROUPS) {
+        let group: Mean = Mean {}
+        for c in raw.temps[g] {
+            group.add_celsius(c)
+            if g == 0 || g == 1 { cpu.add_celsius(c) }
+        }
+        let celsius: f32 = group.value()
+        if g == 2 { out.gpu_temp = celsius }
+        if std.f32.is_finite(celsius) {
+            out.temps.push(Temp { name: sensor_group_name(g), celsius })
+        }
+    }
     out.cpu_temp = cpu.value()
-    out.gpu_temp = gpu.value()
     out.system_watts = raw.system_watts
     out.fan_count = std.num.min(st.fan_count.to_u64(), raw.fan_rpm.len()).to_u32()
     for i in 0..out.fan_count.to_u64() { out.fan_rpm[i] = raw.fan_rpm[i] }

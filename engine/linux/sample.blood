@@ -12,6 +12,11 @@ priv struct RaplDomain {
     has_prev: bool
 }
 
+priv struct TempSensor {
+    name: str
+    path: str
+}
+
 pub struct LinuxState {
     looked_ns: u64
     has_cpu_total: bool
@@ -21,6 +26,7 @@ pub struct LinuxState {
     net_devs: Set<str>
     disks: Set<str>
     cpu_temps: Vec<str>
+    temps: Vec<TempSensor>
     fans: Vec<str>
     gpu_busy: str
     gpu_vram: str
@@ -39,6 +45,7 @@ pub fn new_linux_state() -> LinuxState {
         net_devs: Set.new(),
         disks: Set.new(),
         cpu_temps: [],
+        temps: [],
         fans: [],
         gpu_busy: "",
         gpu_vram: "",
@@ -325,6 +332,52 @@ priv fn path_exists(path: str) -> bool needs { std.sys.Fs } {
     std.sys.Fs.exists(path) catch { std.sys.IoError { .. } => false }
 }
 
+priv struct NumberedFile {
+    num: u64
+    name: str
+}
+
+priv fn folder_basename(path: str) -> str {
+    let trimmed = if path.ends_with("/") { path[0..path.len() - 1].clone() } else { path.clone() }
+    if last_byte(trimmed, '/') is .Some(slash) { trimmed[slash + 1..trimmed.len()].clone() } else { trimmed }
+}
+
+/// Every readable temperature sensor in one `/sys/class/hwmon/hwmonN` folder, named by its label
+/// or by the chip's name when it has none.
+priv fn hwmon_sensors(folder: str) -> Vec<TempSensor> needs { std.sys.Fs } {
+    let chip = text_of("$folder/name").trim()
+    let numbered: Vec<NumberedFile> = []
+    for f in sorted_names(folder) {
+        if f.starts_with("temp") && f.ends_with("_input") && f.len() > 10 {
+            let mid = f[4..f.len() - 6]
+            if is_digits(mid) {
+                if parse_opt_u64(mid) is .Some(num) {
+                    numbered.push(NumberedFile { num, name: f.clone() })
+                }
+            }
+        }
+    }
+    numbered.sort_by { a, b => if a.num < b.num { .Less } else if a.num > b.num { .Greater } else { .Equal } }
+    let out: Vec<TempSensor> = []
+    let fallback = folder_basename(folder)
+    for item in numbered {
+        let input = "$folder/${item.name}"
+        if parse_opt_i64(text_of(input)) is .None { continue }
+        let label = text_of("$folder/temp${item.num}_label").trim()
+        let name = if !label.is_empty() {
+            label
+        } else if !chip.is_empty() {
+            chip.clone()
+        } else if !fallback.is_empty() {
+            fallback.clone()
+        } else {
+            "temp"
+        }
+        out.push(TempSensor { name, path: input })
+    }
+    out
+}
+
 priv fn discover_hwmon(mut l: LinuxState) needs { std.sys.Fs } {
     for hw in sorted_names("/sys/class/hwmon") {
         let dir = "/sys/class/hwmon/$hw"
@@ -371,6 +424,7 @@ priv fn discover_hwmon(mut l: LinuxState) needs { std.sys.Fs } {
                 l.fans.push("$dir/$f")
             }
         }
+        for s in hwmon_sensors(dir) { l.temps.push(s.clone()) }
     }
 }
 
@@ -525,6 +579,11 @@ priv fn read_sensors_linux(mut st: State, mut out: Snapshot, first: bool, span: 
         }
     }
     if has_temp { out.cpu_temp = peak_temp }
+    for sensor in st.linux.temps {
+        if parse_opt_i64(text_of(sensor.path)) is .Some(mc) {
+            out.temps.push(Temp { name: sensor.name.clone(), celsius: (mc.to_f64() / 1000.0).to_f32() })
+        }
+    }
 
     let fan_count: u64 = 0
     for path in st.linux.fans {
@@ -675,4 +734,26 @@ test "linux: rapl energy delta handles wrap and missing max range" {
     assert energy_delta(500, 200, 1000) == 300
     assert energy_delta(100, 950, 1000) == 150
     assert energy_delta(100, 950, 0) == 0
+}
+
+test "linux: hwmon uses labels, falls back to chip, and skips broken inputs" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("spo2-hwmon-")?
+        defer tmp.close()?
+        let dir = tmp.path()
+        std.sys.write_text("$dir/name", "nvme\n")?
+        std.sys.write_text("$dir/temp1_input", "38000\n")?
+        std.sys.write_text("$dir/temp1_label", "Composite\n")?
+        std.sys.write_text("$dir/temp2_input", "41000\n")?
+        std.sys.write_text("$dir/temp2_label", "   \n")?
+        std.sys.write_text("$dir/temp10_input", "45000\n")?
+        std.sys.write_text("$dir/temp3_input", "bad\n")?
+        std.sys.write_text("$dir/fan1_input", "1200\n")?
+
+        let sensors = hwmon_sensors(dir)
+        assert sensors.len() == 3
+        assert sensors[0].name == "Composite" && sensors[0].path.ends_with("/temp1_input")
+        assert sensors[1].name == "nvme" && sensors[1].path.ends_with("/temp2_input")
+        assert sensors[2].name == "nvme" && sensors[2].path.ends_with("/temp10_input")
+    }
 }

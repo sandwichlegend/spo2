@@ -30,11 +30,14 @@ test "the average clock ignores idle time and refuses unknown states" {
     assert std.f32.is_nan(average_mhz(beyond[0..4], clocks[0..2]))
 }
 
-test "smc keys sort into cpu and gpu sensors" {
-    assert sensor_of(smc_code("Tp05")) == .Cpu
-    assert sensor_of(smc_code("Te0c")) == .Cpu
+test "smc keys sort into sensor groups" {
+    assert sensor_of(smc_code("Tp05")) == .PCores
+    assert sensor_of(smc_code("Te0c")) == .ECores
     assert sensor_of(smc_code("Tg0a")) == .Gpu
-    assert sensor_of(smc_code("TW0P")) == .Other
+    assert sensor_of(smc_code("TH0a")) == .Ssd
+    assert sensor_of(smc_code("TB1T")) == .Battery
+    assert sensor_of(smc_code("TW0P")) == .Wifi
+    assert sensor_of(smc_code("Ts0P")) == .Other
     assert sensor_of(smc_code("Fp05")) == .Other
 }
 

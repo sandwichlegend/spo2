@@ -90,14 +90,47 @@ pub fn smc_value(kind: u32, bytes: [u8]) -> f32 {
     std.f32.NAN
 }
 
-@derive(Copy, Eq)
-pub enum Sensor { Cpu, Gpu, Other }
+pub const SENSOR_GROUPS: u64 = 6
 
-/// Which die an SMC temperature key measures. `Tp` and `Te` are performance and efficiency core
-/// sensors and `Tg` the GPU's, from the M1 on.
+@derive(Copy, Eq)
+pub enum Sensor { PCores, ECores, Gpu, Ssd, Battery, Wifi, Other }
+
+pub fn Sensor.index(s: Sensor) -> Option<u64> {
+    match s {
+        .PCores => .Some(0),
+        .ECores => .Some(1),
+        .Gpu => .Some(2),
+        .Ssd => .Some(3),
+        .Battery => .Some(4),
+        .Wifi => .Some(5),
+        .Other => .None,
+    }
+}
+
+pub fn sensor_group_name(i: u64) -> str {
+    match i {
+        0 => "P cores",
+        1 => "E cores",
+        2 => "GPU",
+        3 => "SSD",
+        4 => "Battery",
+        5 => "Wi-Fi",
+        _ => "",
+    }
+}
+
+/// Which part of the Mac an SMC temperature key measures, from Apple Silicon's SMC prefixes.
 pub fn sensor_of(code: u32) -> Sensor {
     if smc_letter(code, 0) != 'T' { return .Other }
-    match smc_letter(code, 1) { 'p' => .Cpu, 'e' => .Cpu, 'g' => .Gpu, _ => .Other }
+    match smc_letter(code, 1) {
+        'p' => .PCores,
+        'e' => .ECores,
+        'g' => .Gpu,
+        'H' => .Ssd,
+        'B' => .Battery,
+        'W' => .Wifi,
+        _ => .Other,
+    }
 }
 
 /// A running mean that ignores readings no working chip would give; unpowered sensors answer 0.
@@ -108,7 +141,7 @@ pub struct Mean {
 }
 
 pub fn Mean.add_celsius(mut m: Mean, c: f32) {
-    if c > 5.0 && c < 130.0 {
+    if c >= 5.0 && c < 130.0 {
         m.sum += c.to_f64()
         m.count += 1
     }
