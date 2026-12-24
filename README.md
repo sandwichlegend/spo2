@@ -21,9 +21,11 @@ SpO2 needs an Apple Silicon Mac. It is tested on one machine, an M6 desktop with
 You need Xcode's command line tools, [Rust](https://rustup.rs) and [Blood](https://github.com/anomalyco/blood) 0.0.19.
 
 ```sh
-bundle/build.sh
-open dist/SpO2.app
+bundle/build.sh --install
+open /Applications/SpO2.app
 ```
+
+Run the first line again to update. Without `--install`, the app stays in `dist/`.
 
 The build is signed for your own Mac only. To share the app, sign it with a Developer ID certificate through `SIGN_IDENTITY` and notarize it.
 
@@ -52,8 +54,8 @@ To keep a length of history that **General** doesn't offer, set `history_hours` 
 The app is also a command, which needs neither root nor the app running. Install it from the built app:
 
 ```sh
-dist/SpO2.app/Contents/MacOS/SpO2 install   # links ~/.local/bin/spo2
-spo2 skill install                          # teaches coding agents when to use it
+/Applications/SpO2.app/Contents/MacOS/SpO2 install   # links ~/.local/bin/spo2
+spo2 skill install                                   # teaches coding agents when to use it
 ```
 
 | Command | Answers |
