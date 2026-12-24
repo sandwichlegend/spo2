@@ -145,7 +145,7 @@ pub fn run_cmd(args: Vec<str>) -> u8 needs { std.sys.Host, std.os.Libc, Machine,
         began: wall_secs(),
         runs: [],
     }
-    let client = if options.stop_on_disconnect { listen_to_client()? } else { RunClient {} }
+    let client = if options.stop_on_disconnect { listen_to_client(options.report_tag)? } else { RunClient {} }
     let st: State = new_state()
     let init_snap: Snapshot = empty_snapshot()
     Machine.sample(mut st, mut init_snap, false)
@@ -202,12 +202,22 @@ priv fn write_report(file: str, report: Report) needs { std.sys.Fs, std.sys.Stdi
 priv struct RemoteErrors {
     tag: str
     report: Option<str> = std.Option.None
+    /// How many pieces of input the command took since this was last looked at.
+    taken: u64 = 0
     /// The start of it, enough to tell what went wrong.
     text: str = ""
 }
 
 /// Passes one line on, unless it is meant for this program.
-priv fn RemoteErrors.take(mut e: RemoteErrors, line: [u8]) needs { std.sys.Stdio } {
+priv fn RemoteErrors.take(mut e: RemoteErrors, whole: [u8]) needs { std.sys.Stdio } {
+    let line = whole
+    // It may come after half a line of the command's.
+    let took = "${e.tag}+\n"
+    if whole.len() >= took.len() && whole[whole.len() - took.len()..whole.len()] == std.bytes.of_str(took).view_of() {
+        e.taken += 1
+        line = whole[0..whole.len() - took.len()]
+        if line.is_empty() { return }
+    }
     let words: str = std.text.from_utf8_lossy(line)
     if words.starts_with("${e.tag}:") {
         e.report = .Some(words[e.tag.len() + 1..].clone())
@@ -251,6 +261,8 @@ priv fn run_on(target: str, options: RunOptions) -> u8 needs { std.sys.Host, std
             let _ = Posix.kill(pid, SIGTERM)
         }
         if received != 0 && advance(std.sys.Clock.now(), received_at) > 500_000_000 { let _ = Posix.kill(pid, SIGKILL) }
+        sender.ahead = advance(sender.ahead, errors.taken)
+        errors.taken = 0
         sender.send(mut child)
         if open {
             // It says 0 at the end of the stream, and fails when nothing came in time.

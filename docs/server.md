@@ -122,10 +122,14 @@ ssh's input carries these from the client, one after another:
 | Bytes | Meaning |
 | --- | --- |
 | `.` | The client is still there. Sent at once, then every 5 seconds. |
-| `+`, a length in two bytes with the high one first, then that many bytes | The command's input. All of its runs share it. |
+| `+`, a length in two bytes with the high one first, then that many bytes | The command's input. All of its runs share it. At most 32 of these may be unanswered. |
 | `-` | The command's input has ended. The connection has not. |
 
-The server ends the command, all it started, and any runs still to come when that input ends, when its stdout or stderr closes, or when nothing arrives for 30 seconds. That is longer than the client's ssh takes to give up. Nothing arrives while the command leaves its input unread, so that time doesn't count.
+The server ends the command, all it started, and any runs still to come when that input ends, when its stdout or stderr closes, or when nothing arrives for 30 seconds. That is longer than the client's ssh takes to give up.
+
+A command may leave its input unread for hours, and the beats behind that input must still arrive. So the server never stops reading, and keeps in memory what the command hasn't taken. After passing each `+` on to the command, it answers with the line `TAG+` on stderr. With 32 unanswered, the client sends no more input until the next answer, but goes on sending `.`. So the server holds 2 MB at most. If a client sends more anyway, the server stops reading until the command catches up, and can't notice silence meanwhile.
+
+The command writes to the same stderr, so the server writes that line and its newline in one go, which a pipe never splits. It can still come after half a line of the command's. The client takes out exactly `TAG+` and the newline, and shows the rest unchanged.
 
 After the last run the server writes one line to stderr: `TAG:` and the report as JSON. The client keeps that line to itself. ssh exits with 255 both when it fails and when the command does, and only a command that ended has a report.
 
