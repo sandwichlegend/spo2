@@ -3,7 +3,7 @@
 use rune::{Color, El, LineCap, Shape, Tx, col, el, row, text};
 use rune_kit::{Kit, SortableItem, SortableList};
 
-use super::parts::{button, note, section, surface, toggle};
+use super::parts::{button, note, section, toggle};
 use super::skin::Skin;
 use super::{Preview, Ui};
 use crate::config::{Item, Look, Metric, Theme};
@@ -24,7 +24,7 @@ pub fn page(ui: &Ui, skin: &Skin) -> El {
                 .w_full()
                 .items_start()
                 .gap(skin.gap())
-                .child(half("components-half", 1.15, components(ui, skin)).child(adding(ui, skin)))
+                .child(half("components-half", 0.92, components(ui, skin)).min_w(258.0).child(adding(ui, skin)))
                 .children(ui.config.items.get(ui.picked).map(|&item| half("looks-half", 1.0, looks(ui, skin, item)))),
         )
 }
@@ -33,21 +33,20 @@ fn picture(skin: &Skin, preview: &Preview) -> El {
     el().key("picture").size(preview.size.0, preview.size.1).pixels(&preview.pixels).pixels_tint(skin.text).a11y_hidden()
 }
 
-/// What marks the picked component, in the row and in the preview: lavender in Classic, a rule
-/// in Terminal, a tint of the accent in the others. The row's weight says it too.
+/// What marks the picked component, in the row and in the preview: lavender in Classic, a tint of
+/// the accent in macOS. The row's weight says it too.
 fn picked(skin: &Skin, on: bool) -> Color {
     match skin.theme {
         _ if !on => Color::TRANSPARENT,
         Theme::Classic => Color::srgb(0xccccff),
-        Theme::Mono => skin.hover,
-        Theme::Native | Theme::Glass => skin.accent.alpha(0.16),
+        Theme::Native => skin.accent.alpha(0.16),
     }
 }
 
 /// The components as the menu bar draws them. Quiet ones are faint, and pressing one picks it.
 fn preview(ui: &Ui, skin: &Skin) -> El {
     let mut strip = row().key("strip").h(34.0).px(10.0).center_y().gap(1.0).radius(skin.corner().min(9.0)).fill(skin.track);
-    if skin.is(Theme::Classic) {
+    if skin.classic_look() {
         strip = strip.fill(Color::WHITE).border(1.0, Color::BLACK);
     }
     for (at, (item, preview)) in ui.config.items.iter().zip(&ui.items).enumerate() {
@@ -70,7 +69,7 @@ fn preview(ui: &Ui, skin: &Skin) -> El {
     let words = "Drawn by the menu bar's own code, from live readings. A faint component is quiet: it stays out of the menu bar until it has something to say.";
     section(skin, "preview", "Menu bar", String::new(), vec![
         row().key("bar").w_full().center().child(strip),
-        note(skin, "help", skin.say(words)),
+        note(skin, "help", words),
     ])
 }
 
@@ -94,7 +93,7 @@ fn components(ui: &Ui, skin: &Skin) -> El {
             });
         })
         .build(&kit);
-    let caption = |words: &str| text(skin.say(words)).key(words.to_owned()).font(skin.small()).color(skin.dim);
+    let caption = |words: &str| text(words).key(words.to_owned()).font(skin.small()).color(skin.dim);
     let head = row()
         .key("columns")
         .w_full()
@@ -104,7 +103,7 @@ fn components(ui: &Ui, skin: &Skin) -> El {
         .child(el().key("space").grow(1.0))
         .child(row().key("quiet").w(QUIET).center().child(caption("Quiet")))
         .child(el().key("remove").w(30.0));
-    surface(skin, col().key("list").role("group").label("Components").w_full().gap(4.0).child(head).child(list))
+    section(skin, "list", "Components", String::new(), vec![head, list])
 }
 
 fn component(ui: &Ui, skin: &Skin, at: usize, item: Item) -> SortableItem {
@@ -113,9 +112,9 @@ fn component(ui: &Ui, skin: &Skin, at: usize, item: Item) -> SortableItem {
         Some(until) => toggle(skin, "quiet", &format!("Quiet: hide {name} until it is {until}"), item.quiet, move |ui: &mut Ui, _: &mut Tx| {
             ui.edit(|config| config.items[at].quiet = !item.quiet);
         })
-        .help(skin.say(&format!("Hidden until {until}"))),
+        .help(format!("Hidden until {until}")),
         // A clock is never news, so it can't be quiet.
-        None => text("–").key("quiet").font(skin.body()).color(skin.dim).help(skin.say("Always shown")),
+        None => text("–").key("quiet").font(skin.body()).color(skin.dim).help("Always shown"),
     };
     let ink = skin.dim;
     let remove = el()
@@ -139,10 +138,8 @@ fn component(ui: &Ui, skin: &Skin, at: usize, item: Item) -> SortableItem {
         .gap(8.0)
         .radius(skin.corner().min(7.0))
         .fill(picked(skin, on))
-        .border_sides([0.0, 0.0, 0.0, if on && skin.is(Theme::Mono) { 2.0 } else { 0.0 }], skin.accent)
         .child(text("⠿").key("grip").font(skin.body()).color(skin.dim).a11y_hidden())
-        .child(text(skin.say(name)).key("name").font(if on { skin.strong() } else { skin.body() }).color(skin.text))
-        .child(el().key("space").grow(1.0))
+        .child(text(name).key("name").font(if on { skin.strong() } else { skin.body() }).color(skin.text).grow(1.0).flex_basis(0.0).min_w(0.0).truncate())
         .children(ui.items.get(at).map(|p| picture(skin, p).opacity(if item.quiet { 0.35 } else { 1.0 })))
         .child(row().key("quiet-cell").w(QUIET).center().child(quiet))
         .child(remove);
@@ -178,9 +175,9 @@ fn looks(ui: &Ui, skin: &Skin, item: Item) -> El {
             (true, true) => format!("Quiet: hidden until it is {until}. It is showing now."),
             (true, false) => format!("Quiet: hidden until it is {until}. It is hidden now."),
         };
-        body.push(note(skin, "quiet", skin.say(&words)));
+        body.push(note(skin, "quiet", &words));
     }
-    section(skin, "inspector", item.metric.name(), skin.say(item.look.name()), body)
+    section(skin, "inspector", item.metric.name(), item.look.name(), body)
 }
 
 /// A look, drawn by the menu bar's own renderer from live readings.
@@ -199,11 +196,9 @@ fn swatch(skin: &Skin, at: usize, look: Look, on: bool, preview: &Preview) -> El
         .hover(skin.hover)
         .on_press(move |ui: &mut Ui, _: &mut Tx| ui.edit(|config| config.items[at].look = look))
         .child(picture(skin, preview))
-        .child(text(skin.say(look.name())).key("name").font(if on { skin.font(10.5, 600.0) } else { skin.font(10.5, 400.0) }).color(if on { skin.text } else { skin.dim }).a11y_hidden());
+        .child(text(look.name()).key("name").font(if on { skin.font(10.5, 600.0) } else { skin.font(10.5, 400.0) }).color(if on { skin.text } else { skin.dim }).a11y_hidden());
     match skin.theme {
         Theme::Classic => made.border(1.0, Color::BLACK),
-        // Terminal has no boxes: a rule under the chosen look, as under its chosen tab.
-        Theme::Mono => made.border_sides([0.0, 0.0, 1.0, 0.0], if on { skin.accent } else { Color::TRANSPARENT }),
         _ if on => made.border(1.5, skin.accent),
         _ => made.border(1.0, skin.hairline),
     }

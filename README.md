@@ -2,15 +2,13 @@
 
 An open-source system monitor for the Mac menu bar and desktop. It shows CPU per core, GPU, memory, clocks, temperatures, power, fans, network, disk, battery and the busiest processes.
 
-You build your own menu bar item. Choose components, drag them into order and pick a look for each one. There are four themes. One follows macOS, light or dark. Liquid Glass uses the system's glass material. Classic looks like Mac OS 8. Terminal is a quiet monospaced look.
+You build your own menu bar item. Choose components, drag them into order and pick a look for each one. There are two themes. One is a Mac app of today, light or dark. The other is a Mac app of 1998.
 
-| macOS | Liquid Glass |
+| macOS | Classic |
 | --- | --- |
-| ![SpO2 in the macOS theme](docs/macos.png) | ![SpO2 in the Liquid Glass theme](docs/glass.png) |
-| **Classic** | **Terminal** |
-| ![SpO2 in the Classic theme](docs/classic.png) | ![SpO2 in the Terminal theme](docs/terminal.png) |
+| ![SpO2 in the macOS theme](docs/macos.png) | ![SpO2 in the Classic theme](docs/classic.png) |
 
-These are drawn by the app from sample data. The glass is a flat tint here, and macOS draws the real one.
+These are drawn by the app from sample data.
 
 SpO2 needs an Apple Silicon Mac. It is tested on one machine, an M6 desktop with macOS 27.3.
 
@@ -89,7 +87,7 @@ Temperatures, clocks, power and GPU use come from interfaces Apple doesn't docum
 ```sh
 cd engine && blood test . && blood lint .
 cd app && cargo test && cargo clippy
-cd app && cargo run --features snapshots -- --snap out.png --scene mono
+cd app && cargo run --features snapshots -- --snap out.png --scene classic
 ```
 
 The last command draws a scene to a file without opening a window. Add `--panel` for the popover, or use `--list-scenes` to see the choices.
@@ -98,4 +96,4 @@ The last command draws a scene to a file without opening a window. Add `--panel`
 
 MIT
 
-The Terminal theme uses [OpenMono](https://github.com/anomalyco/openmono), under the [SIL Open Font License](app/assets/OpenMono-OFL.txt).
+The Classic theme uses ChicagoFLF, which its author put in the public domain.

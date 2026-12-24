@@ -1,179 +1,240 @@
-//! The desktop window: its frame in each theme, and the overview.
+//! The desktop window: a list of pages beside the one that is open, in each theme's frame.
 
-use rune::{Color, Cx, El, ScrollSpec, Shape, SystemMaterial, Titlebar, Tx, col, el, row, text};
+use rune::{Color, Cx, El, Key, KeyEvent, ScrollSpec, SystemMaterial, Titlebar, Tx, col, el, row, text};
 
-use super::parts::{bevel, choice, choices};
-use super::skin::Skin;
-use super::{Page, Ui, general, menu_bar, recorder, sections, welcome};
-use crate::config::Theme;
+use super::parts::{Mark, mark, pill};
+use super::skin::{Skin, hex};
+use super::{Page, Ui, general, icons, menu_bar, pages, platinum, recorder, welcome};
+use crate::frame::duration;
 
-pub const SIZE: (f32, f32) = (820.0, 760.0);
-pub const MIN_SIZE: (f32, f32) = (640.0, 420.0);
+pub const SIZE: (f32, f32) = (920.0, 660.0);
+pub const MIN_SIZE: (f32, f32) = (760.0, 480.0);
 /// The band the window's own controls sit in. Classic draws a title bar of its own height.
 pub const BAR: f32 = 52.0;
-const TITLE: f32 = 22.0;
+const SIDEBAR: f32 = 212.0;
 
 pub fn view(ui: &Ui, cx: &mut Cx<Ui>) -> El {
-    let skin = ui.skin(cx);
-    let classic = skin.is(Theme::Classic);
+    let skin = Skin { active: cx.window_focused(), ..ui.skin(cx) };
+    ui.size.set(cx.window_size());
+    let classic = skin.classic_look();
     cx.focus_ring(2.0, 1.0, skin.accent);
     // Classic has its own close, zoom and collapse boxes, so the traffic lights go.
-    cx.set_titlebar(Titlebar::new(if classic { TITLE } else { BAR }).controls(!classic));
+    cx.set_titlebar(Titlebar::new(if classic { platinum::TITLE } else { BAR }).controls(!classic));
     // Until the first questions are answered they are all there is.
-    let new = ui.config.save_history.is_none();
-    let page = match ui.page {
-        _ if new => welcome::page(ui, &skin, cx.system_dark(), cx.accent()),
-        Page::Overview => overview(ui, &skin),
-        Page::Recorder => recorder::page(ui, &skin),
-        Page::MenuBar => menu_bar::page(ui, &skin),
-        Page::General => general::page(ui, &skin, cx.system_dark(), cx.accent()),
-    };
-    let edge = skin.gap() + if skin.is(Theme::Classic) { 2.0 } else { 6.0 };
-    let mut content = col().key("content").w_full().grow(1.0).min_h(0.0).fill(skin.window);
-    // The line that sums the Mac up stays put above the overview while it scrolls.
-    if let Some(frame) = ui.frame.as_ref().filter(|_| !new && ui.page == Page::Overview) {
-        let status = sections::status(ui, &skin, frame, false, |ui: &mut Ui, _: &mut Tx| ui.go(Page::Recorder));
-        content = content.child(row().key("summary").w_full().px(edge).child(status));
+    if ui.config.save_history.is_none() {
+        let page = scroller("Welcome", 0.0).child(welcome::page(ui, &skin, cx.system_dark(), cx.accent()));
+        return if classic {
+            platinum::window(ui, &skin, "SpO2", col().key("welcome-page").child(page.pt(28.0)))
+        } else {
+            col().key("window").w_full().h_full().fill(skin.window).child(el().key("bar").w_full().h(BAR).window_drag()).child(page)
+        };
     }
-    content = content.child(
-        // Each page keeps its own scroll position.
-        col()
-            .key(if new { "Welcome".to_owned() } else { format!("{:?}", ui.page) })
+    let page = match (ui.page, &ui.frame, ui.shown()) {
+        (Page::General, ..) => general::page(ui, &skin, cx.system_dark(), cx.accent()),
+        (Page::MenuBar, ..) => menu_bar::page(ui, &skin),
+        (_, Some(frame), Some(s)) => match ui.page {
+            Page::Recorder => recorder::page(ui, &skin, frame),
+            Page::Overview => pages::overview(ui, &skin, s),
+            page => pages::metric(ui, &skin, page, frame, s),
+        },
+        _ => pages::waiting(&skin),
+    };
+    if classic {
+        let body = row()
+            .key("body")
             .w_full()
             .grow(1.0)
             .min_h(0.0)
-            .scroll(ScrollSpec::default())
-            .px(edge)
-            .pt(if !new && ui.page == Page::Overview { 0.0 } else { skin.gap() })
-            .pb(edge)
-            .child(page),
-    );
-    let window = col().key("window").w_full().h_full().child(bar(ui, &skin, cx)).child(content);
-    // Glass shows the desktop through its toolbar, so nothing may be painted behind that.
-    if skin.is(Theme::Glass) { window } else { window.fill(skin.window) }
+            .child(classic_list(ui, &skin))
+            .child(scroller(ui.page.name(), 12.0).pt(7.0).child(page));
+        return platinum::window(ui, &skin, "SpO2", col().key("content").child(info_line(ui, &skin)).child(body));
+    }
+    let main = col()
+        .key("main")
+        .h_full()
+        .grow(1.0)
+        .flex_basis(0.0)
+        .min_w(0.0)
+        .fill(skin.window)
+        .child(header(ui, &skin))
+        .child(scroller(ui.page.name(), 20.0).pt(4.0).child(page));
+    row().key("window").w_full().h_full().child(sidebar(ui, &skin)).child(main)
 }
 
-fn bar(ui: &Ui, skin: &Skin, cx: &Cx<Ui>) -> El {
-    if skin.is(Theme::Classic) {
-        return platinum(ui, skin);
-    }
-    let insets = cx.chrome_insets();
-    let mut tabs = choices(skin, "tabs", "Pages").role("tablist");
-    for (page, name) in Page::ALL {
-        tabs = tabs.child(choice(skin, name, name, ui.page == page, move |ui: &mut Ui, _: &mut Tx| ui.go(page)).role("tab"));
-    }
-    // The welcome page has nowhere else to go yet.
-    let tabs = (ui.config.save_history.is_some()).then_some(tabs);
-    let bar = row()
-        .key("bar")
+/// Where a page goes. Each keeps its own scroll position.
+fn scroller(key: &'static str, edge: f32) -> El {
+    col().key(key).w_full().grow(1.0).flex_basis(0.0).min_h(0.0).min_w(0.0).scroll(ScrollSpec::default()).px(edge).pb(edge)
+}
+
+/// The pages in their groups, those this Mac has something to say about.
+fn groups(ui: &Ui) -> [(&'static str, Vec<Page>); 4] {
+    let present = |p: &Page| ui.frame.as_ref().map_or(*p != Page::Battery, |f| p.present(f.now()));
+    [
+        ("", vec![Page::Overview]),
+        ("Monitors", Page::METRICS.into_iter().filter(present).collect()),
+        ("Tools", vec![Page::Recorder]),
+        ("Settings", vec![Page::MenuBar, Page::General]),
+    ]
+}
+
+/// The pages on offer, in order.
+pub fn pages(ui: &Ui) -> Vec<Page> { groups(ui).into_iter().flat_map(|(_, pages)| pages).collect() }
+
+/// The list of pages, whichever theme draws it. The arrows walk it, as they do a Finder list.
+fn list(key: &'static str) -> El {
+    col().key(key).role("tablist").label("Pages").on_key(|ui: &mut Ui, event: &KeyEvent, _: &mut Tx| {
+        let all = pages(ui);
+        let at = all.iter().position(|&p| p == ui.page).unwrap_or(0);
+        let to = match event.key {
+            Key::Up => at.saturating_sub(1),
+            Key::Down => (at + 1).min(all.len() - 1),
+            _ => return false,
+        };
+        ui.go(all[to]);
+        true
+    })
+}
+
+fn entry(ui: &Ui, page: Page) -> El {
+    row()
+        .key(page.name())
+        .role("tab")
+        .label(page.name())
+        .checked(ui.page == page)
+        .focusable(true)
         .w_full()
-        .h(BAR)
         .center_y()
-        .pl(insets.leading.max(16.0) + 10.0)
-        .pr(insets.trailing.max(16.0))
-        .window_drag();
-    match skin.theme {
-        // The real material, on the layer that holds the window's controls and nothing else. The
-        // tabs get the popover's plate, which keeps their words readable over any desktop.
-        Theme::Glass => {
-            let stand_in = if skin.dark { Color::srgb(0x2a2a2c).alpha(0.6) } else { Color::WHITE.alpha(0.55) };
-            bar.fill(stand_in).system_material(SystemMaterial::Glass).children(tabs.map(|t| t.fill(skin.floating().card)))
+        .on_press(move |ui: &mut Ui, _: &mut Tx| ui.go(page))
+}
+
+/// What a page's row says at its end.
+fn reading(ui: &Ui, page: Page) -> String { ui.shown().map_or(String::new(), |s| pages::glance(page, s).0) }
+
+fn sidebar(ui: &Ui, skin: &Skin) -> El {
+    let accent = if skin.active { skin.accent } else { skin.dim };
+    let mut all = list("sidebar-list").w_full().px(10.0);
+    for (title, group) in groups(ui) {
+        if !title.is_empty() {
+            all = all.child(text(title).key(format!("{title}-label")).px(9.0).pt(14.0).pb(5.0).font(skin.font(11.0, 600.0)).color(skin.dim.alpha(skin.dim.a * 0.85)));
         }
-        Theme::Mono => bar.border_sides([0.0, 0.0, 1.0, 0.0], skin.hairline).children(tabs),
-        _ => bar.children(tabs),
+        for page in group {
+            let on = ui.page == page;
+            all = all.child(
+                entry(ui, page)
+                    .h(30.0)
+                    .pl(5.0)
+                    .pr(9.0)
+                    .gap(6.0)
+                    .radius(8.0)
+                    .fill(if on { skin.text.alpha(0.09) } else { Color::TRANSPARENT })
+                    .child(icons::symbol(page.symbol(), 14.0, accent))
+                    .child(text(page.name()).key("name").grow(1.0).font(skin.font(13.0, if on { 500.0 } else { 400.0 })).color(skin.text).a11y_hidden())
+                    .child(text(reading(ui, page)).key("reading").font(skin.font(12.0, 400.0)).color(skin.dim).a11y_hidden()),
+            );
+        }
     }
-}
-
-/// Mac OS 8's window frame: a ridged title bar with its three boxes, and a row of tabs.
-fn platinum(ui: &Ui, skin: &Skin) -> El {
-    let (face, ridge) = (skin.window, skin.hairline);
-    let gadget = move |key: &'static str, label: &'static str, inner: fn(Shape) -> Shape, act: fn(&mut Tx)| {
-        el().key(key)
-            .role("button")
-            .label(label)
-            .focusable(true)
-            .size(13.0, 13.0)
-            .fill(face)
-            .press_fill(ridge)
-            .border(1.0, Color::BLACK)
-            .shape(inner(bevel(Shape::new(), [1.0, 1.0, 11.0, 11.0], Color::WHITE, ridge)))
-            .on_press(move |_: &mut Ui, tx: &mut Tx| act(tx))
-    };
-    // Each box and the title rest on a clear patch that breaks the ridges.
-    let patch = |key: &'static str, inside: El| row().key(key).h_full().px(4.0).center_y().fill(face).child(inside);
-    let zoom = |shape: Shape| bevel(shape, [2.0, 2.0, 6.0, 6.0], Color::BLACK, Color::BLACK);
-    let collapse = |shape: Shape| shape.rect([2.0, 5.0, 9.0, 1.0], Color::BLACK).rect([2.0, 7.0, 9.0, 1.0], Color::BLACK);
-    let title = row()
-        .key("title")
-        .w_full()
-        .h(TITLE)
-        .px(5.0)
-        .center_y()
-        .window_drag()
-        .shape_with(move |[w, h], _| {
-            let mut shape = Shape::new();
-            for y in (0..6).map(|i| 5.0 + 2.0 * i as f32) {
-                shape = shape.rect([6.0, y, w - 12.0, 1.0], Color::WHITE).rect([6.0, y + 1.0, w - 12.0, 1.0], ridge);
-            }
-            shape.rect([0.0, h - 1.0, w, 1.0], ridge)
-        })
-        .child(patch("close-patch", gadget("close", "Close", |shape| shape, |tx| tx.close_window())))
-        .child(el().key("left").grow(1.0))
-        .child(patch("name", text("SpO2").key("words").font(skin.font(12.0, 700.0)).color(skin.text)))
-        .child(el().key("right").grow(1.0))
-        .child(patch("zoom-patch", gadget("zoom", "Zoom", zoom, |tx| tx.toggle_maximized())))
-        .child(patch("collapse-patch", gadget("collapse", "Minimize", collapse, |tx| tx.minimize())));
-    if ui.config.save_history.is_none() {
-        return title.key("bar");
-    }
-    // The chosen tab has no bottom edge, so it runs into the page below it.
-    let edge = |key: &'static str| el().key(key).h_full().border_sides([0.0, 0.0, 1.0, 0.0], Color::BLACK);
-    let mut tabs = row().key("tabs").role("tablist").label("Pages").w_full().h(28.0).pt(5.0).child(edge("lead").w(10.0));
-    for (page, name) in Page::ALL {
-        let on = ui.page == page;
-        tabs = tabs.child(
-            row()
-                .key(name)
-                .role("tab")
-                .label(name)
-                .checked(on)
-                .focusable(true)
-                .h_full()
-                .px(12.0)
-                .center()
-                .fill(if on { face } else { skin.track })
-                .border_sides([1.0, 1.0, if on { 0.0 } else { 1.0 }, 1.0], Color::BLACK)
-                .shape_with(move |[w, h], _| {
-                    Shape::new().rect([1.0, 1.0, w - 2.0, 1.0], Color::WHITE).rect([1.0, 1.0, 1.0, h - 2.0], Color::WHITE)
-                })
-                .on_press(move |ui: &mut Ui, _: &mut Tx| ui.go(page))
-                .child(text(name).key("words").font(skin.font(12.0, if on { 700.0 } else { 400.0 })).color(skin.text).a11y_hidden()),
-        );
-        tabs = tabs.child(edge("gap").key(format!("after {name}")).w(2.0));
-    }
-    col().key("bar").w_full().child(title).child(tabs.child(edge("rest").grow(1.0)))
-}
-
-fn overview(ui: &Ui, skin: &Skin) -> El {
-    let Some(s) = ui.shown() else { return sections::waiting(skin) };
-    let gap = skin.gap();
-    // Side by side and equally tall. What happened is on the left, and what did it on the right.
-    let cell = |share: f32, inside: El| col().key("cell").grow(share).flex_basis(0.0).min_w(0.0).child(inside.grow(1.0));
-    let band = |key: &'static str, cells: Vec<El>| row().key(key).w_full().items_stretch().gap(gap).children(cells);
-    let top_cpu = sections::tasks(skin, "top-cpu", "Top by CPU", s.top_cpu(), sections::by_cpu, |t| t.cpu);
-    // Memory moves slowly, so its band is the shorter one.
-    let most = s.top_memory();
-    let top_memory = sections::tasks(skin, "top-memory", "Top by memory", &most[..most.len().min(8)], sections::by_memory, |t| t.memory as f32);
-    let mut traffic = vec![cell(1.0, sections::network(ui, skin, s)), cell(1.0, sections::disk(ui, skin, s))];
-    traffic.extend(sections::battery(skin, s).map(|battery| cell(1.0, battery)));
     col()
-        .key("overview")
+        .key("sidebar")
+        .w(SIDEBAR)
+        .h_full()
+        
+        // What stands in for the material where there is no desktop behind, as in a snapshot.
+        .fill(if skin.dark { hex(0x2a2a2d) } else { hex(0xeceef2) })
+        .system_material(SystemMaterial::Sidebar)
+        .border_sides([0.0, 0.5, 0.0, 0.0], skin.hairline)
+        .child(el().key("drag").w_full().h(BAR).window_drag())
+        .child(all.scroll(ScrollSpec::default()).grow(1.0).min_h(0.0).pb(10.0))
+}
+
+/// The page's name, a line about it, and what is going on now.
+fn header(ui: &Ui, skin: &Skin) -> El {
+    let ink = if skin.active { skin.text } else { skin.dim };
+    let mut bar = row().key("header").w_full().h(BAR).center_y().gap(10.0).pl(20.0).pr(16.0).window_drag();
+    let mut words = col().key("words").grow(1.0).flex_basis(0.0).min_w(0.0);
+    words = words.child(text(ui.page.name()).key("title").font(skin.font(15.0, 700.0).lh(18.0)).color(ink));
+    let Some(frame) = &ui.frame else { return bar.child(words) };
+    let trouble = !pages::verdict(frame).0;
+    let about = pages::about(ui, ui.page, frame).join(" · ");
+    let color = if trouble && ui.page == Page::Overview { skin.bad } else { skin.dim };
+    bar = bar.child(words.child(text(about).key("about").truncate().font(skin.font(11.0, 400.0).lh(14.0)).color(color)));
+    // Pages with no readings of the moment have no moment to show.
+    let timeless = matches!(ui.page, Page::Recorder | Page::MenuBar | Page::General);
+    let moment = (!timeless).then(|| moment(ui, skin));
+    if let Some(run) = &frame.record.run {
+        let stop = pill(skin, "measure", mark(Mark::Dot, skin.bad), format!("Stop · {}", duration(run.secs)));
+        return bar.children(moment).child(stop.role("button").label("Stop measuring").focusable(true).on_press(|ui: &mut Ui, _: &mut Tx| ui.measure(false)));
+    }
+    let start = pill(skin, "measure", mark(Mark::Dot, skin.bad), "Measure".into());
+    bar.children(moment).child(start.role("button").label("Start measuring a run").focusable(true).on_press(|ui: &mut Ui, _: &mut Tx| ui.measure(true)))
+}
+
+/// Whether the readings are live or from a moment ago. Its box never changes size.
+fn moment(ui: &Ui, skin: &Skin) -> El {
+    let (sign, words) = match ui.ago_secs() {
+        Some(secs) => (mark(Mark::Rewind, skin.on_accent), format!("{} ago", duration(secs as f32))),
+        None => (mark(Mark::Dot, skin.good), "Live".to_owned()),
+    };
+    let label = format!("Showing readings: {words}");
+    let back = ui.ago_secs().is_some();
+    let made = pill(&Skin { text: if back { skin.on_accent } else { skin.text }, ..*skin }, "moment", sign, words).w(106.0).role("status").label(label);
+    if back { made.fill(skin.accent) } else { made }
+}
+
+/// The line under Classic's title bar, as the Finder's windows had.
+fn info_line(ui: &Ui, skin: &Skin) -> El {
+    let mut line = row()
+        .key("info")
         .w_full()
-        .gap(gap)
-        .child(band("cpu-row", vec![cell(1.7, sections::cpu(ui, skin, s, true)), cell(1.0, top_cpu)]))
-        .child(band("memory-row", vec![cell(1.7, sections::memory_use(ui, skin, s, true)), cell(1.0, top_memory)]))
-        .child(band("chip-row", vec![cell(1.0, sections::sensors(ui, skin, s)), cell(1.0, sections::gpu(ui, skin, s))]))
-        .child(band("traffic-row", traffic))
+        .h(22.0)
+        
+        .center()
+        .gap(22.0)
+        .border_sides([0.0, 0.0, 1.0, 0.0], Color::BLACK);
+    let Some(frame) = &ui.frame else { return line };
+    let mut words = pages::about(ui, ui.page, frame);
+    if ui.page == Page::Overview {
+        words.push(format!("{} available", crate::frame::storage(frame.now().disk_free)));
+    }
+    if let Some(run) = &frame.record.run {
+        words.push(format!("Measuring run {}: {}", run.number, duration(run.secs)));
+    }
+    if let Some(secs) = ui.ago_secs() {
+        words = vec![format!("Showing {} ago", duration(secs as f32))];
+    }
+    for (i, words) in words.into_iter().enumerate() {
+        line = line.child(text(words).key(format!("words{i}")).truncate().font(skin.body()).color(skin.text));
+    }
+    line
+}
+
+fn classic_list(ui: &Ui, skin: &Skin) -> El {
+    let mut all = list("list").w_full().h_full().padding(1.0);
+    for (i, (_, group)) in groups(ui).into_iter().enumerate() {
+        if i > 0 {
+            all = all.child(row().key(format!("rule{i}")).w_full().h(9.0).px(4.0).center_y().child(el().key("line").w_full().h(1.0).fill(hex(0xaaaaaa))));
+        }
+        for page in group {
+            let on = ui.page == page;
+            // A list in a window that isn't in use keeps its choice, greyed.
+            let (face, ink) = match (on, skin.active) {
+                (true, true) => (skin.accent, Color::WHITE),
+                (true, false) => (hex(0xcccccc), skin.text),
+                _ => (Color::TRANSPARENT, skin.text),
+            };
+            all = all.child(
+                entry(ui, page)
+                    .h(24.0)
+                    .pl(5.0)
+                    .pr(7.0)
+                    .gap(7.0)
+                    .fill(face)
+                    .child(icons::art(page, 16.0))
+                    .child(text(page.name()).key("name").grow(1.0).font(skin.body()).color(ink).a11y_hidden())
+                    .child(text(reading(ui, page)).key("reading").font(skin.body()).color(ink).a11y_hidden()),
+            );
+        }
+    }
+    el().key("list-cell").w(190.0).h_full().pl(12.0).py(12.0).child(platinum::sunken(el().key("list-well").w_full().h_full().child(all)))
 }
 
 #[cfg(test)]

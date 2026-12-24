@@ -18,10 +18,12 @@ pub fn page(ui: &Ui, skin: &Skin, dark: bool, accent: Color) -> El {
     let hello = "SpO2 is already running in your menu bar. Click it there for a quick look, or open this window for everything.";
     col()
         .key("welcome")
-        .w_full()
+        // A column no wider than is easy to read, in the middle of the window.
+        .w(560.0)
+        .self_center()
         .gap(skin.gap())
-        .child(text(skin.say("Welcome to SpO2")).key("title").font(skin.figure()).color(skin.text))
-        .child(text(skin.say(hello)).key("hello").w_full().wrap().font(skin.body()).color(skin.dim))
+        .child(text("Welcome to SpO2").key("title").font(skin.display(26.0, 700.0)).color(skin.text))
+        .child(text(hello).key("hello").w_full().wrap().font(skin.body()).color(skin.dim))
         .child(general::themes(ui, skin, dark, accent))
         .child(section(skin, "choices", "Set up", String::new(), choices))
         .child(
@@ -30,7 +32,7 @@ pub fn page(ui: &Ui, skin: &Skin, dark: bool, accent: Color) -> El {
                 .w_full()
                 .center_y()
                 .gap(12.0)
-                .child(row().key("later").grow(1.0).flex_basis(0.0).min_w(0.0).child(note(skin, "words", skin.say("You can change all of this in General."))))
+                .child(row().key("later").grow(1.0).flex_basis(0.0).min_w(0.0).child(note(skin, "words", "You can change all of this in General.")))
                 .child(done),
         )
 }

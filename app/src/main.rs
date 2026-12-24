@@ -19,7 +19,7 @@ use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
 
 use rune::{
-    App, AppHandle, AppSpec, Key, KeyEvent, KeyPolicy, OverlayHandle, OverlayOptions, OverlayPlacement, OverlaySpec,
+    App, AppHandle, AppSpec, Key, KeyEvent, KeyPolicy, MenuItem, OverlayHandle, OverlayOptions, OverlayPlacement, OverlaySpec,
     Titlebar, Tray, TrayEvent, TrayIcon, TrayItem, TraySpec, Tx,
 };
 
@@ -85,11 +85,10 @@ impl Live {
 /// Where the popover goes: centred under the menu bar item, kept on its screen.
 fn under(place: &mac::Place) -> OverlayPlacement {
     const MARGIN: f32 = 8.0;
-    const TALLEST: f32 = 900.0;
-    let y = place.item_bottom + 6.0;
     let centre = (place.item[0] + place.item[1]) / 2.0;
     let x = (centre - panel::WIDTH / 2.0).min(place.screen[1] - panel::WIDTH - MARGIN).max(place.screen[0] + MARGIN);
-    OverlayPlacement::Rect { x, y, width: panel::WIDTH, height: (place.screen_bottom - y - MARGIN).min(TALLEST) }
+    // The popover is as tall as its content, whatever height this says.
+    OverlayPlacement::Rect { x, y: place.item_bottom + 6.0, width: panel::WIDTH, height: 0.0 }
 }
 
 struct Outputs;
@@ -142,6 +141,7 @@ extern "C" fn clicked_outside() {
 
 fn on_window_key(ui: &mut Ui, event: &KeyEvent, tx: &mut Tx) -> bool {
     match event.key {
+        Key::Command(digit @ '1'..='9') => ui.go_to(digit as usize - '1' as usize),
         Key::Command('w') => tx.close_window(),
         Key::Command('q') => tx.quit(),
         Key::Command(',') => ui.go(Page::MenuBar),
@@ -209,43 +209,42 @@ fn record(ui: &mut Ui, change: impl FnOnce(&mut recorder::Record)) {
 /// page; with `--panel` the same scene sets up the popover.
 const SCENES: &[Scene] = &[
     ("overview", |_| {}),
+    ("cpu", |ui| ui.go(Page::Cpu)),
+    ("gpu", |ui| ui.go(Page::Gpu)),
+    ("memory", |ui| ui.go(Page::Memory)),
+    ("sensors", |ui| ui.go(Page::Sensors)),
+    ("network", |ui| ui.go(Page::Network)),
+    ("disk", |ui| ui.go(Page::Disk)),
     ("recorder", |ui| ui.go(Page::Recorder)),
     ("menu-bar", |ui| ui.go(Page::MenuBar)),
     ("general", |ui| ui.go(Page::General)),
-    ("glass", |ui| theme(ui, Theme::Glass)),
-    ("glass-recorder", |ui| { theme(ui, Theme::Glass); ui.go(Page::Recorder) }),
-    ("glass-menu-bar", |ui| { theme(ui, Theme::Glass); ui.go(Page::MenuBar) }),
-    ("glass-general", |ui| { theme(ui, Theme::Glass); ui.go(Page::General) }),
     ("classic", |ui| theme(ui, Theme::Classic)),
+    ("classic-cpu", |ui| { theme(ui, Theme::Classic); ui.go(Page::Cpu) }),
+    ("classic-gpu", |ui| { theme(ui, Theme::Classic); ui.go(Page::Gpu) }),
+    ("classic-memory", |ui| { theme(ui, Theme::Classic); ui.go(Page::Memory) }),
+    ("classic-sensors", |ui| { theme(ui, Theme::Classic); ui.go(Page::Sensors) }),
+    ("classic-network", |ui| { theme(ui, Theme::Classic); ui.go(Page::Network) }),
+    ("classic-disk", |ui| { theme(ui, Theme::Classic); ui.go(Page::Disk) }),
     ("classic-recorder", |ui| { theme(ui, Theme::Classic); ui.go(Page::Recorder) }),
     ("classic-menu-bar", |ui| { theme(ui, Theme::Classic); ui.go(Page::MenuBar) }),
     ("classic-general", |ui| { theme(ui, Theme::Classic); ui.go(Page::General) }),
-    ("mono", |ui| theme(ui, Theme::Mono)),
-    ("mono-recorder", |ui| { theme(ui, Theme::Mono); ui.go(Page::Recorder) }),
-    ("mono-menu-bar", |ui| { theme(ui, Theme::Mono); ui.go(Page::MenuBar) }),
-    ("mono-general", |ui| { theme(ui, Theme::Mono); ui.go(Page::General) }),
     ("welcome", |ui| ui.config.save_history = None),
-    ("glass-welcome", |ui| { theme(ui, Theme::Glass); ui.config.save_history = None }),
     ("classic-welcome", |ui| { theme(ui, Theme::Classic); ui.config.save_history = None }),
-    ("mono-welcome", |ui| { theme(ui, Theme::Mono); ui.config.save_history = None }),
-    // The pointer on the day's graph, six hours back.
-    ("recorder-day", |ui| { ui.go(Page::Recorder); ui.rewind_day(Some(360)) }),
-    ("week", |ui| { ui.config.history_hours = 7 * 24; ui.go(Page::Recorder) }),
+    // The pointer on the saved history, six hours back.
+    ("cpu-day", |ui| { ui.go(Page::Cpu); ui.rewind_day(Some(360)) }),
+    ("week", |ui| { ui.config.history_hours = 7 * 24; ui.go(Page::Cpu) }),
     // The pointer on a graph, 42 seconds back.
     ("time-travel", |ui| ui.rewind(Some(21))),
-    ("glass-time-travel", |ui| { theme(ui, Theme::Glass); ui.rewind(Some(21)) }),
     ("classic-time-travel", |ui| { theme(ui, Theme::Classic); ui.rewind(Some(21)) }),
-    ("mono-time-travel", |ui| { theme(ui, Theme::Mono); ui.rewind(Some(21)) }),
     ("trouble", |ui| record(ui, |r| r.incidents[0].ongoing = true)),
     ("idle", |ui| record(ui, |r| r.run = None)),
+    ("classic-idle", |ui| { theme(ui, Theme::Classic); record(ui, |r| r.run = None) }),
     ("idle-recorder", |ui| { record(ui, |r| r.run = None); ui.go(Page::Recorder) }),
     ("empty-recorder", |ui| { record(ui, |r| *r = recorder::Record::default()); ui.go(Page::Recorder) }),
-    ("mono-empty-recorder", |ui| { theme(ui, Theme::Mono); record(ui, |r| *r = recorder::Record::default()); ui.go(Page::Recorder) }),
 ];
 
-/// Built in, because few Macs have it installed. Licensed under `assets/OpenMono-OFL.txt`.
-const OPENMONO: &[&[u8]] =
-    &[include_bytes!("../assets/OpenMono-Regular.ttf"), include_bytes!("../assets/OpenMono-SemiBold.ttf")];
+/// Built in, because no Mac has it now. Its author put it in the public domain.
+const CHICAGO: &[&[u8]] = &[include_bytes!("../assets/ChicagoFLF.ttf")];
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -255,9 +254,6 @@ fn main() {
     if let Some(code) = cli::main(&args, named) {
         std::process::exit(code);
     }
-    for file in OPENMONO {
-        mac::add_font(file);
-    }
     rune::set_app_id("dev.spo2.SpO2");
     let has = |name: &str| args.iter().any(|a| a == name);
     // Rune's own headless commands. `--panel` draws the popover instead of the window.
@@ -265,13 +261,13 @@ fn main() {
     let window = AppSpec {
         min_size: Some(window::MIN_SIZE),
         scenes: SCENES,
-        fonts: OPENMONO,
+        fonts: CHICAGO,
         on_key: Some(on_window_key),
         ..AppSpec::new("SpO2", window::SIZE, sample, window::view)
     };
     if headless {
-        let popover = AppSpec { scenes: SCENES, fonts: OPENMONO, ..AppSpec::new("SpO2", (panel::WIDTH, 900.0), sample, panel::view) };
-        if has("--panel") { App::new(popover).run() } else { App::new(window).titlebar(Titlebar::new(window::BAR)).run() }
+        let popover = AppSpec { scenes: SCENES, fonts: CHICAGO, ..AppSpec::new("SpO2", (panel::WIDTH, 480.0), sample, panel::view) };
+        if has("--panel") { App::new(popover).fit_content_height().run() } else { App::new(window).titlebar(Titlebar::new(window::BAR)).run() }
         return;
     }
 
@@ -285,7 +281,6 @@ fn main() {
     let (state, sender) = (config.clone(), commands.clone());
     let mut app = App::new(window)
         .titlebar(Titlebar::new(window::BAR))
-        .transparent(config.theme.transparent())
         .color_scheme(config.theme.scheme())
         .init(move || {
             let mut ui = Ui::new(state, sender, open_window);
@@ -296,13 +291,23 @@ fn main() {
         .release_gpu_when_closed()
         .on_close(on_window_close)
         .on_reopen(on_reopen);
+    let has_battery = mac::has_battery();
+    // Up to the ninth, as the keys run out there.
+    for (at, page) in Page::ALL.into_iter().filter(|&p| p != Page::Battery || has_battery).enumerate() {
+        let mut item = MenuItem::with_action(page.name(), move |ui: &mut Ui, _: &mut Tx| ui.go(page)).menu("View");
+        if at < 9 {
+            item = item.key_equivalent(format!("mod+{}", at + 1).parse().expect("a digit is a key"));
+        }
+        app = app.menu_item(item);
+    }
     // The first run opens the window, or a new user might not notice anything started.
     if !first_run && !has("--window") {
         app = app.accessory().windowless();
     }
-    let popover = OverlaySpec::new("spo2-panel", (panel::WIDTH, 900.0), panel::view)
+    let popover = OverlaySpec::new("spo2-panel", (panel::WIDTH, 0.0), panel::view)
         .interactive(true)
         .options(OverlayOptions { keys: KeyPolicy::OnDemand, ..OverlayOptions::default() })
+        .fit_content_height()
         .on_key(on_panel_key);
     let panel = app.overlay(popover, Ui::new(config.clone(), commands.clone(), open_window));
     let live = Live {
@@ -342,6 +347,7 @@ fn main() {
         Err(e) => eprintln!("spo2: no menu bar item: {e}"),
     }
     mac::on_outside_click(clicked_outside);
+    mac::square_window(config.theme == Theme::Classic);
     std::thread::Builder::new()
         .name("monitor".into())
         .spawn(move || monitor::run(config, path, inbox, Outputs))

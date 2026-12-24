@@ -94,6 +94,21 @@ impl Series {
         }
     }
 
+    pub fn name(self) -> &'static str {
+        match self {
+            Series::Cpu => "CPU",
+            Series::Gpu => "GPU",
+            Series::Memory => "Memory",
+            Series::Clock => "Clock",
+            Series::Temperature => "Temperature",
+            Series::Power => "Power",
+            Series::NetDown => "Download",
+            Series::NetUp => "Upload",
+            Series::DiskRead => "Disk read",
+            Series::DiskWrite => "Disk write",
+        }
+    }
+
     pub fn words(self, v: f32) -> String {
         match self {
             Series::Cpu | Series::Gpu | Series::Memory => percent(v),
@@ -205,7 +220,7 @@ pub fn percent(v: f32) -> String { or_missing(v, |v| format!("{v:.0}%")) }
 pub fn degrees(v: f32) -> String { or_missing(v, |v| format!("{v:.0}°")) }
 pub fn rpm(v: f32) -> String { or_missing(v, |v| format!("{v:.0} rpm")) }
 pub fn ghz(mhz: f32) -> String { or_missing(mhz, |v| format!("{:.1} GHz", v / 1000.0)) }
-pub fn watts(v: f32) -> String { or_missing(v, |v| if v < 9.95 { format!("{v:.1} W") } else { format!("{v:.0} W") }) }
+pub fn watts(v: f32) -> String { or_missing(v, |v| if v > 0.0 && v < 9.95 { format!("{v:.1} W") } else { format!("{v:.0} W") }) }
 
 /// Bytes per second, without the "per second". Decimal units, as in Activity Monitor.
 pub fn rate(v: f32) -> String {
@@ -254,7 +269,12 @@ pub fn energy(watt_hours: f32) -> String {
 
 pub fn uptime(secs: u64) -> String {
     let (days, hours, minutes) = (secs / 86400, secs / 3600 % 24, secs / 60 % 60);
-    if days > 0 { format!("{days}d {hours}h") } else { format!("{hours}h {minutes}m") }
+    let some = |n: u64, one: &str| if n == 1 { format!("1 {one}") } else { format!("{n} {one}s") };
+    match (days, hours) {
+        (0, 0) => some(minutes, "minute"),
+        (0, _) => format!("{}, {minutes} min", some(hours, "hour")),
+        _ => format!("{}, {}", some(days, "day"), some(hours, "hour")),
+    }
 }
 
 #[cfg(test)]

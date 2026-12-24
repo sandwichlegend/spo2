@@ -1,6 +1,10 @@
-// The two things Rune doesn't expose: text drawn into our own bitmap for the menu bar, and mouse
-// clicks that land outside the popover.
+// What Rune doesn't expose: text drawn into our own bitmap for the menu bar, the system's symbols and
+// icons, square windows, and mouse clicks that land outside the popover.
 #import <AppKit/AppKit.h>
+#import <IOKit/ps/IOPowerSources.h>
+#import <IOKit/ps/IOPSKeys.h>
+#include <libproc.h>
+#include <sys/sysctl.h>
 #include "mac.h"
 
 static CTLineRef make_line(const char *text, double size, int bold, int face) {
@@ -8,7 +12,6 @@ static CTLineRef make_line(const char *text, double size, int bold, int face) {
     if (string == nil) return NULL;
     NSFontWeight weight = bold ? NSFontWeightSemibold : NSFontWeightMedium;
     NSFont *font = nil;
-    if (face == SPO2_OPENMONO) font = [NSFont fontWithName:bold ? @"OpenMono-SemiBold" : @"OpenMono-Regular" size:size];
     if (face == SPO2_GENEVA) font = [NSFont fontWithName:@"Geneva" size:size];
     if (font == nil) font = [NSFont monospacedDigitSystemFontOfSize:size weight:weight];
     NSDictionary *attributes = @{
@@ -17,18 +20,6 @@ static CTLineRef make_line(const char *text, double size, int bold, int face) {
     };
     NSAttributedString *line = [[NSAttributedString alloc] initWithString:string attributes:attributes];
     return CTLineCreateWithAttributedString((__bridge CFAttributedStringRef)line);
-}
-
-void spo2_font_add(const uint8_t *bytes, size_t count) {
-    CGDataProviderRef data = CGDataProviderCreateWithData(NULL, bytes, count, NULL);
-    CGFontRef font = CGFontCreateWithDataProvider(data);
-    // Deprecated, but its replacements can't make a font in memory findable by name.
-#pragma clang diagnostic push
-#pragma clang diagnostic ignored "-Wdeprecated-declarations"
-    if (font != NULL) CTFontManagerRegisterGraphicsFont(font, NULL);
-#pragma clang diagnostic pop
-    CGFontRelease(font);
-    CGDataProviderRelease(data);
 }
 
 double spo2_text_width(const char *text, double size, int bold, int face) {
@@ -90,7 +81,7 @@ void spo2_on_outside_click(void (*clicked)(void)) {
     });
 }
 
-bool spo2_status_item_place(double place[6]) {
+bool spo2_status_item_place(double place[5]) {
     // With several displays there can be one of these windows per menu bar. The one just clicked wins.
     NSWindow *window = nil;
     for (NSWindow *candidate in NSApp.windows) {
@@ -106,6 +97,103 @@ bool spo2_status_item_place(double place[6]) {
     place[2] = height - NSMinY(item);
     place[3] = NSMinX(screen);
     place[4] = NSMaxX(screen);
-    place[5] = height - NSMinY(screen);
     return true;
+}
+
+// A bitmap to draw AppKit images into, which becomes the current one.
+static CGContextRef begin_image(uint8_t *rgba, int width, int height) {
+    CGColorSpaceRef space = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
+    CGContextRef context = CGBitmapContextCreate(rgba, width, height, 8, width * 4, space,
+                                                 (CGBitmapInfo)kCGImageAlphaPremultipliedLast);
+    CGColorSpaceRelease(space);
+    NSGraphicsContext.currentContext = [NSGraphicsContext graphicsContextWithCGContext:context flipped:NO];
+    return context;
+}
+
+static void end_image(CGContextRef context) {
+    NSGraphicsContext.currentContext = nil;
+    CGContextRelease(context);
+}
+
+void spo2_symbol_draw(uint8_t *rgba, int width, int height, double scale, const char *name, double size) {
+    @autoreleasepool {
+        NSImage *symbol = [NSImage imageWithSystemSymbolName:@(name) accessibilityDescription:nil];
+        symbol = [symbol imageWithSymbolConfiguration:
+            [NSImageSymbolConfiguration configurationWithPointSize:size weight:NSFontWeightRegular]];
+        CGContextRef context = begin_image(rgba, width, height);
+        CGContextScaleCTM(context, scale, scale);
+        NSSize is = symbol.size;
+        [symbol drawInRect:NSMakeRect((width / scale - is.width) / 2, (height / scale - is.height) / 2, is.width, is.height)];
+        end_image(context);
+    }
+}
+
+void spo2_file_icon(const char *path, uint8_t *rgba, int side) {
+    @autoreleasepool {
+        CGContextRef context = begin_image(rgba, side, side);
+        [[NSWorkspace.sharedWorkspace iconForFile:@(path)] drawInRect:NSMakeRect(0, 0, side, side)];
+        end_image(context);
+        for (uint8_t *p = rgba; p < rgba + side * side * 4; p += 4)
+            for (int i = 0; i < 3 && p[3] != 0; i++) p[i] = (uint8_t)MIN(255, p[i] * 255 / p[3]);
+    }
+}
+
+bool spo2_process_icon(int32_t pid, uint8_t *rgba, int side) {
+    char path[PROC_PIDPATHINFO_MAXSIZE];
+    if (proc_pidpath(pid, path, sizeof path) <= 0) return false;
+    char *bundle = strstr(path, ".app/");
+    if (bundle != NULL) bundle[4] = 0;
+    spo2_file_icon(path, rgba, side);
+    return true;
+}
+
+static bool square_window;
+
+static void shape_window(NSWindow *window) {
+    if ([window isKindOfClass:NSPanel.class] || !window.canBecomeMainWindow) return;
+    NSWindowStyleMask mask = window.styleMask;
+    if (mask & NSWindowStyleMaskFullScreen) return;
+    // Only a titled window has round corners.
+    mask = square_window ? mask & ~NSWindowStyleMaskTitled : mask | NSWindowStyleMaskTitled;
+    if (mask != window.styleMask) window.styleMask = mask;
+}
+
+void spo2_square_window(bool square) {
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        for (NSNotificationName name in @[ NSWindowDidBecomeMainNotification, NSWindowDidChangeOcclusionStateNotification ])
+            [NSNotificationCenter.defaultCenter addObserverForName:name object:nil queue:nil usingBlock:^(NSNotification *note) {
+                shape_window(note.object);
+            }];
+    });
+    square_window = square;
+    for (NSWindow *window in NSApp.windows) shape_window(window);
+}
+
+double spo2_utc_offset(double unix_secs) {
+    return [NSTimeZone.localTimeZone secondsFromGMTForDate:[NSDate dateWithTimeIntervalSince1970:unix_secs]];
+}
+
+void spo2_tick_name(double unix_secs, bool day, char *out, size_t size) {
+    @autoreleasepool {
+        NSDateFormatter *formatter = [NSDateFormatter new];
+        [formatter setLocalizedDateFormatFromTemplate:day ? @"EEE" : @"j"];
+        strlcpy(out, [formatter stringFromDate:[NSDate dateWithTimeIntervalSince1970:unix_secs]].UTF8String ?: "", size);
+    }
+}
+
+void spo2_chip(char *out, size_t size) {
+    sysctlbyname("machdep.cpu.brand_string", out, &size, NULL, 0);
+}
+
+bool spo2_has_battery(void) {
+    CFTypeRef info = IOPSCopyPowerSourcesInfo();
+    NSArray *sources = CFBridgingRelease(IOPSCopyPowerSourcesList(info));
+    bool found = false;
+    for (id source in sources) {
+        NSDictionary *about = (__bridge NSDictionary *)IOPSGetPowerSourceDescription(info, (__bridge CFTypeRef)source);
+        found |= [about[@kIOPSTypeKey] isEqual:@kIOPSInternalBatteryType];
+    }
+    if (info != NULL) CFRelease(info);
+    return found;
 }

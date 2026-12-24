@@ -16,7 +16,7 @@ serde_json = "1"
 cc = "1.2"
 
 [features]
-# Rune's headless commands: `cargo run --features snapshots -- --snap out.png --scene mono`.
+# Rune's headless commands: `cargo run --features snapshots -- --snap out.png --scene classic`.
 snapshots = ["rune/tooling"]
 
 [profile.release]
