@@ -1,0 +1,447 @@
+/// macOS: raw counters from the Apple frameworks that answer in CoreFoundation objects or Mach
+/// out-of-line memory. No rates, averages or units are worked out here: `sample.blood` does that.
+///
+/// CoreFoundation objects are handled as plain addresses, and their bytes are copied out with
+/// `memcpy`, so nothing here reads memory through a pointer. IOReport and the SMC selector are
+/// undocumented. Every call degrades to "no reading" when a macOS release or chip doesn't answer it.
+namespace engine.darwin
+
+priv const UTF8: u32 = 0x08000100
+priv const SINT64: i64 = 4
+priv const MAIN_PORT: u32 = 0
+priv const CPU_LOAD_INFO: i32 = 2
+priv const CLOCK_MONOTONIC_RAW: u32 = 4
+priv const RTLD_DEFAULT: i64 = -2
+/// Seconds from 1970 to 2001, where CoreFoundation's clock starts.
+priv const CF_EPOCH: f64 = 978307200.0
+priv const SMC_CALL: u64 = 80
+
+pub shareable extern service Apple {
+    priv fn memcpy(@ptr mut out: [u8], src: u64, n: u64) -> u64 = "memcpy";
+    priv fn memcpy_words(@ptr mut out: [u64], src: u64, n: u64) -> u64 = "memcpy";
+    priv fn memcpy_u32(@ptr mut out: [u32], src: u64, n: u64) -> u64 = "memcpy";
+    priv fn dlsym(handle: i64, name: std.ffi.CStr) -> u64 = "dlsym";
+
+    priv fn release(x: u64) = "CFRelease";
+    priv fn type_of(x: u64) -> u64 = "CFGetTypeID";
+    priv fn boolean_type() -> u64 = "CFBooleanGetTypeID";
+    priv fn number_type() -> u64 = "CFNumberGetTypeID";
+    priv fn data_type() -> u64 = "CFDataGetTypeID";
+    priv fn dictionary_type() -> u64 = "CFDictionaryGetTypeID";
+    priv fn boolean_value(b: u64) -> bool = "CFBooleanGetValue";
+    priv fn number_value(n: u64, kind: i64, @ptr mut out: [i64]) -> bool = "CFNumberGetValue";
+    priv fn string(alloc: u64, s: std.ffi.CStr, encoding: u32) -> u64 = "CFStringCreateWithCString";
+    priv fn string_bytes(s: u64, @ptr mut out: [u8], size: i64, encoding: u32) -> bool = "CFStringGetCString";
+    priv fn data_length(d: u64) -> i64 = "CFDataGetLength";
+    /// The range is a `CFRange`, which travels as its two words.
+    priv fn data_bytes(d: u64, at: i64, len: i64, @ptr mut out: [u8]) = "CFDataGetBytes";
+    priv fn dictionary_get(d: u64, key: u64) -> u64 = "CFDictionaryGetValue";
+    priv fn dictionary_copy(alloc: u64, capacity: i64, d: u64) -> u64 = "CFDictionaryCreateMutableCopy";
+    priv fn array_count(a: u64) -> i64 = "CFArrayGetCount";
+    priv fn array_get(a: u64, i: i64) -> u64 = "CFArrayGetValueAtIndex";
+    priv fn now_absolute() -> f64 = "CFAbsoluteTimeGetCurrent";
+    priv fn locale() -> u64 = "CFLocaleCopyCurrent";
+    priv fn formatter(alloc: u64, locale: u64, date_style: i64, time_style: i64) -> u64 = "CFDateFormatterCreate";
+    priv fn formatter_set(fmt: u64, key: u64, value: u64) = "CFDateFormatterSetProperty";
+    priv fn formatter_pattern(fmt: u64, pattern: u64) = "CFDateFormatterSetFormat";
+    priv fn format_time(alloc: u64, fmt: u64, at: f64) -> u64 = "CFDateFormatterCreateStringWithAbsoluteTime";
+
+    priv fn host_self() -> u32 = "mach_host_self";
+    priv fn task_self() -> u32 = "mach_task_self";
+    priv fn processor_info(host: u32, flavor: i32, mut cpus: u32, mut info: u64, mut count: u32) -> i32 = "host_processor_info";
+    priv fn vm_free(task: u32, addr: u64, size: u64) -> i32 = "vm_deallocate";
+    priv fn clock_ns(clock: u32) -> u64 = "clock_gettime_nsec_np";
+
+    priv fn registry_path(port: u32, path: std.ffi.CStr) -> u32 = "IORegistryEntryFromPath";
+    priv fn children(entry: u32, plane: std.ffi.CStr, mut it: u32) -> i32 = "IORegistryEntryGetChildIterator";
+    priv fn next(it: u32) -> u32 = "IOIteratorNext";
+    priv fn object_release(o: u32) -> i32 = "IOObjectRelease";
+    priv fn properties(entry: u32, mut out: u64, alloc: u64, options: u32) -> i32 = "IORegistryEntryCreateCFProperties";
+    priv fn property(entry: u32, key: u64, alloc: u64, options: u32) -> u64 = "IORegistryEntryCreateCFProperty";
+    priv fn matching(class: std.ffi.CStr) -> u64 = "IOServiceMatching";
+    priv fn service(port: u32, matching: u64) -> u32 = "IOServiceGetMatchingService";
+    priv fn services(port: u32, matching: u64, mut it: u32) -> i32 = "IOServiceGetMatchingServices";
+    priv fn open_service(s: u32, task: u32, kind: u32, mut conn: u32) -> i32 = "IOServiceOpen";
+    priv fn call_struct(conn: u32, selector: u32, @ptr input: [u8], in_size: u64, @ptr mut output: [u8], mut out_size: u64) -> i32 = "IOConnectCallStructMethod";
+
+    priv fn channels_in(group: u64, subgroup: u64, a: u64, b: u64, c: u64) -> u64 = "IOReportCopyChannelsInGroup";
+    priv fn merge_channels(into: u64, from: u64, unused: u64) = "IOReportMergeChannels";
+    priv fn subscribe(unused: u64, channels: u64, mut subscribed: u64, a: u64, b: u64) -> u64 = "IOReportCreateSubscription";
+    priv fn samples(sub: u64, channels: u64, unused: u64) -> u64 = "IOReportCreateSamples";
+    priv fn samples_delta(a: u64, b: u64, unused: u64) -> u64 = "IOReportCreateSamplesDelta";
+    priv fn channel_group(ch: u64) -> u64 = "IOReportChannelGetGroup";
+    priv fn channel_name(ch: u64) -> u64 = "IOReportChannelGetChannelName";
+    priv fn channel_unit(ch: u64) -> u64 = "IOReportChannelGetUnitLabel";
+    priv fn simple_value(ch: u64, index: i32) -> i64 = "IOReportSimpleGetIntegerValue";
+    priv fn state_count(ch: u64) -> i32 = "IOReportStateGetCount";
+    priv fn state_name(ch: u64, index: i32) -> u64 = "IOReportStateGetNameForIndex";
+    priv fn state_residency(ch: u64, index: i32) -> i64 = "IOReportStateGetResidency";
+}
+
+/// A CoreFoundation string the caller releases.
+priv fn cf(s: std.ffi.CStr) -> u64 needs { Apple } { Apple.string(0, s, UTF8) }
+
+/// The value of a CoreFoundation constant such as `kCFBooleanTrue`.
+priv fn constant(name: std.ffi.CStr) -> u64 needs { Apple } {
+    let at: u64 = Apple.dlsym(RTLD_DEFAULT, name)
+    if at == 0 { return 0 }
+    let v: [u64; 1] = [0u64; 1]
+    let _ = Apple.memcpy_words(mut v, at, 8)
+    v[0]
+}
+
+priv fn text(s: u64) -> str needs { Apple } {
+    if s == 0 { return "" }
+    let buf: [u8; 128] = [0u8; 128]
+    if !Apple.string_bytes(s, mut buf, 128, UTF8) { return "" }
+    let end: u64 = 0
+    while end < 128 && buf[end] != 0 { end += 1 }
+    std.text.from_utf8_lossy(buf[0..end])
+}
+
+/// A number or boolean from a dictionary.
+priv fn number(d: u64, key: std.ffi.CStr) -> Option<i64> needs { Apple } {
+    if d == 0 { return .None }
+    let k: u64 = cf(key)
+    let v: u64 = Apple.dictionary_get(d, k)
+    Apple.release(k)
+    number_of(v)
+}
+
+priv fn number_of(v: u64) -> Option<i64> needs { Apple } {
+    if v == 0 { return .None }
+    let kind: u64 = Apple.type_of(v)
+    if kind == Apple.boolean_type() { return .Some(if Apple.boolean_value(v) { 1 } else { 0 }) }
+    let out: [i64; 1] = [0i64; 1]
+    if kind == Apple.number_type() && Apple.number_value(v, SINT64, mut out) { .Some(out[0]) } else { .None }
+}
+
+priv fn data_of(v: u64) -> std.bytes.Bytes needs { Apple } {
+    if v == 0 || Apple.type_of(v) != Apple.data_type() { return std.bytes.Bytes.new() }
+    let n: i64 = Apple.data_length(v)
+    if n <= 0 { return std.bytes.Bytes.new() }
+    let out: std.bytes.Bytes = std.bytes.Bytes.zeroed(n.to_u64())
+    let slice: [u8] = out.slice_mut(0, n.to_u64())
+    Apple.data_bytes(v, 0, n, mut slice)
+    out
+}
+
+priv fn properties_of(e: u32) -> u64 needs { Apple } {
+    let d: u64 = 0
+    if Apple.properties(e, mut d, 0, 0) == 0 { d } else { 0 }
+}
+
+/// Per CPU: user, system, idle and nice ticks, four words each. Returns how many CPUs.
+pub fn cpu_ticks(mut out: [u32]) -> u64 needs { Apple } {
+    let cpus: u32 = 0
+    let info: u64 = 0
+    let count: u32 = 0
+    if Apple.processor_info(Apple.host_self(), CPU_LOAD_INFO, mut cpus, mut info, mut count) != 0 { return 0 }
+    let want: u64 = std.num.min(count.to_u64(), out.len())
+    let _ = Apple.memcpy_u32(mut out, info, want * 4)
+    let _ = Apple.vm_free(Apple.task_self(), info, count.to_u64() * 4)
+    want / 4
+}
+
+/// What `open` finds once: core kinds and the handles later samples use.
+pub fn open(mut kinds: [u8], mut handles: Handles) -> u32 needs { Apple } {
+    let scratch: [u32; 256] = [0u32; 256]
+    let cpus: u64 = std.num.min(cpu_ticks(mut scratch), engine.MAX_CPUS)
+    for k in mut kinds { k = 'P' }
+    read_kinds(mut kinds, cpus)
+    open_reports(mut handles)
+    let smc_service: u32 = Apple.service(MAIN_PORT, Apple.matching(c"AppleSMC"))
+    if smc_service != 0 {
+        let conn: u32 = 0
+        if Apple.open_service(smc_service, Apple.task_self(), 0, mut conn) == 0 { handles.smc = conn }
+        let _ = Apple.object_release(smc_service)
+    }
+    cpus.to_u32()
+}
+
+/// Core kinds by logical CPU id, from the device tree's `cluster-type`.
+priv fn read_kinds(mut kinds: [u8], cpus: u64) needs { Apple } {
+    let node: u32 = Apple.registry_path(MAIN_PORT, c"IODeviceTree:/cpus")
+    if node == 0 { return }
+    let it: u32 = 0
+    if Apple.children(node, c"IODeviceTree", mut it) == 0 {
+        let key: u64 = cf(c"cluster-type")
+        while true {
+            let c: u32 = Apple.next(it)
+            if c == 0 { break }
+            let d: u64 = properties_of(c)
+            if number(d, c"logical-cpu-id") is .Some(id) && id >= 0 && id.to_u64() < cpus && d != 0 {
+                let kind = data_of(Apple.dictionary_get(d, key))
+                if kind.len() > 0 { kinds[id.to_u64()] = kind.view_of()[0] }
+            }
+            if d != 0 { Apple.release(d) }
+            let _ = Apple.object_release(c)
+        }
+        Apple.release(key)
+        let _ = Apple.object_release(it)
+    }
+    let _ = Apple.object_release(node)
+}
+
+/// Handles kept between samples.
+@derive(Copy)
+pub struct Handles {
+    subscription: u64 = 0
+    channels: u64 = 0
+    last: u64 = 0
+    smc: u32 = 0
+}
+
+priv fn open_reports(mut h: Handles) needs { Apple } {
+    let names: [u64; 5] = [cf(c"Energy Model"), cf(c"CPU Stats"), cf(c"CPU Core Performance States"), cf(c"GPU Stats"), cf(c"GPU Performance States")]
+    let groups: [u64; 3] = [
+        Apple.channels_in(names[0], 0, 0, 0, 0),
+        Apple.channels_in(names[1], names[2], 0, 0, 0),
+        Apple.channels_in(names[3], names[4], 0, 0, 0),
+    ]
+    for i in 0..5u64 { Apple.release(names[i]) }
+    let all: u64 = 0
+    for i in 0..3u64 {
+        if groups[i] == 0 { continue }
+        if all == 0 { all = Apple.dictionary_copy(0, 0, groups[i]) } else { Apple.merge_channels(all, groups[i], 0) }
+        Apple.release(groups[i])
+    }
+    if all == 0 { return }
+    let subscribed: u64 = 0
+    h.subscription = Apple.subscribe(0, all, mut subscribed, 0, 0)
+    if subscribed != 0 { Apple.release(subscribed) }
+    h.channels = all
+    if h.subscription != 0 { h.last = Apple.samples(h.subscription, all, 0) }
+}
+
+pub fn now_ns() -> u64 needs { Apple } { Apple.clock_ns(CLOCK_MONOTONIC_RAW) }
+
+pub fn host() -> u32 needs { Apple } { Apple.host_self() }
+
+/// Row 0: efficiency cores, row 1: performance cores, row 2: GPU. Values are as the device tree
+/// stores them (Hz on older chips, kHz for newer CPU tables); 0 ends a row.
+pub fn clocks(mut out: [u32]) needs { Apple } {
+    if out.len() < 3 * engine.STATES { return }
+    // The tables sit on the power manager node, or on its `pmgr-child` from the M6.
+    for path in [c"IODeviceTree:/arm-io/pmgr", c"IODeviceTree:/arm-io/pmgr-child"] {
+        let node: u32 = Apple.registry_path(MAIN_PORT, path)
+        if node == 0 { continue }
+        let names: [u64; 3] = [cf(c"voltage-states1-sram"), cf(c"voltage-states5-sram"), cf(c"voltage-states9-sram")]
+        for r in 0..3u64 {
+            if out[r * engine.STATES] == 0 {
+                let d: u64 = Apple.property(node, names[r], 0, 0)
+                let table = data_of(d)
+                let b: [u8] = table.view_of()
+                let k: u64 = 0
+                let i: u64 = 0
+                while i + 8 <= b.len() && k < engine.STATES {
+                    let v: u32 = engine.le_u32(b, i)
+                    if v != 0 {
+                        out[r * engine.STATES + k] = v
+                        k += 1
+                    }
+                    i += 8
+                }
+                if d != 0 { Apple.release(d) }
+            }
+            Apple.release(names[r])
+        }
+        let _ = Apple.object_release(node)
+    }
+}
+
+/// Time in each performance state since the previous call: `STATES` slots per CPU then one row for
+/// the GPU. Slot 0 is all idle time; active state k is slot k + 1. `energy` takes the CPU and
+/// GPU energy in nanojoules over the same span, or -1 where the chip has no channel.
+/// False without a reading.
+pub fn report(mut h: Handles, kinds: [u8], cpus: u64, mut out: [u64], mut energy: [i64]) -> bool needs { Apple } {
+    let rows: u64 = cpus + 1
+    if h.subscription == 0 || out.len() < rows * engine.STATES || energy.len() < 2 { return false }
+    let now: u64 = Apple.samples(h.subscription, h.channels, 0)
+    if now == 0 { return false }
+    let delta: u64 = if h.last != 0 { Apple.samples_delta(h.last, now, 0) } else { 0 }
+    if h.last != 0 { Apple.release(h.last) }
+    h.last = now
+    if delta == 0 { return false }
+    energy[0] = -1
+    energy[1] = -1
+    let seen: [bool; 64] = [false; 64]
+    let key: u64 = cf(c"IOReportChannels")
+    let list: u64 = Apple.dictionary_get(delta, key)
+    Apple.release(key)
+    let n: i64 = if list != 0 { Apple.array_count(list) } else { 0 }
+    for i in 0..std.num.max(n, 0).to_u64() {
+        let ch: u64 = Apple.array_get(list, i.to_i64())
+        let group: str = text(Apple.channel_group(ch))
+        let name: str = text(Apple.channel_name(ch))
+        if group == "Energy Model" {
+            let slot: u64 = if name == "CPU Energy" { 0 } else if name == "GPU Energy" { 1 } else { continue }
+            let unit: str = text(Apple.channel_unit(ch))
+            let scale: i64 = if unit.starts_with("mJ") { 1000000 } else if unit.starts_with("uJ") { 1000 } else { 1 }
+            energy[slot] = Apple.simple_value(ch, 0) * scale
+            continue
+        }
+        let row: u64 = if name == "GPUPH" { cpus } else {
+            match channel_cpu(group, name, kinds, cpus, seen[0..64]) {
+                .Some(c) => {
+                    seen[c] = true
+                    c
+                }
+                .None => continue,
+            }
+        }
+        let slot: u64 = 1
+        for s in 0..std.num.max(Apple.state_count(ch), 0) {
+            let state: str = text(Apple.state_name(ch, s))
+            let t: i64 = Apple.state_residency(ch, s)
+            let time: u64 = if t > 0 { t.to_u64() } else { 0 }
+            if state == "IDLE" || state == "DOWN" || state == "OFF" { out[row * engine.STATES] += time }
+            else if slot < engine.STATES {
+                out[row * engine.STATES + slot] = time
+                slot += 1
+            }
+        }
+    }
+    Apple.release(delta)
+    true
+}
+
+/// Which CPU a "CPU Stats" channel such as "PACC0_MCPU2" belongs to: the letter before "CPU" is the
+/// core kind, and the nth channel of a kind is the nth logical CPU of that kind.
+pub fn channel_cpu(group: str, name: str, kinds: [u8], cpus: u64, seen: [bool]) -> Option<u64> {
+    if group != "CPU Stats" { return .None }
+    let at: u64 = name.find("CPU") ?? return .None
+    if at == 0 { return .None }
+    let kind: u8 = name.byte(at - 1)
+    for c in 0..cpus {
+        if !seen[c] && kinds[c] == kind { return .Some(c) }
+    }
+    .None
+}
+
+/// One call to the SMC driver: an 80-byte record the driver checks the size of.
+priv fn smc(conn: u32, key: u32, command: u8, index: u32, size: u32, mut out: [u8; 80]) -> bool needs { Apple } {
+    if conn == 0 { return false }
+    let input: [u8; 80] = [0u8; 80]
+    for i in 0..4u64 { input[i] = ((key >> (i * 8).to_u32()) & 255).to_u8() }
+    for i in 0..4u64 { input[28 + i] = ((size >> (i * 8).to_u32()) & 255).to_u8() }
+    input[42] = command
+    for i in 0..4u64 { input[44 + i] = ((index >> (i * 8).to_u32()) & 255).to_u8() }
+    out = [0u8; 80]
+    let n: u64 = SMC_CALL
+    Apple.call_struct(conn, 2, input, SMC_CALL, mut out, mut n) == 0 && out[40] == 0
+}
+
+/// The name of the SMC key at `index`, or 0 past the end.
+pub fn smc_name(conn: u32, index: u32) -> u32 needs { Apple } {
+    let out: [u8; 80] = [0u8; 80]
+    if smc(conn, 0, 8, index, 0, mut out) { engine.le_u32(out[0..80], 0) } else { 0 }
+}
+
+/// Reads one key's bytes. Returns its type code, or 0 without a reading.
+pub fn smc_read(conn: u32, key: u32, mut bytes: [u8]) -> u32 needs { Apple } {
+    let out: [u8; 80] = [0u8; 80]
+    if !smc(conn, key, 9, 0, 0, mut out) { return 0 }
+    let size: u32 = engine.le_u32(out[0..80], 28)
+    let kind: u32 = engine.le_u32(out[0..80], 32)
+    if !smc(conn, key, 5, 0, size, mut out) { return 0 }
+    for i in 0..bytes.len() { bytes[i] = if i < size.to_u64() && i < 32 { out[48 + i] } else { 0 } }
+    kind
+}
+
+/// Sums a pair of counters over every service of a class, from a nested statistics dictionary.
+priv fn sum_stats(class: std.ffi.CStr, dict: std.ffi.CStr, a: std.ffi.CStr, b: std.ffi.CStr, mut out: [i64]) -> u32 needs { Apple } {
+    let it: u32 = 0
+    if Apple.services(MAIN_PORT, Apple.matching(class), mut it) != 0 { return 0 }
+    let key: u64 = cf(dict)
+    let found: u32 = 0
+    while true {
+        let e: u32 = Apple.next(it)
+        if e == 0 { break }
+        let d: u64 = Apple.property(e, key, 0, 0)
+        if d != 0 {
+            if Apple.type_of(d) == Apple.dictionary_type() && number(d, a) is .Some(x) {
+                out[0] += x
+                out[1] += number(d, b) ?? 0
+                found += 1
+            }
+            Apple.release(d)
+        }
+        let _ = Apple.object_release(e)
+    }
+    Apple.release(key)
+    let _ = Apple.object_release(it)
+    found
+}
+
+/// Bytes read and written by every block device since boot.
+pub fn disk(mut out: [i64]) -> u32 needs { Apple } {
+    if out.len() < 2 { 0 } else { sum_stats(c"IOBlockStorageDriver", c"Statistics", c"Bytes (Read)", c"Bytes (Write)", mut out) }
+}
+
+/// GPU utilization in percent and the system memory it has in use.
+pub fn gpu(mut out: [i64]) -> u32 needs { Apple } {
+    if out.len() < 2 { 0 } else { sum_stats(c"IOAccelerator", c"PerformanceStatistics", c"Device Utilization %", c"In use system memory", mut out) }
+}
+
+/// The battery's registry values in the order `engine.decode_battery` reads them; false on a Mac
+/// without one.
+pub fn battery(mut out: [i64]) -> bool needs { Apple } {
+    let keys: [std.ffi.CStr; 11] = [
+        c"CurrentCapacity", c"MaxCapacity", c"DesignCapacity", c"NominalChargeCapacity", c"AppleRawMaxCapacity",
+        c"CycleCount", c"Voltage", c"Amperage", c"IsCharging", c"ExternalConnected", c"TimeRemaining",
+    ]
+    if out.len() < 11 { return false }
+    let s: u32 = Apple.service(MAIN_PORT, Apple.matching(c"AppleSmartBattery"))
+    if s == 0 { return false }
+    let d: u64 = properties_of(s)
+    let _ = Apple.object_release(s)
+    let installed: i64 = number(d, c"BatteryInstalled") ?? 0
+    for i in 0..11u64 {
+        if number(d, keys[i]) is .Some(v) { out[i] = v }
+    }
+    if d != 0 { Apple.release(d) }
+    installed != 0
+}
+
+/// Formats `at` (CoreFoundation's clock) with a fixed pattern, in the user's time zone.
+priv fn pattern(at: f64, locale: u64, pattern: std.ffi.CStr) -> str needs { Apple } {
+    let fmt: u64 = Apple.formatter(0, locale, 0, 0)
+    if fmt == 0 { return "" }
+    let p: u64 = cf(pattern)
+    Apple.formatter_pattern(fmt, p)
+    Apple.release(p)
+    let s: u64 = Apple.format_time(0, fmt, at)
+    let out: str = text(s)
+    if s != 0 { Apple.release(s) }
+    Apple.release(fmt)
+    out
+}
+
+/// A Unix timestamp in the user's locale as short time ("9:41 PM"), adding a relative short date
+/// ("Yesterday, 9:41 PM") when it isn't today. Matches `app/native/mac.m`.
+pub fn short_time(unix_secs: f64) -> str needs { Apple } {
+    let at: f64 = unix_secs - CF_EPOCH
+    let locale: u64 = Apple.locale()
+    let today: bool = pattern(at, locale, c"yyyy-MM-dd G") == pattern(Apple.now_absolute(), locale, c"yyyy-MM-dd G")
+    let fmt: u64 = Apple.formatter(0, locale, if today { 0 } else { 1 }, 1)
+    let out: str = ""
+    if fmt != 0 {
+        if !today { Apple.formatter_set(fmt, constant(c"kCFDateFormatterDoesRelativeDateFormattingKey"), constant(c"kCFBooleanTrue")) }
+        let s: u64 = Apple.format_time(0, fmt, at)
+        out = text(s)
+        if s != 0 { Apple.release(s) }
+        Apple.release(fmt)
+    }
+    if locale != 0 { Apple.release(locale) }
+    out
+}
+
+test "darwin: a CPU Stats channel goes to the next free core of its kind" {
+    let kinds: [u8; 4] = ['E', 'E', 'P', 'P']
+    let seen: [bool; 4] = [true, false, false, false]
+    assert channel_cpu("CPU Stats", "PACC0_ECPU1", kinds[0..4], 4, seen[0..4]) == .Some(1)
+    assert channel_cpu("CPU Stats", "PACC0_PCPU0", kinds[0..4], 4, seen[0..4]) == .Some(2)
+    assert channel_cpu("GPU Stats", "PACC0_PCPU0", kinds[0..4], 4, seen[0..4]) == .None
+    assert channel_cpu("CPU Stats", "CPU0", kinds[0..4], 4, seen[0..4]) == .None
+}

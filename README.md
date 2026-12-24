@@ -73,8 +73,7 @@ spo2 skill install                            # teaches coding agents when to us
 
 | Part | Language | Job |
 | --- | --- | --- |
-| `engine/` | [Blood](https://github.com/anomalyco/blood) | The `spo2` program. Samples the Mac, keeps history and the recorder, serves the app and runs every command |
-| `engine/shim/` | C | Fetches raw counters from Apple's frameworks and follows processes |
+| `engine/` | [Blood](https://github.com/anomalyco/blood) | The `spo2` program. Samples the Mac through Apple's frameworks, keeps history and the recorder, serves the app and runs every command |
 | `app/` | Rust with [Rune](https://github.com/anomalyco/rune) | Client of the server. Draws the menu bar, popover and window, and writes `config.json` |
 | `app/native/mac.m` | Objective-C | Draws menu bar text and icons, and finds the menu bar item |
 
