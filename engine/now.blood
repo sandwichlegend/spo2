@@ -44,27 +44,112 @@ priv struct NowOneJson {
     largest: Vec<MemEntryJson>
 }
 
+@derive(std.Json)
+priv struct NowServerJson {
+    server: str
+    local: bool
+    ok: bool
+    @std.Json(omit_empty)
+    reading: Option<std.json.Value>
+    @std.Json(omit_empty)
+    error: Option<str>
+}
+
+@derive(std.Json)
+priv struct NowAllJson {
+    schema: u32
+    servers: Vec<NowServerJson>
+}
+
 pub fn now_cmd(args: Vec<str>) -> u8 needs { std.sys.Host, std.os.Libc, Machine, Posix } fails { Failure } {
     let span_ns: u64 = 1_000_000_000
     let pid: Option<i32> = .None
     let as_json: bool = false
+    let on: Option<str> = .None
+    let all: bool = false
+    let remote: Vec<str> = ["now"]
     let parsed: Args = Args.new(args)
     while parsed.next() is .Some(flag) {
         if flag == "--for" {
-            let v: u64 = parsed.time_ns(flag)?
-            span_ns = std.num.max(v, 200_000_000)
+            let (ns, words) = parsed.time_words(flag)?
+            span_ns = std.num.max(ns, 200_000_000)
+            remote.push(flag)
+            remote.push(words)
         } else if flag == "--pid" {
-            pid = .Some(parsed.number_i32(flag)?)
+            let id: i32 = parsed.number_i32(flag)?
+            pid = .Some(id)
+            remote.push(flag)
+            remote.push("$id")
         } else if flag == "--json" {
             as_json = true
+            remote.push(flag)
+        } else if flag == "--on" {
+            on = .Some(parsed.value(flag)?)
+        } else if flag == "--all" {
+            all = true
         } else {
             fail unknown(flag)
         }
     }
-    if pid is .Some(p) { one(p, span_ns, as_json)? } else { whole(span_ns, as_json) }
+    if all && on is .Some(_) { fail Failure.misuse("use either --on NAME or --all, not both") }
+    if all && pid is .Some(_) { fail Failure.misuse("--pid can't be used with --all") }
+    if on is .Some(target) { return show_remote(home_dir(), target, remote, as_json)? }
+    if all { return now_all(span_ns, remote, as_json) }
+    if pid is .Some(p) { return one(p, span_ns, as_json)? }
+    let (reading, lines) = whole(span_ns)
+    if as_json { print_json(reading) } else { for line in lines { println(line) } }
+    0
 }
 
-priv fn whole(span_ns: u64, as_json: bool) -> u8 needs { std.sys.Host, std.os.Libc, Machine, Posix } {
+/// One `ssh` to a server, or why it couldn't start.
+priv struct Asked {
+    name: str
+    started: Result<std.sys.IoChild, Failure>
+}
+
+/// This computer and every added server, all over the same span.
+priv fn now_all(span_ns: u64, remote: [str], as_json: bool) -> u8 needs { std.sys.Host, std.os.Libc, Machine, Posix } {
+    let home: str = home_dir()
+    let asked: Vec<Asked> = Vec.new_linear<Asked>()
+    for server in load_servers(home) {
+        asked.push_linear(Asked { name: server.name.clone(), started: try start_remote(home, server.name, remote) })
+    }
+    let (reading, lines) = whole(span_ns)
+    let own_name: str = "this ${computer()}"
+    if !as_json {
+        println(own_name)
+        for line in lines { println(line) }
+    }
+    let own: Option<std.json.Value> = (try std.json.decode<std.json.Value>(std.json.encode(reading))).ok()
+    let entries: Vec<NowServerJson> = [NowServerJson { server: own_name, local: true, ok: true, reading: own, error: .None }]
+    let code: u8 = 0
+    for item in move asked {
+        let Asked { name, started } = move item
+        if !as_json { println("\n$name") }
+        try {
+            let text: str = finish_remote(name, move started?)?
+            if as_json {
+                entries.push(NowServerJson { server: name.clone(), local: false, ok: true, reading: .Some(remote_json(name, text)?), error: .None })
+            } else {
+                write_out_str(text)
+            }
+        } catch {
+            Failure { words, .. } => {
+                code = 1
+                if as_json {
+                    entries.push(NowServerJson { server: name.clone(), local: false, ok: false, reading: .None, error: .Some(words) })
+                } else {
+                    println("error   ${std.text.strip_prefix(words, "$name: ") catch { NotFound => words }}")
+                }
+            }
+        }
+    }
+    if as_json { print_json(NowAllJson { schema: 1, servers: entries }) }
+    code
+}
+
+/// The reading for JSON, and the same in words.
+priv fn whole(span_ns: u64) -> (NowWholeJson, Vec<str>) needs { std.sys.Host, std.os.Libc, Machine, Posix } {
     let st: State = new_state()
     let s: Snapshot = empty_snapshot()
     Machine.sample(mut st, mut s, false)
@@ -82,43 +167,41 @@ priv fn whole(span_ns: u64, as_json: bool) -> u8 needs { std.sys.Host, std.os.Li
     for t in s.top_memory.view_of()[0..std.num.min(s.top_memory.len(), 3)] {
         large.push(MemEntryJson { name: t.display_name(), pid: t.pid, bytes: t.memory })
     }
-    if as_json {
-        print_json(NowWholeJson {
-            schema: 1,
-            seconds: round_opt(secs, 2),
-            cores: count,
-            busy_cores: round_opt(busy, 2),
-            free_cores: round_opt(count.to_f64() - busy, 2),
-            memory_total_bytes: s.memory_total,
-            memory_used_bytes: s.memory_used,
-            memory_free_bytes: free,
-            memory_pressure: pressure_name(s.memory_pressure),
-            swap_used_bytes: s.swap_used,
-            gpu_percent: round_opt(s.gpu_usage.to_f64(), 1),
-            cpu_celsius: round_opt(s.cpu_temp.to_f64(), 1),
-            mac_watts: round_opt(s.system_watts.to_f64(), 1),
-            disk_free_bytes: s.disk_free,
-            top_cpu: tops_json(top, 5),
-            top_memory: large,
-        })
-        return 0
-    }
     let state: Vec<str> = [
         "${engine.words.fixed(busy, 1)} of $count cores",
     ]
     if std.f32.is_finite(s.gpu_usage) { state.push("GPU ${engine.words.percent(s.gpu_usage)}") }
     if std.f32.is_finite(s.cpu_temp) { state.push(engine.words.degrees(s.cpu_temp)) }
     if std.f32.is_finite(s.system_watts) { state.push(engine.words.watts(s.system_watts)) }
-    println("busy    ${std.text.join(state, " · ")}")
-    println("free    ${engine.words.fixed(count.to_f64() - busy, 1)} cores · ${engine.words.memory(free)} memory · ${engine.words.storage(s.disk_free.to_f64())} disk")
-    println("memory  pressure ${pressure_name(s.memory_pressure)} · ${engine.words.memory(s.memory_used)} of ${engine.words.memory(s.memory_total)} used · ${engine.words.memory(s.swap_used)} swap")
+    let lines: Vec<str> = []
+    lines.push("busy    ${std.text.join(state, " · ")}")
+    lines.push("free    ${engine.words.fixed(count.to_f64() - busy, 1)} cores · ${engine.words.memory(free)} memory · ${engine.words.storage(s.disk_free.to_f64())} disk")
+    lines.push("memory  pressure ${pressure_name(s.memory_pressure)} · ${engine.words.memory(s.memory_used)} of ${engine.words.memory(s.memory_total)} used · ${engine.words.memory(s.swap_used)} swap")
     if top.len() > 0 && top[0].cores >= 0.05 {
-        println("top     ${tops_text(top, 4)} cores")
+        lines.push("top     ${tops_text(top, 4)} cores")
     }
     let large_words: Vec<str> = []
     for e in large { large_words.push("${e.name} ${engine.words.memory(e.bytes)}") }
-    println("large   ${std.text.join(large_words, " · ")}")
-    0
+    lines.push("large   ${std.text.join(large_words, " · ")}")
+    let reading: NowWholeJson = NowWholeJson {
+        schema: 1,
+        seconds: round_opt(secs, 2),
+        cores: count,
+        busy_cores: round_opt(busy, 2),
+        free_cores: round_opt(count.to_f64() - busy, 2),
+        memory_total_bytes: s.memory_total,
+        memory_used_bytes: s.memory_used,
+        memory_free_bytes: free,
+        memory_pressure: pressure_name(s.memory_pressure),
+        swap_used_bytes: s.swap_used,
+        gpu_percent: round_opt(s.gpu_usage.to_f64(), 1),
+        cpu_celsius: round_opt(s.cpu_temp.to_f64(), 1),
+        mac_watts: round_opt(s.system_watts.to_f64(), 1),
+        disk_free_bytes: s.disk_free,
+        top_cpu: tops_json(top, 5),
+        top_memory: large,
+    }
+    (reading, lines)
 }
 
 priv fn one(pid: i32, span_ns: u64, as_json: bool) -> u8 needs { std.sys.Host, std.os.Libc, Machine, Posix } fails { Failure } {

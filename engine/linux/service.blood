@@ -133,20 +133,27 @@ priv fn switch_off(home: str, settings: Settings) needs { std.sys.Host, std.os.L
     println("History is off, and nothing saved is left.")
 }
 
+pub fn power_step_needed(s: Snapshot) -> Option<str> needs { std.sys.Fs } {
+    let counter = "/sys/class/powercap/intel-rapl:0/energy_uj"
+    if !(std.sys.Fs.exists(counter) ?? false) || read_optional_text(counter) is .Some(_) || std.f32.is_finite(s.system_watts) {
+        return .None
+    }
+    .Some(POWER_STEP)
+}
+
 /// Only root may read the processor's energy counter, unless told otherwise after every boot.
 /// Says how, where nothing else gives the power.
 pub fn tell_power_step() needs { std.sys.Fs, std.sys.Stdio, Machine } {
-    let counter = "/sys/class/powercap/intel-rapl:0/energy_uj"
-    if !(std.sys.Fs.exists(counter) ?? false) || read_optional_text(counter) is .Some(_) { return }
     let st = new_state()
     let now = empty_snapshot()
     Machine.sample(mut st, mut now, false)
-    if std.f32.is_finite(now.system_watts) { return }
-    println("Power needs one more step, as only root may read it. This lets your account, now and after each boot:")
-    println(POWER_STEP)
+    if power_step_needed(now) is .Some(step) {
+        println("Power needs one more step, as only root may read it. This lets your account, now and after each boot:")
+        println(step)
+    }
 }
 
-priv const POWER_STEP: str = r#"  echo 'SUBSYSTEM=="powercap", KERNEL=="intel-rapl:*", ACTION=="add", RUN+="/bin/chown '"$(id -un)"' /sys%p/energy_uj"' | sudo tee /etc/udev/rules.d/70-spo2.rules
+pub const POWER_STEP: str = r#"  echo 'SUBSYSTEM=="powercap", KERNEL=="intel-rapl:*", ACTION=="add", RUN+="/bin/chown '"$(id -un)"' /sys%p/energy_uj"' | sudo tee /etc/udev/rules.d/70-spo2.rules
   sudo udevadm control --reload && sudo udevadm trigger --action=add --subsystem-match=powercap"#
 
 test "linux: a program's path survives systemd's own quoting" {

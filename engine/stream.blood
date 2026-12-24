@@ -1,0 +1,139 @@
+/// `spo2 stream`: writes one `hello` and periodic `sample` JSON lines to stdout for SSH clients.
+namespace engine
+
+priv const STREAM_PRIMING_DELAY_NS: u64 = 500_000_000
+priv const STREAM_DEFAULT_INTERVAL_SECS: u32 = 2
+priv const STREAM_POLL_STEP_MS: i32 = 200
+
+@derive(std.Json)
+priv struct StreamHelloMsg {
+    @std.Json(rename: "type")
+    kind: str
+    protocol: u32
+    version: str
+    os: str
+    arch: str
+    @std.Json(omit_empty)
+    power_step: Option<str>
+}
+
+priv fn target_os_slug() -> str {
+    match std.os.target() {
+        .MacOs => "macos",
+        .Linux => "linux",
+        .Windows => "windows",
+        .Wasm => "wasm",
+    }
+}
+
+priv fn target_arch_slug() -> str {
+    match std.os.host_cpu() {
+        .Aarch64 => "aarch64",
+        .X86_64 => "x86_64",
+    }
+}
+
+priv fn stream_power_step(s: Snapshot) -> Option<str> needs { std.sys.Fs } {
+    if std.os.target() is .Linux { power_step_needed(s) } else { .None }
+}
+
+priv fn write_line_ok(line: str) -> bool needs { std.sys.Stdio } {
+    try {
+        std.sys.Stdio.write_out(line)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+priv fn wait_until_due(due_ns: u64, signals: std.sys.SignalWatcher) -> bool needs { std.sys.Clock, std.sys.Signals, std.os.Libc } {
+    while true {
+        if pipe_closed(1) { return false }
+        if (std.sys.Signals.try_recv(signals) catch { std.sys.IoError { .. } => .None }) is .Some(_) {
+            return false
+        }
+        let now_ns = std.sys.Clock.now()
+        if now_ns >= due_ns { return true }
+        let left_ns = due_ns - now_ns
+        let wait_ms = std.num.min(((left_ns + 999_999) / 1_000_000).to_i32(), STREAM_POLL_STEP_MS)
+        if std.sys.Signals.poll_fd(signals) is .Some(sig_fd) {
+            let batch = std.os.poll_batch(sig_fd.raw_fd(), std.os.POLLIN)
+            let n = std.os.Libc.poll(mut batch, std.ffi.CNfds.from_u64(1), wait_ms) catch { std.os.Errno { .. } => 0 }
+            if n > 0 && batch.items[0].revents != 0 { return false }
+        } else {
+            std.sys.Clock.sleep(std.time.millis(wait_ms.to_i64()))
+        }
+    }
+    false
+}
+
+pub fn stream_cmd(args: Vec<str>) -> u8 needs { std.sys.Host, std.os.Libc, Machine } fails { Failure } {
+    let interval_secs: u32 = STREAM_DEFAULT_INTERVAL_SECS
+    let once = false
+    let parsed = Args.new(args)
+    while parsed.next() is .Some(flag) {
+        if flag == "--interval" {
+            interval_secs = std.num.clamp(parsed.number_u32(flag)?, 1, 60)
+        } else if flag == "--once" {
+            once = true
+        } else {
+            fail unknown(flag)
+        }
+    }
+
+    let signals = std.sys.Signals.open([std.sys.Signal.Term, std.sys.Signal.Int, std.sys.Signal.Hup]) catch {
+        std.sys.IoError { kind, .. } => fail Failure.nothing("can't watch signals: ${std.sys.IoKind.message(kind)}"),
+    }
+    defer { let _ = try std.sys.Signals.close(move signals) }
+    std.sys.Process.ignore_sigpipe()
+
+    let st = new_state()
+    let primed = empty_snapshot()
+    Machine.sample(mut st, mut primed, false)
+    let hello = StreamHelloMsg {
+        kind: "hello",
+        protocol: PROTOCOL,
+        version: VERSION,
+        os: target_os_slug(),
+        arch: target_arch_slug(),
+        power_step: stream_power_step(primed),
+    }
+    if !write_line_ok("${std.json.encode(hello)}\n") { return 0 }
+
+    let interval_ns = interval_secs.to_u64() * 1_000_000_000
+    let due_ns = std.sys.Clock.now() + STREAM_PRIMING_DELAY_NS
+    while true {
+        if !wait_until_due(due_ns, signals) { return 0 }
+        let snap = empty_snapshot()
+        Machine.sample(mut st, mut snap, false)
+        if !write_line_ok(encode_sample_msg(snap)) { return 0 }
+        if once { return 0 }
+        due_ns = std.num.max(due_ns + interval_ns, std.sys.Clock.now() + interval_ns / 2)
+    }
+    0
+}
+
+test "stream hello encodes wire contract and omits null power_step" {
+    let h = StreamHelloMsg {
+        kind: "hello",
+        protocol: PROTOCOL,
+        version: VERSION,
+        os: "macos",
+        arch: "aarch64",
+        power_step: .None,
+    }
+    let encoded = std.json.encode(h)
+    assert encoded.contains("\"type\":\"hello\"")
+    assert encoded.contains("\"protocol\":1")
+    assert encoded.contains("\"version\":\"0.1.0\"")
+    assert !encoded.contains("\"power_step\"")
+    let with_step = StreamHelloMsg {
+        kind: "hello",
+        protocol: PROTOCOL,
+        version: VERSION,
+        os: "linux",
+        arch: "x86_64",
+        power_step: .Some("sudo tee"),
+    }
+    assert std.json.encode(with_step).contains("\"power_step\":\"sudo tee\"")
+}

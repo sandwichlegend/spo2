@@ -10,6 +10,9 @@ priv const STEADY_SECS: f64 = 10.0
 @derive(std.Json)
 pub struct Report {
     pub schema: u32
+    /// The computer it ran on. Reports from before servers have none.
+    @std.Json(omit_empty)
+    pub server: Option<str>
     pub command: Vec<str>
     /// Seconds since 1970.
     pub began: u64
@@ -67,29 +70,47 @@ pub fn Cost.noisy(c: Cost) -> bool {
 }
 
 priv struct RunOptions {
+    on: Option<str>
+    dir: Option<str>
     runs: u32
     warmup: u32
-    timeout_ns: Option<u64>
+    /// How long, and how that was written.
+    timeout: Option<(u64, str)>
     report: Option<str>
+    /// Starts the line on stderr that carries the report to the client of `run --on`.
+    report_tag: Option<str>
+    stop_on_disconnect: bool
     command: Vec<str>
 }
 
 priv fn parse_run_options(list: Vec<str>) -> RunOptions fails { Failure } {
+    let on: Option<str> = .None
+    let dir: Option<str> = .None
     let runs: u32 = 1
     let warmup: u32 = 0
-    let timeout_ns: Option<u64> = .None
+    let timeout: Option<(u64, str)> = .None
     let report: Option<str> = .None
+    let report_tag: Option<str> = .None
+    let stop_on_disconnect: bool = false
     let cmd: Vec<str> = []
     let args: Args = Args.new(list)
     while args.next() is .Some(flag) {
-        if flag == "--runs" {
+        if flag == "--on" {
+            on = .Some(args.value(flag)?)
+        } else if flag == "--dir" {
+            dir = .Some(args.value(flag)?)
+        } else if flag == "--runs" {
             runs = args.number_u32(flag)?
         } else if flag == "--warmup" {
             warmup = args.number_u32(flag)?
         } else if flag == "--timeout" {
-            timeout_ns = .Some(args.time_ns(flag)?)
+            timeout = .Some(args.time_words(flag)?)
         } else if flag == "--report" {
             report = .Some(args.value(flag)?)
+        } else if flag == "--report-tag" {
+            report_tag = .Some(args.value(flag)?)
+        } else if flag == "--stop-on-disconnect" {
+            stop_on_disconnect = true
         } else if flag == "--" {
             cmd = args.rest()
             break
@@ -105,18 +126,21 @@ priv fn parse_run_options(list: Vec<str>) -> RunOptions fails { Failure } {
     if runs == 0 {
         fail Failure.misuse("--runs needs at least 1")
     }
-    RunOptions { runs, warmup, timeout_ns, report, command: cmd }
+    RunOptions { on, dir, runs, warmup, timeout, report, report_tag, stop_on_disconnect, command: cmd }
 }
 
 pub fn run_cmd(args: Vec<str>) -> u8 needs { std.sys.Host, std.os.Libc, Machine, Posix } fails { Failure } {
     // Here 2 could be the command's own exit code.
     let options: RunOptions = try {
-        parse_run_options(args)?
+        let given: RunOptions = parse_run_options(args)?
+        if given.on is .Some(target) { return run_on(target, given)? }
+        given
     } catch {
         Failure { words, .. } => fail Failure { code: 125, words },
     }
     let report: Report = Report {
         schema: 1,
+        server: local_name(),
         command: options.command.clone(),
         began: wall_secs(),
         runs: [],
@@ -144,19 +168,128 @@ pub fn run_cmd(args: Vec<str>) -> u8 needs { std.sys.Host, std.os.Libc, Machine,
         }
         if stop { break }
     }
-    if options.report is .Some(file) {
-        // Trouble here must not make a good build look failed.
-        let text: str = "${std.json.encode_pretty(report)}\n"
-        try {
-            std.sys.write_text(file, text)?
-            std.sys.Stdio.eprintln("spo2: wrote $file")
-        } catch {
-            std.sys.IoError { kind, .. } => {
-                std.sys.Stdio.eprintln("spo2: can't write $file: ${std.sys.IoKind.message(kind)}")
-            }
+    if options.report is .Some(file) { write_report(file, report) }
+    if options.report_tag is .Some(tag) { std.sys.Stdio.eprintln("$tag:${std.json.encode(report)}") }
+    if code < 0 { 125 } else if code > 255 { 255 } else { code.to_u8() }
+}
+
+priv fn local_name() -> Option<str> needs { std.sys.Env } {
+    let name: str = (std.sys.Env.hostname() catch { std.sys.IoError { .. } => return .None }).trim()
+    if name.is_empty() { .None } else { .Some(name) }
+}
+
+/// Trouble here must not make a good build look failed.
+priv fn write_report(file: str, report: Report) needs { std.sys.Fs, std.sys.Stdio } {
+    try {
+        std.sys.write_text(file, "${std.json.encode_pretty(report)}\n")?
+        std.sys.Stdio.eprintln("spo2: wrote $file")
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            std.sys.Stdio.eprintln("spo2: can't write $file: ${std.sys.IoKind.message(kind)}")
         }
     }
-    if code < 0 { 125 } else if code > 255 { 255 } else { code.to_u8() }
+}
+
+/// What came over `ssh`'s stderr: the command's own words, the report, and `ssh`'s troubles.
+priv struct RemoteErrors {
+    tag: Option<str>
+    report: Option<str> = std.Option.None
+    /// The start of it, enough to tell what went wrong.
+    text: str = ""
+    /// The command itself ended with 255, which `ssh` also uses when it fails.
+    command_failed_255: bool = false
+}
+
+/// Passes one line on, unless it is meant for this program.
+priv fn RemoteErrors.take(mut e: RemoteErrors, line: [u8]) needs { std.sys.Stdio } {
+    let words: str = std.text.from_utf8_lossy(line)
+    if e.tag is .Some(tag) && words.starts_with("$tag:") {
+        e.report = .Some(words[tag.len() + 1..].clone())
+        return
+    }
+    if words.starts_with("spo2: interrupted · exit 255 ·") || words.starts_with("spo2: exit 255 ·") { e.command_failed_255 = true }
+    if e.text.len() < 8192 { e.text.push(words) }
+    if words.trim() != NO_SPO2 { let _ = try { std.sys.Stdio.write_err_bytes(line)?; true } catch { std.sys.IoError { .. } => false } }
+}
+
+/// Runs the command on an added server. Ending `ssh` is what stops it there, so a signal ends that.
+priv fn run_on(target: str, options: RunOptions) -> u8 needs { std.sys.Host, std.os.Libc, Machine, Posix } fails { Failure } {
+    let home: str = home_dir()
+    find_server(home, target)?
+    let args: Vec<str> = ["run", "--stop-on-disconnect", "--runs", "${options.runs}", "--warmup", "${options.warmup}"]
+    if options.timeout is .Some((_, words)) {
+        args.push("--timeout")
+        args.push(words.clone())
+    }
+    let errors: RemoteErrors = RemoteErrors {
+        tag: if options.report is .None { .None } else { .Some("__SPO2_REPORT_${std.sys.Process.pid()}_${std.sys.Clock.wall().ns}__") },
+    }
+    if errors.tag is .Some(tag) {
+        args.push("--report-tag")
+        args.push(tag.clone())
+    }
+    args.push("--")
+    for word in options.command { args.push(word.clone()) }
+
+    let signals = std.sys.Signals.open([std.sys.Signal.Int, std.sys.Signal.Term, std.sys.Signal.Hup]) catch {
+        std.sys.IoError { kind, .. } => fail Failure.nothing("can't watch signals: ${std.sys.IoKind.message(kind)}"),
+    }
+    defer { let _ = try std.sys.Signals.close(move signals) }
+    let child = start_ssh(home, ["--", target.clone(), remote_script(args, options.dir)], .Inherit, .Inherit)?
+    let pid: i32 = std.sys.IoChild.pid(child).to_i32()
+
+    let received: i32 = 0
+    let received_at: u64 = 0
+    let unread = std.bytes.Bytes.new()
+    let open: bool = true
+    while true {
+        if received == 0 && (std.sys.Signals.try_recv(signals) catch { std.sys.IoError { .. } => .None }) is .Some(sig) {
+            received = sig.number()
+            received_at = std.sys.Clock.now()
+            let _ = Posix.kill(pid, SIGTERM)
+        }
+        if received != 0 && advance(std.sys.Clock.now(), received_at) > 500_000_000 { let _ = Posix.kill(pid, SIGKILL) }
+        if open {
+            // It says 0 at the end of the stream, and fails when nothing came in time.
+            open = (std.sys.IoChild.read_stderr_within(mut child, mut unread, 20_000_000) catch {
+                std.sys.IoError { kind, .. } => if kind is .TimedOut { 1u64 } else { 0u64 },
+            }) > 0
+            while true {
+                let at: u64 = std.bytes.find_byte(unread.view_of(), 0, unread.len(), '\n')
+                if at == unread.len() { break }
+                errors.take(unread.view_range(0, at + 1))
+                unread.consume(at + 1)
+            }
+            if !open && !unread.is_empty() { errors.take(unread.view_of()) }
+        } else if (std.sys.IoChild.wait_within(mut child, 20_000_000) catch { std.sys.IoError { .. } => break }) is .Some(_) {
+            break
+        }
+    }
+    let status: std.sys.Exit = std.sys.IoChild.close_exit(move child) catch { std.sys.IoError { .. } => .Unknown }
+    if received != 0 { return (128 + received).to_u8() }
+
+    let code: u8 = if status is .Code { code: ended } { ended } else { 255 }
+    if code == 127 && errors.text.contains(NO_SPO2) { fail not_installed(target) }
+    if code == 125 && (errors.text.contains("\"--report-tag\"") || errors.text.contains("\"--stop-on-disconnect\"")) {
+        fail Failure.nothing("$target has an older spo2 that doesn't support remote runs. Update spo2 on $target.")
+    }
+    if code == 255 && !errors.command_failed_255 { fail ssh_failure(target, errors.text) }
+    if options.report is .Some(file) {
+        let .Some(text) = errors.report else {
+            std.sys.Stdio.eprintln("spo2: no report received from $target")
+            return code
+        }
+        let report: Report = std.json.decode<Report>(text) catch {
+            std.json.Bad { .. } => {
+                std.sys.Stdio.eprintln("spo2: can't read report from $target")
+                return code
+            }
+        }
+        check_schema(report.schema.to_u64(), target)?
+        report.server = .Some(target.clone())
+        write_report(file, report)
+    }
+    code
 }
 
 /// Sums over the whole Mac, a sample at a time.
@@ -205,7 +338,7 @@ priv fn measure(options: RunOptions, mut st: State) -> Cost needs { std.sys.Host
     let cmd: std.sys.Command = std.sys.Command {
         program: options.command[0].clone(),
         args: options.command.slice(1, options.command.len()),
-        cwd: "",
+        cwd: if options.dir is .Some(folder) { folder.clone() } else { "" },
         stdout: .Inherit,
         stderr: .Inherit,
         timeout_ns: 0,
@@ -214,7 +347,7 @@ priv fn measure(options: RunOptions, mut st: State) -> Cost needs { std.sys.Host
         stdin: .Inherit,
         stdout: .Inherit,
         stderr: .Inherit,
-        own_group: false,
+        own_group: options.stop_on_disconnect,
         reset_sigpipe: true,
         detached: false,
     }
@@ -245,6 +378,7 @@ priv fn measure(options: RunOptions, mut st: State) -> Cost needs { std.sys.Host
     let samples: u32 = 0
     let sampled: u64 = began
     let timed_out: Option<u64> = .None
+    let stopped: Option<u64> = .None
     let killed: bool = false
     let ended: u64 = began
     while true {
@@ -264,22 +398,43 @@ priv fn measure(options: RunOptions, mut st: State) -> Cost needs { std.sys.Host
             mac.add(snap, since_sample.to_f64() / 1_000_000_000.0)
             sampled = std.sys.Clock.now()
         }
-        if options.timeout_ns is .Some(most) && advance(now, began) > most {
+        if options.stop_on_disconnect && (stopped is .Some(_) || disconnected() || watch.received != 0) {
+            let since: u64 = if stopped is .Some(at) {
+                at
+            } else {
+                end_tree(options, pid, tree, SIGTERM)
+                let at: u64 = std.sys.Clock.now()
+                stopped = .Some(at)
+                at
+            }
+            if !killed && advance(std.sys.Clock.now(), since) > 2_000_000_000 {
+                killed = true
+                end_tree(options, pid, tree, SIGKILL)
+            }
+        }
+        if options.timeout is .Some((most, _)) && advance(now, began) > most {
             let since: u64 = if timed_out is .Some(at) {
                 at
             } else {
-                end_tree(tree, SIGTERM)
+                end_tree(options, pid, tree, SIGTERM)
                 let at: u64 = std.sys.Clock.now()
                 timed_out = .Some(at)
                 at
             }
             if !killed && advance(std.sys.Clock.now(), since) > 5_000_000_000 {
                 killed = true
-                end_tree(tree, SIGKILL)
+                end_tree(options, pid, tree, SIGKILL)
             }
         }
     }
     tree.finish_root()
+    if options.stop_on_disconnect && (stopped is .Some(_) || disconnected() || watch.received != 0) {
+        tree.update(Machine.processes())
+        end_tree(options, pid, tree, SIGTERM)
+        std.sys.Clock.sleep(std.time.millis(100))
+        tree.update(Machine.processes())
+        end_tree(options, pid, tree, SIGKILL)
+    }
     let after: Vec<Process> = Machine.processes()
     // Too short a stretch says nothing about a rate.
     let tail_ns: u64 = advance(std.sys.Clock.now(), sampled)
@@ -313,7 +468,7 @@ priv fn measure(options: RunOptions, mut st: State) -> Cost needs { std.sys.Host
     let signalled: bool = watch.received != 0
     let cut_short: Option<str> = if timed_out is .Some(_) {
         .Some("timeout")
-    } else if signalled || status > 128 {
+    } else if stopped is .Some(_) || signalled || status > 128 {
         .Some("signal")
     } else {
         .None
@@ -359,7 +514,13 @@ priv fn measure(options: RunOptions, mut st: State) -> Cost needs { std.sys.Host
     }
 }
 
-priv fn end_tree(tree: Tree, sig: i32) needs { Posix } {
+/// Whether the one who asked for this run is gone.
+priv fn disconnected() -> bool needs { std.os.Libc } { pipe_closed(1) || pipe_closed(2) }
+
+/// Signals the command and all it started. With a group of its own, that is signalled too, which
+/// reaches what the tree has yet to see.
+priv fn end_tree(options: RunOptions, root: i32, tree: Tree, sig: i32) needs { Posix } {
+    if options.stop_on_disconnect { let _ = Posix.kill(-root, sig) }
     for p in tree.alive_list() { let _ = Posix.kill(p.pid, sig) }
 }
 

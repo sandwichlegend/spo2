@@ -67,6 +67,11 @@ spo2 skill install                                     # teaches coding agents w
 | `spo2 run -- cargo build` | What did this command cost in time, CPU, memory and energy? |
 | `spo2 compare a.json b.json` | Did a change help? It takes two reports from `spo2 run --runs 5 --report FILE`, and gives no verdict on fewer than 3 runs each. |
 | `spo2 history --since 30m` | What happened earlier? It needs saved history switched on. |
+| `spo2 servers` | Which servers are added? `spo2 servers add NAME` adds an SSH alias or `user@address`, and `remove NAME` removes it. The app shares the list. |
+| `spo2 now --all` | How busy are this computer and every added server? `now --on NAME` asks one, and `history --on NAME` reads its saved history. |
+| `spo2 run --on NAME -- make test` | What does it cost on that server? `--report` writes on this computer. |
+
+A remote `run` copies no files and starts in the server's home folder unless `--dir` says otherwise. Ctrl-C or a lost connection stops the command and its children. Only `spo2 servers add` asks questions, and only in a terminal.
 
 `spo2 run` passes the command's output and exit code through, and reports on stderr. CPU time is exact for every process the command waited for. Memory and energy are sampled, so very short processes can be missed, and the report says when they were. `spo2 skill` prints the [skill](skill/spo2/SKILL.md), and `spo2 skill install --project` puts it in the current project instead of your home folder.
 

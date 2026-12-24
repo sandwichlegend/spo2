@@ -1,0 +1,381 @@
+/// `spo2 servers`: the list of servers in `config.json`, which the app shares.
+namespace engine
+
+priv const MARKER_ICONS: str = "server, desktop, laptop, terminal, cpu, cloud, globe, drive"
+priv const MARKER_COLORS: str = "blue, green, orange, red, purple, teal, yellow, pink"
+
+/// What stands for the server in the menu bar.
+@derive(Eq, std.Json)
+pub struct Marker {
+    pub label: str = ""
+    pub icon: str = "server"
+    @std.Json(omit_empty)
+    pub color: Option<str> = std.Option.None
+}
+
+@derive(Eq, std.Json)
+pub struct ServerEntry {
+    pub name: str
+    pub marker: Marker = Marker {}
+    pub hide_when_offline: bool = false
+}
+
+@derive(std.Json)
+priv struct SavedServers {
+    servers: Vec<ServerEntry> = []
+}
+
+@derive(std.Json)
+priv struct ServersJson {
+    schema: u32
+    servers: Vec<ServerEntry>
+}
+
+/// The host's own name, short enough for the menu bar.
+pub fn default_label(name: str) -> str {
+    let at = std.text.rfind(name, "@") catch { NotFound => return first_chars(name.split(".")[0], name) }
+    let host = name[at + 1..].clone()
+    first_chars(host.split(".")[0], host)
+}
+
+priv fn first_chars(words: str, otherwise: str) -> str {
+    let out: str = ""
+    for c in std.text.chars(if words.is_empty() { otherwise } else { words }) {
+        if std.text.char_count(out) == 10 { break }
+        out.push_char(c)
+    }
+    out
+}
+
+pub fn check_name(name: str) fails { Failure } {
+    if name.is_empty() { fail Failure.misuse("server name can't be empty") }
+    // `ssh` would read it as an option.
+    if name.starts_with("-") { fail Failure.misuse("server name \"$name\" can't start with '-'") }
+    for c in std.text.chars(name) {
+        if std.text.is_whitespace(c) || c < 32 || (c >= 127 && c < 160) {
+            fail Failure.misuse("server name \"$name\" can't contain spaces or control characters")
+        }
+    }
+}
+
+/// The saved servers. One marker this version doesn't know makes the whole list unreadable.
+pub fn load_servers(home: str) -> Vec<ServerEntry> needs { std.sys.Fs, Machine } {
+    let .Some(text) = read_optional_text(config_path(home)) else { return [] }
+    let saved = std.json.decode<SavedServers>(text) catch { std.json.Bad { .. } => return [] }
+    let out: Vec<ServerEntry> = []
+    for server in saved.servers {
+        if !MARKER_ICONS.split(", ").contains(server.marker.icon) { return [] }
+        if server.marker.color is .Some(color) && !MARKER_COLORS.split(", ").contains(color) { return [] }
+        if (try check_name(server.name)).ok() is .None { continue }
+        let kept = server.clone()
+        kept.marker.label = label_or_default(kept)
+        out.push(kept)
+    }
+    out
+}
+
+priv fn label_or_default(server: ServerEntry) -> str {
+    let label = server.marker.label.trim()
+    if label.is_empty() { default_label(server.name) } else { label }
+}
+
+pub fn find_server(home: str, name: str) needs { std.sys.Fs, Machine } fails { Failure } {
+    check_name(name)?
+    for server in load_servers(home) { if server.name == name { return } }
+    fail Failure.nothing("no server \"$name\". Add it with: spo2 servers add $name")
+}
+
+/// Saves the list and leaves every other setting as it was. What the menu bar showed of `removed`
+/// goes too.
+priv fn save_servers(home: str, list: Vec<ServerEntry>, removed: Option<str>) needs { std.sys.Fs, std.os.Libc, Machine } fails { std.sys.IoError } {
+    let path = config_path(home)
+    let text = std.sys.Fs.read_text(path) catch {
+        std.sys.IoError { kind, path: at } => if kind is .NotFound { "" } else { fail std.sys.IoError { kind, path: at } },
+        std.Malformed { .. } => fail std.sys.IoError { kind: .Invalid, path },
+    }
+    let config = std.json.decode<std.json.Value>(text) catch { std.json.Bad { .. } => std.json.object().finish() }
+    if removed is .Some(gone) && (try std.json.Value.get(config, "items")).ok() is .Some(.List { items }) {
+        let left: buf<std.json.Value> = std.buf.new()
+        for i in 0..items.len() {
+            let on = (try std.json.Value.get(items[i], "server")).ok()
+            if on != .Some(std.json.Value.Str { value: gone.clone() }) { left.push(items[i].clone()) }
+        }
+        config = with_member(config, "items", std.json.Value.List { items: left })
+    }
+    let servers = std.json.decode<std.json.Value>(std.json.encode(list)) catch { std.json.Bad { .. } => std.json.Value.Null }
+    let saved = "${std.json.encode_pretty(with_sorted_keys(with_member(config, "servers", servers)))}\n"
+    replace_private(Machine.data_dir(home), path, "config.part", std.bytes.of_str(saved).view_of())?
+}
+
+/// The app writes its settings with the keys in this order, so the file doesn't change shape.
+priv fn with_sorted_keys(v: std.json.Value) -> std.json.Value {
+    match v {
+        .Object { keys, values } => {
+            let order: Vec<u64> = []
+            for i in 0..keys.len() { order.push(i) }
+            order.sort_by { a, b => std.Ord.cmp(keys[a], keys[b]) }
+            let out = std.json.object()
+            for i in order { out.push(keys[i].clone(), with_sorted_keys(values[i])) }
+            out.finish()
+        }
+        .List { items } => {
+            let out: buf<std.json.Value> = std.buf.new()
+            for i in 0..items.len() { out.push(with_sorted_keys(items[i])) }
+            std.json.Value.List { items: out }
+        }
+        _ => v.clone(),
+    }
+}
+
+/// The names in `~/.ssh/config` that stand for one server.
+pub fn ssh_config_hosts(home: str) -> Vec<str> needs { std.sys.Fs } {
+    let folder = std.path.join(home, ".ssh")
+    let hosts: Vec<str> = []
+    let seen: Vec<str> = []
+    collect_ssh_hosts(std.path.join(folder, "config"), home, mut seen, mut hosts)
+    hosts
+}
+
+priv fn collect_ssh_hosts(file: str, home: str, mut seen: Vec<str>, mut hosts: Vec<str>) needs { std.sys.Fs } {
+    let real = std.sys.Fs.resolve(file) catch { std.sys.IoError { .. } => return }
+    if seen.contains(real) { return }
+    seen.push(real)
+    let .Some(text) = read_optional_text(file) else { return }
+    for line in std.text.lines(text) {
+        let words = std.text.split_whitespace(line.split("#")[0])
+        if words.is_empty() { continue }
+        let keyword = std.text.ascii_lower_str(words[0])
+        for pattern in words.slice(1, words.len()) {
+            if keyword == "include" {
+                for more in included_files(pattern, home) { collect_ssh_hosts(more, home, mut seen, mut hosts) }
+            } else if keyword == "host" {
+                let one = !pattern.starts_with("!") && !pattern.starts_with("-") && !pattern.contains("*") && !pattern.contains("?") && !pattern.contains("[")
+                if one && !hosts.contains(pattern) { hosts.push(pattern.clone()) }
+            }
+        }
+    }
+}
+
+/// `*` and `?` count in the file's name alone.
+priv fn included_files(pattern: str, home: str) -> Vec<str> needs { std.sys.Fs } {
+    let path: str = if pattern.starts_with("~/") { std.path.join(home, pattern[2..].clone()) }
+        else if pattern.starts_with("/") { pattern.clone() }
+        else { std.path.join(std.path.join(home, ".ssh"), pattern) }
+    let name = std.path.file_name(path) catch { NotFound => return [] }
+    if !name.contains("*") && !name.contains("?") { return [path] }
+    let folder = std.path.parent(path) catch { NotFound => return [] }
+    let out: Vec<str> = []
+    for entry in std.sys.Fs.list(folder) catch { std.sys.IoError { .. } => return [] } {
+        if wildcard_match(name, entry.name) { out.push(std.path.join(folder, entry.name)) }
+    }
+    out
+}
+
+priv fn wildcard_match(pattern: str, name: str) -> bool {
+    if pattern.is_empty() { return name.is_empty() }
+    if pattern.starts_with("*") {
+        return wildcard_match(pattern[1..], name) || (!name.is_empty() && wildcard_match(pattern, name[1..]))
+    }
+    !name.is_empty() && (pattern.byte(0) == '?' || pattern.byte(0) == name.byte(0)) && wildcard_match(pattern[1..], name[1..])
+}
+
+pub fn servers_cmd(args: Vec<str>) -> u8 needs { std.sys.Host, std.os.Libc, Machine, Posix } fails { Failure } {
+    if args.is_empty() || args[0].starts_with("-") { return list_servers(args)? }
+    let rest = args.slice(1, args.len())
+    if args[0] == "add" { return add_server(rest)? }
+    if args[0] == "remove" { return remove_server(rest)? }
+    fail Failure.misuse("unknown servers subcommand \"${args[0]}\". Try: spo2 servers, spo2 servers add NAME, or spo2 servers remove NAME")
+}
+
+priv fn list_servers(rest: Vec<str>) -> u8 needs { std.sys.Host, Machine } fails { Failure } {
+    for flag in rest { if flag != "--json" { fail unknown(flag) } }
+    let home = home_dir()
+    let servers = load_servers(home)
+    if !rest.is_empty() {
+        print_json(ServersJson { schema: 1, servers })
+        return 0
+    }
+    if servers.is_empty() {
+        println("No servers added. Add one with: spo2 servers add NAME")
+        let hosts = ssh_config_hosts(home)
+        hosts.truncate(8)
+        if !hosts.is_empty() { println("From ~/.ssh/config: ${std.text.join(hosts, ", ")}") }
+        return 0
+    }
+    let wide: u64 = 6
+    for s in servers { wide = std.num.max(wide, s.name.len()) }
+    for s in servers {
+        let color: str = if s.marker.color is .Some(c) { ", $c" } else { "" }
+        let hide: str = if s.hide_when_offline { " · hide quiet when offline" } else { "" }
+        println("${pad_right(s.name, wide)}  ${s.marker.label} (${s.marker.icon}$color)$hide")
+    }
+    0
+}
+
+priv fn one_of(known: str, word: str, what: str) -> str fails { Failure } {
+    let lower = std.text.ascii_lower_str(word)
+    let none: str = if what == "color" { "none or " } else { "" }
+    if !known.split(", ").contains(lower) { fail Failure.misuse("unknown $what \"$word\". Try ${none}one of: $known") }
+    lower
+}
+
+priv fn ask_yes(question: str) -> bool needs { std.sys.Stdio } fails { Failure } {
+    write_out_str("$question [y/N] ")
+    let typed = std.bytes.Bytes.new()
+    let _ = std.sys.Stdio.read_in(mut typed) catch {
+        std.sys.IoError { kind, .. } => fail Failure.nothing("can't read answer: ${std.sys.IoKind.message(kind)}"),
+    }
+    let answer = std.text.ascii_lower_str(std.text.from_utf8_lossy(typed.view_of()).trim())
+    answer == "y" || answer == "yes"
+}
+
+priv fn add_server(rest: Vec<str>) -> u8 needs { std.sys.Host, std.os.Libc, Machine, Posix } fails { Failure } {
+    let given: Option<str> = .None
+    let label: Option<str> = .None
+    let icon: Option<str> = .None
+    let color: Option<str> = .None
+    let args = Args.new(rest)
+    while args.next() is .Some(arg) {
+        if arg == "--label" { label = .Some(args.value(arg)?) }
+        else if arg == "--icon" { icon = .Some(one_of(MARKER_ICONS, args.value(arg)?, "icon")?) }
+        else if arg == "--color" {
+            let word = args.value(arg)?
+            color = .Some(if std.text.eq_ignore_ascii_case(word, "none") { "" } else { one_of(MARKER_COLORS, word, "color")? })
+        }
+        else if arg.starts_with("-") { fail unknown(arg) }
+        else if given is .Some(_) { fail Failure.misuse("give one server name: spo2 servers add NAME") }
+        else { given = .Some(arg) }
+    }
+    let .Some(name) = given else { fail Failure.misuse("give a server name: spo2 servers add NAME") }
+    check_name(name)?
+
+    let home = home_dir()
+    let (power_step, sample) = set_up_server(home, name)?
+
+    let list = load_servers(home)
+    let at: u64 = 0
+    while at < list.len() && list[at].name != name { at += 1 }
+    let existed = at < list.len()
+    if !existed { list.push(ServerEntry { name: name.clone() }) }
+    if label is .Some(words) { list[at].marker.label = words }
+    if icon is .Some(word) { list[at].marker.icon = word }
+    if color is .Some(word) { list[at].marker.color = if word.is_empty() { .None } else { .Some(word) } }
+    list[at].marker.label = label_or_default(list[at])
+    save_servers(home, list, .None) catch {
+        std.sys.IoError { kind, .. } => fail Failure.nothing("can't save server list: ${std.sys.IoKind.message(kind)}"),
+    }
+
+    let marker: view Marker = list[at].marker
+    let words: str = "${if existed { "Updated" } else { "Added" }} $name (marker: ${marker.label}, ${marker.icon})"
+    if sample is .Some(s) {
+        if s.cpu_usage is .Some(cpu) { words.push(" · CPU ${engine.words.percent(cpu)}") }
+        if s.memory_total > 0 { words.push(" · memory ${engine.words.percent(s.memory_used.to_f32() / s.memory_total.to_f32() * 100.0)}") }
+        if s.cpu_temp is .Some(heat) { words.push(" · ${engine.words.degrees(heat)}") }
+    }
+    println(words)
+    if power_step is .Some(step) {
+        println("Power on $name needs one more step. Run this on $name:")
+        println(step)
+    }
+    0
+}
+
+/// Gets the server to where it answers. In a terminal it asks before it trusts the server or copies
+/// `spo2` there, and does each once. Elsewhere it asks nothing and says what is missing.
+priv fn set_up_server(home: str, name: str) -> (Option<str>, Option<ProbeSample>) needs { std.sys.Host, std.os.Libc, Machine, Posix } fails { Failure } {
+    let asks = std.sys.Stdio.is_tty(0) && std.sys.Stdio.is_tty(1)
+    let trusted = false
+    let installed = false
+    while true {
+        match probe(home, name) {
+            .Untrusted { keys } => {
+                if !asks || trusted {
+                    fail Failure.nothing("$name isn't trusted yet (unknown host key).\n${keys.fingerprint}\nRun spo2 servers add $name in a terminal to trust it.")
+                }
+                println("First contact with $name. Server fingerprint:")
+                for line in std.text.lines(keys.fingerprint) { println("  $line") }
+                if !ask_yes("Trust $name?")? { fail Failure.nothing("not trusted; $name was not added") }
+                trust_host(keys) catch {
+                    std.sys.IoError { kind, .. } => fail Failure.nothing("can't save ${keys.known_hosts}: ${std.sys.IoKind.message(kind)}"),
+                }
+                trusted = true
+            }
+            .Failed { why } => fail Failure.nothing("$name: $why"),
+            .Missing { system } => {
+                if !asks || installed {
+                    fail Failure.nothing("spo2 isn't installed on $name (${system.os} ${system.arch}). Run spo2 servers add $name in a terminal to copy and set it up.")
+                }
+                if !ask_yes("spo2 isn't installed on $name (${system.os} ${system.arch}). Copy it over SSH and set it up?")? {
+                    fail Failure.nothing("spo2 was not installed; $name was not added")
+                }
+                println("Installed ${install_remote(home, name, system)?} on $name.")
+                if system.os == "Linux" { offer_history(home, name)? }
+                installed = true
+            }
+            .Mismatch { system, update_remote, why } => {
+                if !update_remote || !asks || installed { fail Failure.nothing(why) }
+                println(why)
+                if !ask_yes("Copy spo2 $VERSION to $name over SSH?")? { fail Failure.nothing("spo2 on $name was left alone") }
+                println("Updated $name to ${install_remote(home, name, system)?}.")
+                installed = true
+            }
+            .Ready { system, version, outdated, power_step, sample } => {
+                if !outdated || !asks || installed || !ask_yes("$name has spo2 $version (this computer has $VERSION). Update it over SSH?")? {
+                    return (power_step, sample)
+                }
+                println("Updated $name to ${install_remote(home, name, system)?}.")
+                installed = true
+            }
+        }
+    }
+    fail Failure.nothing("$name can't be set up")
+}
+
+priv fn offer_history(home: str, name: str) needs { std.sys.Host, Posix } fails { Failure } {
+    if !ask_yes("Keep 24 hours of history on $name as a background service?")? { return }
+    try {
+        println(finish_remote(name, move start_remote(home, name, ["history", "on"])?)?.trim())
+    } catch {
+        Failure { words, .. } => println("note: couldn't enable history on $name: ${std.text.strip_prefix(words, "$name: ") catch { NotFound => words }}"),
+    }
+}
+
+priv fn remove_server(rest: Vec<str>) -> u8 needs { std.sys.Host, std.os.Libc, Machine } fails { Failure } {
+    if rest.is_empty() { fail Failure.misuse("give a server name: spo2 servers remove NAME") }
+    if rest.len() > 1 { fail unknown(rest[1]) }
+    let name = rest[0].clone()
+    check_name(name)?
+    let home = home_dir()
+    let left: Vec<ServerEntry> = []
+    let found = false
+    for server in load_servers(home) {
+        if server.name == name { found = true } else { left.push(server.clone()) }
+    }
+    if !found { fail Failure.nothing("no server \"$name\"") }
+    save_servers(home, left, .Some(name.clone())) catch {
+        std.sys.IoError { kind, .. } => fail Failure.nothing("can't update server list: ${std.sys.IoKind.message(kind)}"),
+    }
+    println("Removed $name.")
+    0
+}
+
+test "a label is the host's own short name" {
+    assert default_label("alice@build-01.internal") == "build-01"
+    assert default_label("very-long-hostname") == "very-long-"
+    assert default_label(".lan") == ".lan"
+}
+
+test "a name can't become an option or a second word" {
+    check_name("alice@10.0.0.2")?
+    for bad in ["", "-oProxyCommand=id", "two words", "a\nb"] { assert (try check_name(bad)).ok() is .None }
+}
+
+test "stars and question marks match file names" {
+    assert wildcard_match("*.conf", "extra.conf") && wildcard_match("a*b?c", "aXXbYc") && wildcard_match("*", "")
+    assert !wildcard_match("*.conf", "extra.conf.bak") && !wildcard_match("a?", "a")
+}
+
+test "saved settings keep their values and get their keys in order" {
+    let given = std.json.decode<std.json.Value>(r#"{"b":[{"d":1.50,"c":null}],"a":{"z":"é","y":[]}}"#)?
+    assert std.json.encode(with_sorted_keys(given)) == r#"{"a":{"y":[],"z":"é"},"b":[{"c":null,"d":1.50}]}"#
+}
