@@ -31,6 +31,7 @@ unsafe extern "C" {
 pub enum Face {
     System = 0,
     Geneva = 1,
+    LucidaGrande = 2,
 }
 
 #[derive(Clone, Copy)]

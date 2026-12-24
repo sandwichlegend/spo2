@@ -3,21 +3,23 @@
 use rune::{Color, El, Shape, Tx, col, el, row, text};
 use rune_kit::{Kit, Slider};
 
-use super::Ui;
+use super::{Ui, aqua};
 use super::parts::{button, choice, choices, note, section, toggle};
 use super::platinum::bevel;
 use super::skin::{Skin, hex};
 use crate::config::{Flavor, HISTORY_HOURS, INTERVALS, Theme};
 use crate::frame::{HISTORY, duration, hours};
 
-const THUMB: (f32, f32) = (176.0, 116.0);
+/// Four fit side by side in every theme's window.
+const THUMB: (f32, f32) = (140.0, 116.0);
 
 impl Theme {
     fn about(self) -> &'static str {
         match self {
             Theme::Native => "Follows light and dark",
-            Theme::Bondi => "Translucent, like the 1998 iMac",
-            Theme::Classic => "Mac OS 8, always light",
+            Theme::Bondi => "Like the 1998 iMac",
+            Theme::Aqua => "Mac OS X 10.4 Tiger",
+            Theme::Classic => "Mac OS 8",
         }
     }
 }
@@ -172,7 +174,7 @@ pub fn page(ui: &Ui, skin: &Skin, dark: bool, accent: Color) -> El {
 fn sample(skin: &Skin, of: &Skin, on: bool) -> El {
     let (theme, classic) = (of.theme, of.classic_look());
     let ring = if skin.classic_look() { Color::BLACK } else { skin.accent };
-    let round = if classic { 0.0 } else { 9.0 };
+    let round = if classic { 0.0 } else { of.corner().min(9.0) };
     col()
         .key(theme.name())
         .role("radio")
@@ -190,7 +192,11 @@ fn sample(skin: &Skin, of: &Skin, on: bool) -> El {
                     .radius(round)
                     .clip_rounded(round)
                     .border(if classic { 0.0 } else { 1.0 }, skin.hairline)
-                    .shape(if classic { platinum_thumbnail() } else { thumbnail(of) }),
+                    .shape(match theme {
+                        Theme::Aqua => aqua::thumbnail([THUMB.0, THUMB.1], &LINE),
+                        Theme::Classic => platinum_thumbnail(),
+                        Theme::Native | Theme::Bondi => thumbnail(of),
+                    }),
             ),
         )
         .child(text(theme.name()).key("name").pt(9.0).font(skin.strong()).color(skin.text).a11y_hidden())
@@ -219,8 +225,9 @@ fn thumbnail(of: &Skin) -> Shape {
         shape = shape.rounded_rect([7.0, y, 4.0, 4.0], 1.5, of.accent).rounded_rect([14.0, y + 0.5, 16.0, 3.0], 1.5, of.text.alpha(0.45));
     }
     shape = shape.rounded_rect([51.0, 7.0, 30.0, 4.0], 2.0, of.text.alpha(0.7));
+    let wide = ((w - 62.0) / 2.0).floor();
     for (i, series) in [0, 1, 0, 2].into_iter().enumerate() {
-        let [x, y, wide, tall] = [51.0 + 61.0 * (i % 2) as f32, 18.0 + 48.0 * (i / 2) as f32, 57.0, 44.0];
+        let [x, y, tall] = [51.0 + (wide + 4.0) * (i % 2) as f32, 18.0 + 48.0 * (i / 2) as f32, 44.0];
         let floor = y + tall - 1.0;
         let points: Vec<[f32; 2]> = LINE.iter().cycle().skip(i * 5).take(12).enumerate().map(|(n, v)| [x + 0.5 + (wide - 1.0) * n as f32 / 11.0, floor - 3.0 - v * 18.0]).collect();
         let mut area = points.clone();
@@ -250,12 +257,13 @@ fn platinum_thumbnail() -> Shape {
         let y = 25.0 + 10.0 * i as f32;
         shape = shape.rect([13.0, y, 5.0, 5.0], hex([0x6699cc, 0x666666, 0xcc3333, 0x339933, 0xcc5500, 0x3366cc][i])).rect([21.0, y + 1.0, 16.0, 2.0], if i == 0 { Color::WHITE } else { Color::BLACK });
     }
+    let wide = ((w - 68.0) / 2.0).floor();
     for i in 0..4 {
-        let [x, y, wide, tall] = [52.0 + 59.0 * (i % 2) as f32, 22.0 + 44.0 * (i / 2) as f32, 54.0, 39.0];
+        let [x, y, tall] = [52.0 + (wide + 5.0) * (i % 2) as f32, 22.0 + 44.0 * (i / 2) as f32, 39.0];
         shape = bevel(bevel(shape, [x + 1.0, y + 1.0, wide, tall], Color::WHITE, Color::WHITE), [x, y, wide, tall], hex(0x888888), hex(0x888888));
         shape = shape.rect([x + 5.0, y + 5.0, 16.0, 6.0], Color::BLACK).rect([x + 5.0, y + 15.0, wide - 10.0, 19.0], Color::BLACK).rect([x + 6.0, y + 16.0, wide - 12.0, 17.0], Color::WHITE);
         for column in 0..(wide - 12.0) as usize {
-            let tall = (LINE[(column * 12 / 42 + i * 5) % 12] * 15.0).round();
+            let tall = (LINE[(column * 12 / (wide as usize - 12) + i * 5) % 12] * 15.0).round();
             let at = x + 6.0 + column as f32;
             shape = shape.rect([at, y + 33.0 - tall, 1.0, tall], hex(0xccccff)).rect([at, y + 33.0 - tall, 1.0, 1.0], hex(0x333399));
         }

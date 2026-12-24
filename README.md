@@ -2,7 +2,7 @@
 
 An open-source system monitor for the Mac menu bar and desktop. It shows CPU per core, GPU, memory, clocks, temperatures, power, fans, network, disk, battery and the busiest processes.
 
-You build your own menu bar item. Choose components, drag them into order and pick a look for each one. There are two themes. One is a Mac app of today, light or dark. The other is a Mac app of 1998.
+You build your own menu bar item. Choose components, drag them into order and pick a look for each one. There are four themes. macOS is a Mac app of today, light or dark. Bondi is translucent, in the colors of the first iMacs. Aqua is Mac OS X 10.4 Tiger. Classic is Mac OS 8.
 
 | macOS | Classic |
 | --- | --- |

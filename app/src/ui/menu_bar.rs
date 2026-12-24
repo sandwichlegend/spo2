@@ -34,21 +34,21 @@ fn picture(skin: &Skin, preview: &Preview) -> El {
 }
 
 /// What marks the picked component, in the row and in the preview: lavender in Classic, a tint of
-/// the accent in macOS. The row's weight says it too.
+/// the accent in macOS and Aqua. The row's weight says it too.
 fn picked(skin: &Skin, on: bool) -> Color {
     match skin.theme {
         _ if !on => Color::TRANSPARENT,
         Theme::Classic => Color::srgb(0xccccff),
         Theme::Native => skin.accent.alpha(0.16),
-        Theme::Bondi => skin.track,
+        Theme::Bondi | Theme::Aqua => skin.track,
     }
 }
 
 /// The components as the menu bar draws them. Quiet ones are faint, and pressing one picks it.
 fn preview(ui: &Ui, skin: &Skin) -> El {
     let mut strip = row().key("strip").h(34.0).px(10.0).center_y().gap(1.0).radius(skin.corner().min(9.0)).fill(skin.track);
-    if skin.classic_look() {
-        strip = strip.fill(Color::WHITE).border(1.0, Color::BLACK);
+    if skin.framed() {
+        strip = strip.fill(Color::WHITE).border(1.0, if skin.classic_look() { Color::BLACK } else { skin.hairline });
     }
     for (at, (item, preview)) in ui.config.items.iter().zip(&ui.items).enumerate() {
         strip = strip.child(

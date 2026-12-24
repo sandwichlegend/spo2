@@ -4,9 +4,10 @@ use std::f32::consts::{FRAC_PI_2, PI, TAU};
 
 use rune::{Color, El, LineCap, Shape, ShapeGradient, Tx, col, el, row, text};
 
-use super::Ui;
+use super::{Ui, aqua};
 use super::platinum::{column, well};
 use super::skin::{Skin, hex};
+use crate::config::Theme;
 use crate::engine::{Core, known};
 use crate::frame::{HISTORY, Series, ghz, scale};
 use crate::history::Minute;
@@ -66,7 +67,11 @@ fn points_back(x: f32, width: f32, count: usize) -> usize {
 fn plot(skin: &Skin, key: &'static str, lines: Vec<Vec<f32>>, bounds: (f32, f32), span: usize, back: Option<usize>, fit: Fit) -> El {
     let look = *skin;
     el().key(key).w_full().shape_with(move |size, _| {
-        if look.classic_look() { stepped(size, &lines, bounds, span, back, fit) } else { smooth(&look, size, &lines, bounds, span, back, fit) }
+        match look.theme {
+            Theme::Aqua => aqua::blocks(size, &lines, bounds, span, back),
+            Theme::Classic => stepped(size, &lines, bounds, span, back, fit),
+            Theme::Native | Theme::Bondi => smooth(&look, size, &lines, bounds, span, back, fit),
+        }
     })
 }
 
@@ -156,7 +161,7 @@ fn stepped([w, h]: [f32; 2], lines: &[Vec<f32>], (low, high): (f32, f32), span: 
 }
 
 /// Each line's reading `back` points ago, for those that have one.
-fn then(lines: &[Vec<f32>], back: usize) -> Vec<(usize, f32)> {
+pub fn then(lines: &[Vec<f32>], back: usize) -> Vec<(usize, f32)> {
     lines.iter().enumerate().filter_map(|(n, line)| Some((n, line[line.len().checked_sub(back + 1)?])).filter(|(_, v)| v.is_finite())).collect()
 }
 
@@ -270,14 +275,16 @@ fn arc(centre: [f32; 2], r: f32, from: f32, to: f32) -> Vec<[f32; 2]> {
 
 /// One column per core, grouped by cluster, with each cluster's name and clock.
 pub fn cores(skin: &Skin, cores: &[Core], height: f32) -> El {
-    let (classic, track, fill) = (skin.classic_look(), skin.track, skin.series[0]);
+    let (theme, track, fill) = (skin.theme, skin.track, skin.series[0]);
     let mut groups = row().key("cores").w_full().gap(14.0);
     for cluster in cores.chunk_by(|a, b| a.kind() == b.kind()) {
         let bars = cluster.iter().enumerate().map(|(i, core)| {
             let used = known(core.usage).unwrap_or(0.0).clamp(0.0, 100.0) / 100.0;
             let bar = el().key(format!("core{i}")).grow(1.0).flex_basis(0.0).h(height);
-            if classic {
-                return bar.shape_with(move |size, _| column(Shape::new(), size, used, fill));
+            match theme {
+                Theme::Aqua => return bar.shape_with(move |size, _| aqua::column(size, used)),
+                Theme::Classic => return bar.shape_with(move |size, _| column(Shape::new(), size, used, fill)),
+                Theme::Native | Theme::Bondi => {}
             }
             bar.radius(4.0).clip_rounded(4.0).fill(track).shape_with(move |[w, h], _| {
                 let level = (h * used).round();

@@ -52,19 +52,24 @@ pub enum Theme {
     #[serde(alias = "glass", alias = "mono")]
     Native,
     Bondi,
+    Aqua,
     Classic,
 }
 
 impl Theme {
-    pub const ALL: [Theme; 3] = [Theme::Native, Theme::Bondi, Theme::Classic];
+    pub const ALL: [Theme; 4] = [Theme::Native, Theme::Bondi, Theme::Aqua, Theme::Classic];
 
     pub fn name(self) -> &'static str {
         match self {
             Theme::Native => "macOS",
             Theme::Bondi => "Bondi",
+            Theme::Aqua => "Aqua",
             Theme::Classic => "Classic",
         }
     }
+
+    /// Whether it draws its own window frame, as the two old ones do.
+    pub fn framed(self) -> bool { matches!(self, Theme::Aqua | Theme::Classic) }
 }
 
 /// The colours the Bondi theme's plastic comes in, named as Apple named the iMac's.

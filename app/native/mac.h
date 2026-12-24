@@ -2,7 +2,7 @@
 #include <stddef.h>
 #include <stdint.h>
 
-enum { SPO2_SYSTEM = 0, SPO2_GENEVA = 1 };
+enum { SPO2_SYSTEM = 0, SPO2_GENEVA = 1, SPO2_LUCIDA_GRANDE = 2 };
 
 double spo2_text_width(const char *text, double size, int bold, int face);
 void spo2_text_draw(uint8_t *alpha, int width, int height, double scale, double x, double baseline,

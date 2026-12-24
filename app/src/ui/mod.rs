@@ -1,5 +1,6 @@
 //! What the popover and the window share: their state, theme and building blocks.
 
+mod aqua;
 mod charts;
 mod general;
 mod icons;
@@ -136,13 +137,13 @@ impl Preview {
 }
 
 impl Theme {
-    /// How macOS should draw what it draws in the window. Classic is always light, and white text
+    /// How macOS should draw what it draws in the window. The old themes are always light, and white text
     /// needs dark glass behind it.
     pub fn scheme(self) -> ColorScheme {
         match self {
             Theme::Native => ColorScheme::System,
             Theme::Bondi => ColorScheme::Dark,
-            Theme::Classic => ColorScheme::Light,
+            Theme::Aqua | Theme::Classic => ColorScheme::Light,
         }
     }
 }
@@ -274,7 +275,7 @@ impl Ui {
     fn set_theme(&mut self, theme: Theme, tx: &mut Tx) {
         self.edit(|config| config.theme = theme);
         tx.set_color_scheme(theme.scheme());
-        mac::square_window(theme == Theme::Classic);
+        mac::square_window(theme.framed());
     }
 
     /// Draws what the settings page shows with the real menu bar renderer.

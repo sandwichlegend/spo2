@@ -1,5 +1,6 @@
-//! The two themes: each one's colours, type and measures. The shapes they give to surfaces and
-//! controls are in `parts` and `charts`, and Classic's window frame is in `platinum`.
+//! The themes: each one's colours, type and measures. The shapes they give to surfaces and
+//! controls are in `parts` and `charts`, and the two old window frames are in `aqua` and
+//! `platinum`.
 
 use rune::tok::Family;
 use rune::{Color, TextStyle};
@@ -10,6 +11,7 @@ use crate::config::{Config, Theme};
 /// San Francisco, by the name inside its font file. It falls back to Rune's own sans.
 const SYSTEM: Family = Family::Named(".SF NS, System Font");
 const GENEVA: Family = Family::Named("Geneva");
+const LUCIDA_GRANDE: Family = Family::Named("Lucida Grande");
 /// The font of Mac OS 8's own titles and buttons.
 const CHICAGO: Family = Family::Named("ChicagoFLF");
 
@@ -20,7 +22,7 @@ pub struct Skin {
     pub dark: bool,
     /// What the window is made of, when that isn't a plain colour.
     pub plastic: Option<Plastic>,
-    /// Whether the window is the one in use. Both themes go quiet when it isn't.
+    /// Whether the window is the one in use. The themes go quiet when it isn't.
     pub active: bool,
     /// Behind everything.
     pub window: Color,
@@ -53,13 +55,14 @@ impl Skin {
             Theme::Native if dark => Self::native_dark(accent),
             Theme::Native => Self::native_light(accent),
             Theme::Bondi => Self::bondi(Plastic::new(config.flavor, dark, config.translucency)),
+            Theme::Aqua => Self::aqua(),
             Theme::Classic => Self::classic(),
         }
     }
 
     /// The popover's version. In the macOS theme it lies on a system material, not on a window.
     pub fn floating(self) -> Self {
-        if self.classic_look() { self } else { Self { window: Color::TRANSPARENT, active: true, ..self } }
+        if self.framed() { self } else { Self { window: Color::TRANSPARENT, active: true, ..self } }
     }
 
     fn native_light(accent: Color) -> Self {
@@ -132,6 +135,30 @@ impl Skin {
         }
     }
 
+    /// Mac OS X 10.4: pinstripes and blue gel.
+    fn aqua() -> Self {
+        Self {
+            theme: Theme::Aqua,
+            dark: false,
+            plastic: None,
+            active: true,
+            window: hex(0xeeeeee),
+            card: hex(0xe6e6e6),
+            hairline: hex(0xb2b2b2),
+            text: Color::BLACK,
+            dim: hex(0x4c4c4c),
+            track: hex(0xd4e2f6),
+            hover: Color::BLACK.alpha(0.04),
+            raised: Color::WHITE,
+            series: [hex(0x4a92e8), hex(0xf08a24), hex(0x58ad32)],
+            accent: hex(0x3875d7),
+            on_accent: Color::WHITE,
+            good: hex(0x006e14),
+            warn: hex(0x8a5a00),
+            bad: hex(0xb81400),
+        }
+    }
+
     /// Platinum, the look of Mac OS 8 and 9: grey, bevelled, with lavender for what is selected.
     fn classic() -> Self {
         Self {
@@ -157,11 +184,17 @@ impl Skin {
     }
 
     pub fn classic_look(&self) -> bool { self.theme == Theme::Classic }
+    pub fn aqua_look(&self) -> bool { self.theme == Theme::Aqua }
+    pub fn framed(&self) -> bool { self.theme.framed() }
+
+    /// What a graph draws its series in, for the legends beside one.
+    pub fn plotted(&self) -> [Color; 3] { if self.aqua_look() { super::aqua::INKS.map(hex) } else { self.series } }
 
     pub fn font(&self, size: f32, weight: f32) -> TextStyle {
         match self.theme {
             // Geneva has one weight, and a made-up bold would smear it.
             Theme::Classic => TextStyle::new(size, 400.0).family(GENEVA),
+            Theme::Aqua => TextStyle::new(size, if weight < 600.0 { 400.0 } else { 700.0 }).family(LUCIDA_GRANDE),
             Theme::Native | Theme::Bondi => TextStyle::new(size, weight).family(SYSTEM).features("'tnum' 1"),
         }
     }
@@ -170,18 +203,26 @@ impl Skin {
     pub fn display(&self, size: f32, weight: f32) -> TextStyle {
         match self.theme {
             Theme::Classic => TextStyle::new(size, 400.0).family(CHICAGO),
+            // Tiger set its headings and buttons in the plain weight.
+            Theme::Aqua => self.font(size, 400.0),
             Theme::Native | Theme::Bondi => self.font(size, weight).tracking(if size > 20.0 { -0.3 } else { 0.0 }),
         }
     }
 
-    pub fn body(&self) -> TextStyle { self.font(if self.classic_look() { 11.0 } else { 12.0 }, 400.0) }
+    pub fn body(&self) -> TextStyle { self.font(if self.framed() { 11.0 } else { 12.0 }, 400.0) }
     pub fn strong(&self) -> TextStyle {
-        if self.classic_look() { self.display(12.0, 400.0) } else { self.font(12.0, 600.0) }
+        if self.classic_look() { self.display(12.0, 400.0) } else { self.font(if self.aqua_look() { 11.0 } else { 12.0 }, 600.0) }
     }
-    pub fn small(&self) -> TextStyle { self.font(if self.classic_look() { 10.0 } else { 11.0 }, 400.0) }
+    pub fn small(&self) -> TextStyle { self.font(if self.framed() { 10.0 } else { 11.0 }, 400.0) }
 
     /// The corner of a surface. Classic is square.
-    pub fn corner(&self) -> f32 { if self.classic_look() { 0.0 } else { 12.0 } }
+    pub fn corner(&self) -> f32 {
+        match self.theme {
+            Theme::Native | Theme::Bondi => 12.0,
+            Theme::Aqua => 5.0,
+            Theme::Classic => 0.0,
+        }
+    }
 
     /// The space between sections.
     pub fn gap(&self) -> f32 { 12.0 }
@@ -206,7 +247,7 @@ mod tests {
 
     #[test]
     fn text_keeps_its_contrast_on_every_surface() {
-        for (theme, dark) in [(Theme::Native, false), (Theme::Native, true), (Theme::Classic, false)] {
+        for (theme, dark) in [(Theme::Native, false), (Theme::Native, true), (Theme::Aqua, false), (Theme::Classic, false)] {
             let skin = Skin::new(theme, &Config::default(), dark, hex(0x257de0));
             for floating in [false, true] {
                 let skin = if floating { skin.floating() } else { skin };

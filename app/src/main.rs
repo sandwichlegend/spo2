@@ -228,6 +228,15 @@ const SCENES: &[Scene] = &[
     ("bondi-tangerine", |ui| { ui.config.flavor = config::Flavor::Tangerine; theme(ui, Theme::Bondi) }),
     ("bondi-welcome", |ui| { theme(ui, Theme::Bondi); ui.config.save_history = None }),
     ("bondi-general", |ui| { theme(ui, Theme::Bondi); ui.go(Page::General) }),
+    ("aqua", |ui| theme(ui, Theme::Aqua)),
+    ("aqua-cpu", |ui| { theme(ui, Theme::Aqua); ui.go(Page::Cpu) }),
+    ("aqua-memory", |ui| { theme(ui, Theme::Aqua); ui.go(Page::Memory) }),
+    ("aqua-network", |ui| { theme(ui, Theme::Aqua); ui.go(Page::Network) }),
+    ("aqua-recorder", |ui| { theme(ui, Theme::Aqua); ui.go(Page::Recorder) }),
+    ("aqua-menu-bar", |ui| { theme(ui, Theme::Aqua); ui.go(Page::MenuBar) }),
+    ("aqua-general", |ui| { theme(ui, Theme::Aqua); ui.go(Page::General) }),
+    ("aqua-welcome", |ui| { theme(ui, Theme::Aqua); ui.config.save_history = None }),
+    ("aqua-time-travel", |ui| { theme(ui, Theme::Aqua); ui.rewind(Some(21)) }),
     ("classic", |ui| theme(ui, Theme::Classic)),
     ("classic-cpu", |ui| { theme(ui, Theme::Classic); ui.go(Page::Cpu) }),
     ("classic-gpu", |ui| { theme(ui, Theme::Classic); ui.go(Page::Gpu) }),
@@ -359,7 +368,7 @@ fn main() {
         Err(e) => eprintln!("spo2: no menu bar item: {e}"),
     }
     mac::on_outside_click(clicked_outside);
-    mac::square_window(config.theme == Theme::Classic);
+    mac::square_window(config.theme.framed());
     std::thread::Builder::new()
         .name("monitor".into())
         .spawn(move || monitor::run(config, path, inbox, Outputs))

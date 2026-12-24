@@ -19,7 +19,7 @@ pub fn page(ui: &Ui, skin: &Skin, dark: bool, accent: Color) -> El {
     col()
         .key("welcome")
         // A column no wider than is easy to read, in the middle of the window.
-        .w(560.0)
+        .w(668.0)
         .self_center()
         .gap(skin.gap())
         .child(text("Welcome to SpO2").key("title").font(skin.display(26.0, 700.0)).color(skin.text))

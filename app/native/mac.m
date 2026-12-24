@@ -13,6 +13,7 @@ static CTLineRef make_line(const char *text, double size, int bold, int face) {
     NSFontWeight weight = bold ? NSFontWeightSemibold : NSFontWeightMedium;
     NSFont *font = nil;
     if (face == SPO2_GENEVA) font = [NSFont fontWithName:@"Geneva" size:size];
+    if (face == SPO2_LUCIDA_GRANDE) font = [NSFont fontWithName:bold ? @"LucidaGrande-Bold" : @"LucidaGrande" size:size];
     if (font == nil) font = [NSFont monospacedDigitSystemFontOfSize:size weight:weight];
     NSDictionary *attributes = @{
         (__bridge id)kCTFontAttributeName : font,
