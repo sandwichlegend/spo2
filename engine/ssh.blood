@@ -92,6 +92,23 @@ priv fn start_ssh(home: str, last: [str], stdin: std.sys.StdinMode, stdout: std.
     start_tool(std.sys.Env.var_non_empty("SPO2_SSH") ?? "ssh", args, stdin, stdout, "ssh")?
 }
 
+/// Starts `ssh` to run `script` on the server.
+priv fn start_script(home: str, target: str, script: str, stdin: std.sys.StdinMode, stdout: std.sys.Stream) -> std.sys.IoChild needs { std.sys.Host, Posix } fails { Failure } {
+    start_ssh(home, ["--", target.clone(), login_command(script)], stdin, stdout)?
+}
+
+/// Has `sh` run `script`, whatever the login shell is. In single quotes, csh still expands `!` and
+/// rejects new lines, and fish still reads backslashes. So those go as octal, for `printf` to undo.
+priv fn login_command(script: str) -> str {
+    let out: str = r#"exec sh -c 'eval "$(printf %b "$1")"' sh '"#
+    for b in std.bytes.of_str(script).view_of() {
+        if b >= ' ' && b <= '~' && b != '\'' && b != '\\' && b != '!' { out.push_char(std.text.Char(b.to_u32())) }
+        else { out.push("\\0${b / 64}${b / 8 % 8}${b % 8}") }
+    }
+    out.push("'")
+    out
+}
+
 priv fn start_tool(program: str, args: Vec<str>, stdin: std.sys.StdinMode, stdout: std.sys.Stream, name: str) -> std.sys.IoChild needs { std.sys.Process } fails { Failure } {
     let command = std.sys.Command { program: program.clone(), args: args.clone(), cwd: "", stdout: stdout.clone(), stderr: .Capture, timeout_ns: 0 }
     let options = std.sys.SpawnOptions { stdin, stdout: stdout.clone(), stderr: .Capture, own_group: false, reset_sigpipe: true }
@@ -113,7 +130,7 @@ priv fn exit_code(status: std.sys.Exit) -> u8 {
 pub fn shell_quote(word: str) -> str {
     let plain = !word.is_empty()
     for b in std.bytes.of_str(word).view_of() {
-        plain = plain && (std.text.is_ascii_alnum(b) || b == '-' || b == '_' || b == '.' || b == '/' || b == ':' || b == '+' || b == '=' || b == ',' || b == '@' || b == '%')
+        plain = plain && (std.text.is_ascii_alnum(b) || b == '-' || b == '_' || b == '.' || b == '/' || b == ':' || b == '+' || b == ',' || b == '@' || b == '%')
     }
     if plain { word.clone() } else { "'${word.replace("'", "'\\''")}'" }
 }
@@ -135,23 +152,60 @@ pub fn remote_script(args: [str], dir: Option<str>) -> str {
 
 /// Why `ssh` failed, or none when all it lacks is the user's trust in the server's key.
 priv fn ssh_trouble(stderr: str) -> Option<str> {
-    let lower = std.text.ascii_lower_str(stderr)
-    let changed = lower.contains("remote host identification has changed") || lower.contains("offending ")
-        || (lower.contains("host key for") && lower.contains("has changed"))
-    let unknown_key = lower.contains("host key verification failed") || lower.contains("the authenticity of host")
-        || (lower.contains("no ") && lower.contains("host key is known for"))
-    if unknown_key && !changed { return .None }
-    .Some(short_reason(stderr, "can't reach server over SSH"))
+    let lines = telling_lines(stderr)
+    let changed = first_line(lines) { l =>
+        l.contains("remote host identification has changed") || (l.starts_with("offending ") && l.contains(" key"))
+            || (l.contains("host key for") && l.contains("has changed"))
+    }
+    if changed is .Some(_) { return changed }
+    let unknown_key = first_line(lines) { l =>
+        l.contains("host key verification failed") || l.contains("the authenticity of host")
+            || (l.contains("no ") && l.contains("host key is known for"))
+    }
+    if unknown_key is .Some(_) { return .None }
+    let refused = first_line(lines) { l =>
+        l.contains("permission denied (") || l.contains("agent refused operation") || l.contains("signing failed")
+            || l.contains("too many authentication failures") || l.contains("no more authentication methods")
+            || l.contains("authentication failed")
+    }
+    if refused is .Some(_) { return refused }
+    // These name the cause, and ssh prints vaguer lines after them.
+    let cause = first_line(lines) { l =>
+        l.starts_with("ssh: ") || l.contains("open failed: ") || l.contains("bad configuration option")
+    }
+    if cause is .Some(_) { return cause }
+    .Some(if lines.is_empty() { "can't reach server over SSH" } else { lines[lines.len() - 1].clone() })
 }
 
-/// The first line that says something.
-priv fn short_reason(stderr: str, otherwise: str) -> str {
+/// The first line that `tells` when in lower case.
+priv fn first_line(lines: Vec<str>, tells: |str| -> bool) -> Option<str> {
+    for line in lines { if tells(std.text.ascii_lower_str(line)) { return .Some(line.clone()) } }
+    .None
+}
+
+/// Without what ssh prints on connections that work.
+priv fn telling_lines(stderr: str) -> Vec<str> {
+    let out: Vec<str> = []
     for raw in std.text.lines(stderr) {
         let line = std.text.trim_bytes(raw, |b: u8| -> bool { b == '@' || std.text.is_ascii_space(b) })
-        if line.is_empty() || line.starts_with("Warning: Permanently added") || line.starts_with("Pseudo-terminal") { continue }
-        return line
+        if line.is_empty() || line.starts_with("** ") || line.starts_with("Warning: Permanently added") || line.starts_with("Pseudo-terminal") { continue }
+        out.push(line)
     }
-    otherwise.clone()
+    out
+}
+
+/// Why a remote command failed: what `spo2` said there, or else the last line. A server's banner and
+/// its shell's startup files may print before either.
+priv fn short_reason(stderr: str, otherwise: str) -> str {
+    let why: str = otherwise.clone()
+    let from_spo2 = false
+    for line in telling_lines(stderr) {
+        if line.starts_with("spo2: ") {
+            why = line[6..].clone()
+            from_spo2 = true
+        } else if !from_spo2 { why = line.clone() }
+    }
+    why
 }
 
 priv fn ssh_failure(target: str, stderr: str) -> Failure {
@@ -260,7 +314,7 @@ pub fn trust_host(keys: HostKeys) needs { std.sys.Fs, std.os.Libc, Posix } fails
 /// Whether the server can be reached, is trusted and has a `spo2` that fits this one.
 pub fn probe(home: str, target: str) -> Probe needs { std.sys.Host, Posix } {
     try {
-        let out = finish(start_ssh(home, ["--", target.clone(), "$PROBE_SYSTEM$FIND_SPO2$PROBE_SPO2"], .Null, .Capture)?, "ssh")?
+        let out = finish(start_script(home, target, "$PROBE_SYSTEM$FIND_SPO2$PROBE_SPO2", .Null, .Capture)?, "ssh")?
         if out.status is .Code(255) && !out.stdout.contains("__SPO2_SYS__") {
             if ssh_trouble(out.stderr) is .Some(why) { return Probe.Failed { why } }
             return Probe.Untrusted { keys: scan_host_keys(home, target)? }
@@ -333,7 +387,7 @@ pub fn install_remote(home: str, target: str, system: System) -> str needs { std
     let bytes = std.sys.Fs.read(binary) catch {
         std.sys.IoError { kind, .. } => fail Failure.nothing("can't read $binary: ${std.sys.IoKind.message(kind)}"),
     }
-    let child = start_ssh(home, ["--", target.clone(), INSTALL_SPO2], .Pipe, .Capture)?
+    let child = start_script(home, target, INSTALL_SPO2, .Pipe, .Capture)?
     // When the other end stops reading, what it said is worth more than this.
     let _ = try { std.sys.IoChild.write_all(mut child, bytes.view_of())?; true } catch { std.sys.IoError { .. } => false }
     let out = finish(move child, "ssh")?
@@ -344,7 +398,7 @@ pub fn install_remote(home: str, target: str, system: System) -> str needs { std
 }
 
 pub fn start_remote(home: str, target: str, args: [str]) -> std.sys.IoChild needs { std.sys.Host, Posix } fails { Failure } {
-    start_ssh(home, ["--", target.clone(), remote_script(args, .None)], .Null, .Capture)?
+    start_script(home, target, remote_script(args, .None), .Null, .Capture)?
 }
 
 /// What the server's `spo2` printed. Its own failure is passed on with its exit code.
@@ -354,8 +408,7 @@ pub fn finish_remote(target: str, move child: std.sys.IoChild) -> str needs { st
     if code == 0 { return out.stdout }
     if code == 255 { fail ssh_failure(target, out.stderr) }
     if code == 127 && out.stderr.contains(NO_SPO2) { fail not_installed(target) }
-    let why = short_reason(out.stderr, "remote command failed")
-    fail Failure { code, words: "$target: ${std.text.strip_prefix(why, "spo2: ") catch { NotFound => why }}" }
+    fail Failure { code, words: "$target: ${short_reason(out.stderr, "remote command failed")}" }
 }
 
 priv fn not_installed(target: str) -> Failure {
@@ -401,9 +454,11 @@ pub fn with_member(object: std.json.Value, key: str, value: std.json.Value) -> s
 test "words reach the server's shell whole" {
     assert shell_quote("") == "''"
     assert shell_quote("plain-arg_1.2/foo") == "plain-arg_1.2/foo"
+    assert shell_quote("=ls") == "'=ls'"
     assert shell_quote("a'b $$(id) `id`; x\ny") == "'a'\\''b $$(id) `id`; x\ny'"
     let script = remote_script(["run", "--", "echo 'hi $$USER'"], .Some("~/my dir's"))
     assert script.starts_with(r#"cd -- "$HOME/"'my dir'\''s' || "#)
+    assert login_command("a'b\\!\né $$HOME").ends_with(r#"' sh 'a\0047b\0134\0041\0012\0303\0251 $HOME'"#)
     assert script.ends_with(r#"exec "$SPO2" run -- 'echo '\''hi $USER'\'''"#)
 }
 
@@ -413,6 +468,16 @@ test "a key that isn't trusted yet is told from one that changed" {
     assert ssh_trouble(changed) == .Some("WARNING: REMOTE HOST IDENTIFICATION HAS CHANGED!")
     assert ssh_trouble("Warning: Permanently added 'box'\nu@box: Permission denied (publickey).\n") == .Some("u@box: Permission denied (publickey).")
     assert ssh_trouble("") == .Some("can't reach server over SSH")
+}
+
+test "what went wrong is found behind a banner" {
+    let banner = "** WARNING: connection is not using a post-quantum key exchange algorithm.\n*** Authorized use only. Offending users lose access. ***\n"
+    assert ssh_trouble("${banner}Host key verification failed.\n") is .None
+    assert ssh_trouble("${banner}ssh: connect to host box port 22: Connection refused\r\nConnection closed by UNKNOWN port 65535\r\n") == .Some("ssh: connect to host box port 22: Connection refused")
+    assert ssh_trouble("${banner}Timeout, server box not responding.\r\n") == .Some("Timeout, server box not responding.")
+    assert short_reason("${banner}spo2: history is off\n", "failed") == "history is off"
+    assert short_reason("${banner}mkdir: Read-only file system\n", "failed") == "mkdir: Read-only file system"
+    assert short_reason("** WARNING: not post-quantum\n", "failed") == "failed"
 }
 
 test "the side with the older spo2 is the one to update" {

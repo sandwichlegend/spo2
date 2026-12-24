@@ -235,7 +235,7 @@ priv fn run_on(target: str, options: RunOptions) -> u8 needs { std.sys.Host, std
         std.sys.IoError { kind, .. } => fail Failure.nothing("can't watch signals: ${std.sys.IoKind.message(kind)}"),
     }
     defer { let _ = try std.sys.Signals.close(move signals) }
-    let child = start_ssh(home, ["--", target.clone(), remote_script(args, options.dir)], .Inherit, .Inherit)?
+    let child = start_script(home, target, remote_script(args, options.dir), .Inherit, .Inherit)?
     let pid: i32 = std.sys.IoChild.pid(child).to_i32()
 
     let received: i32 = 0

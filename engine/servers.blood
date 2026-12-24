@@ -21,11 +21,6 @@ pub struct ServerEntry {
 }
 
 @derive(std.Json)
-priv struct SavedServers {
-    servers: Vec<ServerEntry> = []
-}
-
-@derive(std.Json)
 priv struct ServersJson {
     schema: u32
     servers: Vec<ServerEntry>
@@ -58,20 +53,57 @@ pub fn check_name(name: str) fails { Failure } {
     }
 }
 
-/// The saved servers. One marker this version doesn't know makes the whole list unreadable.
+/// The whole file, with what this version doesn't know. Only a missing file counts as empty.
+priv fn read_config(home: str) -> std.json.Value needs { std.sys.Fs, Machine } fails { Failure } {
+    let path = config_path(home)
+    let text = std.sys.Fs.read_text(path) catch {
+        std.sys.IoError { kind, .. } => {
+            if kind is .NotFound { return std.json.object().finish() }
+            fail Failure.nothing(std.sys.IoKind.message(kind))
+        }
+        std.Malformed { .. } => fail Failure.nothing("$path is not valid (it isn't UTF-8)"),
+    }
+    let decoded = try std.json.decode<std.json.Value>(text)
+    match decoded {
+        .Ok { value } => {
+            if !(value is .Object { .. }) { fail Failure.nothing("$path is not valid (it isn't an object)") }
+            value.clone()
+        }
+        .Err { error } => fail Failure.nothing("$path is not valid (${error.format_in(std.bytes.of_str(text).view_of())})"),
+    }
+}
+
+priv fn member(object: std.json.Value, key: str) -> Option<std.json.Value> { (try std.json.Value.get(object, key)).ok() }
+
+priv fn text_member(object: std.json.Value, key: str) -> Option<str> {
+    if member(object, key) is .Some(.Str { value }) { .Some(value.clone()) } else { .None }
+}
+
 pub fn load_servers(home: str) -> Vec<ServerEntry> needs { std.sys.Fs, Machine } {
-    let .Some(text) = read_optional_text(config_path(home)) else { return [] }
-    let saved = std.json.decode<SavedServers>(text) catch { std.json.Bad { .. } => return [] }
     let out: Vec<ServerEntry> = []
-    for server in saved.servers {
-        if !MARKER_ICONS.split(", ").contains(server.marker.icon) { return [] }
-        if server.marker.color is .Some(color) && !MARKER_COLORS.split(", ").contains(color) { return [] }
-        if (try check_name(server.name)).ok() is .None { continue }
-        let kept = server.clone()
-        kept.marker.label = label_or_default(kept)
-        out.push(kept)
+    let config = read_config(home) catch { Failure { .. } => return out }
+    if member(config, "servers") is .Some(.List { items }) {
+        for i in 0..items.len() { if read_server(items[i]) is .Some(server) { out.push(server) } }
     }
     out
+}
+
+/// A newer SpO2 may know icons and colors this one doesn't. Those show as the usual ones.
+priv fn read_server(raw: std.json.Value) -> Option<ServerEntry> {
+    let known = raw.clone()
+    if member(raw, "marker") is .Some(marker) && marker is .Object { .. } {
+        if !MARKER_ICONS.split(", ").contains(text_member(marker, "icon") ?? "") {
+            marker = with_member(marker, "icon", std.json.Value.Str { value: "server" })
+        }
+        if !MARKER_COLORS.split(", ").contains(text_member(marker, "color") ?? "") {
+            marker = with_member(marker, "color", std.json.Value.Null)
+        }
+        known = with_member(raw, "marker", marker)
+    }
+    let server = std.json.decode<ServerEntry>(std.json.encode(known)) catch { std.json.Bad { .. } => return .None }
+    if (try check_name(server.name)).ok() is .None { return .None }
+    server.marker.label = label_or_default(server)
+    .Some(server)
 }
 
 priv fn label_or_default(server: ServerEntry) -> str {
@@ -85,26 +117,52 @@ pub fn find_server(home: str, name: str) needs { std.sys.Fs, Machine } fails { F
     fail Failure.nothing("no server \"$name\". Add it with: spo2 servers add $name")
 }
 
-/// Saves the list and leaves every other setting as it was. What the menu bar showed of `removed`
-/// goes too.
-priv fn save_servers(home: str, list: Vec<ServerEntry>, removed: Option<str>) needs { std.sys.Fs, std.os.Libc, Machine } fails { std.sys.IoError } {
-    let path = config_path(home)
-    let text = std.sys.Fs.read_text(path) catch {
-        std.sys.IoError { kind, path: at } => if kind is .NotFound { "" } else { fail std.sys.IoError { kind, path: at } },
-        std.Malformed { .. } => fail std.sys.IoError { kind: .Invalid, path },
-    }
-    let config = std.json.decode<std.json.Value>(text) catch { std.json.Bad { .. } => std.json.object().finish() }
-    if removed is .Some(gone) && (try std.json.Value.get(config, "items")).ok() is .Some(.List { items }) {
-        let left: buf<std.json.Value> = std.buf.new()
+/// Saves `server` in place of the one with its name. Returns whether there was one.
+priv fn save_server(home: str, server: ServerEntry) -> bool needs { std.sys.Fs, std.os.Libc, Machine } fails { Failure } {
+    let config = read_config(home)?
+    let raw = std.json.decode<std.json.Value>(std.json.encode(server)) catch { std.json.Bad { .. } => std.json.Value.Null }
+    let servers: buf<std.json.Value> = std.buf.new()
+    let existed = false
+    if member(config, "servers") is .Some(saved) {
+        let .List { items } = saved else { fail Failure.nothing("\"servers\" in config.json is not a list") }
         for i in 0..items.len() {
-            let on = (try std.json.Value.get(items[i], "server")).ok()
-            if on != .Some(std.json.Value.Str { value: gone.clone() }) { left.push(items[i].clone()) }
+            if !existed && text_member(items[i], "name") == .Some(server.name.clone()) {
+                servers.push(raw.clone())
+                existed = true
+            } else { servers.push(items[i].clone()) }
         }
-        config = with_member(config, "items", std.json.Value.List { items: left })
     }
-    let servers = std.json.decode<std.json.Value>(std.json.encode(list)) catch { std.json.Bad { .. } => std.json.Value.Null }
-    let saved = "${std.json.encode_pretty(with_sorted_keys(with_member(config, "servers", servers)))}\n"
-    replace_private(Machine.data_dir(home), path, "config.part", std.bytes.of_str(saved).view_of())?
+    if !existed { servers.push(raw) }
+    save_config(home, with_member(config, "servers", std.json.Value.List { items: servers }))?
+    existed
+}
+
+/// Takes the server off the list, and what the menu bar showed of it. Returns whether it was there.
+priv fn forget_server(home: str, name: str) -> bool needs { std.sys.Fs, std.os.Libc, Machine } fails { Failure } {
+    let config = read_config(home)?
+    if !drop_named(mut config, "servers", "name", name) { return false }
+    drop_named(mut config, "items", "server", name)
+    save_config(home, config)?
+    true
+}
+
+/// Drops the entries of the list `config` has under `list` whose `key` is `name`. Returns whether any were.
+priv fn drop_named(mut config: std.json.Value, list: str, key: str, name: str) -> bool {
+    let .Some(.List { items }) = member(config, list) else { return false }
+    let left: buf<std.json.Value> = std.buf.new()
+    for i in 0..items.len() {
+        if text_member(items[i], key) != .Some(name.clone()) { left.push(items[i].clone()) }
+    }
+    if left.len() == items.len() { return false }
+    config = with_member(config, list, std.json.Value.List { items: left })
+    true
+}
+
+priv fn save_config(home: str, config: std.json.Value) needs { std.sys.Fs, std.os.Libc, Machine } fails { Failure } {
+    let text = "${std.json.encode_pretty(with_sorted_keys(config))}\n"
+    replace_private(Machine.data_dir(home), config_path(home), "config.part", std.bytes.of_str(text).view_of()) catch {
+        std.sys.IoError { kind, .. } => fail Failure.nothing(std.sys.IoKind.message(kind)),
+    }
 }
 
 /// The app writes its settings with the keys in this order, so the file doesn't change shape.
@@ -252,21 +310,22 @@ priv fn add_server(rest: Vec<str>) -> u8 needs { std.sys.Host, std.os.Libc, Mach
     let home = home_dir()
     let (power_step, sample) = set_up_server(home, name)?
 
-    let list = load_servers(home)
-    let at: u64 = 0
-    while at < list.len() && list[at].name != name { at += 1 }
-    let existed = at < list.len()
-    if !existed { list.push(ServerEntry { name: name.clone() }) }
-    if label is .Some(words) { list[at].marker.label = words }
-    if icon is .Some(word) { list[at].marker.icon = word }
-    if color is .Some(word) { list[at].marker.color = if word.is_empty() { .None } else { .Some(word) } }
-    list[at].marker.label = label_or_default(list[at])
-    save_servers(home, list, .None) catch {
-        std.sys.IoError { kind, .. } => fail Failure.nothing("can't save server list: ${std.sys.IoKind.message(kind)}"),
+    let server = ServerEntry { name: name.clone() }
+    for saved in load_servers(home) {
+        if saved.name == name {
+            server = saved.clone()
+            break
+        }
+    }
+    if label is .Some(words) { server.marker.label = words }
+    if icon is .Some(word) { server.marker.icon = word }
+    if color is .Some(word) { server.marker.color = if word.is_empty() { .None } else { .Some(word) } }
+    server.marker.label = label_or_default(server)
+    let existed = save_server(home, server) catch {
+        Failure { words, .. } => fail Failure.nothing("can't save server list: $words"),
     }
 
-    let marker: view Marker = list[at].marker
-    let words: str = "${if existed { "Updated" } else { "Added" }} $name (marker: ${marker.label}, ${marker.icon})"
+    let words: str = "${if existed { "Updated" } else { "Added" }} $name (marker: ${server.marker.label}, ${server.marker.icon})"
     if sample is .Some(s) {
         if s.cpu_usage is .Some(cpu) { words.push(" · CPU ${engine.words.percent(cpu)}") }
         if s.memory_total > 0 { words.push(" · memory ${engine.words.percent(s.memory_used.to_f32() / s.memory_total.to_f32() * 100.0)}") }
@@ -286,6 +345,7 @@ priv fn set_up_server(home: str, name: str) -> (Option<str>, Option<ProbeSample>
     let asks = std.sys.Stdio.is_tty(0) && std.sys.Stdio.is_tty(1)
     let trusted = false
     let installed = false
+    let said: str = ""
     while true {
         match probe(home, name) {
             .Untrusted { keys } => {
@@ -309,7 +369,7 @@ priv fn set_up_server(home: str, name: str) -> (Option<str>, Option<ProbeSample>
                     fail Failure.nothing("spo2 was not installed; $name was not added")
                 }
                 println("Installed ${install_remote(home, name, system)?} on $name.")
-                if system.os == "Linux" { offer_history(home, name)? }
+                if system.os == "Linux" { said = offer_history(home, name)? }
                 installed = true
             }
             .Mismatch { system, update_remote, why } => {
@@ -321,7 +381,8 @@ priv fn set_up_server(home: str, name: str) -> (Option<str>, Option<ProbeSample>
             }
             .Ready { system, version, outdated, power_step, sample } => {
                 if !outdated || !asks || installed || !ask_yes("$name has spo2 $version (this computer has $VERSION). Update it over SSH?")? {
-                    return (power_step, sample)
+                    // Turning history on there said it too.
+                    return (if power_step is .Some(step) && said.contains(step) { .None } else { power_step }, sample)
                 }
                 println("Updated $name to ${install_remote(home, name, system)?}.")
                 installed = true
@@ -331,13 +392,17 @@ priv fn set_up_server(home: str, name: str) -> (Option<str>, Option<ProbeSample>
     fail Failure.nothing("$name can't be set up")
 }
 
-priv fn offer_history(home: str, name: str) needs { std.sys.Host, Posix } fails { Failure } {
-    if !ask_yes("Keep 24 hours of history on $name as a background service?")? { return }
-    try {
-        println(finish_remote(name, move start_remote(home, name, ["history", "on"])?)?.trim())
-    } catch {
-        Failure { words, .. } => println("note: couldn't enable history on $name: ${std.text.strip_prefix(words, "$name: ") catch { NotFound => words }}"),
+/// Returns what the server said when history went on.
+priv fn offer_history(home: str, name: str) -> str needs { std.sys.Host, Posix } fails { Failure } {
+    if !ask_yes("Keep 24 hours of history on $name as a background service?")? { return "" }
+    let said = try { finish_remote(name, move start_remote(home, name, ["history", "on"])?)?.trim() } catch {
+        Failure { words, .. } => {
+            println("note: couldn't enable history on $name: ${std.text.strip_prefix(words, "$name: ") catch { NotFound => words }}")
+            return ""
+        }
     }
+    println(said)
+    said
 }
 
 priv fn remove_server(rest: Vec<str>) -> u8 needs { std.sys.Host, std.os.Libc, Machine } fails { Failure } {
@@ -345,16 +410,10 @@ priv fn remove_server(rest: Vec<str>) -> u8 needs { std.sys.Host, std.os.Libc, M
     if rest.len() > 1 { fail unknown(rest[1]) }
     let name = rest[0].clone()
     check_name(name)?
-    let home = home_dir()
-    let left: Vec<ServerEntry> = []
-    let found = false
-    for server in load_servers(home) {
-        if server.name == name { found = true } else { left.push(server.clone()) }
+    let found = forget_server(home_dir(), name) catch {
+        Failure { words, .. } => fail Failure.nothing("can't update server list: $words"),
     }
     if !found { fail Failure.nothing("no server \"$name\"") }
-    save_servers(home, left, .Some(name.clone())) catch {
-        std.sys.IoError { kind, .. } => fail Failure.nothing("can't update server list: ${std.sys.IoKind.message(kind)}"),
-    }
     println("Removed $name.")
     0
 }
