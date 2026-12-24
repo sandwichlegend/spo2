@@ -37,6 +37,7 @@ fn main() {
     // After the engine, which calls into it.
     cc::Build::new().file(engine.join("shim/apple.c")).std("c11").extra_warnings(true).compile("shim");
     cc::Build::new().file("native/mac.m").flag("-fobjc-arc").extra_warnings(true).compile("mac");
+    cc::Build::new().file("native/proc.c").std("c11").extra_warnings(true).compile("proc");
     println!("cargo:rerun-if-changed=native");
     println!("cargo:rustc-link-lib=framework=AppKit");
     println!("cargo:rustc-link-lib=framework=CoreText");

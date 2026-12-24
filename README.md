@@ -2,7 +2,15 @@
 
 An open-source system monitor for the Mac menu bar and desktop. It shows CPU per core, GPU, memory, clocks, temperatures, power, fans, network, disk, battery and the busiest processes.
 
-You build your own menu bar item. Choose components, drag them into order and pick a look for each one. There are two themes. One follows macOS, light or dark. The other is a quiet monospaced terminal look.
+You build your own menu bar item. Choose components, drag them into order and pick a look for each one. There are four themes. One follows macOS, light or dark. Liquid Glass uses the system's glass material. Classic looks like Mac OS 8. Terminal is a quiet monospaced look.
+
+| macOS | Liquid Glass |
+| --- | --- |
+| ![SpO2 in the macOS theme](docs/macos.png) | ![SpO2 in the Liquid Glass theme](docs/glass.png) |
+| **Classic** | **Terminal** |
+| ![SpO2 in the Classic theme](docs/classic.png) | ![SpO2 in the Terminal theme](docs/terminal.png) |
+
+These are drawn by the app from sample data. The glass is a flat tint here, and macOS draws the real one.
 
 SpO2 needs an Apple Silicon Mac. It is tested on one machine, an M6 desktop with macOS 27.3.
 
@@ -21,10 +29,39 @@ The build is signed for your own Mac only. To share the app, sign it with a Deve
 
 - Click the menu bar item for the popover. Right-click it for the menu.
 - Open the window from either one, or by opening the app again.
-- Point at a graph to read an earlier value.
+- Point at a graph to take every reading back to that moment, including the process list.
+- Press **Measure** before a build or an export, and stop when it ends. The **Recorder** tab adds up its time, CPU, heat and energy, and compares two runs.
+- The Recorder also logs high CPU, heat and short memory that last ten seconds or more. It graphs the last 24 hours too, or another length you choose in **General**.
+- SpO2 asks on first launch whether to save history. The switch is in **General**, and turning it off deletes the files.
+- Set a menu bar component to stay hidden until its reading matters.
 - Change the menu bar in the window's **Menu bar** tab. The previews are drawn by the same code as the real thing.
 
 Settings are kept in `~/Library/Application Support/SpO2/config.json`. SpO2 reads that file at launch.
+
+Saved history sits next to it, readable only by you. Nothing is sent anywhere.
+
+- `history.jsonl` has one line per minute for as long as you keep history: averages for each reading, the CPU's peak and the busiest process. Percentages are 0 to 100, temperatures are Celsius, and traffic is bytes per second. `at` is seconds since 1970.
+- `events.json` has the latest 30 runs and incidents.
+
+To keep a length of history that **General** doesn't offer, set `history_hours` in `config.json` to anything from 1 to 720 and reopen SpO2.
+
+## Command line and coding agents
+
+The app is also a command, which needs neither root nor the app running. Install it from the built app:
+
+```sh
+dist/SpO2.app/Contents/MacOS/SpO2 install   # links ~/.local/bin/spo2
+spo2 skill install                          # teaches coding agents when to use it
+```
+
+| Command | Answers |
+| --- | --- |
+| `spo2 now` | Is the Mac busy, with what, and how much is free? Add `--pid` to watch one process and its children. |
+| `spo2 run -- cargo build` | What did this command cost in time, CPU, memory and energy? |
+| `spo2 compare a.json b.json` | Did a change help? It takes two reports from `spo2 run --runs 5 --report FILE`, and gives no verdict on fewer than 3 runs each. |
+| `spo2 history --since 30m` | What happened earlier? It needs saved history switched on. |
+
+`spo2 run` passes the command's output and exit code through, and reports on stderr. CPU time is exact for every process the command waited for. Memory and energy are sampled, so very short processes can be missed, and the report says when they were. `spo2 skill` prints the [skill](skill/spo2/SKILL.md), and `spo2 skill install --project` puts it in the current project instead of your home folder.
 
 ## What the numbers mean
 
@@ -60,3 +97,5 @@ The last command draws a scene to a file without opening a window. Add `--panel`
 ## License
 
 MIT
+
+The Terminal theme uses [OpenMono](https://github.com/anomalyco/openmono), under the [SIL Open Font License](app/assets/OpenMono-OFL.txt).

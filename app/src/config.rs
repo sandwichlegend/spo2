@@ -29,8 +29,19 @@ pub enum Look {
     /// Two short lines: a caption over the value, or up over down.
     Stacked,
     Bar,
+    /// A bar that fills upwards.
+    Column,
+    Ring,
+    RingValue,
+    /// A dial open at the bottom.
+    Gauge,
+    Pie,
+    /// A disc that grows.
+    Disc,
     Graph,
     GraphValue,
+    /// History as separate bars.
+    Bars,
     Cores,
 }
 
@@ -38,13 +49,31 @@ pub enum Look {
 #[serde(rename_all = "snake_case")]
 pub enum Theme {
     Native,
+    Glass,
+    Classic,
     Mono,
+}
+
+impl Theme {
+    pub const ALL: [Theme; 4] = [Theme::Native, Theme::Glass, Theme::Classic, Theme::Mono];
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Theme::Native => "macOS",
+            Theme::Glass => "Liquid Glass",
+            Theme::Classic => "Classic",
+            Theme::Mono => "Terminal",
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct Item {
     pub metric: Metric,
     pub look: Look,
+    /// Hidden until the metric needs attention.
+    #[serde(default)]
+    pub quiet: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -53,9 +82,20 @@ pub struct Config {
     pub items: Vec<Item>,
     pub theme: Theme,
     pub interval_secs: u32,
+    /// Whether history is written to disk. `None` until the user has been asked, and then it isn't.
+    #[serde(default)]
+    pub save_history: Option<bool>,
+    /// How far back the history goes.
+    #[serde(default = "a_day")]
+    pub history_hours: u32,
 }
 
+fn a_day() -> u32 { 24 }
+
 pub const INTERVALS: [u32; 4] = [1, 2, 5, 10];
+/// The lengths of history on offer. The file may ask for any up to [`LONGEST_HISTORY`].
+pub const HISTORY_HOURS: [u32; 4] = [6, 24, 3 * 24, 7 * 24];
+const LONGEST_HISTORY: u32 = 30 * 24;
 
 impl Metric {
     pub const ALL: [Metric; 10] = [
@@ -96,12 +136,16 @@ impl Metric {
     pub fn looks(self) -> &'static [Look] {
         use Look::*;
         match self {
-            Metric::Cpu => &[Value, Labelled, Stacked, Bar, Graph, GraphValue, Cores],
-            Metric::Gpu | Metric::Memory => &[Value, Labelled, Stacked, Bar, Graph, GraphValue],
-            Metric::Clock | Metric::Temperature | Metric::Power => &[Value, Labelled, Stacked, Graph, GraphValue],
-            Metric::Network | Metric::Disk => &[Stacked, Value, Graph],
+            Metric::Cpu => &[
+                Value, Labelled, Stacked, Bar, Column, Ring, RingValue, Gauge, Pie, Disc, Graph, GraphValue, Bars, Cores,
+            ],
+            Metric::Gpu | Metric::Memory | Metric::Temperature => &[
+                Value, Labelled, Stacked, Bar, Column, Ring, RingValue, Gauge, Pie, Disc, Graph, GraphValue, Bars,
+            ],
+            Metric::Clock | Metric::Power => &[Value, Labelled, Stacked, Graph, GraphValue, Bars],
+            Metric::Network | Metric::Disk => &[Stacked, Value, Graph, Bars],
             Metric::Fan => &[Value, Labelled, Stacked],
-            Metric::Battery => &[Value, Labelled, Stacked, Bar],
+            Metric::Battery => &[Value, Labelled, Stacked, Bar, Column, Ring, RingValue, Gauge, Pie, Disc],
         }
     }
 }
@@ -113,7 +157,14 @@ impl Look {
             Look::Labelled => "Label",
             Look::Stacked => "Stacked",
             Look::Bar => "Bar",
+            Look::Column => "Column",
+            Look::Ring => "Doughnut",
+            Look::RingValue => "Doughnut + value",
+            Look::Gauge => "Gauge",
+            Look::Pie => "Pie",
+            Look::Disc => "Circle",
             Look::Graph => "Graph",
+            Look::Bars => "Bar chart",
             Look::GraphValue => "Graph + value",
             Look::Cores => "Cores",
         }
@@ -122,7 +173,7 @@ impl Look {
 
 impl Default for Config {
     fn default() -> Self {
-        let item = |metric, look| Item { metric, look };
+        let item = |metric, look| Item { metric, look, quiet: false };
         Self {
             items: vec![
                 item(Metric::Cpu, Look::GraphValue),
@@ -132,6 +183,8 @@ impl Default for Config {
             ],
             theme: Theme::Native,
             interval_secs: 2,
+            save_history: None,
+            history_hours: a_day(),
         }
     }
 }
@@ -173,6 +226,7 @@ impl Config {
             }
         }
         self.interval_secs = self.interval_secs.clamp(1, 60);
+        self.history_hours = self.history_hours.clamp(1, LONGEST_HISTORY);
         self
     }
 }

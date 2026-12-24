@@ -1,11 +1,15 @@
 //! SpO2: a system monitor for the menu bar and the desktop. The Blood engine reads the machine,
 //! one thread samples it, and Rune draws the results.
 
+mod cli;
 mod config;
 mod engine;
 mod frame;
+mod history;
 mod mac;
 mod monitor;
+mod processes;
+mod recorder;
 mod strip;
 mod ui;
 
@@ -16,7 +20,7 @@ use std::time::{Duration, Instant};
 
 use rune::{
     App, AppHandle, AppSpec, Key, KeyEvent, KeyPolicy, OverlayHandle, OverlayOptions, OverlayPlacement, OverlaySpec,
-    Tray, TrayEvent, TrayIcon, TrayItem, TraySpec, Tx,
+    Titlebar, Tray, TrayEvent, TrayIcon, TrayItem, TraySpec, Tx,
 };
 
 use config::{Config, Theme};
@@ -168,55 +172,106 @@ fn on_reopen(_: &mut Ui, window_visible: bool, _: &mut Tx) -> bool {
     !window_visible
 }
 
-/// Two seconds of real readings, for headless snapshots and tests.
+/// Two seconds of real readings, for tests.
+#[cfg(not(feature = "snapshots"))]
 fn sample_frame() -> Arc<Frame> {
     let mut engine = engine::Engine::new();
-    let mut history = frame::History::default();
     engine.sample(true);
-    for _ in 0..40 {
+    let past = (0..40).map(|_| {
         std::thread::sleep(Duration::from_millis(50));
-        history.push(&engine.sample(false));
-    }
-    let now = engine.sample(true);
-    let (top_cpu, top_memory) = (now.top_cpu().to_vec(), now.top_memory().to_vec());
-    Arc::new(Frame { now, history, top_cpu, top_memory })
+        Arc::from(engine.sample(true))
+    });
+    Arc::new(Frame::new(past.collect(), recorder::Record::default(), Arc::default()))
 }
+
+/// Four made-up minutes, so pictures of the app show no one's processes.
+#[cfg(feature = "snapshots")]
+fn sample_frame() -> Arc<Frame> { engine::demo::frame() }
 
 /// State for headless snapshots. Nobody listens for its edits.
 fn sample() -> Ui {
-    let mut ui = Ui::new(Config::default(), channel().0, |_| {});
+    let mut ui = Ui::new(Config { save_history: Some(true), ..Config::default() }, channel().0, |_| {});
     ui.receive(sample_frame());
     ui
 }
 
-fn mono(ui: &mut Ui) { ui.configure(Config { theme: Theme::Mono, ..ui.config.clone() }) }
-
 type Scene = (&'static str, fn(&mut Ui));
 
+fn theme(ui: &mut Ui, theme: Theme) { ui.configure(Config { theme, ..ui.config.clone() }) }
+
+/// Changes what the recorder knows, in a scene.
+fn record(ui: &mut Ui, change: impl FnOnce(&mut recorder::Record)) {
+    let frame = ui.frame.as_mut().and_then(Arc::get_mut).expect("a scene starts with the only copy of its frame");
+    change(&mut frame.record);
+}
+
+/// Every page in every theme, and the states that have a look of their own. The window draws the
+/// page; with `--panel` the same scene sets up the popover.
 const SCENES: &[Scene] = &[
     ("overview", |_| {}),
+    ("recorder", |ui| ui.go(Page::Recorder)),
     ("menu-bar", |ui| ui.go(Page::MenuBar)),
     ("general", |ui| ui.go(Page::General)),
-    ("mono", mono),
-    ("mono-menu-bar", |ui| { mono(ui); ui.go(Page::MenuBar) }),
-    ("mono-general", |ui| { mono(ui); ui.go(Page::General) }),
+    ("glass", |ui| theme(ui, Theme::Glass)),
+    ("glass-recorder", |ui| { theme(ui, Theme::Glass); ui.go(Page::Recorder) }),
+    ("glass-menu-bar", |ui| { theme(ui, Theme::Glass); ui.go(Page::MenuBar) }),
+    ("glass-general", |ui| { theme(ui, Theme::Glass); ui.go(Page::General) }),
+    ("classic", |ui| theme(ui, Theme::Classic)),
+    ("classic-recorder", |ui| { theme(ui, Theme::Classic); ui.go(Page::Recorder) }),
+    ("classic-menu-bar", |ui| { theme(ui, Theme::Classic); ui.go(Page::MenuBar) }),
+    ("classic-general", |ui| { theme(ui, Theme::Classic); ui.go(Page::General) }),
+    ("mono", |ui| theme(ui, Theme::Mono)),
+    ("mono-recorder", |ui| { theme(ui, Theme::Mono); ui.go(Page::Recorder) }),
+    ("mono-menu-bar", |ui| { theme(ui, Theme::Mono); ui.go(Page::MenuBar) }),
+    ("mono-general", |ui| { theme(ui, Theme::Mono); ui.go(Page::General) }),
+    ("welcome", |ui| ui.config.save_history = None),
+    ("glass-welcome", |ui| { theme(ui, Theme::Glass); ui.config.save_history = None }),
+    ("classic-welcome", |ui| { theme(ui, Theme::Classic); ui.config.save_history = None }),
+    ("mono-welcome", |ui| { theme(ui, Theme::Mono); ui.config.save_history = None }),
+    // The pointer on the day's graph, six hours back.
+    ("recorder-day", |ui| { ui.go(Page::Recorder); ui.rewind_day(Some(360)) }),
+    ("week", |ui| { ui.config.history_hours = 7 * 24; ui.go(Page::Recorder) }),
+    // The pointer on a graph, 42 seconds back.
+    ("time-travel", |ui| ui.rewind(Some(21))),
+    ("glass-time-travel", |ui| { theme(ui, Theme::Glass); ui.rewind(Some(21)) }),
+    ("classic-time-travel", |ui| { theme(ui, Theme::Classic); ui.rewind(Some(21)) }),
+    ("mono-time-travel", |ui| { theme(ui, Theme::Mono); ui.rewind(Some(21)) }),
+    ("trouble", |ui| record(ui, |r| r.incidents[0].ongoing = true)),
+    ("idle", |ui| record(ui, |r| r.run = None)),
+    ("idle-recorder", |ui| { record(ui, |r| r.run = None); ui.go(Page::Recorder) }),
+    ("empty-recorder", |ui| { record(ui, |r| *r = recorder::Record::default()); ui.go(Page::Recorder) }),
+    ("mono-empty-recorder", |ui| { theme(ui, Theme::Mono); record(ui, |r| *r = recorder::Record::default()); ui.go(Page::Recorder) }),
 ];
 
+/// Built in, because few Macs have it installed. Licensed under `assets/OpenMono-OFL.txt`.
+const OPENMONO: &[&[u8]] =
+    &[include_bytes!("../assets/OpenMono-Regular.ttf"), include_bytes!("../assets/OpenMono-SemiBold.ttf")];
+
 fn main() {
-    rune::set_app_id("dev.spo2.SpO2");
     let args: Vec<String> = std::env::args().skip(1).collect();
+    // The installed link is `spo2` and the app is `SpO2`. A development build is no link.
+    let called = std::env::args_os().next().is_some_and(|name| std::path::Path::new(&name).ends_with("spo2"));
+    let named = called && std::env::current_exe().and_then(std::fs::canonicalize).is_ok_and(|exe| exe.ends_with("SpO2"));
+    if let Some(code) = cli::main(&args, named) {
+        std::process::exit(code);
+    }
+    for file in OPENMONO {
+        mac::add_font(file);
+    }
+    rune::set_app_id("dev.spo2.SpO2");
     let has = |name: &str| args.iter().any(|a| a == name);
     // Rune's own headless commands. `--panel` draws the popover instead of the window.
     let headless = cfg!(feature = "snapshots") && ["--snap", "--tree", "--script", "--list-scenes"].into_iter().any(has);
     let window = AppSpec {
         min_size: Some(window::MIN_SIZE),
         scenes: SCENES,
+        fonts: OPENMONO,
         on_key: Some(on_window_key),
         ..AppSpec::new("SpO2", window::SIZE, sample, window::view)
     };
     if headless {
-        let popover = AppSpec { scenes: SCENES, ..AppSpec::new("SpO2", (panel::WIDTH, 900.0), sample, panel::view) };
-        App::new(if has("--panel") { popover } else { window }).run();
+        let popover = AppSpec { scenes: SCENES, fonts: OPENMONO, ..AppSpec::new("SpO2", (panel::WIDTH, 900.0), sample, panel::view) };
+        if has("--panel") { App::new(popover).run() } else { App::new(window).titlebar(Titlebar::new(window::BAR)).run() }
         return;
     }
 
@@ -229,6 +284,9 @@ fn main() {
     let (commands, inbox) = channel();
     let (state, sender) = (config.clone(), commands.clone());
     let mut app = App::new(window)
+        .titlebar(Titlebar::new(window::BAR))
+        .transparent(config.theme.transparent())
+        .color_scheme(config.theme.scheme())
         .init(move || {
             let mut ui = Ui::new(state, sender, open_window);
             ui.login = rune::login_item_status();

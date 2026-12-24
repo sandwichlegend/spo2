@@ -4,6 +4,9 @@ use std::alloc::{Layout, alloc_zeroed, handle_alloc_error};
 use std::ptr::NonNull;
 use std::sync::{Mutex, PoisonError};
 
+#[cfg(feature = "snapshots")]
+pub mod demo;
+
 pub const TOP_TASKS: usize = 12;
 
 #[repr(C)]
@@ -105,6 +108,12 @@ impl Snapshot {
     pub fn fans(&self) -> &[f32] { &self.fan_rpm[..(self.fan_count as usize).min(8)] }
     pub fn top_cpu(&self) -> &[Task] { &self.top_cpu[..(self.top_cpu_count as usize).min(TOP_TASKS)] }
     pub fn top_memory(&self) -> &[Task] { &self.top_memory[..(self.top_memory_count as usize).min(TOP_TASKS)] }
+
+    /// Takes the process lists of `older` when this sample didn't rank them.
+    pub fn keep_tasks(&mut self, older: &Snapshot) {
+        (self.top_cpu, self.top_cpu_count) = (older.top_cpu, older.top_cpu_count);
+        (self.top_memory, self.top_memory_count) = (older.top_memory, older.top_memory_count);
+    }
 
     /// The clock of the fastest awake core.
     pub fn cpu_mhz(&self) -> Option<f32> {

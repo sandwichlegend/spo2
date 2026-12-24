@@ -1,219 +1,179 @@
-//! The desktop window: everything at once, and the settings.
+//! The desktop window: its frame in each theme, and the overview.
 
-use rune::{Cx, El, ScrollSpec, Tx, col, el, row, text};
-use rune_kit::{Kit, SortableItem, SortableList};
+use rune::{Color, Cx, El, ScrollSpec, Shape, SystemMaterial, Titlebar, Tx, col, el, row, text};
 
-use super::parts::{button, choice, note, section};
+use super::parts::{bevel, choice, choices};
 use super::skin::Skin;
-use super::{Page, Preview, Ui, sections};
-use crate::config::{INTERVALS, Item, Look, Metric, Theme};
-use crate::frame::uptime;
+use super::{Page, Ui, general, menu_bar, recorder, sections, welcome};
+use crate::config::Theme;
 
 pub const SIZE: (f32, f32) = (820.0, 760.0);
 pub const MIN_SIZE: (f32, f32) = (640.0, 420.0);
+/// The band the window's own controls sit in. Classic draws a title bar of its own height.
+pub const BAR: f32 = 52.0;
+const TITLE: f32 = 22.0;
 
 pub fn view(ui: &Ui, cx: &mut Cx<Ui>) -> El {
-    let skin = Skin::new(ui.mono(), cx.system_dark());
+    let skin = ui.skin(cx);
+    let classic = skin.is(Theme::Classic);
+    cx.focus_ring(2.0, 1.0, skin.accent);
+    // Classic has its own close, zoom and collapse boxes, so the traffic lights go.
+    cx.set_titlebar(Titlebar::new(if classic { TITLE } else { BAR }).controls(!classic));
+    // Until the first questions are answered they are all there is.
+    let new = ui.config.save_history.is_none();
     let page = match ui.page {
+        _ if new => welcome::page(ui, &skin, cx.system_dark(), cx.accent()),
         Page::Overview => overview(ui, &skin),
-        Page::MenuBar => menu_bar(ui, &skin),
-        Page::General => general(ui, &skin),
+        Page::Recorder => recorder::page(ui, &skin),
+        Page::MenuBar => menu_bar::page(ui, &skin),
+        Page::General => general::page(ui, &skin, cx.system_dark(), cx.accent()),
     };
-    let insets = cx.chrome_insets();
-    let mut tabs = row().key("tabs").role("tablist").gap(4.0);
-    for (page, name) in [(Page::Overview, "Overview"), (Page::MenuBar, "Menu bar"), (Page::General, "General")] {
-        tabs = tabs.child(choice(&skin, name, name, ui.page == page, move |ui, _| ui.go(page)).role("tab"));
+    let edge = skin.gap() + if skin.is(Theme::Classic) { 2.0 } else { 6.0 };
+    let mut content = col().key("content").w_full().grow(1.0).min_h(0.0).fill(skin.window);
+    // The line that sums the Mac up stays put above the overview while it scrolls.
+    if let Some(frame) = ui.frame.as_ref().filter(|_| !new && ui.page == Page::Overview) {
+        let status = sections::status(ui, &skin, frame, false, |ui: &mut Ui, _: &mut Tx| ui.go(Page::Recorder));
+        content = content.child(row().key("summary").w_full().px(edge).child(status));
     }
-    let up = ui.frame.as_ref().map(|f| format!("{} {}", skin.say("Up"), uptime(f.now.uptime_secs))).unwrap_or_default();
-    let bar = row()
-        .key("bar")
-        .w_full()
-        .h(48.0)
-        .center_y()
-        .pl(insets.leading.max(16.0) + 8.0)
-        .pr(insets.trailing.max(16.0))
-        .window_drag()
-        .child(tabs)
-        .child(el().key("space").grow(1.0))
-        .child(text(up).key("up").font(skin.small()).color(skin.dim));
-    col().key("window").w_full().h_full().fill(skin.window).child(bar).child(
+    content = content.child(
         // Each page keeps its own scroll position.
         col()
-            .key(format!("{:?}", ui.page))
+            .key(if new { "Welcome".to_owned() } else { format!("{:?}", ui.page) })
             .w_full()
             .grow(1.0)
             .min_h(0.0)
             .scroll(ScrollSpec::default())
-            .px(16.0)
-            .pb(16.0)
+            .px(edge)
+            .pt(if !new && ui.page == Page::Overview { 0.0 } else { skin.gap() })
+            .pb(edge)
             .child(page),
-    )
+    );
+    let window = col().key("window").w_full().h_full().child(bar(ui, &skin, cx)).child(content);
+    // Glass shows the desktop through its toolbar, so nothing may be painted behind that.
+    if skin.is(Theme::Glass) { window } else { window.fill(skin.window) }
+}
+
+fn bar(ui: &Ui, skin: &Skin, cx: &Cx<Ui>) -> El {
+    if skin.is(Theme::Classic) {
+        return platinum(ui, skin);
+    }
+    let insets = cx.chrome_insets();
+    let mut tabs = choices(skin, "tabs", "Pages").role("tablist");
+    for (page, name) in Page::ALL {
+        tabs = tabs.child(choice(skin, name, name, ui.page == page, move |ui: &mut Ui, _: &mut Tx| ui.go(page)).role("tab"));
+    }
+    // The welcome page has nowhere else to go yet.
+    let tabs = (ui.config.save_history.is_some()).then_some(tabs);
+    let bar = row()
+        .key("bar")
+        .w_full()
+        .h(BAR)
+        .center_y()
+        .pl(insets.leading.max(16.0) + 10.0)
+        .pr(insets.trailing.max(16.0))
+        .window_drag();
+    match skin.theme {
+        // The real material, on the layer that holds the window's controls and nothing else. The
+        // tabs get the popover's plate, which keeps their words readable over any desktop.
+        Theme::Glass => {
+            let stand_in = if skin.dark { Color::srgb(0x2a2a2c).alpha(0.6) } else { Color::WHITE.alpha(0.55) };
+            bar.fill(stand_in).system_material(SystemMaterial::Glass).children(tabs.map(|t| t.fill(skin.floating().card)))
+        }
+        Theme::Mono => bar.border_sides([0.0, 0.0, 1.0, 0.0], skin.hairline).children(tabs),
+        _ => bar.children(tabs),
+    }
+}
+
+/// Mac OS 8's window frame: a ridged title bar with its three boxes, and a row of tabs.
+fn platinum(ui: &Ui, skin: &Skin) -> El {
+    let (face, ridge) = (skin.window, skin.hairline);
+    let gadget = move |key: &'static str, label: &'static str, inner: fn(Shape) -> Shape, act: fn(&mut Tx)| {
+        el().key(key)
+            .role("button")
+            .label(label)
+            .focusable(true)
+            .size(13.0, 13.0)
+            .fill(face)
+            .press_fill(ridge)
+            .border(1.0, Color::BLACK)
+            .shape(inner(bevel(Shape::new(), [1.0, 1.0, 11.0, 11.0], Color::WHITE, ridge)))
+            .on_press(move |_: &mut Ui, tx: &mut Tx| act(tx))
+    };
+    // Each box and the title rest on a clear patch that breaks the ridges.
+    let patch = |key: &'static str, inside: El| row().key(key).h_full().px(4.0).center_y().fill(face).child(inside);
+    let zoom = |shape: Shape| bevel(shape, [2.0, 2.0, 6.0, 6.0], Color::BLACK, Color::BLACK);
+    let collapse = |shape: Shape| shape.rect([2.0, 5.0, 9.0, 1.0], Color::BLACK).rect([2.0, 7.0, 9.0, 1.0], Color::BLACK);
+    let title = row()
+        .key("title")
+        .w_full()
+        .h(TITLE)
+        .px(5.0)
+        .center_y()
+        .window_drag()
+        .shape_with(move |[w, h], _| {
+            let mut shape = Shape::new();
+            for y in (0..6).map(|i| 5.0 + 2.0 * i as f32) {
+                shape = shape.rect([6.0, y, w - 12.0, 1.0], Color::WHITE).rect([6.0, y + 1.0, w - 12.0, 1.0], ridge);
+            }
+            shape.rect([0.0, h - 1.0, w, 1.0], ridge)
+        })
+        .child(patch("close-patch", gadget("close", "Close", |shape| shape, |tx| tx.close_window())))
+        .child(el().key("left").grow(1.0))
+        .child(patch("name", text("SpO2").key("words").font(skin.font(12.0, 700.0)).color(skin.text)))
+        .child(el().key("right").grow(1.0))
+        .child(patch("zoom-patch", gadget("zoom", "Zoom", zoom, |tx| tx.toggle_maximized())))
+        .child(patch("collapse-patch", gadget("collapse", "Minimize", collapse, |tx| tx.minimize())));
+    if ui.config.save_history.is_none() {
+        return title.key("bar");
+    }
+    // The chosen tab has no bottom edge, so it runs into the page below it.
+    let edge = |key: &'static str| el().key(key).h_full().border_sides([0.0, 0.0, 1.0, 0.0], Color::BLACK);
+    let mut tabs = row().key("tabs").role("tablist").label("Pages").w_full().h(28.0).pt(5.0).child(edge("lead").w(10.0));
+    for (page, name) in Page::ALL {
+        let on = ui.page == page;
+        tabs = tabs.child(
+            row()
+                .key(name)
+                .role("tab")
+                .label(name)
+                .checked(on)
+                .focusable(true)
+                .h_full()
+                .px(12.0)
+                .center()
+                .fill(if on { face } else { skin.track })
+                .border_sides([1.0, 1.0, if on { 0.0 } else { 1.0 }, 1.0], Color::BLACK)
+                .shape_with(move |[w, h], _| {
+                    Shape::new().rect([1.0, 1.0, w - 2.0, 1.0], Color::WHITE).rect([1.0, 1.0, 1.0, h - 2.0], Color::WHITE)
+                })
+                .on_press(move |ui: &mut Ui, _: &mut Tx| ui.go(page))
+                .child(text(name).key("words").font(skin.font(12.0, if on { 700.0 } else { 400.0 })).color(skin.text).a11y_hidden()),
+        );
+        tabs = tabs.child(edge("gap").key(format!("after {name}")).w(2.0));
+    }
+    col().key("bar").w_full().child(title).child(tabs.child(edge("rest").grow(1.0)))
 }
 
 fn overview(ui: &Ui, skin: &Skin) -> El {
-    let Some(frame) = &ui.frame else { return sections::waiting(skin) };
-    let s = &*frame.now;
-    let gap = if skin.mono { 28.0 } else { 12.0 };
-    let column = |key: &'static str| col().key(key).grow(1.0).flex_basis(0.0).min_w(0.0).gap(12.0);
-    row()
+    let Some(s) = ui.shown() else { return sections::waiting(skin) };
+    let gap = skin.gap();
+    // Side by side and equally tall. What happened is on the left, and what did it on the right.
+    let cell = |share: f32, inside: El| col().key("cell").grow(share).flex_basis(0.0).min_w(0.0).child(inside.grow(1.0));
+    let band = |key: &'static str, cells: Vec<El>| row().key(key).w_full().items_stretch().gap(gap).children(cells);
+    let top_cpu = sections::tasks(skin, "top-cpu", "Top by CPU", s.top_cpu(), sections::by_cpu, |t| t.cpu);
+    // Memory moves slowly, so its band is the shorter one.
+    let most = s.top_memory();
+    let top_memory = sections::tasks(skin, "top-memory", "Top by memory", &most[..most.len().min(8)], sections::by_memory, |t| t.memory as f32);
+    let mut traffic = vec![cell(1.0, sections::network(ui, skin, s)), cell(1.0, sections::disk(ui, skin, s))];
+    traffic.extend(sections::battery(skin, s).map(|battery| cell(1.0, battery)));
+    col()
         .key("overview")
         .w_full()
-        .items_start()
         .gap(gap)
-        .child(
-            column("left")
-                .child(sections::cpu(ui, skin, s))
-                .child(sections::memory_use(skin, s))
-                .child(sections::network(ui, skin, s))
-                .child(sections::tasks(skin, "top-cpu", "Top by CPU", &frame.top_cpu, sections::by_cpu)),
-        )
-        .child(
-            column("right")
-                .child(sections::gpu(ui, skin, s))
-                .child(sections::sensors(ui, skin, s))
-                .children(sections::battery(skin, s))
-                .child(sections::disk(ui, skin, s))
-                .child(sections::tasks(skin, "top-memory", "Top by memory", &frame.top_memory, sections::by_memory)),
-        )
-}
-
-fn picture(skin: &Skin, preview: &Preview) -> El {
-    el().key("picture").size(preview.size.0, preview.size.1).pixels(&preview.pixels).pixels_tint(skin.text)
-}
-
-fn menu_bar(ui: &Ui, skin: &Skin) -> El {
-    let mut kit = Kit::neutral(skin.dark);
-    kit.c.bg_accent = skin.accent;
-    kit.c.border_focus = skin.accent;
-    let rows = ui.config.items.iter().enumerate().map(|(at, &item)| component(ui, skin, at, item));
-    let list = SortableList::new("components")
-        .label("Menu bar components")
-        .gap(if skin.mono { 0.0 } else { 8.0 })
-        .items(rows)
-        .state(&ui.order, |ui: &mut Ui| &mut ui.order)
-        .on_move(|ui: &mut Ui, moved| {
-            ui.edit(|config| {
-                let item = config.items.remove(moved.from_index);
-                config.items.insert(moved.to_index.min(config.items.len()), item);
-            });
-        })
-        .build(&kit);
-    let mut add = row().key("add").w_full().flex_wrap().gap(6.0);
-    let present = |m: &Metric| ui.frame.as_ref().is_none_or(|f| m.present(&f.now));
-    for metric in Metric::ALL.into_iter().filter(present) {
-        add = add.child(button(skin, metric.name(), &format!("+ {}", metric.name()), move |ui, _| {
-            ui.edit(|config| config.items.push(Item { metric, look: metric.looks()[0] }));
-        }));
-    }
-    let strip = row().key("strip").w_full().h(40.0).center().children(ui.whole.as_ref().map(|p| picture(skin, p)));
-    col()
-        .key("menu-bar")
-        .w_full()
-        .gap(12.0)
-        .child(section(skin, "preview", "Preview", String::new(), vec![strip]))
-        .child(note(skin, "help", skin.say("Drag a row to reorder it. Pick how each one looks.")))
-        .child(list)
-        .child(section(skin, "adding", "Add a component", String::new(), vec![add]))
-}
-
-fn component(ui: &Ui, skin: &Skin, at: usize, item: Item) -> SortableItem {
-    let mut looks = row().key("looks").w_full().flex_wrap().gap(6.0);
-    for &look in item.metric.looks() {
-        looks = looks.children(ui.looks.get(&(item.metric, look)).map(|p| swatch(skin, at, look, look == item.look, p)));
-    }
-    let head = row()
-        .key("head")
-        .w_full()
-        .center_y()
-        .gap(8.0)
-        .child(text("⠿").key("grip").font(skin.body()).color(skin.dim).a11y_hidden())
-        .child(text(skin.say(item.metric.name())).key("name").font(skin.strong()).color(skin.text))
-        .child(text(skin.say(item.look.name())).key("look").font(skin.body()).color(skin.dim))
-        .child(el().key("space").grow(1.0))
-        .child(button(skin, "remove", "Remove", move |ui, _| {
-            ui.edit(|config| {
-                config.items.remove(at);
-            });
-        }));
-    let body = col().key("component").w_full().gap(8.0).child(head).child(looks);
-    let body = if skin.mono {
-        body.py(12.0).fill(skin.window).border_sides([1.0, 0.0, 0.0, 0.0], skin.hairline)
-    } else {
-        body.padding(12.0).radius(12.0).continuous_corners().fill(skin.card).border(0.5, skin.hairline)
-    };
-    // Named by metric and occurrence, so a row keeps its identity while others move around it.
-    let nth = ui.config.items[..at].iter().filter(|i| i.metric == item.metric).count();
-    SortableItem::new(format!("{} {nth}", item.metric.name()), item.metric.name(), body)
-}
-
-/// A look, drawn by the menu bar's own renderer from live readings.
-fn swatch(skin: &Skin, at: usize, look: Look, on: bool, preview: &Preview) -> El {
-    row()
-        .key(look.name())
-        .role("radio")
-        .label(look.name())
-        .checked(on)
-        .focusable(true)
-        .h(34.0)
-        .px(10.0)
-        .center()
-        .radius(skin.radius(8.0))
-        .border(if on { 1.5 } else { 1.0 }, if on { skin.accent } else { skin.hairline })
-        .hover(skin.hover)
-        .on_press(move |ui: &mut Ui, _: &mut Tx| ui.edit(|config| config.items[at].look = look))
-        .child(picture(skin, preview))
-}
-
-fn general(ui: &Ui, skin: &Skin) -> El {
-    let setting = |key: &'static str, name: &str, control: El| {
-        row()
-            .key(key)
-            .w_full()
-            .h(36.0)
-            .center_y()
-            .child(text(skin.say(name)).key("name").font(skin.body()).color(skin.text))
-            .child(el().key("space").grow(1.0))
-            .child(control)
-    };
-    let mut themes = row().key("themes").role("radiogroup").label("Theme").gap(4.0);
-    for (theme, name) in [(Theme::Native, "macOS"), (Theme::Mono, "Terminal")] {
-        themes = themes.child(choice(skin, name, name, ui.config.theme == theme, move |ui, _| ui.edit(|c| c.theme = theme)));
-    }
-    let mut paces = row().key("paces").role("radiogroup").label("Update every").gap(4.0);
-    for secs in INTERVALS {
-        let name = format!("{secs}s");
-        paces = paces.child(choice(skin, name.clone(), &name, ui.config.interval_secs == secs, move |ui, _| {
-            ui.edit(|c| c.interval_secs = secs);
-        }));
-    }
-    let on = ui.login.is_enabled();
-    let login = choice(skin, "login-switch", if on { "On" } else { "Off" }, on, move |ui, _| {
-        match rune::set_login_item(!on) {
-            Ok(status) => {
-                ui.login = status;
-                ui.login_failed = false;
-            }
-            Err(e) => {
-                eprintln!("spo2: can't change the login item: {e}");
-                ui.login_failed = true;
-            }
-        }
-    })
-    .role("switch")
-    .label("Open at login");
-    let mut body = vec![
-        setting("theme", "Theme", themes),
-        setting("pace", "Update every", paces),
-        setting("login", "Open at login", login),
-    ];
-    if ui.login == rune::LoginItemStatus::RequiresApproval {
-        body.push(note(skin, "approval", "Allow SpO2 in System Settings, under Login Items.".into()));
-    }
-    if ui.login_failed {
-        body.push(note(skin, "login-failed", "macOS refused. Move SpO2.app to Applications and try again.".into()));
-    }
-    body.push(row().key("quit-row").w_full().pt(6.0).child(button(skin, "quit", "Quit SpO2", |_, tx| tx.quit())));
-    section(skin, "general", "General", String::new(), body)
+        .child(band("cpu-row", vec![cell(1.7, sections::cpu(ui, skin, s, true)), cell(1.0, top_cpu)]))
+        .child(band("memory-row", vec![cell(1.7, sections::memory_use(ui, skin, s, true)), cell(1.0, top_memory)]))
+        .child(band("chip-row", vec![cell(1.0, sections::sensors(ui, skin, s)), cell(1.0, sections::gpu(ui, skin, s))]))
+        .child(band("traffic-row", traffic))
 }
 
 #[cfg(test)]
@@ -223,14 +183,14 @@ mod tests {
     use rune::{Env, Runtime};
 
     use super::*;
-    use crate::config::Config;
+    use crate::config::{Config, Look, Metric};
     use crate::monitor::Command;
 
     const MEMORY: &str = "components-item-Memory 0/inner/component";
 
     fn settings() -> (Runtime<Ui>, Receiver<Command>) {
         let (commands, inbox) = channel();
-        let mut ui = Ui::new(Config::default(), commands, |_| {});
+        let mut ui = Ui::new(Config { save_history: Some(false), ..Config::default() }, commands, |_| {});
         ui.receive(crate::sample_frame());
         ui.go(Page::MenuBar);
         let mut rt = Runtime::new(ui, view, SIZE, Env::new(true, 2.0));
@@ -256,24 +216,29 @@ mod tests {
         settle(rt);
     }
 
-    fn saved(inbox: &Receiver<Command>) -> Vec<(Metric, Look)> {
+    fn saved(inbox: &Receiver<Command>) -> Vec<(Metric, Look, bool)> {
         let Some(Command::Configure(config)) = inbox.try_iter().last() else { panic!("nothing was sent to save") };
-        config.items.iter().map(|i| (i.metric, i.look)).collect()
+        config.items.iter().map(|i| (i.metric, i.look, i.quiet)).collect()
     }
 
     #[test]
-    fn components_can_be_added_restyled_dragged_and_removed() {
+    fn components_can_be_added_restyled_hushed_dragged_and_removed() {
         let (mut rt, inbox) = settings();
         let start = Config::default().items;
 
         click(&mut rt, "add/Power");
         let items = saved(&inbox);
-        assert_eq!((items.len(), items[4]), (5, (Metric::Power, Look::Value)));
+        assert_eq!((items.len(), items[4]), (5, (Metric::Power, Look::Value, false)));
 
-        click(&mut rt, &format!("{MEMORY}/looks/Bar"));
-        assert_eq!(saved(&inbox)[1], (Metric::Memory, Look::Bar));
+        // Picking a row puts its looks on offer.
+        click(&mut rt, &format!("{MEMORY}/name"));
+        click(&mut rt, "looks/Bar");
+        assert_eq!(saved(&inbox)[1], (Metric::Memory, Look::Bar, false));
 
-        let [x, y] = centre(&rt, &format!("{MEMORY}/head/name"));
+        click(&mut rt, &format!("{MEMORY}/quiet-cell/quiet"));
+        assert_eq!(saved(&inbox)[1], (Metric::Memory, Look::Bar, true));
+
+        let [x, y] = centre(&rt, &format!("{MEMORY}/name"));
         rt.pointer_move(x, y);
         rt.pointer_down(x, y);
         for step in 1..=20 {
@@ -282,10 +247,10 @@ mod tests {
         }
         rt.pointer_up(x, y - 120.0);
         settle(&mut rt);
-        assert_eq!(saved(&inbox)[..2], [(Metric::Memory, Look::Bar), (start[0].metric, start[0].look)]);
+        assert_eq!(saved(&inbox)[..2], [(Metric::Memory, Look::Bar, true), (start[0].metric, start[0].look, false)]);
 
-        click(&mut rt, &format!("{MEMORY}/head/remove"));
-        let left: Vec<Metric> = saved(&inbox).into_iter().map(|(m, _)| m).collect();
+        click(&mut rt, &format!("{MEMORY}/remove"));
+        let left: Vec<Metric> = saved(&inbox).into_iter().map(|(m, _, _)| m).collect();
         assert_eq!(left, [Metric::Cpu, Metric::Temperature, Metric::Network, Metric::Power]);
     }
 }
