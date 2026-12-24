@@ -21,6 +21,22 @@ priv fn config_path(home: str) -> str needs { Machine } { std.path.join(Machine.
 
 priv fn home_dir() -> str needs { std.sys.Env } { std.sys.Env.var("HOME") ?? "" }
 
+/// Held while `config.json` is read, changed and written, until it is closed. The app holds the same
+/// lock.
+priv fn lock_config(home: str) -> std.os.Fd needs { std.sys.Fs, std.os.Libc, Machine } fails { std.sys.IoError } {
+    let folder = Machine.data_dir(home)
+    let path = std.path.join(folder, "config.lock")
+    std.sys.Fs.make_dir_all(folder)?
+    let file = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), std.sys.OpenHow.Append, PRIVATE_MODE)?
+    try { std.os.flock(file, .Exclusive)? } catch {
+        std.os.Errno { code } => {
+            std.sys.Fs.close_quiet(move file)
+            fail std.sys.io_of(code, path)
+        }
+    }
+    file
+}
+
 pub fn ns_to_secs(ns: i64) -> u64 {
     if ns > 0 { (ns / 1_000_000_000).to_u64() } else { 0 }
 }

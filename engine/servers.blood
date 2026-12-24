@@ -119,6 +119,8 @@ pub fn find_server(home: str, name: str) needs { std.sys.Fs, Machine } fails { F
 
 /// Saves `server` in place of the one with its name. Returns whether there was one.
 priv fn save_server(home: str, server: ServerEntry) -> bool needs { std.sys.Fs, std.os.Libc, Machine } fails { Failure } {
+    let held = lock_config(home) catch { std.sys.IoError { kind, .. } => fail Failure.nothing(std.sys.IoKind.message(kind)) }
+    defer std.sys.Fs.close_quiet(move held)
     let config = read_config(home)?
     let raw = std.json.decode<std.json.Value>(std.json.encode(server)) catch { std.json.Bad { .. } => std.json.Value.Null }
     let servers: buf<std.json.Value> = std.buf.new()
@@ -139,6 +141,8 @@ priv fn save_server(home: str, server: ServerEntry) -> bool needs { std.sys.Fs, 
 
 /// Takes the server off the list, and what the menu bar showed of it. Returns whether it was there.
 priv fn forget_server(home: str, name: str) -> bool needs { std.sys.Fs, std.os.Libc, Machine } fails { Failure } {
+    let held = lock_config(home) catch { std.sys.IoError { kind, .. } => fail Failure.nothing(std.sys.IoKind.message(kind)) }
+    defer std.sys.Fs.close_quiet(move held)
     let config = read_config(home)?
     if !drop_named(mut config, "servers", "name", name) { return false }
     drop_named(mut config, "items", "server", name)

@@ -8,7 +8,7 @@ Everything lives in one folder: `~/Library/Application Support/SpO2` on macOS, `
 
 | File | Only writer | Notes |
 | --- | --- | --- |
-| `config.json` | the app, `spo2 servers add` and `remove`, or `spo2 history on` and `off` on Linux | The server reads `interval_secs`, `save_history` and `history_hours`, and ignores the rest. The app and CLI share `servers` here. No remote server's readings are saved on a client. |
+| `config.json` | the app, `spo2 servers add` and `remove`, or `spo2 history on` and `off` on Linux | The server reads `interval_secs`, `save_history` and `history_hours`, and ignores the rest. The app and CLI share `servers` here, so both lock `config.lock` while they read, change and write it. No remote server's readings are saved on a client. |
 | `history.jsonl`, `events.json` | the server | Mode 0600. Commands read them. |
 | `connections.jsonl` | the server | Mode 0600. See [Connections](#connections). |
 | `server.sock` | the server | Mode 0600. |
