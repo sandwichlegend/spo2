@@ -91,8 +91,10 @@ impl Sampler {
         Self { reader, ledger: Ledger { hardware, before: None, tasks: None } }
     }
 
-    pub fn sample(&mut self, with_tasks: bool) -> Snapshot {
-        let raw = self.reader.read(&self.ledger.hardware.kinds, with_tasks, None);
+    pub fn sample(&mut self, with_tasks: bool) -> Snapshot { self.sample_with_net(with_tasks, None) }
+
+    pub fn sample_with_net(&mut self, with_tasks: bool, net: Option<&HashMap<i32, Traffic>>) -> Snapshot {
+        let raw = self.reader.read(&self.ledger.hardware.kinds, with_tasks, net);
         let mut s = self.ledger.take(raw);
         // A name costs a call, so only the ranked have theirs looked up.
         for t in s.top_cpu.iter_mut().chain(&mut s.top_memory).chain(&mut s.top_disk).chain(&mut s.top_network) {
