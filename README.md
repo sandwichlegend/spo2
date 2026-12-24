@@ -2,13 +2,17 @@
 
 An open-source system monitor for the Mac menu bar and desktop. It shows CPU per core, GPU, memory, clocks, temperatures, power, fans, network, disk, battery and the busiest processes.
 
-You build your own menu bar item. Choose components, drag them into order and pick a look for each one. There are two themes. One is a Mac app of today, light or dark. The other is a Mac app of 1998.
+You build your own menu bar item. Choose components, drag them into order and pick a look for each one. There are four themes. macOS is a Mac app of today, light or dark. Bondi is translucent, in the colors of the first iMacs. Aqua is Mac OS X 10.4 Tiger. Classic is Mac OS 8.
 
 | macOS | Classic |
 | --- | --- |
 | ![SpO2 in the macOS theme](docs/macos.png) | ![SpO2 in the Classic theme](docs/classic.png) |
 
-These are drawn by the app from sample data.
+| Aqua | Bondi |
+| --- | --- |
+| ![SpO2 in the Aqua theme](docs/aqua.png) | ![SpO2 in the Bondi theme](docs/bondi.png) |
+
+The app drew these from sample data, except Bondi, which is a photograph of it in a virtual machine. A virtual machine has no GPU or sensor readings.
 
 SpO2 needs an Apple Silicon Mac. It is tested on one machine, an M6 desktop with macOS 27.3.
 
@@ -17,9 +21,11 @@ SpO2 needs an Apple Silicon Mac. It is tested on one machine, an M6 desktop with
 You need Xcode's command line tools, [Rust](https://rustup.rs) and [Blood](https://github.com/anomalyco/blood) 0.0.19.
 
 ```sh
-bundle/build.sh
-open dist/SpO2.app
+bundle/build.sh --install
+open /Applications/SpO2.app
 ```
+
+Run the first line again to update. Without `--install`, the app stays in `dist/`.
 
 `bundle/build.sh` builds the Rust app and the Blood `spo2` program, puts `spo2` at `Contents/Helpers/spo2` inside the bundle, and signs both. The default build is signed for your own Mac only. To share the app, sign it with a Developer ID certificate through `SIGN_IDENTITY` and notarize it.
 
@@ -48,8 +54,8 @@ To keep a length of history that **General** doesn't offer, set `history_hours` 
 The `spo2` program inside the bundle is both the server and the command line. It needs neither root nor the app running. Install it from the built app:
 
 ```sh
-dist/SpO2.app/Contents/Helpers/spo2 install   # links ~/.local/bin/spo2
-spo2 skill install                            # teaches coding agents when to use it
+/Applications/SpO2.app/Contents/Helpers/spo2 install   # links ~/.local/bin/spo2
+spo2 skill install                                     # teaches coding agents when to use it
 ```
 
 | Command | Answers |

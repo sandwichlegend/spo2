@@ -4,7 +4,8 @@ use rune::{Color, El, Tx, col, el, row, text};
 
 use super::parts::{Mark, button, figure, main_button, mark, note, section};
 use super::skin::Skin;
-use super::Ui;
+use super::skin::hex;
+use super::{Ui, aqua, aqua_pages};
 use crate::engine::known;
 use crate::frame::{Frame, degrees, duration, energy, percent, storage};
 use crate::mac::short_time;
@@ -70,6 +71,7 @@ pub fn measure_button(skin: &Skin, run: Option<&Run>, compact: bool) -> El {
 
 fn measure(skin: &Skin, record: &Record) -> El {
     let words = match &record.run {
+        Some(run) if skin.aqua_look() => aqua_pages::running(skin, run.number, duration(run.secs), short_time(run.began)),
         Some(run) => figure(skin, 24.0, &duration(run.secs).replace(' ', "\u{a0}"), [format!("Run {}", run.number), format!("Since {}", short_time(run.began))]),
         None => note(skin, "how", 
             "Start before a build, an export or a test, and stop when it ends. A run adds up its time, CPU, heat, energy and traffic.",
@@ -93,6 +95,7 @@ fn runs(ui: &Ui, skin: &Skin, record: &Record) -> El {
     }
     let live = record.run.as_ref().map(|r| r.number);
     let shown = ui.comparison(&all);
+    let aqua = skin.aqua_look();
     let mut list = col().key("list").role("group").label("Runs to compare").w(216.0);
     for run in &all {
         let (number, on) = (run.number, shown.iter().any(|r| r.number == run.number));
@@ -105,22 +108,35 @@ fn runs(ui: &Ui, skin: &Skin, record: &Record) -> El {
                 .checked(on)
                 .focusable(true)
                 .w_full()
-                .h(26.0)
+                .h(if aqua { aqua::ROW } else { 26.0 })
                 .px(8.0)
                 .center_y()
                 .gap(8.0)
-                .radius(skin.corner().min(6.0))
-                .fill(if on { skin.track } else { Color::TRANSPARENT })
-                .hover(skin.hover)
+                .radius(if aqua { 0.0 } else { skin.corner().min(6.0) })
+                .fill(match on {
+                    true if aqua => hex(aqua::CHOSEN),
+                    true => skin.track,
+                    false => Color::TRANSPARENT,
+                })
+                .hover(if aqua { Color::TRANSPARENT } else { skin.hover })
                 .on_press(move |ui: &mut Ui, _: &mut Tx| ui.compare(number))
                 // The dot says a run is in the comparison; the fill only helps find it.
-                .child(if on { mark(Mark::Dot, skin.accent) } else { el().key("mark").size(10.0, 10.0) })
-                .child(text(format!("Run {number}")).key("name").font(if on { skin.strong() } else { skin.body() }).color(skin.text).a11y_hidden())
-                .child(row().key("when").grow(1.0).flex_basis(0.0).min_w(0.0).justify_end().child(text(format!("{when} · {}", duration(run.secs))).key("words").truncate().font(skin.small()).color(skin.dim).a11y_hidden())),
+                .children((!aqua).then(|| if on { mark(Mark::Dot, skin.accent) } else { el().key("mark").size(10.0, 10.0) }))
+                .child(text(format!("Run {number}")).key("name").font(if on && !aqua { skin.strong() } else { skin.body() }).color(if on && aqua { Color::WHITE } else { skin.text }).a11y_hidden())
+                .child(row().key("when").grow(1.0).flex_basis(0.0).min_w(0.0).justify_end().child(text(format!("{when} · {}", duration(run.secs))).key("words").truncate().font(skin.small()).color(if on && aqua { Color::WHITE } else { skin.dim }).a11y_hidden())),
         );
     }
-    let body = row().key("compare").w_full().items_start().gap(18.0).child(list).child(table(skin, &shown, live));
     let pick = note(skin, "pick", "Pick two runs to set them side by side.");
+    if aqua {
+        // As tall as the comparison beside it: a heading and ten rows.
+        let tall = 19.0 + aqua::ROW * (READINGS.len() + 1) as f32;
+        let list = col().key("list-rows").w_full().grow(1.0).child(list.w_full()).shape_with(|size, _| aqua::striped(rune::Shape::new(), size, aqua::ROW, 0.0, &[]));
+        let list = aqua::list_box(col().key("list-box").w(230.0).grow(1.0).h(tall).child(aqua::head(skin, "Run", false).w_full()).child(list));
+        // In a narrow window the comparison goes under the list, which then has the whole width.
+        let body = row().key("compare").w_full().items_start().flex_wrap().gap(12.0).child(list).child(table(skin, &shown, live));
+        return aqua_pages::titled(skin, "runs", "Runs", vec![body, pick]);
+    }
+    let body = row().key("compare").w_full().items_start().gap(18.0).child(list).child(table(skin, &shown, live));
     section(skin, "runs", "Runs", String::new(), vec![body, pick])
 }
 
@@ -149,6 +165,30 @@ fn table(skin: &Skin, shown: &[&Run], live: Option<u32>) -> El {
     let title = |run: &Run| if live == Some(run.number) { format!("Run {}, so far", run.number) } else { format!("Run {}", run.number) };
     let mut head: Vec<El> = shown.iter().zip(["a", "b"]).map(|(run, key)| cell(key, &title(run), skin.text, true)).collect();
     head.extend(pair.map(|_| cell("change", "Change", skin.dim, false)));
+    if skin.aqua_look() {
+        let titles: Vec<String> = shown.iter().map(|run| title(run)).collect();
+        let mut columns = vec![("Reading", 0.0, false)];
+        columns.extend(titles.iter().map(|title| (title.as_str(), 116.0, true)));
+        columns.extend(pair.map(|_| ("Change", 100.0, true)));
+        let mut rows: Vec<Vec<(String, Color)>> = READINGS
+            .iter()
+            .map(|&(name, read, words, change)| {
+                let mut cells = vec![(name.to_owned(), skin.text)];
+                cells.extend(shown.iter().map(|run| (words(read(run)), skin.text)));
+                cells.extend(pair.map(|(newer, older)| {
+                    let (said, good) = differ(read(newer), read(older), change);
+                    (said, if good { skin.good } else { skin.dim })
+                }));
+                cells
+            })
+            .collect();
+        let mut last = vec![("Busiest process".to_owned(), skin.text)];
+        last.extend(shown.iter().map(|run| (run.busiest().unwrap_or_else(|| "–".into()), skin.text)));
+        last.extend(pair.map(|_| (String::new(), skin.text)));
+        rows.push(last);
+        let table = aqua_pages::grid(skin, "table", "Runs side by side", &columns, rows);
+        return col().key("table-cell").grow(1000.0).flex_basis(0.0).min_w(430.0).child(table);
+    }
     let rule = if skin.classic_look() { Color::BLACK } else { skin.hairline };
     let mut lines = col().key("table").role("table").label("Runs side by side").grow(1.0).flex_basis(0.0).min_w(0.0);
     lines = lines.child(line("head".into(), "", head).border_sides([0.0, 0.0, 1.0, 0.0], rule));
@@ -189,6 +229,17 @@ fn incidents(skin: &Skin, record: &Record) -> El {
             "Nothing so far. An incident is written down when the CPU stays over 80%, the chip passes 90° or macOS runs short of memory, for ten seconds or more.",
         );
         return section(skin, "incidents", "Incidents", String::new(), vec![empty]);
+    }
+    if skin.aqua_look() {
+        let rows = record.incidents.iter().map(|i| {
+            let when = if i.ongoing { format!("Since {}", short_time(i.began)) } else { short_time(i.began) };
+            let peak = i.trouble.peak(known(i.peak).unwrap_or(f32::NAN));
+            let ink = if i.ongoing { skin.bad } else { skin.text };
+            let cells = [when, i.trouble.words()[2].into(), i.culprit.clone().unwrap_or_default(), duration(i.secs), peak];
+            cells.map(|words| (words, ink)).to_vec()
+        });
+        let columns = [("Time", 130.0, false), ("Incident", 130.0, false), ("Busiest Process", 0.0, false), ("Lasted", 110.0, true), ("Peak", 90.0, true)];
+        return aqua_pages::titled(skin, "incidents", "Incidents", vec![aqua_pages::grid(skin, "list", "Incidents", &columns, rows.collect())]);
     }
     let lines = record.incidents.iter().enumerate().map(|(i, incident)| happening(skin, i, incident));
     section(skin, "incidents", "Incidents", String::new(), vec![col().key("list").w_full().children(lines)])

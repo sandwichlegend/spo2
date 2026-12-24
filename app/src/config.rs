@@ -51,16 +51,55 @@ pub enum Theme {
     // Two themes that are gone. A file that names one keeps the rest of its settings.
     #[serde(alias = "glass", alias = "mono")]
     Native,
+    Bondi,
+    Aqua,
     Classic,
 }
 
 impl Theme {
-    pub const ALL: [Theme; 2] = [Theme::Native, Theme::Classic];
+    pub const ALL: [Theme; 4] = [Theme::Native, Theme::Bondi, Theme::Aqua, Theme::Classic];
 
     pub fn name(self) -> &'static str {
         match self {
             Theme::Native => "macOS",
+            Theme::Bondi => "Bondi",
+            Theme::Aqua => "Aqua",
             Theme::Classic => "Classic",
+        }
+    }
+
+    /// Whether it draws its own window frame, as the two old ones do.
+    pub fn framed(self) -> bool { matches!(self, Theme::Aqua | Theme::Classic) }
+}
+
+/// The colours the Bondi theme's plastic comes in, named as Apple named the iMac's.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Flavor {
+    #[default]
+    Bondi,
+    Blueberry,
+    Grape,
+    Strawberry,
+    Tangerine,
+    Lime,
+    Graphite,
+}
+
+impl Flavor {
+    pub const ALL: [Flavor; 7] = [
+        Flavor::Bondi, Flavor::Blueberry, Flavor::Grape, Flavor::Strawberry, Flavor::Tangerine, Flavor::Lime, Flavor::Graphite,
+    ];
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Flavor::Bondi => "Bondi Blue",
+            Flavor::Blueberry => "Blueberry",
+            Flavor::Grape => "Grape",
+            Flavor::Strawberry => "Strawberry",
+            Flavor::Tangerine => "Tangerine",
+            Flavor::Lime => "Lime",
+            Flavor::Graphite => "Graphite",
         }
     }
 }
@@ -79,6 +118,9 @@ pub struct Item {
 pub struct Config {
     pub items: Vec<Item>,
     pub theme: Theme,
+    /// The Bondi theme's colour, and how much shows through it, as a percentage.
+    pub flavor: Flavor,
+    pub translucency: u8,
     pub interval_secs: u32,
     /// Whether history is written to disk. `None` until the user has been asked, and then it isn't.
     #[serde(default)]
@@ -180,6 +222,8 @@ impl Default for Config {
                 item(Metric::Network, Look::Stacked),
             ],
             theme: Theme::Native,
+            flavor: Flavor::default(),
+            translucency: 45,
             interval_secs: 2,
             save_history: None,
             history_hours: a_day(),
@@ -223,6 +267,7 @@ impl Config {
                 item.look = item.metric.looks()[0];
             }
         }
+        self.translucency = self.translucency.min(100);
         self.interval_secs = self.interval_secs.clamp(1, 60);
         self.history_hours = self.history_hours.clamp(1, LONGEST_HISTORY);
         self
