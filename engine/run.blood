@@ -145,15 +145,22 @@ pub fn run_cmd(args: Vec<str>) -> u8 needs { std.sys.Host, std.os.Libc, Machine,
         began: wall_secs(),
         runs: [],
     }
+    let client = if options.stop_on_disconnect { listen_to_client()? } else { RunClient {} }
     let st: State = new_state()
     let init_snap: Snapshot = empty_snapshot()
     Machine.sample(mut st, mut init_snap, false)
     let code: i32 = 0
     let total_turns: u32 = options.warmup + options.runs
     for turn in 0..total_turns {
-        let cost: Cost = measure(options, mut st)?
+        let cost: Cost = measure(options, mut client, mut st)?
         code = cost.exit_code
-        let stop: bool = code != 0
+        if client.gone() {
+            // Nobody is left to tell, and words could wait forever for a dead connection.
+            client.end_output()
+            return 255
+        }
+        // A command may answer an interrupt with 0, which is no reason to start it again.
+        let stop: bool = code != 0 || cost.cut_short is .Some(_)
         let title: str = if turn < options.warmup {
             "warm-up ${turn + 1} of ${options.warmup}, not counted"
         } else if options.runs > 1 {
@@ -170,6 +177,7 @@ pub fn run_cmd(args: Vec<str>) -> u8 needs { std.sys.Host, std.os.Libc, Machine,
     }
     if options.report is .Some(file) { write_report(file, report) }
     if options.report_tag is .Some(tag) { std.sys.Stdio.eprintln("$tag:${std.json.encode(report)}") }
+    if options.stop_on_disconnect { client.end_output() }
     if code < 0 { 125 } else if code > 255 { 255 } else { code.to_u8() }
 }
 
@@ -192,22 +200,19 @@ priv fn write_report(file: str, report: Report) needs { std.sys.Fs, std.sys.Stdi
 
 /// What came over `ssh`'s stderr: the command's own words, the report, and `ssh`'s troubles.
 priv struct RemoteErrors {
-    tag: Option<str>
+    tag: str
     report: Option<str> = std.Option.None
     /// The start of it, enough to tell what went wrong.
     text: str = ""
-    /// The command itself ended with 255, which `ssh` also uses when it fails.
-    command_failed_255: bool = false
 }
 
 /// Passes one line on, unless it is meant for this program.
 priv fn RemoteErrors.take(mut e: RemoteErrors, line: [u8]) needs { std.sys.Stdio } {
     let words: str = std.text.from_utf8_lossy(line)
-    if e.tag is .Some(tag) && words.starts_with("$tag:") {
-        e.report = .Some(words[tag.len() + 1..].clone())
+    if words.starts_with("${e.tag}:") {
+        e.report = .Some(words[e.tag.len() + 1..].clone())
         return
     }
-    if words.starts_with("spo2: interrupted · exit 255 ·") || words.starts_with("spo2: exit 255 ·") { e.command_failed_255 = true }
     if e.text.len() < 8192 { e.text.push(words) }
     if words.trim() != NO_SPO2 { let _ = try { std.sys.Stdio.write_err_bytes(line)?; true } catch { std.sys.IoError { .. } => false } }
 }
@@ -221,13 +226,9 @@ priv fn run_on(target: str, options: RunOptions) -> u8 needs { std.sys.Host, std
         args.push("--timeout")
         args.push(words.clone())
     }
-    let errors: RemoteErrors = RemoteErrors {
-        tag: if options.report is .None { .None } else { .Some("__SPO2_REPORT_${std.sys.Process.pid()}_${std.sys.Clock.wall().ns}__") },
-    }
-    if errors.tag is .Some(tag) {
-        args.push("--report-tag")
-        args.push(tag.clone())
-    }
+    let errors: RemoteErrors = RemoteErrors { tag: "__SPO2_REPORT_${std.sys.Process.pid()}_${std.sys.Clock.wall().ns}__" }
+    args.push("--report-tag")
+    args.push(errors.tag.clone())
     args.push("--")
     for word in options.command { args.push(word.clone()) }
 
@@ -235,7 +236,8 @@ priv fn run_on(target: str, options: RunOptions) -> u8 needs { std.sys.Host, std
         std.sys.IoError { kind, .. } => fail Failure.nothing("can't watch signals: ${std.sys.IoKind.message(kind)}"),
     }
     defer { let _ = try std.sys.Signals.close(move signals) }
-    let child = start_script(home, target, remote_script(args, options.dir), .Inherit, .Inherit)?
+    let child = start_script(home, target, remote_script(args, options.dir), .Pipe, .Inherit)?
+    let sender = Sender {}
     let pid: i32 = std.sys.IoChild.pid(child).to_i32()
 
     let received: i32 = 0
@@ -249,9 +251,10 @@ priv fn run_on(target: str, options: RunOptions) -> u8 needs { std.sys.Host, std
             let _ = Posix.kill(pid, SIGTERM)
         }
         if received != 0 && advance(std.sys.Clock.now(), received_at) > 500_000_000 { let _ = Posix.kill(pid, SIGKILL) }
+        sender.send(mut child)
         if open {
             // It says 0 at the end of the stream, and fails when nothing came in time.
-            open = (std.sys.IoChild.read_stderr_within(mut child, mut unread, 20_000_000) catch {
+            open = (std.sys.IoChild.read_stderr_within(mut child, mut unread, sender.pause()) catch {
                 std.sys.IoError { kind, .. } => if kind is .TimedOut { 1u64 } else { 0u64 },
             }) > 0
             while true {
@@ -261,7 +264,7 @@ priv fn run_on(target: str, options: RunOptions) -> u8 needs { std.sys.Host, std
                 unread.consume(at + 1)
             }
             if !open && !unread.is_empty() { errors.take(unread.view_of()) }
-        } else if (std.sys.IoChild.wait_within(mut child, 20_000_000) catch { std.sys.IoError { .. } => break }) is .Some(_) {
+        } else if (std.sys.IoChild.wait_within(mut child, sender.pause()) catch { std.sys.IoError { .. } => break }) is .Some(_) {
             break
         }
     }
@@ -273,17 +276,17 @@ priv fn run_on(target: str, options: RunOptions) -> u8 needs { std.sys.Host, std
     if code == 125 && (errors.text.contains("\"--report-tag\"") || errors.text.contains("\"--stop-on-disconnect\"")) {
         fail Failure.nothing("$target has an older spo2 that doesn't support remote runs. Update spo2 on $target.")
     }
-    if code == 255 && !errors.command_failed_255 { fail ssh_failure(target, errors.text) }
+    // The server's spo2 reports once the command has ended, so without that it was ssh that failed.
+    if code == 255 && errors.report is .None { fail ssh_failure(target, errors.text) }
+    let received_report: Option<Report> = if errors.report is .Some(text) { (try std.json.decode<Report>(text)).ok() } else { .None }
+    // With it, ssh may still have failed afterwards.
+    if code == 255 && received_report is .Some(report) && !report.runs.is_empty() {
+        code = report.runs[report.runs.len() - 1].exit_code.to_u8()
+    }
     if options.report is .Some(file) {
-        let .Some(text) = errors.report else {
-            std.sys.Stdio.eprintln("spo2: no report received from $target")
+        let .Some(report) = received_report else {
+            std.sys.Stdio.eprintln(if errors.report is .None { "spo2: no report received from $target" } else { "spo2: can't read report from $target" })
             return code
-        }
-        let report: Report = std.json.decode<Report>(text) catch {
-            std.json.Bad { .. } => {
-                std.sys.Stdio.eprintln("spo2: can't read report from $target")
-                return code
-            }
         }
         check_schema(report.schema.to_u64(), target)?
         report.server = .Some(target.clone())
@@ -322,7 +325,7 @@ priv fn spawn_code(kind: std.sys.IoKind) -> u8 {
     }
 }
 
-priv fn measure(options: RunOptions, mut st: State) -> Cost needs { std.sys.Host, std.os.Libc, Machine, Posix } fails { Failure } {
+priv fn measure(options: RunOptions, mut client: RunClient, mut st: State) -> Cost needs { std.sys.Host, std.os.Libc, Machine, Posix } fails { Failure } {
     let before: Vec<Process> = Machine.processes()
     let start: Snapshot = empty_snapshot()
     Machine.sample(mut st, mut start, false)
@@ -384,7 +387,7 @@ priv fn measure(options: RunOptions, mut st: State) -> Cost needs { std.sys.Host
     while true {
         // Closest together at first, to catch what a script starts and lets go of.
         let pause_ns: u64 = if samples < 10 { 5_000_000 } else if samples < 50 { 50_000_000 } else { 200_000_000 }
-        if Machine.exited(mut watch, pause_ns) {
+        if if options.stop_on_disconnect { client.exited(mut watch, pause_ns) } else { Machine.exited(mut watch, pause_ns) } {
             ended = std.sys.Clock.now()
             break
         }
@@ -398,7 +401,7 @@ priv fn measure(options: RunOptions, mut st: State) -> Cost needs { std.sys.Host
             mac.add(snap, since_sample.to_f64() / 1_000_000_000.0)
             sampled = std.sys.Clock.now()
         }
-        if options.stop_on_disconnect && (stopped is .Some(_) || disconnected() || watch.received != 0) {
+        if options.stop_on_disconnect && (stopped is .Some(_) || client.gone() || watch.received != 0) {
             let since: u64 = if stopped is .Some(at) {
                 at
             } else {
@@ -428,7 +431,7 @@ priv fn measure(options: RunOptions, mut st: State) -> Cost needs { std.sys.Host
         }
     }
     tree.finish_root()
-    if options.stop_on_disconnect && (stopped is .Some(_) || disconnected() || watch.received != 0) {
+    if options.stop_on_disconnect && (stopped is .Some(_) || client.gone() || watch.received != 0) {
         tree.update(Machine.processes())
         end_tree(options, pid, tree, SIGTERM)
         std.sys.Clock.sleep(std.time.millis(100))
@@ -513,9 +516,6 @@ priv fn measure(options: RunOptions, mut st: State) -> Cost needs { std.sys.Host
         },
     }
 }
-
-/// Whether the one who asked for this run is gone.
-priv fn disconnected() -> bool needs { std.os.Libc } { pipe_closed(1) || pipe_closed(2) }
 
 /// Signals the command and all it started. With a group of its own, that is signalled too, which
 /// reaches what the tree has yet to see.

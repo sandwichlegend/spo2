@@ -5,6 +5,9 @@ priv const RUSAGE_INFO_V6: i32 = 6
 priv const RUSAGE_V6_SIZE: u64 = 464
 priv const PROC_PIDT_SHORTBSDINFO: i32 = 13
 priv const SHORT_INFO_SIZE: u64 = 64
+priv const PROC_PIDLISTFDS: i32 = 1
+priv const PROC_PIDFDPIPEINFO: i32 = 6
+priv const PROX_FDTYPE_PIPE: u32 = 6
 priv const MAX_PIDS: u64 = 8192
 priv const P_PID: i32 = 1
 priv const WEXITED: i32 = 4
@@ -27,6 +30,7 @@ priv const FORWARDED: [i32; 4] = [SIGINT, SIGTERM, SIGHUP, SIGQUIT]
 pub shareable extern service Proc {
     priv fn usage(pid: i32, flavor: i32, @ptr mut out: [u8]) -> i32 = "proc_pid_rusage";
     priv fn info(pid: i32, flavor: i32, arg: u64, @ptr mut out: [u8], size: i32) -> i32 = "proc_pidinfo";
+    priv fn fd_info(pid: i32, fd: i32, flavor: i32, @ptr mut out: [u8], size: i32) -> i32 = "proc_pidfdinfo";
     priv fn name(pid: i32, @ptr mut out: [u8], size: u32) -> i32 = "proc_name";
     priv fn pids(@ptr mut out: [i32], bytes: i32) -> i32 = "proc_listallpids";
     priv fn timebase(@ptr mut out: [u32]) -> i32 = "mach_timebase_info";
@@ -94,6 +98,27 @@ pub fn list_processes() -> Vec<engine.Process> needs { Proc } {
         if find_process(pids[i]) is .Some(p) { all.push(p) }
     }
     all
+}
+
+pub fn list_pipes(pid: i32) -> Vec<(i32, u64)> needs { Proc } {
+    // `struct proc_fdinfo` is a descriptor and its type, 8 bytes in all.
+    let room: u64 = 8192
+    let list: Vec<u8> = Vec.zeroed_u8(room)
+    let size = std.num.max(Proc.info(pid, PROC_PIDLISTFDS, 0, mut list, room.to_i32()), 0).to_u64()
+    while size == room {
+        room *= 2
+        list = Vec.zeroed_u8(room)
+        size = std.num.max(Proc.info(pid, PROC_PIDLISTFDS, 0, mut list, room.to_i32()), 0).to_u64()
+    }
+    let out: Vec<(i32, u64)> = []
+    for i in 0..size / 8 {
+        if engine.le_u32(list.view_of(), i * 8 + 4) != PROX_FDTYPE_PIPE { continue }
+        let fd = engine.le_u32(list.view_of(), i * 8).to_i32()
+        // `struct pipe_fdinfo`, where byte 160 begins what names this end of the pipe.
+        let about: [u8; 184] = [0u8; 184]
+        if Proc.fd_info(pid, fd, PROC_PIDFDPIPEINFO, mut about, 184) == 184 { out.push((fd, engine.le_u64(about[0..184], 160))) }
+    }
+    out
 }
 
 priv fn kevent_change(ident: u64, filter: i16, flags: u16, fflags: u32) -> [u64; 4] {

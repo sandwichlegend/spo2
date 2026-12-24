@@ -113,6 +113,24 @@ A client reaches another server by running the system's `ssh` with `BatchMode=ye
 
 The app keeps one `ssh` connection per server that has menu bar items and shares it across all of that server's items. Servers without menu bar items connect only when tested. If a login is declined or times out, automatic reconnect stops until the user clicks **Reconnect**. On sleep, network drop, server reboot, or a stalled stream, live samples clear immediately so no old reading appears as live.
 
+## Running over SSH
+
+`spo2 run --on NAME` starts `spo2 run --stop-on-disconnect --report-tag TAG [...] -- COMMAND` on the server. Both flags are only for this. The command's stdout and stderr go straight to ssh's.
+
+ssh's input carries these from the client, one after another:
+
+| Bytes | Meaning |
+| --- | --- |
+| `.` | The client is still there. Sent at once, then every 5 seconds. |
+| `+`, a length in two bytes with the high one first, then that many bytes | The command's input. All of its runs share it. |
+| `-` | The command's input has ended. The connection has not. |
+
+The server ends the command, all it started, and any runs still to come when that input ends, when its stdout or stderr closes, or when nothing arrives for 30 seconds. That is longer than the client's ssh takes to give up. Nothing arrives while the command leaves its input unread, so that time doesn't count.
+
+After the last run the server writes one line to stderr: `TAG:` and the report as JSON. The client keeps that line to itself. ssh exits with 255 both when it fails and when the command does, and only a command that ended has a report.
+
+sshd holds the connection open while anything has its stdout or stderr open. A process that the command started and left holding either gets 2 seconds after that line to end, then SIGTERM, and 2 seconds later SIGKILL. One that sends its output elsewhere is left running.
+
 ## What Linux reads differently
 
 - `system_watts` is the processor's power, as few computers report their own. It comes from the energy counter, which only root may read until the user runs the step that `spo2 history on` prints, or from the graphics driver of an AMD chip with built-in graphics.

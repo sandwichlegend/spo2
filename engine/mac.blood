@@ -33,6 +33,8 @@ pub layer MacOs: Machine needs { Counters, Resolver, darwin.Apple, darwin.Proc, 
 
     fn processes() -> Vec<Process> { darwin.list_processes() }
 
+    fn pipes(pid: i32) -> Vec<(i32, u64)> { darwin.list_pipes(pid) }
+
     fn watch(pid: i32) -> Running { darwin.watch_mac(pid) }
 
     fn exited(mut w: Running, timeout_ns: u64) -> bool { darwin.exited_mac(mut w, timeout_ns) }

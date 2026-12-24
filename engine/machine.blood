@@ -20,6 +20,8 @@ pub service Machine {
     fn process(pid: i32) -> Option<Process>;
     /// Every process this user may inspect.
     fn processes() -> Vec<Process>;
+    /// The pipes a process has open, each as its descriptor and what tells it from others.
+    fn pipes(pid: i32) -> Vec<(i32, u64)>;
     /// Follows a child just started, and passes on the signals this program receives. A terminal
     /// sends Ctrl-C to both, so that one isn't passed on.
     fn watch(pid: i32) -> Running;
@@ -45,6 +47,8 @@ pub shareable extern service Posix {
     fn freeifaddrs(head: u64) = "freeifaddrs";
     fn memcpy(@ptr mut dst: [u8], src: u64, n: u64) -> u64 = "memcpy";
     fn strnlen(src: u64, max: u64) -> u64 = "strnlen";
+    fn pipe(@ptr mut ends: [i32]) -> i32 fails { std.os.Errno } = "pipe";
+    fn dup2(from: i32, to: i32) -> i32 fails { std.os.Errno } = "dup2";
     fn getuid() -> u32 = "getuid";
     fn getpwuid(uid: u32) -> u64 = "getpwuid";
 }
