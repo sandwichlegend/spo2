@@ -410,6 +410,15 @@ fn day(ui: &Ui, skin: &Skin, page: Page, frame: &Frame) -> El {
     section(skin, "day", &title, words, vec![framed(skin, 56.0, graph, bounds, plotted[0], hours_foot(skin, end, length))])
 }
 
+/// An interface's first two addresses, and how many more it has. IPv6 gives one a dozen.
+fn addresses(iface: &crate::engine::Interface) -> String {
+    let shown = iface.addresses.iter().take(2).cloned().collect::<Vec<_>>().join(", ");
+    match iface.addresses.len().saturating_sub(2) {
+        0 => shown,
+        more => format!("{shown} and {more} more"),
+    }
+}
+
 /// Network interfaces with their addresses and traffic rates.
 fn interfaces(skin: &Skin, list: &[Interface]) -> Option<El> {
     if list.is_empty() {
@@ -421,7 +430,7 @@ fn interfaces(skin: &Skin, list: &[Interface]) -> Option<El> {
         let rows = list
             .iter()
             .map(|iface| {
-                let (addrs, ink) = if iface.addresses.is_empty() { ("–".into(), skin.dim) } else { (iface.addresses.join(", "), skin.text) };
+                let (addrs, ink) = if iface.addresses.is_empty() { ("–".into(), skin.dim) } else { (addresses(iface), skin.text) };
                 vec![(iface.name.clone(), skin.text), (addrs, ink), (per_second(iface.down), skin.text), (per_second(iface.up), skin.text)]
             })
             .collect();
@@ -444,7 +453,7 @@ fn interfaces(skin: &Skin, list: &[Interface]) -> Option<El> {
         .child(head("down", "Down", RATE))
         .child(head("up", "Up", RATE));
     let lines = list.iter().enumerate().map(|(i, iface)| {
-        let addrs = if iface.addresses.is_empty() { "–".into() } else { iface.addresses.join(", ") };
+        let addrs = if iface.addresses.is_empty() { "–".into() } else { addresses(iface) };
         let (down, up) = (per_second(iface.down), per_second(iface.up));
         row()
             .key(format!("iface{i}"))

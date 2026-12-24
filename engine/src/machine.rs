@@ -96,6 +96,8 @@ fn group_addresses(entries: impl IntoIterator<Item = (String, u32, Option<IpAddr
             v4.extend(v6);
             (name, v4)
         })
+        // One with only link-local addresses reaches nothing beyond its own wire.
+        .filter(|(_, addresses)| !addresses.is_empty())
         .collect()
 }
 
@@ -151,10 +153,7 @@ mod tests {
         ];
         assert_eq!(
             group_addresses(entries),
-            vec![
-                ("en0".into(), vec!["192.168.1.5".into(), "2001:db8::1".into()]),
-                ("utun0".into(), vec![]),
-            ]
+            vec![("en0".into(), vec!["192.168.1.5".into(), "2001:db8::1".into()])]
         );
     }
 }
