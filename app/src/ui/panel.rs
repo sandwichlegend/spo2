@@ -8,11 +8,15 @@ use super::parts::{Mark, button, main_button, mark, meter};
 use super::platinum::{sunken, windoid};
 use super::recorder::measure_button;
 use super::skin::Skin;
-use super::{Page, Ui, icons, pages};
+use super::{Page, Ui, aqua, aqua_pages, icons, pages};
 use crate::engine::{Snapshot, known};
 use crate::frame::{Series, duration, percent, rate, watts};
 
-pub const WIDTH: f32 = 332.0;
+const WIDTH: f32 = 332.0;
+/// Clear space at its sides and foot, for its shadow to fall on.
+pub const ROOM: f32 = 32.0;
+/// The whole width, with that space.
+pub const OUTER: f32 = WIDTH + 2.0 * ROOM;
 /// The most processes it lists.
 const BUSIEST: usize = 5;
 
@@ -21,15 +25,29 @@ const DISK: &[Series] = &[Series::DiskRead, Series::DiskWrite];
 
 pub fn view(ui: &Ui, cx: &mut Cx<Ui>) -> El {
     let skin = ui.skin(cx).floating();
+    // Aqua's hangs from the menu bar as a menu does. The others float a little under it.
+    let gap = if skin.aqua_look() { 0.0 } else { 6.0 };
+    // Only the popover itself takes clicks. The space round it lets them through.
+    el().key("room").w_full().px(ROOM).pt(gap).pb(ROOM).child(surface(ui, &skin, cx).hit())
+}
+
+fn surface(ui: &Ui, skin: &Skin, cx: &mut Cx<Ui>) -> El {
     cx.focus_ring(2.0, 1.0, skin.accent);
     let body = col().key("panel").role("dialog").label("SpO2").w_full();
     let body = match ui.shown() {
-        None => body.padding(14.0).child(pages::waiting(&skin)),
-        Some(s) if skin.classic_look() => classic(ui, &skin, body, s),
-        Some(s) => native(ui, &skin, body, s),
+        None => body.padding(14.0).child(pages::waiting(skin)),
+        Some(s) if skin.aqua_look() => return aqua_pages::menu(ui, skin, body, s),
+        Some(s) if skin.classic_look() => classic(ui, skin, body, s),
+        Some(s) => native(ui, skin, body, s),
     };
+    if skin.aqua_look() {
+        return aqua::menu(body);
+    }
     if skin.classic_look() {
-        return windoid(&skin, body);
+        return windoid(skin, body);
+    }
+    if let Some(plastic) = skin.plastic {
+        return plastic.behind(body.clip_rounded(16.0), 16.0, ui.load(), cx.system_reduced_transparency());
     }
     body.radius(16.0).clip_rounded(16.0).fill(if skin.dark { Color::srgb(0x2a2a2d) } else { Color::srgb(0xf6f6f8) }).system_material(SystemMaterial::Popover)
 }

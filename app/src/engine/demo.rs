@@ -118,7 +118,11 @@ fn at(base: &Snapshot, t: f32) -> Snapshot {
         ("Xcode", 3.4), ("Safari", 2.1), ("WindowServer", 1.2), ("Photos", 0.94), ("Music", 0.61), ("Mail", 0.52),
         ("clang", 0.48), ("Finder", 0.33), ("Notes", 0.27), ("Calendar", 0.21), ("Terminal", 0.14), ("Dock", 0.09),
     ];
-    let task = |name: &str, cpu: f32, memory: u64| Task { pid: 1, cpu, memory, name: name.into() };
+    let task = |name: &str, cpu: f32, memory: u64| {
+        // Any number does, as long as it stays with the name.
+        let pid = name.bytes().fold(7, |sum, b| (sum * 31 + i32::from(b)) % 1900);
+        Task { pid, cpu, memory, name: name.into() }
+    };
     let of = |list: &[(&str, f32)], name: &str| list.iter().find(|(n, _)| *n == name).map_or(0.05, |(_, v)| *v);
     s.top_cpu = cpu.into_iter().map(|(name, v)| task(name, v, gb(of(&memory, name)))).collect();
     s.top_memory = memory.into_iter().map(|(name, v)| task(name, of(&cpu, name), gb(v))).collect();

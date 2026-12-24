@@ -1,6 +1,7 @@
-// Builds dist/SpO2.app, icon included.
+// Builds dist/SpO2.app, icon included. With --install it then moves the app to /Applications and
+// reopens SpO2 if it was running.
 //
-//     blood run bundle/mac.blood
+//     blood run bundle/mac.blood [-- --install]
 //
 // Set SIGN_IDENTITY to sign with a certificate. The default is an ad-hoc signature, which runs on
 // this Mac but not past Gatekeeper on another one. BLOOD names the compiler if it isn't in ~/.blood.
@@ -13,6 +14,23 @@ fn run(program: str, args: Vec<str>, cwd: str) needs { std.sys.Process } fails {
         std.sys.IoError { kind, .. } => fail Stop { why: "can't run $program: ${std.sys.IoKind.message(kind)}" },
     }
     if !(done.status is .Code(0)) { fail Stop { why: "$program failed" } }
+}
+
+/// The pids running `path`, the full path of an executable.
+fn running(path: str) -> Vec<i32> needs { std.sys.Process } fails { Stop } {
+    let command = std.sys.Command { program: "pgrep", args: ["-f", "^$path( |$)"], cwd: "", stdout: .Capture, stderr: .Inherit, timeout_ns: 0 }
+    let done = std.sys.Process.run_status(command) catch {
+        std.sys.IoError { kind, .. } => fail Stop { why: "can't run pgrep: ${std.sys.IoKind.message(kind)}" },
+    }
+    let pids: Vec<i32> = Vec.new()
+    // pgrep exits 1 when nothing matches.
+    if done.status is .Code(1) { return pids }
+    if !(done.status is .Code(0)) { fail Stop { why: "pgrep failed" } }
+    for line in done.stdout.lines() {
+        let pid = std.num.parse_i64(line.trim()) catch { _ => fail Stop { why: "pgrep printed $line" } }
+        pids.push(pid.to_i32())
+    }
+    pids
 }
 
 // The icon: a pulse on a dark tile, drawn at every size an iconset holds.
@@ -181,13 +199,56 @@ fn build() needs { std.sys.Host } fails { Stop, std.sys.IoError } {
     std.sys.Stdio.eprintln("Built $app")
 }
 
+fn alive(pid: i32) -> bool needs { std.sys.Process } {
+    try {
+        std.sys.Process.kill(pid.to_u64(), 0)?
+        true
+    } catch {
+        std.os.Errno { .. } => false,
+    }
+}
+
+/// Quits SpO2, replaces /Applications/SpO2.app with the build and reopens SpO2 if it was running.
+/// Only the installed copy and this build quit. One running from anywhere else is somebody's test.
+fn install() needs { std.sys.Host } fails { Stop, std.sys.IoError } {
+    let app = "dist/SpO2.app"
+    let installed = "/Applications/SpO2.app"
+    let here = std.sys.Env.var("PWD") ?? ""
+    let pids: Vec<i32> = Vec.new()
+    for path in [installed.clone(), "$here/$app"] {
+        for pid in running("$path/Contents/MacOS/SpO2")? { pids.push(pid) }
+    }
+    // A copy that quit on its own meanwhile is fine.
+    for pid in pids.view_of() { std.sys.Process.kill(pid.to_u64(), 15) ?? () }
+    for _ in 0..50u64 {
+        let left: u64 = 0
+        for pid in pids.view_of() { if alive(pid) { left += 1 } }
+        if left == 0 { break }
+        std.sys.Clock.sleep(std.time.millis(200))
+    }
+    for pid in pids.view_of() {
+        if alive(pid) { fail Stop { why: "SpO2 did not quit, so $installed is unchanged" } }
+    }
+    if std.sys.Fs.exists(installed)? { std.sys.Fs.remove_tree(installed)? }
+    // mv, not rename, so a checkout on another volume works too.
+    run("mv", [app.clone(), installed.clone()], "")?
+    std.sys.Stdio.eprintln("Installed $installed")
+    if !pids.is_empty() { run("open", ["-g", installed.clone()], "")? }
+}
+
 pub fn main() -> u8 needs { std.sys.Host } {
     if !(std.sys.Fs.exists("engine/package.blood") ?? false) {
         std.sys.Stdio.eprintln("Run this from the top of the repository.")
         return 2
     }
+    let mode = std.sys.Env.arg(0) ?? ""
+    if mode != "" && mode != "--install" {
+        std.sys.Stdio.eprintln("usage: blood run bundle/mac.blood [-- --install]")
+        return 2
+    }
     try {
         build()?
+        if mode == "--install" { install()? }
         0
     } catch {
         Stop { why } => { std.sys.Stdio.eprintln(why); 1 },

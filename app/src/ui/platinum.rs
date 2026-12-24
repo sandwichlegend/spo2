@@ -188,16 +188,19 @@ pub fn window(ui: &Ui, skin: &Skin, title: &str, inside: El) -> El {
             Shape::new().rect([1.0, 1.0, w - 2.0, 1.0], Color::WHITE).rect([1.0, 1.0, 1.0, h - 2.0], Color::WHITE)
         }),
     );
-    // A window with no system frame needs its own edges to pull on.
+    frame.child(bar).child(content).children(resize_edges())
+}
+
+/// A window with no system frame needs its own edges to pull on.
+pub fn resize_edges() -> [El; 5] {
     let edge = |key: &'static str, side: ResizeEdge| el().key(key).window_resize(side);
-    frame
-        .child(bar)
-        .child(content)
-        .child(edge("left-edge", ResizeEdge::West).w(4.0).pin(Some(0.0), Some(TITLE), None, Some(16.0)))
-        .child(edge("right-edge", ResizeEdge::East).w(4.0).pin(None, Some(TITLE), Some(0.0), Some(16.0)))
-        .child(edge("bottom-edge", ResizeEdge::South).h(4.0).pin(Some(16.0), None, Some(16.0), Some(0.0)))
-        .child(edge("left-corner", ResizeEdge::SouthWest).size(16.0, 6.0).pin(Some(0.0), None, None, Some(0.0)))
-        .child(edge("right-corner", ResizeEdge::SouthEast).size(16.0, 6.0).pin(None, None, Some(0.0), Some(0.0)))
+    [
+        edge("left-edge", ResizeEdge::West).w(4.0).pin(Some(0.0), Some(TITLE), None, Some(16.0)),
+        edge("right-edge", ResizeEdge::East).w(4.0).pin(None, Some(TITLE), Some(0.0), Some(16.0)),
+        edge("bottom-edge", ResizeEdge::South).h(4.0).pin(Some(16.0), None, Some(16.0), Some(0.0)),
+        edge("left-corner", ResizeEdge::SouthWest).size(16.0, 6.0).pin(Some(0.0), None, None, Some(0.0)),
+        edge("right-corner", ResizeEdge::SouthEast).size(16.0, 6.0).pin(None, None, Some(0.0), Some(0.0)),
+    ]
 }
 
 /// A floating window, with the short title bar those had.
