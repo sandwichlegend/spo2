@@ -15,7 +15,7 @@ use std::os::unix::process::CommandExt;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Sender, channel};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, UNIX_EPOCH};
 
 use rune::{
     App, AppHandle, AppSpec, Key, KeyEvent, KeyPolicy, MenuItem, OverlayHandle, OverlayInput, OverlayOptions, OverlayPlacement, OverlaySpec,
@@ -25,6 +25,7 @@ use rune::{
 use config::{Config, Theme};
 use frame::Frame;
 use monitor::{Command, Surfaces};
+use recorder::Incident;
 use strip::Strip;
 use ui::{Page, Ui, panel, window};
 
@@ -56,6 +57,7 @@ impl Live {
         self.app.set_dock_icon(true);
         self.app.open();
         self.commands.send(Command::Shown).ok();
+        refresh_notifications();
     }
 
     fn hide_panel(&self) {
@@ -125,6 +127,12 @@ impl Surfaces for Outputs {
             }
         });
     }
+
+    fn notify(&self, incident: &Incident) {
+        let began = incident.began.duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs());
+        let id = format!("incident-{:?}-{began}", incident.trouble);
+        mac::post_notification(&id, incident.trouble.words()[0], incident.culprit.as_deref());
+    }
 }
 
 fn icon(strip: &Strip) -> TrayIcon {
@@ -136,6 +144,24 @@ fn open_window(page: Page) {
     if let Some(live) = LIVE.get() {
         live.open_window(page);
     }
+}
+
+fn open_recorder() { open_window(Page::Recorder); }
+
+fn refresh_notifications() {
+    mac::check_notifications(|permission| {
+        if let Some(live) = LIVE.get() {
+            live.app.update(move |ui, _| ui.sync_notify(permission));
+        }
+    });
+}
+
+fn request_notifications() {
+    mac::request_notifications(|permission| {
+        if let Some(live) = LIVE.get() {
+            live.app.update(move |ui, _| ui.finish_notify(permission));
+        }
+    });
 }
 
 fn clicked_outside() {
@@ -326,6 +352,7 @@ fn main() {
         .init(move || {
             let mut ui = Ui::new(state, sender, open_window);
             ui.login = rune::login_item_status();
+            ui.request_notifications = request_notifications;
             ui
         })
         .keep_running()
@@ -389,6 +416,8 @@ fn main() {
     }
     mac::on_outside_click(clicked_outside);
     mac::square_window(config.theme.framed());
+    mac::setup_notifications(open_recorder);
+    refresh_notifications();
     std::thread::Builder::new()
         .name("monitor".into())
         .spawn(move || monitor::run(config, path, inbox, Outputs))

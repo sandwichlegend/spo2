@@ -330,6 +330,7 @@ pub fn general(ui: &Ui, skin: &Skin) -> El {
     let names = paces.iter().map(|&secs| if secs == 1 { "1 second".into() } else { format!("{secs} seconds") }).collect();
     let pace = aqua::popup(skin, "pace", "Update every", names, pace, 170.0, move |ui, at, _| ui.edit(|c| c.interval_secs = paces[at]));
     let login = ui.login.is_enabled();
+    let notify = general::notify_on(ui);
     let mut form = vec![
         preference(skin, "theme-row", "Appearance", themes),
         line("line1"),
@@ -345,6 +346,9 @@ pub fn general(ui: &Ui, skin: &Skin) -> El {
         preference(skin, "login-row", "Startup", check(skin, "login", "Open SpO2 at login", login, move |ui, _| general::set_login(ui, !login))),
     ];
     form.extend(general::login_trouble(ui).map(|words| small("login-trouble", words.into())));
+    form.push(preference(skin, "notify-row", "Notifications", check(skin, "notify", "Notify me of trouble", notify, move |ui, _| general::set_notify(ui, !notify))));
+    form.push(small("notify-about", general::NOTIFY_ABOUT.into()));
+    form.extend(general::notify_trouble(ui).map(|words| small("notify-trouble", words.into())));
     form.push(line("line3"));
     let version = concat!("SpO2 ", env!("CARGO_PKG_VERSION"));
     form.push(

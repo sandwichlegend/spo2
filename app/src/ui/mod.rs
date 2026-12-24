@@ -107,6 +107,8 @@ pub struct Ui {
     pub page: Page,
     pub login: rune::LoginItemStatus,
     login_failed: bool,
+    pub notify_permission: mac::NotificationPermission,
+    pub request_notifications: fn(),
     commands: Sender<Command>,
     /// How many samples back the pointer is, while it is on a graph.
     back: Option<usize>,
@@ -163,6 +165,8 @@ impl Ui {
             page: Page::Overview,
             login: rune::LoginItemStatus::Disabled,
             login_failed: false,
+            notify_permission: mac::NotificationPermission::Unknown,
+            request_notifications: || {},
             commands,
             back: None,
             day_back: None,
@@ -241,6 +245,23 @@ impl Ui {
     pub fn configure(&mut self, config: Config) {
         self.config = config;
         self.refresh_previews();
+    }
+
+    /// Applies macOS's answer after asking to turn notifications on.
+    pub fn finish_notify(&mut self, permission: mac::NotificationPermission) {
+        self.notify_permission = permission;
+        let on = permission == mac::NotificationPermission::Allowed;
+        if self.config.notify_trouble != on {
+            self.edit(|c| c.notify_trouble = on);
+        }
+    }
+
+    /// Syncs with macOS's current notification permission without turning the switch on by itself.
+    pub fn sync_notify(&mut self, permission: mac::NotificationPermission) {
+        self.notify_permission = permission;
+        if permission == mac::NotificationPermission::Denied && self.config.notify_trouble {
+            self.edit(|c| c.notify_trouble = false);
+        }
     }
 
     /// Brings one of the tabs on Aqua's overview to the front.

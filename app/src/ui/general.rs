@@ -9,6 +9,7 @@ use super::platinum::bevel;
 use super::skin::{Skin, hex};
 use crate::config::{Flavor, HISTORY_HOURS, INTERVALS, Theme};
 use crate::frame::{HISTORY, duration, hours};
+use crate::mac::NotificationPermission;
 
 /// Four fit side by side in every theme's window.
 const THUMB: (f32, f32) = (140.0, 116.0);
@@ -128,6 +129,40 @@ pub fn login_trouble(ui: &Ui) -> Option<&'static str> {
     (ui.login == rune::LoginItemStatus::RequiresApproval).then_some("Allow SpO2 in System Settings, under Login Items.")
 }
 
+pub const NOTIFY_ABOUT: &str = "Sends a notification when high CPU, heat or short memory lasts ten seconds or more.";
+
+pub fn notify_on(ui: &Ui) -> bool {
+    ui.config.notify_trouble && ui.notify_permission != NotificationPermission::Denied
+}
+
+/// Whether to post a notification when trouble begins, and what macOS had to say about it.
+pub fn notify(ui: &Ui, skin: &Skin) -> Vec<El> {
+    let on = notify_on(ui);
+    let switch = toggle(skin, "notify-switch", "Notify me of trouble", on, move |ui: &mut Ui, _: &mut Tx| set_notify(ui, !on));
+    let mut lines = vec![
+        setting(skin, "notify", "Notify me of trouble", switch),
+        note(skin, "notify-about", NOTIFY_ABOUT),
+    ];
+    lines.extend(notify_trouble(ui).map(|words| note(skin, "notify-trouble", words)));
+    lines
+}
+
+pub fn set_notify(ui: &mut Ui, on: bool) {
+    if on {
+        (ui.request_notifications)();
+    } else {
+        ui.edit(|c| c.notify_trouble = false);
+    }
+}
+
+pub fn notify_trouble(ui: &Ui) -> Option<&'static str> {
+    match ui.notify_permission {
+        NotificationPermission::Denied => Some("Notifications are turned off for SpO2 in System Settings."),
+        NotificationPermission::Unavailable => Some("Notifications work only when SpO2 is run as an app."),
+        NotificationPermission::Unknown | NotificationPermission::Allowed => None,
+    }
+}
+
 pub fn page(ui: &Ui, skin: &Skin, dark: bool, accent: Color) -> El {
     let mut paces = choices(skin, "paces", "Update every");
     for secs in INTERVALS {
@@ -142,6 +177,7 @@ pub fn page(ui: &Ui, skin: &Skin, dark: bool, accent: Color) -> El {
         note(skin, "span", format!("Live graphs cover the last {span}. A slower pace uses less power.")),
     ];
     running.extend(login(ui, skin));
+    running.extend(notify(ui, skin));
     let version = concat!("SpO2 ", env!("CARGO_PKG_VERSION"));
     running.push(setting(skin, "quit-row", version, button(skin, "quit", "Quit SpO2", |_: &mut Ui, tx: &mut Tx| tx.quit())));
     let on = ui.config.save_history == Some(true);
@@ -273,4 +309,37 @@ fn platinum_thumbnail() -> Shape {
         }
     }
     shape
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::mpsc::channel;
+
+    use super::*;
+    use crate::config::Config;
+    use crate::monitor::Command;
+
+    #[test]
+    fn refused_permission_keeps_the_switch_off_and_explains_why() {
+        let (tx, rx) = channel();
+        let mut ui = Ui::new(Config::default(), tx, |_| {});
+        assert!(!notify_on(&ui));
+        assert!(notify_trouble(&ui).is_none());
+
+        ui.finish_notify(NotificationPermission::Denied);
+        assert!(!ui.config.notify_trouble && !notify_on(&ui));
+        assert!(notify_trouble(&ui).is_some_and(|w| w.contains("System Settings")));
+        assert!(rx.try_recv().is_err());
+
+        ui.finish_notify(NotificationPermission::Allowed);
+        assert!(ui.config.notify_trouble && notify_on(&ui));
+        assert!(notify_trouble(&ui).is_none());
+        assert!(matches!(rx.try_recv(), Ok(Command::Configure(c)) if c.notify_trouble));
+
+        // Revoking permission in System Settings turns the switch back off.
+        ui.sync_notify(NotificationPermission::Denied);
+        assert!(!ui.config.notify_trouble && !notify_on(&ui));
+        assert!(notify_trouble(&ui).is_some_and(|w| w.contains("System Settings")));
+        assert!(matches!(rx.try_recv(), Ok(Command::Configure(c)) if !c.notify_trouble));
+    }
 }

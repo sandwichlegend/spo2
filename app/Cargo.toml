@@ -17,8 +17,9 @@ objc2-app-kit = { version = "0.3", default-features = false, features = ["std", 
 objc2-core-foundation = { version = "0.3", default-features = false, features = ["std", "CFArray", "CFAttributedString", "CFCGTypes", "CFDictionary", "CFString"] }
 objc2-core-graphics = { version = "0.3", default-features = false, features = ["std", "CGBitmapContext", "CGColorSpace", "CGContext", "CGImage"] }
 objc2-core-text = { version = "0.3", default-features = false, features = ["std", "objc2-core-graphics", "CTLine", "CTStringAttributes"] }
-objc2-foundation = { version = "0.3", default-features = false, features = ["std", "block2", "objc2-core-foundation", "NSArray", "NSCalendar", "NSDate", "NSDateFormatter", "NSFormatter", "NSGeometry", "NSNotification", "NSOperation", "NSString", "NSTimeZone", "NSValue"] }
+objc2-foundation = { version = "0.3", default-features = false, features = ["std", "block2", "objc2-core-foundation", "NSArray", "NSBundle", "NSCalendar", "NSDate", "NSDateFormatter", "NSError", "NSFormatter", "NSGeometry", "NSNotification", "NSOperation", "NSString", "NSTimeZone", "NSValue"] }
 objc2-io-kit = { version = "0.3", default-features = false, features = ["std", "ps"] }
+objc2-user-notifications = { version = "0.3", default-features = false, features = ["std", "block2", "UNNotification", "UNNotificationContent", "UNNotificationRequest", "UNNotificationResponse", "UNNotificationSettings", "UNNotificationSound", "UNNotificationTrigger", "UNUserNotificationCenter"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 
