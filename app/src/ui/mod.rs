@@ -131,7 +131,7 @@ pub struct Ui {
     scrolls: HashMap<&'static str, [f32; 3]>,
     /// The tab in front on Aqua's overview, and whether the window's toolbar is put away.
     tab: Page,
-    toolbar_hidden: bool,
+    side_hidden: bool,
     pub open_window: fn(Page),
 }
 
@@ -177,7 +177,7 @@ impl Ui {
             looks: Vec::new(),
             scrolls: HashMap::new(),
             tab: Page::Cpu,
-            toolbar_hidden: false,
+            side_hidden: false,
             open_window,
         }
     }

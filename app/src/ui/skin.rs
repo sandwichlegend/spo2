@@ -135,7 +135,7 @@ impl Skin {
         }
     }
 
-    /// Mac OS X 10.4: pinstripes and blue gel.
+    /// Mac OS X 10.4: brushed metal and blue gel.
     fn aqua() -> Self {
         Self {
             theme: Theme::Aqua,

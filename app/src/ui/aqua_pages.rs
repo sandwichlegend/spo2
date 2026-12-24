@@ -63,11 +63,11 @@ fn label(skin: &Skin, name: &str, wide: f32) -> El {
 }
 
 fn column(skin: &Skin, key: &'static str, facts: Vec<Fact>, [name, value]: [f32; 2]) -> El {
-    col().key(key).gap(7.0).children(facts.into_iter().map(|(title, words, mark)| {
+    col().key(key).gap(3.0).children(facts.into_iter().map(|(title, words, mark)| {
         let ink = mark.map_or(Color::BLACK, |(ink, _)| hex(ink));
         row()
             .key(title)
-            .h(15.0)
+            .h(19.0)
             .center_y()
             .gap(8.0)
             .child(label(skin, title, name))
@@ -103,25 +103,20 @@ pub fn hero(skin: &Skin, page: Page, s: &Snapshot, picture: El) -> El {
     col().key("hero").w_full().gap(14.0).child(both).child(picture)
 }
 
-/// Activity Monitor.
+/// What the foot of the window says: how the Mac is, and what is being measured.
+pub fn status(ui: &Ui) -> String {
+    let Some(frame) = &ui.frame else { return String::new() };
+    if let Some(secs) = ui.ago_secs() {
+        return format!("Showing {} ago", duration(secs as f32));
+    }
+    let (_, words, detail) = verdict(frame);
+    let run = frame.record.run.as_ref().map_or(String::new(), |run| format!(". Measuring run {} for {}", run.number, duration(run.secs)));
+    format!("{words}. {detail}{run}")
+}
+
+/// Activity Monitor, in metal.
 pub fn overview(ui: &Ui, skin: &Skin, s: &Snapshot) -> El {
-    let status = ui.frame.as_ref().map_or(String::new(), |frame| {
-        if let Some(secs) = ui.ago_secs() {
-            return format!("Showing {} ago", duration(secs as f32));
-        }
-        let (_, words, detail) = verdict(frame);
-        let run = frame.record.run.as_ref().map_or(String::new(), |run| format!(". Measuring run {} for {}", run.number, duration(run.secs)));
-        format!("{words}. {detail}{run}")
-    });
-    col()
-        .key("overview")
-        .px(20.0)
-        .pt(18.0)
-        .pb(4.0)
-        .child(table(ui, skin, s))
-        .child(el().key("air").h(14.0))
-        .child(tabs(ui, skin, s))
-        .child(row().key("status").w_full().h(24.0).center().child(text(status).key("words").truncate().font(skin.small()).color(hex(0x3c3c3c))))
+    col().key("overview").child(table(ui, skin, s)).child(el().key("air").h(10.0)).child(tabs(ui, skin, s))
 }
 
 const COLUMNS: [f32; 2] = [96.0, 118.0];
@@ -173,7 +168,7 @@ fn table(ui: &Ui, skin: &Skin, s: &Snapshot) -> El {
             .child(row().key("cpu").w(COLUMNS[0]).px(8.0).justify_end().child(words("words", format!("{:.2}", task.cpu))))
             .child(row().key("memory").w(COLUMNS[1]).px(8.0).justify_end().child(words("words", memory(task.memory))))
     });
-    let rows = aqua::scrolled(ui, "processes", col().key("rows").w_full().children(rows)).shape_with(move |size, _| {
+    let rows = aqua::scrolled(ui, "processes", false, col().key("rows").w_full().children(rows)).shape_with(move |size, _| {
         let name = size[0] - ID - COLUMNS[0] - COLUMNS[1] - bar;
         aqua::striped(Shape::new(), size, ROW, gone, &[bar + COLUMNS[1], COLUMNS[0], name])
     });
@@ -189,9 +184,8 @@ fn tabs(ui: &Ui, skin: &Skin, s: &Snapshot) -> El {
         (Page::Disk, "Disk Activity", "Data read and written"),
         (Page::Network, "Network", "Data received and sent"),
     ];
-    let group = TABS.into_iter().fold(super::parts::choices(skin, "tabs", "What to show"), |group, (page, name, _)| {
-        group.child(super::parts::choice(skin, name, name, ui.tab == page, move |ui: &mut Ui, _: &mut Tx| ui.show_tab(page)))
-    });
+    let at = TABS.iter().position(|t| t.0 == ui.tab).unwrap_or(0);
+    let group = aqua::segments(skin, "tabs", "What to show", &TABS.map(|t| t.1), at, |ui, at, _| ui.show_tab(TABS[at].0));
     let picture = if ui.tab == Page::Memory {
         row().key("pie-cell").w_full().h(82.0).center().child(aqua::pie(82.0, memory_parts(skin, s)))
     } else {
@@ -227,7 +221,7 @@ pub fn grid(skin: &Skin, key: &'static str, label: &str, columns: &[(&str, f32, 
 
 /// A heading in plain type over something that has a frame of its own.
 pub fn titled(skin: &Skin, key: &'static str, title: &str, inside: Vec<El>) -> El {
-    let title = text(title.to_owned()).key("title").font(skin.font(13.0, 400.0)).color(hex(0x3c3c3c));
+    let title = text(title.to_owned()).key("title").font(skin.font(13.0, 400.0)).color(hex(0x262626));
     col().key(key).role("group").w_full().gap(6.0).child(title).children(inside)
 }
 
@@ -275,7 +269,7 @@ fn check(skin: &Skin, key: &'static str, name: &str, on: bool, act: impl Fn(&mut
 
 pub fn general(ui: &Ui, skin: &Skin) -> El {
     let small = |key: &'static str, words: String| row().key(key).w_full().pl(LABELS + 8.0).child(note(skin, "words", words).max_w(330.0));
-    let line = |key: &'static str| el().key(key).w_full().h(1.0).fill(hex(0xb4b4b4));
+    let line = aqua::score;
     let theme = Theme::ALL.iter().position(|&t| t == ui.config.theme).unwrap_or(0);
     let themes = aqua::popup(skin, "theme", "Appearance", Theme::ALL.map(|t| t.name().to_owned()).to_vec(), theme, 170.0, |ui, at, tx| ui.set_theme(Theme::ALL[at], tx));
     let on = ui.config.save_history == Some(true);

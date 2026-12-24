@@ -25,7 +25,7 @@ pub fn view(ui: &Ui, cx: &mut Cx<Ui>) -> El {
         let page = scroller("Welcome", 0.0).child(welcome::page(ui, &skin, cx.system_dark(), cx.accent()));
         let inside = |page: El| col().key("welcome-page").child(page.pt(28.0));
         return if skin.aqua_look() {
-            aqua::window(ui, &skin, "Welcome", None, inside(page))
+            aqua::window(ui, &skin, "Welcome", None, String::new(), inside(page))
         } else if framed {
             platinum::window(ui, &skin, "SpO2", inside(page))
         } else {
@@ -43,11 +43,11 @@ pub fn view(ui: &Ui, cx: &mut Cx<Ui>) -> El {
                     (page, Some(frame), Some(s)) => pages::metric(ui, &skin, page, frame, s),
                     _ => pages::waiting(&skin),
                 };
-                let inside = col().key("page").w_full().px(20.0).pt(12.0).pb(20.0).child(made);
-                (page.name(), col().key("page-cell").child(aqua::scrolled(ui, page.name(), inside)))
+                let inside = col().key("page").w_full().px(7.0).pt(4.0).pb(10.0).child(made);
+                (page.name(), col().key("page-cell").child(aqua::scrolled(ui, page.name(), true, inside)))
             }
         };
-        return aqua::window(ui, &skin, title, Some(toolbar(ui, &skin)), page);
+        return aqua::window(ui, &skin, title, Some(source_list(ui, &skin)), aqua_pages::status(ui), page);
     }
     let page = match (ui.page, &ui.frame, ui.shown()) {
         (Page::General, ..) => general::page(ui, &skin, cx.system_dark(), cx.accent()),
@@ -142,29 +142,30 @@ fn entry(ui: &Ui, page: Page) -> El {
 /// What a page's row says at its end.
 fn reading(ui: &Ui, page: Page) -> String { ui.shown().map_or(String::new(), |s| pages::glance(page, s).0) }
 
-/// Aqua's pages: a picture and a name each across the top of the window.
-fn toolbar(ui: &Ui, skin: &Skin) -> El {
-    aqua::toolbar(walked(row().key("toolbar"))).children(pages(ui).into_iter().map(|page| {
-        let on = ui.page == page;
-        col()
-            // The page itself has the plain name.
-            .key(format!("{} item", page.name()))
-            .role("tab")
-            .label(page.name())
-            .checked(on)
-            .focusable(true)
-            .h_full()
-            .min_w(58.0)
-            .px(7.0)
-            .pt(4.0)
-            .gap(1.0)
-            .items_center()
-            .press(Color::BLACK.alpha(0.12))
-            .shape_with(move |size, _| if on { aqua::pressed_in(rune::Shape::new(), size) } else { rune::Shape::new() })
-            .on_press(move |ui: &mut Ui, _: &mut Tx| ui.go(page))
-            .child(aqua::icon(page, 32.0).opacity(if skin.active { 1.0 } else { 0.6 }))
-            .child(text(page.name()).key("name").font(skin.body()).color(if skin.active { Color::BLACK } else { skin.dim }).a11y_hidden())
-    }))
+/// Aqua's pages: a picture and a name each down a white pane, as the Finder listed places.
+fn source_list(ui: &Ui, skin: &Skin) -> El {
+    let [tall, picture] = aqua::SOURCE;
+    let live = skin.active;
+    let mut all = list("source-list").w_full();
+    for (at, (_, group)) in groups(ui).into_iter().enumerate() {
+        if at > 0 {
+            all = all.child(aqua::source_line(format!("line{at}")));
+        }
+        for page in group {
+            let on = ui.page == page;
+            all = all.child(
+                entry(ui, page)
+                    .h(tall)
+                    .pl(6.0)
+                    .pr(8.0)
+                    .gap(6.0)
+                    .shape_with(move |size, _| if on { aqua::chosen_source(rune::Shape::new(), size, live) } else { rune::Shape::new() })
+                    .child(aqua::icon(page, picture))
+                    .child(text(page.name()).key("name").truncate().font(skin.font(13.0, 400.0)).color(if on { Color::WHITE } else { Color::BLACK }).a11y_hidden()),
+            );
+        }
+    }
+    aqua::list_box(col().key("source").w(132.0).h_full().child(all))
 }
 
 fn sidebar(ui: &Ui, skin: &Skin) -> El {

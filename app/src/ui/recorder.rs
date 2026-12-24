@@ -131,8 +131,9 @@ fn runs(ui: &Ui, skin: &Skin, record: &Record) -> El {
         // As tall as the comparison beside it: a heading and ten rows.
         let tall = 19.0 + aqua::ROW * (READINGS.len() + 1) as f32;
         let list = col().key("list-rows").w_full().grow(1.0).child(list.w_full()).shape_with(|size, _| aqua::striped(rune::Shape::new(), size, aqua::ROW, 0.0, &[]));
-        let list = aqua::list_box(col().key("list-box").w(230.0).h(tall).child(aqua::head(skin, "Run", false).w_full()).child(list));
-        let body = row().key("compare").w_full().items_start().gap(12.0).child(list).child(table(skin, &shown, live));
+        let list = aqua::list_box(col().key("list-box").w(230.0).grow(1.0).h(tall).child(aqua::head(skin, "Run", false).w_full()).child(list));
+        // In a narrow window the comparison goes under the list, which then has the whole width.
+        let body = row().key("compare").w_full().items_start().flex_wrap().gap(12.0).child(list).child(table(skin, &shown, live));
         return aqua_pages::titled(skin, "runs", "Runs", vec![body, pick]);
     }
     let body = row().key("compare").w_full().items_start().gap(18.0).child(list).child(table(skin, &shown, live));
@@ -186,7 +187,7 @@ fn table(skin: &Skin, shown: &[&Run], live: Option<u32>) -> El {
         last.extend(pair.map(|_| (String::new(), skin.text)));
         rows.push(last);
         let table = aqua_pages::grid(skin, "table", "Runs side by side", &columns, rows);
-        return col().key("table-cell").grow(1.0).flex_basis(0.0).min_w(0.0).child(table);
+        return col().key("table-cell").grow(1000.0).flex_basis(0.0).min_w(430.0).child(table);
     }
     let rule = if skin.classic_look() { Color::BLACK } else { skin.hairline };
     let mut lines = col().key("table").role("table").label("Runs side by side").grow(1.0).flex_basis(0.0).min_w(0.0);

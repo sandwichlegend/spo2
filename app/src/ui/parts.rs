@@ -18,7 +18,7 @@ pub fn section(skin: &Skin, key: &'static str, title: &str, value: impl Into<Str
         return group_box(skin, Some(name), block.children(said).children(body));
     }
     if skin.aqua_look() {
-        let name = name.font(skin.font(13.0, 400.0)).color(hex(0x3c3c3c));
+        let name = name.font(skin.font(13.0, 400.0)).color(hex(0x262626));
         return aqua::group_box(key, name, said, block.children(body));
     }
     let head = row().key("head").w_full().center_y().gap(12.0).child(name).child(el().key("space").grow(1.0)).children(said);
@@ -132,12 +132,8 @@ fn control(skin: &Skin, key: String, words: &str, weight: Weight, grouped: bool)
             .child(label(skin.display(12.0, 400.0), skin.text));
     }
     if skin.aqua_look() {
-        let base = base.h(20.0).px(12.0).press(Color::BLACK.alpha(0.18)).child(label(skin.font(12.0, 400.0), skin.text));
-        return if grouped {
-            base.shape_with(move |size, _| aqua::segment(Shape::new(), size, weight == Weight::Chosen))
-        } else {
-            base.radius(10.0).shape_with(move |size, _| aqua::pill(Shape::new(), size, main))
-        };
+        // Its joined buttons are `aqua::segments`.
+        return base.h(22.0).px(12.0).radius(4.0).press(Color::BLACK.alpha(0.18)).shape_with(|size, _| aqua::push(Shape::new(), size)).child(label(skin.font(12.0, 400.0), skin.text));
     }
     let base = base.h(if grouped { 20.0 } else { 24.0 }).px(11.0).radius(if grouped { 5.0 } else { 7.0 });
     let style = skin.font(12.0, if weight == Weight::Plain { 400.0 } else { 500.0 });
@@ -175,13 +171,12 @@ pub fn pill(skin: &Skin, key: &'static str, sign: El, words: String) -> El {
         .child(text(words).key("words").font(skin.font(12.0, 500.0)).color(skin.text).a11y_hidden())
 }
 
-/// Holds [`choice`]s: one track in the macOS theme, joined tabs in Aqua, a row of buttons in Classic.
+/// Holds [`choice`]s: one track in the macOS theme, `aqua::segments` in Aqua, a row of buttons in Classic.
 pub fn choices(skin: &Skin, key: &'static str, label: &str) -> El {
     let group = row().key(key).role("radiogroup").label(label).center_y();
     match skin.theme {
         Theme::Classic => group.gap(4.0),
-        // The lines round and between the tabs are the group's own fill.
-        Theme::Aqua => group.padding(1.0).gap(1.0).radius(5.0).clip_rounded(5.0).fill(hex(0x7c7c7c)),
+        Theme::Aqua => group,
         Theme::Native | Theme::Bondi => group.padding(2.0).radius(7.0).fill(skin.track),
     }
 }
