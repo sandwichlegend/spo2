@@ -4,14 +4,15 @@ namespace engine
 
 pub const VERSION: str = "0.1.0"
 
-priv const HELP: str = r#"spo2: what this Mac is doing, and what a command costs. Needs no root and no running app.
+priv const HELP: str = r#"spo2: what this computer is doing, and what a command costs. Needs no root and no running app.
 
-  spo2 now                          Is the Mac busy, with what, and how much is free?
+  spo2 now                          Is it busy, with what, and how much is free?
   spo2 now --pid 4218 --for 30s     Watch a running process and its children.
   spo2 run -- cargo build           Run a command, then report its time, CPU, memory and energy.
   spo2 run --warmup 1 --runs 5 --report a.json -- make test
   spo2 compare a.json b.json        Did a change make it faster? Needs 3 runs or more on each side.
-  spo2 history --since 30m          What happened earlier. Needs history switched on in the app.
+  spo2 history --since 30m          What happened earlier. Needs history on.
+  spo2 history on --keep 7d         Start keeping history, on Linux. A Mac has a switch in the app.
   spo2 skill [install]              Print the skill that teaches agents all this, or install it.
   spo2 install                      Put spo2 on your PATH.
 
@@ -19,9 +20,10 @@ now       --for TIME (1s)  --pid PID  --json
 run       --runs N  --warmup N  --timeout TIME  --report FILE
 compare   --json
 history   --since TIME (1h)  --minutes  --json
+          on [--keep TIME (24h)]  off, which deletes it
 skill     install [--project]
 
-TIME is 500ms, 30s, 5m or 2h.
+TIME is 500ms, 30s, 5m, 2h or 7d.
 
 run leaves the command's input, output and exit code alone. Its own report goes to stderr after the
 command ends, every line starting with "spo2:". --report also writes it as JSON. Exit codes that are
@@ -29,8 +31,9 @@ spo2's: 124 timed out, 125 spo2 was misused, 126 can't execute, 127 not found, 1
 signal N. The other commands exit with 1 when there is nothing to report and 2 when misused.
 
 CPU is in cores: 2.5 means two and a half cores busy. A command's own energy is what its CPU time
-used. Whole-Mac energy and heat include everything else that was running. A reading that isn't
-available is null in JSON and left out of text."#
+used, which Linux doesn't say. Energy and heat of the whole computer include everything else that was
+running, and are under "mac" in JSON on every system. On Linux that energy is the processor's alone.
+A reading that isn't available is null in JSON and left out of text."#
 
 /// What went wrong, and the exit code for it.
 pub struct Failure {
@@ -230,7 +233,7 @@ pub fn tops_json(top: [BusyGroup], count: u64) -> Vec<TopCpuJson> {
 }
 
 pub fn pressure_name(level: u32) -> str {
-    if level == 4 { "critical" } else if level == 2 { "high" } else { "normal" }
+    if level == 4 { "critical" } else if level == 2 { "high" } else if level == 1 { "normal" } else { "unknown" }
 }
 
 test "time parsing accepts units and rejects invalid values" {

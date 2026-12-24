@@ -1,14 +1,14 @@
 # The server
 
-`spo2` is one Blood program, built from `engine/`. It holds everything but the window and the menu bar: reading the machine, keeping its history, the recorder, and every command. `spo2 serve` is the **server**. The app is a **client** of it. The words are defined in the [glossary](../GLOSSARY.md).
+`spo2` is one Blood program, built from `engine/`. It holds everything but the window and the menu bar: reading the machine, keeping its history, the recorder, and every command. `spo2 serve` is the **server**. The app is a **client** of it. It runs on macOS and on x86-64 Linux; `engine/machine.blood` lists what each system answers for itself. The words are defined in the [glossary](../GLOSSARY.md).
 
 ## Who writes what
 
-Everything lives in `~/Library/Application Support/SpO2`, with home taken from `HOME`.
+Everything lives in one folder: `~/Library/Application Support/SpO2` on macOS, `~/.local/share/spo2` on Linux. Home is taken from `HOME`.
 
 | File | Only writer | Notes |
 | --- | --- | --- |
-| `config.json` | the app | The server reads `interval_secs`, `save_history` and `history_hours`, and ignores the rest. |
+| `config.json` | the app, or `spo2 history on` and `off` on Linux | The server reads `interval_secs`, `save_history` and `history_hours`, and ignores the rest. |
 | `history.jsonl`, `events.json` | the server | Mode 0600. Commands read them. |
 | `server.sock` | the server | Mode 0600. |
 | `server.lock` | the server | Held for its whole life, so there is one server per user. |
@@ -19,6 +19,7 @@ Everything lives in `~/Library/Application Support/SpO2`, with home taken from `
 - A second `spo2 serve` finds the lock taken and exits with 0.
 - With `save_history` on, it keeps running when the last client leaves. Otherwise it exits then, or when nobody connects within ten seconds of its start.
 - With `save_history` on, it also keeps `~/Library/LaunchAgents/dev.spo2.server.plist`, which starts it at login and after a crash. It rewrites the file when it names another program, and removes it when `save_history` goes off. It never calls `launchctl`: the file only matters at the next login.
+- On Linux there is no app to start it. `spo2 history on` writes a systemd user service that does, with history on. `spo2 history off` stops and removes that, then deletes the saved files itself.
 - It ends cleanly on SIGTERM and SIGINT, and removes its socket.
 
 ## The socket
@@ -52,3 +53,11 @@ A `sample` has the fields of `Snapshot` in `engine/types.blood`, by the same nam
 - `top_cpu` and `top_memory` are lists of `{"pid","cpu","memory","name"}`, and replace the counts. A process without a name is called `pid N`. A sample that didn't rank processes repeats the last ranking.
 
 A client that stops reading is dropped once 16 MB wait for it. It never holds up a sample.
+
+## What Linux reads differently
+
+- `system_watts` is the processor's power, as few computers report their own. It comes from the energy counter, which only root may read until the user runs the step that `spo2 history on` prints, or from the graphics driver of an AMD chip with built-in graphics.
+- A process's memory leaves out what it shares, so a group of them adds up.
+- There is no energy for a single process.
+- `gpu_usage` is there for AMD only. Clocks and the battery aren't read.
+- `memory_pressure` comes from `/proc/pressure/memory`: 2 when some work waited for memory in 10% of the last ten seconds, and 4 when all of it did.

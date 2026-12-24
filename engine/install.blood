@@ -1,23 +1,30 @@
 /// `spo2 install`: links `spo2` to this program from a folder that needs no password.
 namespace engine
 
-pub fn install_cmd(args: Vec<str>) -> u8 needs { std.sys.Host } fails { Failure } {
+pub fn install_cmd(args: Vec<str>) -> u8 needs { std.sys.Host, Machine } fails { Failure } {
     if args.len() > 0 { fail unknown(args[0]) }
-    let self_path: str = try {
-        let raw: str = std.sys.Process.self_path()?
-        std.sys.Fs.resolve(raw)?
-    } catch {
-        std.sys.IoError { kind, .. } => fail Failure.nothing("can't find itself: ${std.sys.IoKind.message(kind)}"),
-    }
+    let self_path: str = own_path()?
     let folder: str = join_home(home_dir(), ".local/bin")
     let link: str = std.path.join(folder, "spo2")
     link_to(self_path, link)?
     println("Linked $link to $self_path")
     if !path_contains(std.sys.Env.var("PATH"), folder) {
-        println("That folder isn't on your PATH yet. Add this to ~/.zshrc:\n  export PATH=\"$$HOME/.local/bin:$$PATH\"")
+        let file: str = if std.os.target() is .MacOs { "~/.zshrc" } else { "~/.profile" }
+        println("That folder isn't on your PATH yet. Add this to $file:\n  export PATH=\"$$HOME/.local/bin:$$PATH\"")
     }
     println("To teach your coding agents about it: spo2 skill install")
+    if std.os.target() is .Linux { tell_power_step() }
     0
+}
+
+/// Where this program is, links resolved.
+pub fn own_path() -> str needs { std.sys.Host } fails { Failure } {
+    try {
+        let raw: str = std.sys.Process.self_path()?
+        std.sys.Fs.resolve(raw)?
+    } catch {
+        std.sys.IoError { kind, .. } => fail Failure.nothing("can't find itself: ${std.sys.IoKind.message(kind)}"),
+    }
 }
 
 pub fn join_home(home: str, rel: str) -> str {

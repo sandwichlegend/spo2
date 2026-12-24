@@ -101,7 +101,6 @@ pub struct TaskMark {
 }
 
 /// What one sample leaves for the next. The caller owns it, zeroed before the first call.
-@repr(C)
 pub struct State {
     ready: u32
     host: u32
@@ -126,6 +125,7 @@ pub struct State {
     marks: [TaskMark; 4096]
     /// macOS: the IOReport subscription and SMC connection the first sample opens.
     handles: darwin.Handles
+    linux: LinuxState
 }
 
 /// What the first sample starts from.
@@ -136,6 +136,7 @@ pub fn new_state() -> State {
         kinds: [0u8; 64], ticks: [0u32; 256], clocks: [0u32; 96], cpu_sensors: [0u32; 128], gpu_sensors: [0u32; 128],
         marks: [TaskMark { pid: 0, pad: 0, start: 0, ticks: 0 }; 4096],
         handles: darwin.Handles {},
+        linux: new_linux_state(),
     }
 }
 

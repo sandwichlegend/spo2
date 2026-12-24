@@ -138,7 +138,7 @@ pub fn compare_cmd(args: Vec<str>) -> u8 needs { std.sys.Host } fails { Failure 
     for r in runs_a { if r.noisy() { noisy += 1 } }
     for r in runs_b { if r.noisy() { noisy += 1 } }
     if noisy > 0 {
-        notes.push("$noisy of ${runs_a.len() + runs_b.len()} runs shared the Mac with other work, so repeat them on a quiet Mac to be sure")
+        notes.push("$noisy of ${runs_a.len() + runs_b.len()} runs shared the ${computer()} with other work, so repeat them on a quiet ${computer()} to be sure")
     }
     if std.num.min(runs_a.len(), runs_b.len()) < ENOUGH {
         notes.push("a verdict needs $ENOUGH runs on each side: spo2 run --warmup 1 --runs 5 --report FILE -- COMMAND")

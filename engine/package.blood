@@ -1,5 +1,6 @@
-/// The `spo2` program. It samples a Mac, keeps its history, and answers the app and the command line.
-/// It calls Apple's frameworks and the C library directly; there is no C of its own.
+/// The `spo2` program. It samples the computer, keeps its history, and answers the app and the
+/// command line. It calls Apple's frameworks, the Linux kernel and the C library directly; there is
+/// no C of its own.
 Package {
     name: "engine"
     src: "."
@@ -10,6 +11,7 @@ Package {
             "chmod", "kill", "signal", "close", "kqueue", "kevent", "waitid", "wait4", "getpgid", "getpgrp", "tcgetpgrp",
             "memcpy", "dlsym", "mach_host_self", "mach_task_self", "host_processor_info", "vm_deallocate",
             "clock_gettime_nsec_np", "CF*", "IO*",
+            "syscall", "sigprocmask", "signalfd", "localtime_r",
         ],
         macos: Link {
             frameworks: ["IOKit", "CoreFoundation"],
