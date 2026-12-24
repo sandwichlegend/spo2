@@ -7,6 +7,7 @@ use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::Deserialize;
+use serde_json::{Map, Value};
 
 use crate::machine;
 
@@ -62,6 +63,32 @@ pub fn remove_if_exists(path: &Path) -> io::Result<()> {
         Err(e) if e.kind() != io::ErrorKind::NotFound => Err(e),
         _ => Ok(()),
     }
+}
+
+/// The whole file, with what this version doesn't know. Only a missing file counts as empty.
+pub fn read_config(home: &Path) -> io::Result<Map<String, Value>> {
+    let path = config_path(home);
+    match fs::read_to_string(&path) {
+        Ok(text) => serde_json::from_str(&text)
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, format!("{} is not valid ({e})", path.display()))),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(Map::new()),
+        Err(e) => Err(e),
+    }
+}
+
+pub fn save_config(home: &Path, config: Map<String, Value>) -> io::Result<()> {
+    let text = serde_json::to_string_pretty(&Value::Object(config))? + "\n";
+    replace(&config_path(home), text.as_bytes(), PRIVATE)
+}
+
+#[cfg(any(target_os = "linux", test))]
+pub fn save_history_settings(home: &Path, settings: Settings) -> io::Result<()> {
+    let _held = lock_config(home)?;
+    let mut config = read_config(home)?;
+    config.insert("interval_secs".into(), settings.interval_secs.into());
+    config.insert("save_history".into(), settings.save_history.into());
+    config.insert("history_hours".into(), settings.history_hours.into());
+    save_config(home, config)
 }
 
 /// Held while `config.json` is read, changed and written. The app holds the same lock.

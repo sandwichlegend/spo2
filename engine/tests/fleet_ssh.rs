@@ -17,8 +17,14 @@ const DATA_REL: &str = if cfg!(target_os = "macos") {
     ".local/share/spo2"
 };
 
-fn spo2_bin() -> PathBuf {
-    PathBuf::from(env!("CARGO_BIN_EXE_spo2"))
+/// The program on this side of the connection. `SPO2_CLIENT` puts another version there.
+fn spo2_bin() -> PathBuf { program("SPO2_CLIENT") }
+
+/// The program on the server. `SPO2_SERVER` puts another version there.
+fn server_bin() -> PathBuf { program("SPO2_SERVER") }
+
+fn program(var: &str) -> PathBuf {
+    std::env::var_os(var).map_or_else(|| env!("CARGO_BIN_EXE_spo2").into(), PathBuf::from)
 }
 
 fn sshd_path() -> Option<&'static Path> {
@@ -121,7 +127,7 @@ impl LocalSshFixture {
 
         if install_remote_spo2 {
             let link = remote_home.join(".local/bin/spo2");
-            std::os::unix::fs::symlink(spo2_bin(), &link).unwrap();
+            std::os::unix::fs::symlink(server_bin(), &link).unwrap();
         }
 
         let host_key = sshd_dir.join("host_key");

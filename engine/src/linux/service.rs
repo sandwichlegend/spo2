@@ -8,13 +8,11 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::Duration;
 
-use serde_json::json;
-
 use super::system::{Sampler, data_dir};
 use crate::command::{Args, Failure, say, unknown};
 use crate::history::Store;
 use crate::install::own_path;
-use crate::settings::{LONGEST_HISTORY, Settings, config_path, home_dir, remove_if_exists, replace};
+use crate::settings::{LONGEST_HISTORY, Settings, config_path, home_dir, remove_if_exists, replace, save_history_settings};
 
 const UNIT: &str = "spo2.service";
 
@@ -55,8 +53,8 @@ fn write(path: &Path, text: &str) -> Result<(), Failure> {
 }
 
 fn save_settings(home: &Path, s: Settings) -> Result<(), Failure> {
-    let config = json!({"interval_secs": s.interval_secs, "save_history": s.save_history, "history_hours": s.history_hours});
-    write(&config_path(home), &format!("{config:#}\n"))
+    save_history_settings(home, s)
+        .map_err(|e| Failure::nothing(format!("can't write {}: {e}", config_path(home).display())))
 }
 
 /// Runs a system tool. The error is what it said.

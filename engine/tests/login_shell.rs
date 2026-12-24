@@ -29,11 +29,11 @@ fn servers_work_whatever_their_login_shell_and_say_what_went_wrong() {
         let (client, remote, ssh) = (root.0.join("client"), root.0.join("remote"), root.0.join("ssh"));
         fs::create_dir_all(&client).unwrap();
         fs::create_dir_all(remote.join(".local/bin")).unwrap();
-        std::os::unix::fs::symlink(SPO2, remote.join(".local/bin/spo2")).unwrap();
+        std::os::unix::fs::symlink(env::var_os("SPO2_SERVER").unwrap_or_else(|| SPO2.into()), remote.join(".local/bin/spo2")).unwrap();
         fs::write(&ssh, FAKE_SSH).unwrap();
         fs::set_permissions(&ssh, fs::Permissions::from_mode(0o755)).unwrap();
         let spo2 = |args: &[&str]| {
-            let out = Command::new(SPO2)
+            let out = Command::new(env::var_os("SPO2_CLIENT").unwrap_or_else(|| SPO2.into()))
                 .args(args)
                 .env("HOME", &client)
                 .env("REMOTE_HOME", &remote)

@@ -5,10 +5,10 @@ use std::path::{Path, PathBuf};
 
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Deserializer, Serialize};
-use serde_json::{Map, Value, json};
+use serde_json::{Value, json};
 
 use crate::command::{Args, Failure, say, say_json, unknown};
-use crate::settings::{PRIVATE, config_path, home_dir, lock_config, replace};
+use crate::settings::{home_dir, lock_config, read_config, save_config};
 use crate::ssh::{self, ProbeOutcome, ProbeSample};
 use crate::words::{degrees, percent};
 
@@ -189,17 +189,6 @@ pub fn validate_name(name: &str) -> Result<(), Failure> {
     Ok(())
 }
 
-/// The whole file, with what this version doesn't know. Only a missing file counts as empty.
-fn read_config(home: &Path) -> io::Result<Map<String, Value>> {
-    let path = config_path(home);
-    match fs::read_to_string(&path) {
-        Ok(text) => serde_json::from_str(&text)
-            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, format!("{} is not valid ({e})", path.display()))),
-        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(Map::new()),
-        Err(e) => Err(e),
-    }
-}
-
 pub fn load_list(home: &Path) -> Vec<ServerEntry> {
     let config = read_config(home).unwrap_or_default();
     let Some(Value::Array(servers)) = config.get("servers") else { return Vec::new() };
@@ -254,11 +243,6 @@ pub fn remove_server(home: &Path, name: &str) -> io::Result<bool> {
     }
     save_config(home, config)?;
     Ok(true)
-}
-
-fn save_config(home: &Path, config: Map<String, Value>) -> io::Result<()> {
-    let text = serde_json::to_string_pretty(&Value::Object(config))? + "\n";
-    replace(&config_path(home), text.as_bytes(), PRIVATE)
 }
 
 pub fn ssh_config_suggestions(home: &Path) -> Vec<String> {
@@ -620,6 +604,7 @@ mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     use super::*;
+    use crate::settings::config_path;
 
     struct TempHome(PathBuf);
 
@@ -714,6 +699,21 @@ mod tests {
         assert!(remove_server(&home.0, "prod").unwrap());
         let raw: Value = serde_json::from_str(&fs::read_to_string(&cfg).unwrap()).unwrap();
         assert_eq!(raw["servers"], json!([newer]));
+    }
+
+    #[test]
+    fn switching_history_keeps_saved_servers() {
+        use crate::settings::{Settings, save_history_settings};
+
+        let home = TempHome::new();
+        let server = ServerEntry::new("build");
+        upsert_server(&home.0, server.clone()).unwrap();
+        for save_history in [true, false] {
+            let settings = Settings { interval_secs: 2, save_history, history_hours: 72 };
+            save_history_settings(&home.0, settings).unwrap();
+            assert_eq!(Settings::load(&config_path(&home.0)), settings);
+            assert_eq!(load_list(&home.0), std::slice::from_ref(&server));
+        }
     }
 
     #[test]

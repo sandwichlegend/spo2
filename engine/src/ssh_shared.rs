@@ -22,7 +22,7 @@ pub enum SshFailure {
 /// csh still expands `!` and rejects newlines, and fish still unescapes `\\` and `\'`. So those go
 /// as octal, for `printf` to undo. `exec` leaves no login shell between sshd and `spo2`.
 pub fn login_command(script: &str) -> String {
-    let mut out = String::from(r#"exec sh -c 'eval "$(printf %b "$0")"' '"#);
+    let mut out = String::from(r#"exec sh -c 'eval "$(printf %b "$1")"' sh '"#);
     for b in script.bytes() {
         if matches!(b, b' '..=b'~') && !matches!(b, b'\'' | b'\\' | b'!') {
             out.push(char::from(b));

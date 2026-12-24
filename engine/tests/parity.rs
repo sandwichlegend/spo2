@@ -51,10 +51,22 @@ struct Said {
 }
 
 fn ask(program: &Path, home: &Home, args: &[&str]) -> Said {
-    let done = Command::new(program).args(args).env("HOME", &home.0).current_dir(&home.0).output().unwrap();
+    let mut command = Command::new(program);
+    command.args(args).env("HOME", &home.0).current_dir(&home.0);
+    let ssh = home.0.join("ssh");
+    if ssh.is_file() {
+        command.env("SPO2_SSH", ssh).env("SPO2_NO_APP_FALLBACK", "1");
+    }
+    let done = command.output().unwrap();
     // Each program and home has a name of its own.
     let words = |bytes: &[u8]| {
-        let text = String::from_utf8(bytes.to_vec()).unwrap();
+        let mut text = String::from_utf8(bytes.to_vec()).unwrap();
+        // What a JSON library says is wrong comes in its own words.
+        if matches!(args, ["servers", "add" | "remove", ..])
+            && let Some(at) = text.find("config.json is not valid (")
+        {
+            text.truncate(at + "config.json is not valid".len());
+        }
         text.replace(program.to_str().unwrap(), "PROGRAM").replace(home.0.to_str().unwrap(), "HOME")
     };
     Said { code: done.status.code(), out: words(&done.stdout), err: words(&done.stderr) }
@@ -170,6 +182,35 @@ fn words_and_misuse() {
             &["history"],
             &["history", "--since", "0s"],
             &["install", "now"],
+            &["servers", "--help"],
+            &["servers", "--frob"],
+            &["servers", "frob"],
+            &["servers", "add"],
+            &["servers", "add", "a", "b"],
+            &["servers", "add", "a b"],
+            &["servers", "add", ""],
+            &["servers", "add", "-oProxyCommand=id"],
+            &["servers", "add", "a", "--label"],
+            &["servers", "add", "a", "--icon", "Toaster"],
+            &["servers", "add", "a", "--color", "mauve"],
+            &["servers", "remove"],
+            &["servers", "remove", "a"],
+            &["servers", "remove", "a", "b"],
+            &["servers", "remove", "-a"],
+            &["now", "--on"],
+            &["now", "--on", "a"],
+            &["now", "--on", "a\u{a0}b"],
+            &["now", "--on", "a", "--all"],
+            &["now", "--all", "--pid", "1"],
+            &["history", "--on", "a"],
+            &["history", "on", "--on", "a"],
+            &["run", "--on", "a", "--", "true"],
+            &["run", "--on", "-a", "--", "true"],
+            &["run", "--on", "a"],
+            &["run", "--dir", "--", "true"],
+            &["stream", "-h"],
+            &["stream", "--frob"],
+            &["stream", "--interval", "x"],
         ],
     );
 }
@@ -210,6 +251,10 @@ fn comparing() {
         write("noisy.json", report(vec![run(120.5, 0, 4.0, json!(2.0), 0.5), run(1.1, 2, 0.0, json!(2.0), 1.0)], "make all"));
         write("failed.json", report(vec![run(1.0, 1, 0.0, Value::Null, 1.0)], "make"));
         write("odd.json", "{\"schema\":1}".to_owned());
+        for name in ["prod", "lab"] {
+            let there = json!({"schema": 1, "server": name, "command": ["make"], "began": 1, "runs": [run(1.0, 0, 0.1, json!(9.0), 1.0)]});
+            write(&format!("{name}.json"), there.to_string());
+        }
     };
     same(
         "compare",
@@ -222,8 +267,182 @@ fn comparing() {
             &["compare", "noisy.json", "slow.json", "--json"],
             &["compare", "slow.json", "failed.json"],
             &["compare", "slow.json", "odd.json"],
+            &["compare", "prod.json", "lab.json"],
+            &["compare", "prod.json", "lab.json", "--json"],
+            &["compare", "prod.json", "prod.json"],
+            &["compare", "slow.json", "lab.json", "--json"],
         ],
     );
+}
+
+/// Stands in for `ssh`: runs the script here, with a home of its own for each server.
+const SSH: &str = r#"#!/bin/sh
+while [ "$1" != "--" ]; do shift; done
+case "$2" in
+  offline) echo 'ssh: connect to host 10.0.0.9 port 22: Connection refused' >&2; exit 255 ;;
+  denied) echo 'deploy@denied: Permission denied (publickey).' >&2; exit 255 ;;
+  changed) printf '@@@@@@@@\n@    WARNING: REMOTE HOST IDENTIFICATION HAS CHANGED!     @\n@@@@@@@@\nHost key verification failed.\n' >&2; exit 255 ;;
+esac
+HOME="$(dirname "$0")/hosts/$2"; export HOME; cd "$HOME" || exit 255
+exec /bin/sh -c "$3"
+"#;
+
+/// Stands in for a server's `spo2`. `HELLO` is what `stream` says first.
+const REMOTE: &str = r#"#!/bin/sh
+case "$1" in
+  --version) echo 'spo2 VERSION' ;;
+  stream) echo 'HELLO'; echo '{"type":"sample","cpu_usage":12.4,"memory_total":1000,"memory_used":505,"cpu_temp":51.5,"extra":1}' ;;
+  now) case "$*" in
+    *--pid*) echo 'spo2: no process 7 that this user may inspect' >&2; exit 1 ;;
+    *--json*) echo '{"schema":1,"cores":8,"args":"'"$*"'"}' ;;
+    *) echo "busy    $*"; echo 'free    lots' ;;
+    esac ;;
+  history) case "$*" in *--json*) echo '{"schema":2}' ;; *) echo "last $*" ;; esac ;;
+  run)
+    while [ "$1" != "--" ]; do [ "$1" = "--report-tag" ] && tag="$2"; shift; done; shift
+    [ "$1" = "flags" ] && { echo 'spo2: "--stdio-v1" isn'"'"'t understood here. Try: spo2 help' >&2; exit 125; }
+    pwd | sed 's|.*/hosts/|in |'; "$@"; code=$?
+    printf 'spo2: exit %s · 1.00 s · 0.50 s of CPU\n' $code >&2
+    [ -n "$tag" ] && echo "$tag:"'{"schema":1,"server":"its-own-name","command":["x"],"began":1,"runs":[],"extra":1}' >&2
+    exit $code ;;
+esac
+"#;
+
+fn servers(home: &Home) {
+    let version = env!("CARGO_PKG_VERSION");
+    let remote = REMOTE.replace("VERSION", version);
+    let hello = |protocol: u32, more: &str| format!("{{\"type\":\"hello\",\"protocol\":{protocol},\"version\":\"{version}\"{more}}}");
+    let program = |path: PathBuf, text: &str| {
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(&path, text).unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+    };
+    program(home.0.join("ssh"), SSH);
+    let spo2 = |name: &str| home.0.join("hosts").join(name).join(".local/bin/spo2");
+    program(spo2("deploy@box.example.com"), &remote.replace("HELLO", &hello(1, "")));
+    program(spo2("step"), &remote.replace("HELLO", &hello(1, ",\"power_step\":\"  sudo it\"")));
+    program(spo2("older"), &remote.replace("HELLO", &hello(0, "")));
+    program(spo2("newer"), &remote.replace("HELLO", &hello(9, "")));
+    program(spo2("silent"), "#!/bin/sh\necho 'spo2: no command \"stream\"'\n");
+    fs::create_dir_all(home.0.join("hosts/deploy@box.example.com/my dir's")).unwrap();
+    fs::create_dir_all(home.0.join("hosts/bare")).unwrap();
+}
+
+/// Written by hand, with what the app keeps there and what neither program knows.
+const CONFIG: &str = r#"{"theme":"bondi","interval_secs":5,"zoom":1.5,"odd":"é \"q\" \\ /\u0007\n","none":null,"empty":[],"nothing":{},
+ "items":[{"metric":"cpu","look":"value"},{"server":"lab","metric":"cpu"},{"metric":"memory","server":"prod","deep":{"b":1,"a":[{"d":1,"c":2}]}}],
+ "servers":[{"name":"prod","marker":{"label":" ","icon":"cpu","color":"red"},"hide_when_offline":true},{"name":"lab"},
+            {"name":"has space"},{"name":"very-long-hostname.example.com","marker":{"label":"db"},"extra":1}]}"#;
+
+#[test]
+#[ignore = "needs SPO2_OTHER"]
+fn listing_and_saving_servers() {
+    let setup = |home: &Home| {
+        servers(home);
+        fs::create_dir_all(home.0.join(".ssh/more")).unwrap();
+        let write = |name: &str, text: &str| fs::write(home.0.join(".ssh").join(name), text).unwrap();
+        write("config", "Include more/*.conf\nHOST * !no prod staging # not this\nHost *.lan web-? prod one two\nInclude ~/.ssh/config\n");
+        write("more/b.conf", "Host three four five six\n");
+        write("more/a.conf", "Host first\n");
+    };
+    let add = |name| ["servers", "add", name];
+    let cases: &[&[&str]] = &[
+        &["servers"],
+        &["servers", "--json"],
+        &add("deploy@box.example.com"),
+        &["servers", "add", "step", "--label", "Build box", "--icon", "CLOUD", "--color", "Teal"],
+        &["servers", "add", "step", "--color", "none"],
+        &add("older"),
+        &add("newer"),
+        &add("silent"),
+        &add("bare"),
+        &add("offline"),
+        &add("denied"),
+        &add("changed"),
+        &["servers"],
+        &["servers", "--json"],
+        &["servers", "remove", "step"],
+        &["servers", "remove", "step"],
+    ];
+    same("servers", setup, cases);
+
+    let kept = |home: &Home| {
+        servers(home);
+        home.write("config.json", CONFIG);
+    };
+    same("kept", kept, &[&["servers"], &["servers", "--json"], &["servers", "remove", "prod"], &["servers"], &add("step"), &["servers", "remove", "lab"]]);
+    for odd in [
+        r#"{"servers":[{"name":"a","marker":{"icon":"toaster"}},{"name":"b","marker":{"label":"B","color":"beige"},"new":1},{"name":"c","marker":7},"d"]}"#,
+        r#"{"servers":null,"theme":"bondi"}"#,
+        "[1]",
+        "{broken",
+        "",
+    ] {
+        let setup = |home: &Home| {
+            servers(home);
+            home.write("config.json", odd);
+        };
+        same("odd", setup, &[&["servers", "--json"], &add("step"), &["servers", "remove", "a"], &["servers", "--json"]]);
+    }
+}
+
+#[test]
+#[ignore = "needs SPO2_OTHER"]
+fn asking_servers() {
+    let setup = |home: &Home| {
+        servers(home);
+        let list = ["deploy@box.example.com", "bare", "offline", "denied", "changed"].map(|name| json!({"name": name}));
+        home.write("config.json", json!({ "servers": list }).to_string());
+    };
+    let to = "deploy@box.example.com";
+    let cases: &[&[&str]] = &[
+        &["now", "--on", to],
+        &["now", "--on", to, "--for", "1500ms", "--json"],
+        &["now", "--on", to, "--pid", "7"],
+        &["now", "--on", "bare"],
+        &["now", "--on", "offline", "--json"],
+        &["now", "--on", "denied"],
+        &["now", "--on", "changed"],
+        &["history", "--on", to, "--since", "90s", "--minutes"],
+        &["history", "--on", to, "--json"],
+        &["history", "--on", "bare"],
+        &["run", "--on", to, "--", "echo", "a b", "$HOME", "it's"],
+        &["run", "--on", to, "--dir", "~/my dir's", "--report", "a.json", "--", "sh", "-c", "echo out; echo err >&2; exit 3"],
+        &["run", "--on", to, "--dir", "/no/such", "--", "true"],
+        &["run", "--on", to, "--", "flags"],
+        &["run", "--on", "bare", "--", "true"],
+        &["run", "--on", "bare", "--report", "b.json", "--", "true"],
+        &["run", "--on", "offline", "--", "true"],
+        &["run", "--on", "changed", "--", "true"],
+    ];
+    same("asking", setup, cases);
+
+    // This computer's own reading differs from one moment to the next.
+    let answers = [0, 1].map(|side| {
+        let home = Home::new("all", side);
+        setup(&home);
+        let said = ask(&programs()[side], &home, &["now", "--all", "--for", "200ms", "--json"]);
+        let mut all: Value = serde_json::from_str(&said.out).unwrap();
+        all["servers"][0]["reading"] = shape(&all["servers"][0]["reading"]);
+        let words = ask(&programs()[side], &home, &["now", "--all", "--for", "200ms"]);
+        let (own, others) = words.out.split_once("\n\n").unwrap();
+        (said.code, all, words.code, own.lines().next().unwrap().to_owned(), others.to_owned())
+    });
+    assert_eq!(answers[0], answers[1]);
+}
+
+#[test]
+#[ignore = "needs SPO2_OTHER"]
+fn streaming() {
+    let lines = [0, 1].map(|side| {
+        let home = Home::new("stream", side);
+        let said = ask(&programs()[side], &home, &["stream", "--once"]);
+        assert_eq!((said.code, said.err.as_str()), (Some(0), ""));
+        let all: Vec<Value> = said.out.lines().map(|l| serde_json::from_str(l).unwrap()).collect();
+        assert_eq!(all.len(), 2);
+        (all[0].clone(), shape(&all[1]))
+    });
+    assert_eq!(lines[0], lines[1]);
 }
 
 const LONG_AGO: u64 = 5 * 3600;
