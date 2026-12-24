@@ -1,0 +1,14 @@
+[package]
+name = "spo2-bundle"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+description = "Builds SpO2.app and the Linux server"
+
+[dependencies]
+libc = "0.2"
+png = "0.18"
+
+# The icon is drawn at every size, which is slow without this.
+[profile.dev]
+opt-level = 2
