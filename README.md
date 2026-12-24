@@ -36,6 +36,8 @@ Run the first line again to update. Without `--install`, the app stays in `dist/
 - Point at a graph to take every reading back to that moment, including the process list.
 - Press **Measure** before a build or an export, and stop when it ends. The **Recorder** tab adds up its time, CPU, heat and energy, and compares two runs.
 - The Recorder also logs high CPU, heat and short memory that last ten seconds or more. It graphs the last 24 hours too, or another length you choose in **General**.
+- Switch on **Notify me of trouble** in **General** to get a notification when one of those starts.
+- The **Network** page lists each interface with its addresses, and it and the **Disk** page rank processes by their traffic.
 - SpO2 asks on first launch whether to save history. The switch is in **General**. With history on, the server keeps recording after the app quits and starts at login. Turning history off deletes the files.
 - Set a menu bar component to stay hidden until its reading matters.
 - Change the menu bar in the window's **Menu bar** tab. The previews are drawn by the same code as the real thing.
