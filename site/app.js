@@ -46,17 +46,21 @@ function words(metric, s) {
 
 // Drawing, in points on a bar 22 points tall
 const ruler = document.createElement("canvas").getContext("2d");
-const FAMILY = "Geneva, Verdana, sans-serif";
+const root = document.documentElement;
+const themed = name => root.dataset.theme === name;
+// The bar's lettering in each theme, and the weight of its plain text.
+const FACES = { macos: ["system-ui, sans-serif", 500], bondi: ["system-ui, sans-serif", 500], aqua: ["'Lucida Grande', 'Lucida Sans Unicode', Verdana, sans-serif", 400], classic: ["Geneva, Verdana, sans-serif", 400] };
+let [family, plain] = FACES[root.dataset.theme];
 const widths = new Map();
 function width(text, size, weight) {
   const key = `${size}${weight}${text}`;
   if (!widths.has(key)) {
-    ruler.font = `${weight} ${size}px ${FAMILY}`;
+    ruler.font = `${weight} ${size}px ${family}`;
     widths.set(key, ruler.measureText(text).width);
   }
   return widths.get(key);
 }
-const text = (x, y, words, size, weight = 400, opacity = 1, anchor = "start") =>
+const text = (x, y, words, size, weight = plain, opacity = 1, anchor = "start") =>
   `<text x="${x}" y="${y}" font-size="${size}" font-weight="${weight}" opacity="${opacity}" text-anchor="${anchor}">${words}</text>`;
 const rect = (x, y, w, h, opacity = 1) => `<rect x="${x}" y="${y}" width="${w}" height="${h}" opacity="${opacity}"/>`;
 
@@ -107,17 +111,17 @@ function bars(metric) {
 function draw({ metric, look }) {
   const s = latest(), m = METRICS[metric], value = words(metric, s);
   const caption = m.short;
-  const room = Math.max(width(m.widest, 12, 400), width(value, 12, 400));
+  const room = Math.max(width(m.widest, 12, plain), width(value, 12, plain));
   let w, body;
   if (look === "value") {
-    w = room; body = text(w, 15.2, value, 12, 400, 1, "end");
+    w = room; body = text(w, 15.2, value, 12, plain, 1, "end");
   } else if (look === "label") {
-    w = width(caption, 12, 400) + 4 + room;
-    body = text(0, 15.2, caption, 12, 400, .7) + text(w, 15.2, value, 12, 400, 1, "end");
+    w = width(caption, 12, plain) + 4 + room;
+    body = text(0, 15.2, caption, 12, plain, .7) + text(w, 15.2, value, 12, plain, 1, "end");
   } else if (look === "stacked" && Array.isArray(s[metric])) {
     const rows = metric === "network" ? [["↑", s.network[1]], ["↓", s.network[0]]] : [["R", s.disk[0]], ["W", s.disk[1]]];
-    w = Math.max(...rows.map(r => width(r[0], 9, 400))) + 3 + width("888 MB", 9, 400);
-    body = rows.map(([sign, v], i) => text(0, i ? 18.8 : 9.4, sign, 9, 400, .7) + text(w, i ? 18.8 : 9.4, rate(v), 9, 400, 1, "end")).join("");
+    w = Math.max(...rows.map(r => width(r[0], 9, plain))) + 3 + width("888 MB", 9, plain);
+    body = rows.map(([sign, v], i) => text(0, i ? 18.8 : 9.4, sign, 9, plain, .7) + text(w, i ? 18.8 : 9.4, rate(v), 9, plain, 1, "end")).join("");
   } else if (look === "stacked") {
     w = Math.max(width(caption, 7.5, 600), width(m.widest, 10.5, 600));
     body = text(w / 2, 8.6, caption, 7.5, 600, .7, "middle") + text(w / 2, 18.4, value, 10.5, 600, 1, "middle");
@@ -130,7 +134,7 @@ function draw({ metric, look }) {
   } else if (look === "ring") {
     w = DIAL * 2; body = ring(metric, s, caption);
   } else if (look === "ringValue") {
-    w = DIAL * 2 + 4 + room; body = ring(metric, s, caption) + text(w, 15.2, value, 12, 400, 1, "end");
+    w = DIAL * 2 + 4 + room; body = ring(metric, s, caption) + text(w, 15.2, value, 12, plain, 1, "end");
   } else if (look === "gauge") {
     w = DIAL * 2;
     body = sector(5, DIAL, -.375, .375, .3) + sector(5, DIAL, -.375, .75 * fraction(metric, s) - .375, 1) + initial(caption);
@@ -151,10 +155,10 @@ function draw({ metric, look }) {
     w = x;
   } else {
     w = POINTS; body = graph(metric);
-    if (look === "graphValue") { w += 4 + room; body += text(w, 15.2, value, 12, 400, 1, "end"); }
+    if (look === "graphValue") { w += 4 + room; body += text(w, 15.2, value, 12, plain, 1, "end"); }
   }
   w = Math.ceil(w * 2) / 2;
-  return `<svg viewBox="0 0 ${w} 22" style="aspect-ratio:${w}/22" fill="currentColor" font-family="${FAMILY}" aria-hidden="true">${body}</svg>`;
+  return `<svg viewBox="0 0 ${w} 22" style="aspect-ratio:${w}/22" fill="currentColor" font-family="${family}" aria-hidden="true">${body}</svg>`;
 }
 
 // Composer
@@ -269,7 +273,6 @@ for (const [metric, m] of Object.entries(METRICS)) {
   $("adds").append(button);
 }
 
-for (const radio of document.querySelectorAll("[name=theme]")) radio.onchange = () => { $("themes").dataset.theme = radio.value; };
 
 // The popover, live. `moment` is the sample being pointed at, or null for now.
 let moment = null;
@@ -277,15 +280,17 @@ const busiest = s => [
   ["clang", Math.max(1.2, (s.cpu - 22) * 5)], ["Xcode", 14 + s.cpu * .9], ["Safari", 9 + s.gpu * .5], ["WindowServer", 6 + s.gpu * .4], ["Music", 2.1 + s.power * .1], ["mds_stores", .6 + s.disk[0] * .3],
 ].sort((a, b) => b[1] - a[1]).slice(0, 5);
 const cylinders = parts => parts.map((share, i) => `<i class="tone${i}" style="width:${(share * 100).toFixed(1)}%"></i>`).join("");
-// Stepped, as in 1998. The first series is filled.
-function steps(series, high) {
+// Stepped in Classic, as in 1998. The first series is filled.
+function plot(series, high) {
   const lines = series.map((line, n) => {
     const top = v => (40 - Math.min(1, v / high) * 36).toFixed(1);
-    const path = line.map((v, i) => `${i ? "" : `M0 ${top(v)}`}V${top(v)}H${i + 1}`).join("");
-    return (n ? "" : `<path d="${path}V40H0Z" fill="#ccccff"/>`) + `<path d="${path}" fill="none" stroke="${n ? "#cc6600" : "#333399"}" vector-effect="non-scaling-stroke"/>`;
+    const path = themed("classic")
+      ? line.map((v, i) => `${i ? "" : `M0 ${top(v)}`}V${top(v)}H${i + 1}`).join("")
+      : line.map((v, i) => `${i ? "L" : "M"}${(i * KEPT / (KEPT - 1)).toFixed(2)} ${top(v)}`).join("");
+    return (n ? "" : `<path class="area" d="${path}V40H0Z"/>`) + `<path class="line${n}" d="${path}"/>`;
   }).join("");
-  const at = moment === null ? "" : `<path d="M${moment + .5} 0V40" stroke="#000" vector-effect="non-scaling-stroke"/>`;
-  return `<svg viewBox="0 0 ${KEPT} 40" preserveAspectRatio="none" shape-rendering="crispEdges" aria-hidden="true"><path d="M0 10H${KEPT}M0 20H${KEPT}M0 30H${KEPT}" stroke="#ddd" vector-effect="non-scaling-stroke"/>${lines}${at}</svg>`;
+  const at = moment === null ? "" : `<path class="at" d="M${moment + .5} 0V40"/>`;
+  return `<svg viewBox="0 0 ${KEPT} 40" preserveAspectRatio="none" aria-hidden="true"><path class="grid" d="M0 10H${KEPT}M0 20H${KEPT}M0 30H${KEPT}"/>${lines}${at}</svg>`;
 }
 function popover() {
   const s = past[moment ?? KEPT - 1], high = s.cpu >= 60, ago = (KEPT - 1 - (moment ?? KEPT - 1)) * 2;
@@ -294,15 +299,19 @@ function popover() {
   $("live-note").textContent = `${when} · ${busiest(s)[0][0]} is busiest`;
   for (const key of ["cpu", "memory", "gpu", "temperature"]) {
     const all = fraction(key, s);
-    $(`g-${key}`).innerHTML = cylinders(key === "memory" ? [all * .64, all * .2, all * .16] : [all]);
+    const parts = key === "memory" ? [all * .64, all * .2, all * .16] : [all];
+    $(`g-${key}`).innerHTML = cylinders(parts);
+    // The same parts as a ring, for the themes that draw one.
+    let end = 0;
+    parts.forEach((part, i) => $(`g-${key}`).style.setProperty(`--end${i}`, `${((end += part) * 100).toFixed(1)}%`));
     $(`v-${key}`).textContent = words(key, s);
   }
-  $("scrub").innerHTML = steps([past.map(p => p.cpu)], 100);
+  $("scrub").innerHTML = plot([past.map(p => p.cpu)], 100);
   $("scrub").setAttribute("aria-valuenow", moment ?? KEPT - 1);
   $("scrub").setAttribute("aria-valuetext", `${when}, CPU ${words("cpu", s)}`);
   for (const [id, key] of [["net", "network"], ["dsk", "disk"]]) {
     const lines = [0, 1].map(i => past.map(p => p[key][i]));
-    $(id).innerHTML = steps(lines, Math.max(...lines.flat()));
+    $(id).innerHTML = plot(lines, Math.max(...lines.flat()));
     $(`r-${id}`).innerHTML = [0, 1].map(i => `<span>${(id === "net" ? "↓↑" : "RW")[i]} ${rate(s[key][i])}/s</span>`).join("");
   }
   $("tasks").innerHTML = busiest(s).map(([name, share]) => `<li><span>${name}</span><span>${share.toFixed(1)}%</span></li>`).join("");
@@ -366,9 +375,32 @@ $("copy").onclick = async () => {
 };
 
 const clock = () => { $("clock").textContent = new Date().toLocaleTimeString([], { hour: "numeric", minute: "2-digit" }); };
+
+// Dresses the page in a theme of the app.
+function wear(theme) {
+  root.dataset.theme = theme;
+  [family, plain] = FACES[theme];
+  widths.clear();
+  $("theme").value = theme;
+  document.querySelector(`[name=theme][value=${theme}]`).checked = true;
+  for (const picture of document.querySelectorAll("[data-shot]")) {
+    const shot = name => `assets/shots/${name}-${picture.dataset.shot}.png`;
+    picture.querySelector("source").srcset = shot(theme === "macos" ? "macos-dark" : theme);
+    picture.querySelector("img").src = shot(theme);
+  }
+  document.querySelector("[name=theme-color]").content = getComputedStyle(root).backgroundColor;
+  tick();
+  popover();
+}
+const choose = e => {
+  wear(e.target.value);
+  try { localStorage.theme = e.target.value; } catch { /* Private windows may refuse. The choice lasts as long as the page. */ }
+};
+for (const control of [$("theme"), ...document.querySelectorAll("[name=theme]")]) control.onchange = choose;
+
 layout();
 clock();
-popover();
+wear(root.dataset.theme);
 setInterval(() => {
   past.shift();
   past.push(read(++now));

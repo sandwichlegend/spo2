@@ -1,0 +1,31 @@
+//! The `spo2` program: the server, and every command. It samples the computer, keeps its history,
+//! and answers the app and the command line.
+
+mod command;
+mod compare;
+mod decode;
+mod history;
+mod history_command;
+mod install;
+#[cfg(any(target_os = "linux", test))]
+mod linux;
+#[cfg(target_os = "macos")]
+mod mac;
+mod machine;
+mod message;
+mod now;
+mod processes;
+mod recorder;
+mod run;
+mod serve;
+mod settings;
+mod skill;
+mod snapshot;
+mod words;
+
+use std::process::ExitCode;
+
+fn main() -> ExitCode {
+    let args: Vec<String> = std::env::args_os().skip(1).map(|a| a.to_string_lossy().into_owned()).collect();
+    ExitCode::from(if args.first().is_some_and(|a| a == "serve") { serve::serve() } else { command::command(&args) })
+}

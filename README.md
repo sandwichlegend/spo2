@@ -18,16 +18,16 @@ The app needs an Apple Silicon Mac. It is tested on one machine, an M6 desktop w
 
 ## Build
 
-You need Xcode's command line tools, [Rust](https://rustup.rs) and [Blood](https://github.com/anomalyco/blood) 0.0.19.
+You need Xcode's command line tools and [Rust](https://rustup.rs).
 
 ```sh
-blood run bundle/mac.blood -- --install
+cargo run --manifest-path bundle/Cargo.toml -- mac --install
 open /Applications/SpO2.app
 ```
 
 Run the first line again to update. Without `--install`, the app stays in `dist/`.
 
-`bundle/mac.blood` builds the Rust app and the Blood `spo2` program, draws the icon, puts `spo2` at `Contents/Helpers/spo2` inside the bundle, and signs both. The default build is signed for your own Mac only. To share the app, sign it with a Developer ID certificate through `SIGN_IDENTITY` and notarize it.
+`bundle/` builds the app and the `spo2` program, draws the icon, puts `spo2` at `Contents/Helpers/spo2` inside the bundle, and signs both. The default build is signed for your own Mac only. To share the app, sign it with a Developer ID certificate through `SIGN_IDENTITY` and notarize it.
 
 ## Use
 
@@ -72,7 +72,8 @@ spo2 skill install                                     # teaches coding agents w
 The same commands run on x86-64 Linux, without the app. Build the program on a Mac:
 
 ```sh
-blood run bundle/linux.blood   # makes dist/spo2-linux-x86_64
+rustup target add x86_64-unknown-linux-musl
+cargo run --manifest-path bundle/Cargo.toml -- linux   # makes dist/spo2-linux-x86_64
 ```
 
 It is one file that needs nothing else. Copy it to the Linux computer as `spo2`, then:
@@ -96,30 +97,38 @@ Temperature and fans show where the hardware reports them, and GPU use on AMD on
 
 ## How it works
 
-| Part | Language | Job |
-| --- | --- | --- |
-| `engine/` | [Blood](https://github.com/anomalyco/blood) | The `spo2` program. Samples the Mac through Apple's frameworks, keeps history and the recorder, serves the app and runs every command |
-| `engine/linux/` | Blood | The same for Linux, from `/proc`, `/sys` and system calls |
-| `app/` | Rust with [Rune](https://github.com/anomalyco/rune) | Client of the server. Draws the menu bar, popover and window, and writes `config.json` |
-| `app/native/mac.m` | Objective-C | Draws menu bar text and icons, and finds the menu bar item |
+| Part | Job |
+| --- | --- |
+| `engine/` | The `spo2` program. Samples the Mac through Apple's frameworks, keeps history and the recorder, serves the app and runs every command. On Linux it reads `/proc`, `/sys` and system calls |
+| `app/` | Client of the server. Draws the menu bar, popover and window, and writes `config.json` |
+| `bundle/` | Builds the app and the Linux program |
 
-Blood is a language and Rune is a Rust interface library. The app connects to `spo2 serve` over a Unix socket in `~/Library/Application Support/SpO2/server.sock`, starting the server when nobody answers. With history on, the server keeps recording after the app quits and starts at login. [docs/server.md](docs/server.md) describes the protocol.
+Everything is Rust, and the interface uses [Rune](https://github.com/anomalyco/rune). The app connects to `spo2 serve` over a Unix socket in `~/Library/Application Support/SpO2/server.sock`, starting the server when nobody answers. With history on, the server keeps recording after the app quits and starts at login. [docs/server.md](docs/server.md) describes the protocol.
 
 Temperatures, clocks, power and GPU use come from interfaces Apple doesn't document. They need no password or extra permission. A macOS update can break them, and the App Store wouldn't accept them.
 
 ## Develop
 
 ```sh
-cd engine && blood test . && blood lint .
-cd engine && blood build engine.main --release -o spo2
+cd engine && cargo test && cargo clippy --all-targets && cargo build --release
 cd app && cargo test && cargo clippy --all-targets
-cd app && SPO2_HELPER=../engine/spo2 cargo run
+cd app && SPO2_HELPER=../engine/target/release/spo2 cargo run
 cd app && cargo run --features snapshots -- --snap out.png --scene classic
 ```
 
-Building `app/` does not need Blood. Set `SPO2_HELPER` to point a development build of the app at a local `spo2` binary.
+`SPO2_HELPER` points a development build of the app at a local `spo2` binary.
 
 The last command draws a scene to a file without opening a window. Add `--panel` for the popover, or use `--list-scenes` to see the choices.
+
+### The Blood version
+
+The [`blood` branch](https://github.com/sandwichlegend/spo2/tree/blood) has the server and commands written in [Blood](https://github.com/anomalyco/blood), a young language. Both versions speak the same protocol and share the saved files, so the app works with either server. Only one server runs at a time.
+
+To check that the two still agree, build `spo2` on that branch and name it here:
+
+```sh
+cd engine && SPO2_OTHER=/path/to/blood/spo2 cargo test --test parity -- --ignored
+```
 
 ## License
 

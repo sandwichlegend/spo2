@@ -1,0 +1,372 @@
+//! `spo2 serve`: samples the machine, keeps its history, and answers clients. See `docs/server.md`.
+//!
+//! One thread does it all: it waits in `poll` for a client, a signal or the next sample.
+
+use std::fmt::Display;
+use std::fs::{self, OpenOptions, Permissions, TryLockError};
+use std::io::{self, ErrorKind, Read, Write};
+use std::os::fd::{AsRawFd, IntoRawFd};
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+use std::os::unix::net::{UnixListener, UnixStream};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicI32, Ordering};
+use std::time::{Duration, Instant};
+
+use crate::history::{History, Store};
+use crate::machine::{self, Sampler};
+use crate::message::{ClientMessage, ServerMessage};
+use crate::recorder::{Events, Recorder};
+use crate::settings::{PRIVATE, Settings, config_path, home_dir, remove_if_exists, secs_of, wall_secs};
+use crate::snapshot::Snapshot;
+
+/// With nothing on screen, processes are ranked once in this many samples.
+const IDLE_TASK_SAMPLES: u64 = 5;
+/// Clients that stop reading are dropped once this many bytes wait for them.
+const MOST_WAITING: usize = 16 << 20;
+const LONGEST_MESSAGE: usize = 1 << 20;
+const IDLE_EXIT: Duration = Duration::from_secs(10);
+/// Rates need two samples, so the first one only starts the clocks.
+const PRIMING_DELAY: Duration = Duration::from_millis(500);
+
+/// Says what went wrong, and goes on.
+fn report(what: &str, result: Result<(), impl Display>) {
+    if let Err(e) = result {
+        writeln!(io::stderr(), "spo2: can't {what}: {e}").ok();
+    }
+}
+
+struct Client {
+    stream: UnixStream,
+    unread: Vec<u8>,
+    unsent: Vec<u8>,
+    watching: bool,
+    gone: bool,
+}
+
+impl Client {
+    /// Sends a line, or keeps what the client isn't ready for.
+    fn send(&mut self, line: &str) {
+        self.unsent.extend_from_slice(line.as_bytes());
+        self.flush();
+        self.gone |= self.unsent.len() >= MOST_WAITING;
+    }
+
+    fn flush(&mut self) {
+        let mut sent = 0;
+        while !self.gone && sent < self.unsent.len() {
+            match self.stream.write(&self.unsent[sent..]) {
+                Ok(n) => sent += n,
+                Err(e) if e.kind() == ErrorKind::Interrupted => {}
+                Err(e) if e.kind() == ErrorKind::WouldBlock => break,
+                Err(_) => self.gone = true,
+            }
+        }
+        self.unsent.drain(..sent);
+    }
+
+    /// The whole lines that have come in.
+    fn receive(&mut self) -> Vec<ClientMessage> {
+        let mut buffer = [0; 4096];
+        while !self.gone {
+            match self.stream.read(&mut buffer) {
+                Ok(0) => self.gone = true,
+                Ok(n) => {
+                    self.unread.extend_from_slice(&buffer[..n]);
+                    self.gone |= self.unread.len() > LONGEST_MESSAGE;
+                }
+                Err(e) if e.kind() == ErrorKind::Interrupted => {}
+                Err(e) if e.kind() == ErrorKind::WouldBlock => break,
+                Err(_) => self.gone = true,
+            }
+        }
+        let whole = self.unread.iter().rposition(|&b| b == b'\n').map_or(0, |at| at + 1);
+        let lines: Vec<u8> = self.unread.drain(..whole).collect();
+        lines.split(|&b| b == b'\n').filter_map(|line| serde_json::from_slice(line).ok()).collect()
+    }
+}
+
+struct Server {
+    home: PathBuf,
+    config: PathBuf,
+    exe: PathBuf,
+    hello: String,
+    settings: Settings,
+    store: Store,
+    history: History,
+    recorder: Recorder,
+    sampler: Sampler,
+    started: Instant,
+    sampled: Instant,
+    due: Instant,
+    samples: u64,
+    latest: Option<Snapshot>,
+    /// The `record` message clients have.
+    record: String,
+    /// What the next sample does to the run: starts it, or stops it.
+    measure: Option<bool>,
+    had_client: bool,
+    clients: Vec<Client>,
+    quitting: bool,
+}
+
+impl Server {
+    /// Without history to keep, there is no reason to stay once nobody listens.
+    fn done(&self) -> bool {
+        let unused = !self.settings.save_history && self.clients.is_empty();
+        self.quitting || unused && (self.had_client || self.started.elapsed() >= IDLE_EXIT)
+    }
+
+    fn broadcast(&mut self, line: &str) {
+        for c in &mut self.clients {
+            c.send(line);
+        }
+    }
+
+    fn accept(&mut self, listener: &UnixListener) {
+        while let Ok((stream, _)) = listener.accept() {
+            if stream.set_nonblocking(true).is_err() {
+                continue;
+            }
+            let mut c = Client { stream, unread: Vec::new(), unsent: Vec::new(), watching: false, gone: false };
+            c.send(&self.hello);
+            c.send(&ServerMessage::Minutes { minutes: &self.history.minutes }.line());
+            c.send(&ServerMessage::record(&self.recorder.record()).line());
+            if let Some(s) = &self.latest {
+                c.send(&ServerMessage::Sample(s).line());
+            }
+            self.had_client = true;
+            self.clients.push(c);
+        }
+    }
+
+    fn handle(&mut self, client: usize, message: ClientMessage) {
+        match message {
+            ClientMessage::Watch { on } => self.clients[client].watching = on,
+            ClientMessage::Measure { on } => {
+                self.measure = Some(on);
+                self.due = Instant::now();
+            }
+            ClientMessage::Reload => self.reload(),
+            // Only a client knows that its user asked for that: `config.json` also says off when it was
+            // damaged, or when a second copy of the app saved older settings.
+            ClientMessage::Forget if !self.settings.save_history => report("delete the saved history", self.store.delete()),
+            ClientMessage::Forget => {}
+            ClientMessage::Quit => self.quitting = true,
+        }
+    }
+
+    fn reload(&mut self) {
+        let old = std::mem::replace(&mut self.settings, Settings::load(&self.config));
+        let new = self.settings;
+        if new.interval_secs != old.interval_secs {
+            self.due = Instant::now();
+        }
+        let count = self.history.minutes.len();
+        if new.history_hours != old.history_hours {
+            self.history.keep(new.history_hours, wall_secs());
+        }
+        if new.save_history && (!old.save_history || new.history_hours != old.history_hours) {
+            report("update the saved history", self.store.save_minutes(&self.history));
+        }
+        if new.save_history && !old.save_history {
+            report("save runs and incidents", self.store.save_events(&self.recorder.events));
+        }
+        machine::start_at_login(&self.home, &self.exe, new.save_history);
+        if self.history.minutes.len() != count {
+            self.broadcast(&ServerMessage::Minutes { minutes: &self.history.minutes }.line());
+        }
+    }
+
+    fn tick(&mut self) {
+        let with_tasks = self.clients.iter().any(|c| c.watching)
+            || self.recorder.curious()
+            || self.samples.is_multiple_of(IDLE_TASK_SAMPLES);
+        self.samples += 1;
+        let mut s = self.sampler.sample(with_tasks);
+        if let Some(latest) = self.latest.take().filter(|_| !with_tasks) {
+            (s.top_cpu, s.top_memory) = (latest.top_cpu, latest.top_memory);
+        }
+
+        let interval = Duration::from_secs(self.settings.interval_secs.into());
+        let secs = self.sampled.elapsed().min(interval * 2).as_secs_f32();
+        self.sampled = Instant::now();
+        let now = wall_secs();
+        let mut ended = self.recorder.add(&s, secs, now);
+        let minute_done = self.history.add(&s, secs, now);
+        match self.measure.take() {
+            Some(true) => self.recorder.start(now),
+            Some(false) => {
+                self.recorder.stop();
+                ended = true;
+            }
+            None => {}
+        }
+        if self.settings.save_history && minute_done {
+            report("save history", self.store.add_minute(&self.history));
+        }
+        if self.settings.save_history && ended {
+            report("save runs and incidents", self.store.save_events(&self.recorder.events));
+        }
+
+        if !self.clients.is_empty() {
+            let record = ServerMessage::record(&self.recorder.record()).line();
+            if record != self.record {
+                self.broadcast(&record);
+                self.record = record;
+            }
+            if let Some(minute) = self.history.minutes.last().filter(|_| minute_done) {
+                let line = ServerMessage::Minute { minute }.line();
+                self.broadcast(&line);
+            }
+            // Always last, so a client that has the sample has everything.
+            self.broadcast(&ServerMessage::Sample(&s).line());
+        }
+        self.latest = Some(s);
+        // Time asleep or stalled is skipped, not caught up on.
+        self.due = (self.due + interval).max(Instant::now() + interval / 2);
+    }
+
+    fn run(&mut self, listener: &UnixListener, signals: &UnixStream) {
+        while !self.done() {
+            let mut wake = self.due;
+            if !self.settings.save_history && !self.had_client {
+                wake = wake.min(self.started + IDLE_EXIT);
+            }
+            let ready = |fd: &dyn AsRawFd, events| libc::pollfd { fd: fd.as_raw_fd(), events, revents: 0 };
+            let mut fds = vec![ready(signals, libc::POLLIN), ready(listener, libc::POLLIN)];
+            fds.extend(self.clients.iter().map(|c| {
+                ready(&c.stream, if c.unsent.is_empty() { libc::POLLIN } else { libc::POLLIN | libc::POLLOUT })
+            }));
+            // Rounded up, or the last millisecond would spin.
+            let wait = wake.saturating_duration_since(Instant::now()).as_micros().div_ceil(1000) as i32;
+            // SAFETY: `fds` holds `fds.len()` descriptors, all open.
+            if unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, wait) } > 0 {
+                if fds[0].revents != 0 {
+                    return;
+                }
+                for (i, fd) in fds[2..].iter().enumerate() {
+                    if fd.revents & libc::POLLOUT != 0 {
+                        self.clients[i].flush();
+                    }
+                    if fd.revents & !libc::POLLOUT != 0 {
+                        for message in self.clients[i].receive() {
+                            self.handle(i, message);
+                        }
+                    }
+                }
+                if fds[1].revents != 0 {
+                    self.accept(listener);
+                }
+            }
+            self.clients.retain(|c| !c.gone);
+            if !self.done() && Instant::now() >= self.due {
+                self.tick();
+                self.clients.retain(|c| !c.gone);
+            }
+        }
+    }
+}
+
+/// Where a signal handler writes.
+static WAKE: AtomicI32 = AtomicI32::new(-1);
+
+extern "C" fn on_signal(_: libc::c_int) {
+    // SAFETY: `write` may be called from a signal handler, and the descriptor is never closed.
+    unsafe { libc::write(WAKE.load(Ordering::Relaxed), [0u8].as_ptr().cast(), 1) };
+}
+
+/// A stream that becomes readable once this program is asked to end.
+fn end_signals() -> io::Result<UnixStream> {
+    let (reader, writer) = UnixStream::pair()?;
+    writer.set_nonblocking(true)?;
+    WAKE.store(writer.into_raw_fd(), Ordering::Relaxed);
+    for signal in [libc::SIGTERM, libc::SIGINT] {
+        // SAFETY: the handler does only what a handler may.
+        unsafe { libc::signal(signal, on_signal as extern "C" fn(libc::c_int) as libc::sighandler_t) };
+    }
+    Ok(reader)
+}
+
+/// Listens on a socket only this user can open. Whatever is at `path` was left by a server that
+/// crashed, as this one holds the lock.
+fn listen(path: &Path) -> io::Result<UnixListener> {
+    remove_if_exists(path)?;
+    let listener = UnixListener::bind(path)?;
+    fs::set_permissions(path, Permissions::from_mode(PRIVATE))?;
+    listener.set_nonblocking(true)?;
+    Ok(listener)
+}
+
+pub fn serve() -> u8 {
+    let home = home_dir();
+    let folder = machine::data_dir(&home);
+    let (lock_path, socket) = (folder.join("server.lock"), folder.join("server.sock"));
+    let open = || {
+        fs::create_dir_all(&folder)?;
+        OpenOptions::new().read(true).write(true).create(true).truncate(false).mode(PRIVATE).open(&lock_path)
+    };
+    // Held until this program ends.
+    let lock = match open() {
+        Ok(file) => file,
+        Err(e) => {
+            report(&format!("open {}", lock_path.display()), Err(e));
+            return 1;
+        }
+    };
+    match lock.try_lock() {
+        Ok(()) => {}
+        // Another server is running, which is all that was asked for.
+        Err(TryLockError::WouldBlock) => return 0,
+        Err(TryLockError::Error(e)) => {
+            report(&format!("lock {}", lock_path.display()), Err(e));
+            return 1;
+        }
+    }
+
+    let exe = std::env::current_exe().and_then(fs::canonicalize).unwrap_or_default();
+    let built = fs::metadata(&exe).and_then(|m| m.modified()).map_or(0, secs_of);
+    let config = config_path(&home);
+    let settings = Settings::load(&config);
+    machine::start_at_login(&home, &exe, settings.save_history);
+    let (signals, listener) = match end_signals().and_then(|s| Ok((s, listen(&socket)?))) {
+        Ok(both) => both,
+        Err(e) => {
+            report(&format!("listen on {}", socket.display()), Err(e));
+            return 1;
+        }
+    };
+
+    let store = Store::new(&folder);
+    let (history, recorder) = if settings.save_history {
+        store.load(settings.history_hours, wall_secs())
+    } else {
+        (History::new(settings.history_hours), Recorder::new(Events::default()))
+    };
+    let mut sampler = Sampler::new();
+    sampler.sample(true);
+    let started = Instant::now();
+    let mut server = Server {
+        hello: ServerMessage::Hello { protocol: 1, exe: &exe.to_string_lossy(), built }.line(),
+        home,
+        config,
+        exe,
+        settings,
+        store,
+        history,
+        recorder,
+        sampler,
+        started,
+        sampled: started,
+        due: started + PRIMING_DELAY,
+        samples: 0,
+        latest: None,
+        record: String::new(),
+        measure: None,
+        had_client: false,
+        clients: Vec::new(),
+        quitting: false,
+    };
+    server.run(&listener, &signals);
+    report("remove the socket", remove_if_exists(&socket));
+    0
+}

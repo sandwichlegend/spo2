@@ -1,0 +1,626 @@
+//! macOS: takes one sample of the machine. `Reader` reads every counter. `Ledger` compares them with
+//! the ones before, and is pure, so tests hand it counters of their own.
+
+use std::collections::HashMap;
+use std::ffi::{CStr, c_void};
+use std::ptr::null_mut;
+
+use super::apple::Entry;
+use super::process;
+use super::report::{Clocks, Report, Reporter};
+use super::smc::{self, Sensor, Smc, code, sensor_of};
+use crate::decode::{Disk, Load, Traffic, advance, per_second, percent};
+use crate::snapshot::{Core, Snapshot, Task};
+
+/// What this Mac has.
+#[derive(Clone, Default)]
+struct Hardware {
+    /// One core kind per logical CPU: `E`, `P` or `M`.
+    kinds: Vec<u8>,
+    clocks: Clocks,
+}
+
+struct RawTask {
+    pid: i32,
+    /// Tells a reused pid from the process that had it.
+    start: u64,
+    cpu_ns: u64,
+    memory: u64,
+}
+
+/// Activity Monitor's breakdown.
+struct Memory {
+    app: u64,
+    wired: u64,
+    compressed: u64,
+    cached: u64,
+}
+
+struct Battery {
+    /// Current and most charge, whose ratio is the percentage macOS shows.
+    charge: [i64; 2],
+    /// What it held when new, and holds now, in mAh.
+    capacity: [i64; 2],
+    cycles: i64,
+    millivolts: i64,
+    milliamps: i64,
+    charging: bool,
+    plugged_in: bool,
+    minutes: i64,
+}
+
+/// Every counter at one moment, as the Mac reports it: totals since boot, not rates.
+struct Raw {
+    /// The raw monotonic clock, which keeps running through sleep.
+    now_ns: u64,
+    /// User, system, idle and nice ticks of each CPU.
+    ticks: Vec<[u32; 4]>,
+    load: [f32; 3],
+    report: Option<Report>,
+    /// Every sensor's reading, unpowered ones included.
+    cpu_temps: Vec<f32>,
+    gpu_temps: Vec<f32>,
+    system_watts: f32,
+    fans: Vec<f32>,
+    memory: Option<Memory>,
+    memory_total: u64,
+    /// Total and used.
+    swap: [u64; 2],
+    pressure: u32,
+    traffic: Traffic,
+    disk: Disk,
+    /// Total and free.
+    space: [u64; 2],
+    /// The driver's GPU utilization in percent, and the system memory it has in use.
+    gpu: Option<[i64; 2]>,
+    battery: Option<Battery>,
+    /// `None` when processes weren't asked for.
+    tasks: Option<Vec<RawTask>>,
+    /// Every process, including those of other users that can't be inspected.
+    task_total: u64,
+}
+
+pub struct Sampler {
+    reader: Reader,
+    ledger: Ledger,
+}
+
+impl Sampler {
+    pub fn new() -> Self {
+        let (reader, hardware) = Reader::open();
+        Self { reader, ledger: Ledger { hardware, before: None, tasks: None } }
+    }
+
+    pub fn sample(&mut self, with_tasks: bool) -> Snapshot {
+        let raw = self.reader.read(&self.ledger.hardware.kinds, with_tasks);
+        let mut s = self.ledger.take(raw);
+        // A name costs a call, so only the ranked have theirs looked up.
+        for t in s.top_cpu.iter_mut().chain(&mut s.top_memory) {
+            t.name = process::name(t.pid);
+        }
+        s
+    }
+}
+
+unsafe extern "C" {
+    static mach_task_self_: u32;
+    fn mach_host_self() -> u32;
+    fn clock_gettime_nsec_np(clock: u32) -> u64;
+}
+
+/// The handles a sample reads through.
+struct Reader {
+    host: u32,
+    reporter: Option<Reporter>,
+    smc: Option<Smc>,
+    cpu_sensors: Vec<smc::Code>,
+    gpu_sensors: Vec<smc::Code>,
+    fans: u32,
+}
+
+impl Reader {
+    fn open() -> (Self, Hardware) {
+        // SAFETY: gives this process a right it keeps for good.
+        let host = unsafe { mach_host_self() };
+        let smc = Smc::open();
+        let (mut cpu_sensors, mut gpu_sensors) = (Vec::new(), Vec::new());
+        for key in smc.iter().flat_map(Smc::keys) {
+            match sensor_of(key) {
+                Some(Sensor::Cpu) => cpu_sensors.push(key),
+                Some(Sensor::Gpu) => gpu_sensors.push(key),
+                None => {}
+            }
+        }
+        // One digit names a fan.
+        let fans = smc.as_ref().map_or(0.0, |s| s.read(code(b"FNum"))) as u32;
+        let hardware = Hardware { kinds: core_kinds(cpu_ticks(host).len()), clocks: Clocks::read() };
+        (Self { host, reporter: Reporter::open(), smc, cpu_sensors, gpu_sensors, fans: fans.min(10) }, hardware)
+    }
+
+    fn read(&mut self, kinds: &[u8], with_tasks: bool) -> Raw {
+        let smc = |key| self.smc.as_ref().map_or(f32::NAN, |s| s.read(key));
+        let pids = if with_tasks { process::pids() } else { Vec::new() };
+        let task = |pid| {
+            let c = process::counted(pid)?;
+            Some(RawTask { pid, start: c.start, cpu_ns: c.cpu_ns, memory: c.memory })
+        };
+        // SAFETY: the struct is only numbers.
+        let swap = sysctl(c"vm.swapusage", unsafe { std::mem::zeroed::<libc::xsw_usage>() });
+        Raw {
+            // SAFETY: takes and returns a number.
+            now_ns: unsafe { clock_gettime_nsec_np(libc::CLOCK_MONOTONIC_RAW) },
+            ticks: cpu_ticks(self.host),
+            load: load_average(),
+            cpu_temps: self.cpu_sensors.iter().copied().map(smc).collect(),
+            gpu_temps: self.gpu_sensors.iter().copied().map(smc).collect(),
+            system_watts: smc(code(b"PSTR")),
+            // "F0Ac": fan 0's actual speed.
+            fans: (0..self.fans).map(|i| smc(code(b"F0Ac") + (i << 16))).collect(),
+            report: self.reporter.as_mut().and_then(|r| r.read(kinds)),
+            memory: memory(self.host),
+            memory_total: sysctl(c"hw.memsize", 0),
+            swap: [swap.xsu_total, swap.xsu_used],
+            pressure: sysctl(c"kern.memorystatus_vm_pressure_level", 0),
+            traffic: traffic(&interfaces()),
+            disk: disk(),
+            space: space(),
+            gpu: gpu(),
+            battery: battery(),
+            task_total: pids.len() as u64,
+            tasks: with_tasks.then(|| pids.into_iter().filter_map(task).collect()),
+        }
+    }
+}
+
+/// A named kernel value, or `missing`. `T` is a number or a struct of them.
+fn sysctl<T: Copy>(name: &CStr, missing: T) -> T {
+    let (mut value, mut size) = (missing, size_of::<T>());
+    // SAFETY: at most `size` bytes are written, over plain numbers.
+    let failed = unsafe { libc::sysctlbyname(name.as_ptr(), (&raw mut value).cast(), &mut size, null_mut(), 0) };
+    if failed == 0 && size == size_of::<T>() { value } else { missing }
+}
+
+fn cpu_ticks(host: u32) -> Vec<[u32; 4]> {
+    let (mut cpus, mut info, mut count) = (0, null_mut(), 0);
+    // SAFETY: the kernel gives `count` words, which are copied out and then freed.
+    unsafe {
+        if libc::host_processor_info(host, libc::PROCESSOR_CPU_LOAD_INFO, &mut cpus, &mut info, &mut count) != 0 {
+            return Vec::new();
+        }
+        let words = std::slice::from_raw_parts(info.cast::<u32>(), count as usize);
+        let ticks = words.as_chunks::<4>().0.to_vec();
+        libc::vm_deallocate(mach_task_self_, info as libc::vm_address_t, size_of_val(words));
+        ticks
+    }
+}
+
+/// Core kinds by logical CPU, from the device tree's `cluster-type`.
+fn core_kinds(cpus: usize) -> Vec<u8> {
+    let mut kinds = vec![b'P'; cpus];
+    for cpu in Entry::at(c"IODeviceTree:/cpus").iter().flat_map(|e| e.children(c"IODeviceTree")) {
+        let Some(about) = cpu.properties() else { continue };
+        let slot = about.number(c"logical-cpu-id").and_then(|id| kinds.get_mut(usize::try_from(id).ok()?));
+        if let (Some(slot), Some(kind)) = (slot, about.data(c"cluster-type").first()) {
+            *slot = *kind;
+        }
+    }
+    kinds
+}
+
+fn load_average() -> [f32; 3] {
+    let mut load = [0.0; 3];
+    // SAFETY: writes at most three numbers.
+    if unsafe { libc::getloadavg(load.as_mut_ptr(), 3) } == 3 { load.map(|v| v as f32) } else { [f32::NAN; 3] }
+}
+
+fn memory(host: u32) -> Option<Memory> {
+    // SAFETY: the struct is only numbers, and `count` is its size in words.
+    let vm = unsafe {
+        let mut vm: libc::vm_statistics64 = std::mem::zeroed();
+        let mut count = (size_of_val(&vm) / 4) as u32;
+        if libc::host_statistics64(host, libc::HOST_VM_INFO64, (&raw mut vm).cast(), &mut count) != 0 {
+            return None;
+        }
+        vm
+    };
+    let page: u64 = sysctl(c"hw.pagesize", 0);
+    let bytes = |pages: u32| u64::from(pages) * page;
+    Some(Memory {
+        app: advance(bytes(vm.internal_page_count), bytes(vm.purgeable_count)),
+        wired: bytes(vm.wire_count),
+        compressed: bytes(vm.compressor_page_count),
+        cached: bytes(vm.external_page_count) + bytes(vm.purgeable_count),
+    })
+}
+
+/// The kernel's list of network interfaces, each with its counters.
+fn interfaces() -> Vec<u8> {
+    let mut mib = [libc::CTL_NET, libc::PF_ROUTE, 0, 0, libc::NET_RT_IFLIST2, 0];
+    // Interfaces can appear between a sizing call and the read, so start roomy and grow.
+    for size in [32 << 10, 128 << 10, 512 << 10, 2 << 20] {
+        let (mut dump, mut len) = (vec![0u8; size], size);
+        let out = dump.as_mut_ptr().cast::<c_void>();
+        // SAFETY: at most `len` bytes are written, which is the size of the buffer.
+        if unsafe { libc::sysctl(mib.as_mut_ptr(), mib.len() as u32, out, &mut len, null_mut(), 0) } == 0 {
+            dump.truncate(len);
+            return dump;
+        }
+    }
+    Vec::new()
+}
+
+/// Totals the physical (`en`) and cellular (`pdp_ip`) interfaces. Tunnels, bridges and AirDrop's
+/// links carry bytes those already counted.
+fn traffic(dump: &[u8]) -> Traffic {
+    // Offsets into `struct if_msghdr2`, and into the `struct sockaddr_dl` that follows it.
+    const BYTES_IN: usize = 96;
+    const BYTES_OUT: usize = 104;
+    const ADDRESS: usize = size_of::<libc::if_msghdr2>();
+    const NAME_LEN: usize = ADDRESS + 5;
+    const NAME: usize = ADDRESS + 8;
+    let mut sum = Traffic::default();
+    let mut rest = dump;
+    while let [a, b, _, kind, ..] = *rest {
+        let size = u16::from_le_bytes([a, b]).into();
+        let Some(message) = rest.get(..size).filter(|m| m.len() >= 4) else { break };
+        let word = |at: usize| u64::from_le_bytes(message[at..at + 8].try_into().expect("eight bytes"));
+        let name = message.get(NAME..).filter(|_| i32::from(kind) == libc::RTM_IFINFO2);
+        if let Some(name) = name.and_then(|n| n.get(..message[NAME_LEN].into()))
+            && (name.starts_with(b"en") || name.starts_with(b"pd"))
+        {
+            sum.down += word(BYTES_IN);
+            sum.up += word(BYTES_OUT);
+        }
+        rest = &rest[size..];
+    }
+    sum
+}
+
+/// Sums two statistics over every service of a class. `None` when no service has them.
+fn sum_stats(class: &CStr, dictionary: &CStr, [a, b]: [&CStr; 2]) -> Option<[i64; 2]> {
+    let stats = Entry::services(class).filter_map(|e| e.property(dictionary));
+    stats.filter_map(|d| Some([d.number(a)?, d.number(b).unwrap_or(0)])).reduce(|x, y| [x[0] + y[0], x[1] + y[1]])
+}
+
+/// Bytes read and written by every block device since boot.
+fn disk() -> Disk {
+    let [read, written] =
+        sum_stats(c"IOBlockStorageDriver", c"Statistics", [c"Bytes (Read)", c"Bytes (Write)"]).unwrap_or_default();
+    Disk { read: read.max(0) as u64, written: written.max(0) as u64 }
+}
+
+fn gpu() -> Option<[i64; 2]> {
+    sum_stats(c"IOAccelerator", c"PerformanceStatistics", [c"Device Utilization %", c"In use system memory"])
+}
+
+fn space() -> [u64; 2] {
+    // SAFETY: the struct is only numbers and bytes, and the path is NUL-terminated.
+    unsafe {
+        let mut fs: libc::statfs = std::mem::zeroed();
+        if libc::statfs(c"/".as_ptr(), &mut fs) != 0 {
+            return [0; 2];
+        }
+        [fs.f_blocks, fs.f_bavail].map(|blocks| blocks * u64::from(fs.f_bsize))
+    }
+}
+
+fn battery() -> Option<Battery> {
+    let about = Entry::services(c"AppleSmartBattery").next()?.properties()?;
+    let number = |key| about.number(key).unwrap_or(0);
+    if number(c"BatteryInstalled") == 0 {
+        return None;
+    }
+    let holds = Some(number(c"NominalChargeCapacity")).filter(|&v| v > 0).unwrap_or_else(|| number(c"AppleRawMaxCapacity"));
+    Some(Battery {
+        charge: [number(c"CurrentCapacity"), number(c"MaxCapacity")],
+        capacity: [number(c"DesignCapacity"), holds],
+        cycles: number(c"CycleCount"),
+        millivolts: number(c"Voltage"),
+        milliamps: number(c"Amperage"),
+        charging: number(c"IsCharging") != 0,
+        plugged_in: number(c"ExternalConnected") != 0,
+        minutes: number(c"TimeRemaining"),
+    })
+}
+
+/// The mean of sensors, leaving out readings no working chip would give: unpowered ones answer 0.
+fn mean_celsius(all: &[f32]) -> f32 {
+    let working: Vec<f64> = all.iter().filter(|c| (5.0..130.0).contains(*c)).map(|&c| c.into()).collect();
+    if working.is_empty() { f32::NAN } else { (working.iter().sum::<f64>() / working.len() as f64) as f32 }
+}
+
+/// Kernel tick counters are 32-bit and wrap after about 497 days of uptime.
+fn load_between(now: &[u32; 4], before: &[u32; 4]) -> Load {
+    let [user, system, idle, nice] = std::array::from_fn(|i| u64::from(now[i].wrapping_sub(before[i])));
+    Load { user: user + nice, system, idle }
+}
+
+/// The counters a rate is measured from.
+struct Before {
+    now_ns: u64,
+    ticks: Vec<[u32; 4]>,
+    traffic: Traffic,
+    disk: Disk,
+}
+
+/// Each process's start and CPU time, and when they were read. Processes may be asked for less often
+/// than everything else, so they keep their own clock.
+struct TasksBefore {
+    now_ns: u64,
+    seen: HashMap<i32, (u64, u64)>,
+}
+
+struct Ledger {
+    hardware: Hardware,
+    before: Option<Before>,
+    tasks: Option<TasksBefore>,
+}
+
+impl Ledger {
+    fn take(&mut self, raw: Raw) -> Snapshot {
+        let [swap_total, swap_used] = raw.swap;
+        let [disk_total, disk_free] = raw.space;
+        let mut s = Snapshot {
+            load: raw.load,
+            cpu_temp: mean_celsius(&raw.cpu_temps),
+            gpu_temp: mean_celsius(&raw.gpu_temps),
+            system_watts: raw.system_watts,
+            memory_total: raw.memory_total,
+            memory_pressure: raw.pressure,
+            swap_total,
+            swap_used,
+            disk_total,
+            disk_free,
+            uptime_secs: raw.now_ns / 1_000_000_000,
+            task_total: raw.task_total,
+            ..Snapshot::default()
+        };
+        let kinds = self.hardware.kinds.iter().copied().chain(std::iter::repeat(b'P'));
+        s.cores = raw.ticks.iter().zip(kinds).map(|(_, kind)| Core { kind: kind.into(), usage: f32::NAN, mhz: f32::NAN }).collect();
+        if let Some(before) = &self.before {
+            before.rates(&raw, &self.hardware.clocks, &mut s);
+        }
+        s.fans = raw.fans;
+        if let Some(m) = &raw.memory {
+            s.memory_used = m.app + m.wired + m.compressed;
+            (s.memory_app, s.memory_wired, s.memory_compressed, s.memory_cached) = (m.app, m.wired, m.compressed, m.cached);
+        }
+        if let Some([busy, memory]) = raw.gpu {
+            // The driver counts only the time the GPU was powered, so an idle desktop can read 60%. It
+            // stands in when IOReport has no residency.
+            if s.gpu_usage.is_nan() {
+                s.gpu_usage = busy as f32;
+            }
+            s.gpu_memory = memory.max(0) as u64;
+        }
+        if let Some(b) = &raw.battery {
+            b.describe(&mut s);
+        }
+        if let Some(tasks) = raw.tasks {
+            self.rank(raw.now_ns, tasks, &mut s);
+        }
+        self.before = Some(Before { now_ns: raw.now_ns, ticks: raw.ticks, traffic: raw.traffic, disk: raw.disk });
+        s
+    }
+
+    /// Ranks processes by CPU and by memory footprint. macOS refuses the details of other users'
+    /// processes, so those are counted in `task_total` and not ranked.
+    fn rank(&mut self, now_ns: u64, tasks: Vec<RawTask>, s: &mut Snapshot) {
+        let cpu = |t: &RawTask| {
+            let before = self.tasks.as_ref()?;
+            let (_, spent) = before.seen.get(&t.pid).filter(|(start, _)| *start == t.start)?;
+            let span = advance(now_ns, before.now_ns);
+            (span > 0).then(|| (advance(t.cpu_ns, *spent) as f64 * 100.0 / span as f64) as f32)
+        };
+        let ranked: Vec<Task> = tasks
+            .iter()
+            .map(|t| Task { pid: t.pid, cpu: cpu(t).unwrap_or(0.0), memory: t.memory, name: String::new() })
+            .collect();
+        s.rank(&ranked);
+        let seen = tasks.iter().map(|t| (t.pid, (t.start, t.cpu_ns))).collect();
+        self.tasks = Some(TasksBefore { now_ns, seen });
+    }
+}
+
+impl Before {
+    /// Fills in what takes two samples to know.
+    fn rates(&self, raw: &Raw, clocks: &Clocks, s: &mut Snapshot) {
+        let span = advance(raw.now_ns, self.now_ns);
+        let mut all = Load::default();
+        for ((core, now), before) in s.cores.iter_mut().zip(&raw.ticks).zip(&self.ticks) {
+            let l = load_between(now, before);
+            core.usage = l.busy_percent();
+            all = Load { user: all.user + l.user, system: all.system + l.system, idle: all.idle + l.idle };
+        }
+        s.cpu_user = percent(all.user, all.total());
+        s.cpu_system = percent(all.system, all.total());
+        s.cpu_usage = s.cpu_user + s.cpu_system;
+        s.net_down = per_second(advance(raw.traffic.down, self.traffic.down), span);
+        s.net_up = per_second(advance(raw.traffic.up, self.traffic.up), span);
+        s.disk_read = per_second(advance(raw.disk.read, self.disk.read), span);
+        s.disk_write = per_second(advance(raw.disk.written, self.disk.written), span);
+
+        let Some(report) = &raw.report else { return };
+        for (core, states) in s.cores.iter_mut().zip(&report.cores) {
+            core.mhz = states.average_mhz(if core.kind == 'E' { &clocks.efficiency } else { &clocks.performance });
+        }
+        let gpu = Load { user: report.gpu.busy(), system: 0, idle: report.gpu.idle };
+        if gpu.total() > 0 {
+            s.gpu_usage = gpu.busy_percent();
+        }
+        s.gpu_mhz = report.gpu.average_mhz(&clocks.gpu);
+        let watts = |nanojoules: Option<u64>| nanojoules.map_or(f32::NAN, |nj| per_second(nj, span) / 1e9);
+        (s.cpu_watts, s.gpu_watts) = (watts(report.cpu_energy), watts(report.gpu_energy));
+    }
+}
+
+impl Battery {
+    fn describe(&self, s: &mut Snapshot) {
+        let ratio = |part: i64, whole: i64| if whole > 0 { (part as f64 * 100.0 / whole as f64) as f32 } else { f32::NAN };
+        s.battery_present = 1;
+        s.battery_percent = ratio(self.charge[0], self.charge[1]);
+        let [design, holds] = self.capacity;
+        if holds > 0 && design > 0 {
+            s.battery_health = ratio(holds, design).min(100.0);
+        }
+        s.battery_cycles = u32::try_from(self.cycles).unwrap_or(0);
+        s.battery_watts = (self.millivolts as f64 * self.milliamps as f64 / 1e6) as f32;
+        s.battery_charging = if self.charging { 1 } else if self.plugged_in { 2 } else { 0 };
+        // 65535 means "still estimating".
+        s.battery_minutes = u32::try_from(self.minutes).ok().filter(|&m| m < 65535).unwrap_or(0);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::report::States;
+    use super::*;
+
+    fn seconds(n: u64) -> u64 { n * 1_000_000_000 }
+
+    /// A Mac that reports next to nothing.
+    fn raw(at: u64) -> Raw {
+        Raw {
+            now_ns: seconds(at),
+            ticks: vec![[0; 4]; 2],
+            load: [f32::NAN; 3],
+            report: None,
+            cpu_temps: Vec::new(),
+            gpu_temps: Vec::new(),
+            system_watts: f32::NAN,
+            fans: Vec::new(),
+            memory: None,
+            memory_total: 0,
+            swap: [0; 2],
+            pressure: 0,
+            traffic: Traffic::default(),
+            disk: Disk::default(),
+            space: [0; 2],
+            gpu: None,
+            battery: None,
+            tasks: None,
+            task_total: 0,
+        }
+    }
+
+    /// One efficiency core and one performance core. E cores run at 1 and 2 GHz, P cores at 3 GHz and
+    /// the GPU at 500 MHz.
+    fn two_cores() -> Ledger {
+        let clocks = Clocks { efficiency: vec![1_000_000, 2_000_000], performance: vec![3_000_000], gpu: vec![500_000] };
+        Ledger { hardware: Hardware { kinds: b"EP".to_vec(), clocks }, before: None, tasks: None }
+    }
+
+    #[test]
+    fn the_first_sample_has_no_rates_and_the_second_has_them() {
+        let mut mac = two_cores();
+        let first = mac.take(Raw {
+            ticks: vec![[100, 100, 800, 0], [500, 0, 500, 0]],
+            traffic: Traffic { down: 1000, up: 500 },
+            disk: Disk { read: 4096, written: 0 },
+            // Joules since the subscription opened moments ago, but the span would run from boot.
+            report: Some(Report { cpu_energy: Some(3_000_000), ..Report::default() }),
+            ..raw(10)
+        });
+        assert_eq!(first.cores.iter().map(|c| c.kind).collect::<String>(), "EP");
+        assert!(first.cpu_usage.is_nan() && first.cores[1].usage.is_nan() && first.cpu_watts.is_nan());
+        assert!(first.net_down.is_nan() && first.disk_read.is_nan());
+        let second = mac.take(Raw {
+            // E core: 10 user, 10 system, 80 idle. P core: 50 user, 50 idle.
+            ticks: vec![[110, 110, 880, 0], [550, 0, 550, 0]],
+            traffic: Traffic { down: 5000, up: 500 },
+            disk: Disk { read: 8192, written: 0 },
+            ..raw(12)
+        });
+        assert_eq!((second.cores[0].usage, second.cores[1].usage), (20.0, 50.0));
+        assert_eq!((second.cpu_user, second.cpu_system, second.cpu_usage), (30.0, 5.0, 35.0));
+        assert_eq!((second.net_down, second.net_up, second.disk_read, second.uptime_secs), (2000.0, 0.0, 2048.0, 12));
+    }
+
+    #[test]
+    fn ticks_survive_the_32_bit_wrap() {
+        let l = load_between(&[4, 110, 1080, 0], &[4_294_967_290, 100, 1000, 0]);
+        assert_eq!(l, Load { user: 10, system: 10, idle: 80 });
+    }
+
+    #[test]
+    fn a_reused_pid_does_not_show_as_a_cpu_spike() {
+        let mut mac = two_cores();
+        let task = |pid, start, cpu_ns| RawTask { pid, start, cpu_ns, memory: 0 };
+        mac.take(Raw { tasks: Some(vec![task(7, 100, 1000), task(8, 50, 0)]), ..raw(1) });
+        // Pid 7 is a new process that has run for a long time already. Pid 8 ran half of the second.
+        let after = mac.take(Raw { tasks: Some(vec![task(7, 900, seconds(10)), task(8, 50, 500_000_000)]), ..raw(2) });
+        let top: Vec<_> = after.top_cpu.iter().map(|t| (t.pid, t.cpu)).collect();
+        assert_eq!(top, [(8, 50.0)]);
+    }
+
+    #[test]
+    fn missing_hardware_reads_as_missing_never_zero() {
+        let mut mac = two_cores();
+        mac.take(raw(1));
+        let s = mac.take(raw(2));
+        for v in [s.cpu_temp, s.gpu_temp, s.system_watts, s.gpu_usage, s.gpu_mhz, s.cpu_watts, s.cores[0].mhz] {
+            assert!(v.is_nan());
+        }
+        assert!(s.fans.is_empty() && s.battery_present == 0);
+    }
+
+    #[test]
+    fn unpowered_sensors_are_left_out_of_the_temperature() {
+        assert_eq!(mean_celsius(&[0.0, 40.0, 50.0, -20.0, f32::NAN]), 45.0);
+        assert!(mean_celsius(&[0.0]).is_nan());
+    }
+
+    #[test]
+    fn clocks_gpu_use_and_power_come_from_time_in_each_state() {
+        let mut mac = two_cores();
+        mac.take(raw(1));
+        let states = |idle, active: &[u64]| States { idle, active: active.to_vec() };
+        let report = Report {
+            cores: vec![states(900, &[50, 50]), states(0, &[100])],
+            gpu: states(300, &[100]),
+            cpu_energy: Some(6_000_000_000),
+            gpu_energy: Some(1_000_000_000),
+        };
+        let s = mac.take(Raw { report: Some(report), gpu: Some([60, 4096]), ..raw(3) });
+        assert_eq!((s.cores[0].mhz, s.cores[1].mhz, s.gpu_mhz), (1500.0, 3000.0, 500.0));
+        // Residency wins over the driver's 60%, which counts only powered time.
+        assert_eq!((s.gpu_usage, s.cpu_watts, s.gpu_watts, s.gpu_memory), (25.0, 3.0, 0.5, 4096));
+        // Without IOReport the driver's figure stands in.
+        assert_eq!(mac.take(Raw { gpu: Some([60, 0]), ..raw(4) }).gpu_usage, 60.0);
+    }
+
+    #[test]
+    fn network_traffic_counts_physical_links_once() {
+        let interface = |name: &str, down: u8, up: u8| {
+            let mut m = vec![0u8; 180];
+            (m[0], m[3], m[96], m[104], m[165]) = (180, 18, down, up, name.len() as u8);
+            m[168..168 + name.len()].copy_from_slice(name.as_bytes());
+            m
+        };
+        let dump = [("lo0", 9, 9), ("en0", 100, 20), ("utun3", 90, 15), ("en7", 5, 1)].map(|(n, d, u)| interface(n, d, u)).concat();
+        assert_eq!(traffic(&dump), Traffic { down: 105, up: 21 });
+        // A record cut short ends the walk instead of reading past it.
+        assert_eq!(traffic(&dump[..400]), Traffic { down: 100, up: 20 });
+    }
+
+    #[test]
+    fn a_discharging_laptop_battery() {
+        let mut b = Battery {
+            charge: [80, 100],
+            capacity: [6000, 5400],
+            cycles: 212,
+            millivolts: 12000,
+            milliamps: -1500,
+            charging: false,
+            plugged_in: false,
+            minutes: 245,
+        };
+        let mut s = Snapshot::default();
+        b.describe(&mut s);
+        assert_eq!((s.battery_percent, s.battery_health, s.battery_watts), (80.0, 90.0, -18.0));
+        assert_eq!((s.battery_cycles, s.battery_minutes, s.battery_charging), (212, 245, 0));
+        (b.plugged_in, b.minutes) = (true, 65535);
+        b.describe(&mut s);
+        assert_eq!((s.battery_minutes, s.battery_charging), (0, 2));
+    }
+}

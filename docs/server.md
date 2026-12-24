@@ -1,6 +1,6 @@
 # The server
 
-`spo2` is one Blood program, built from `engine/`. It holds everything but the window and the menu bar: reading the machine, keeping its history, the recorder, and every command. `spo2 serve` is the **server**. The app is a **client** of it. It runs on macOS and on x86-64 Linux; `engine/machine.blood` lists what each system answers for itself. The words are defined in the [glossary](../GLOSSARY.md).
+`spo2` is one Rust program, built from `engine/`. It holds everything but the window and the menu bar: reading the machine, keeping its history, the recorder, and every command. `spo2 serve` is the **server**. The app is a **client** of it. It runs on macOS and on x86-64 Linux; `engine/src/machine.rs` lists what each system answers for itself. The words are defined in the [glossary](../GLOSSARY.md).
 
 ## Who writes what
 
@@ -46,11 +46,11 @@ The server sends `hello`, `minutes` and `record` when a client connects, then th
 | `record` | `incidents`, `runs` as in `events.json`, newest first, each incident with `ongoing`; `run`: the one under way, or null. Sent when any of it changed. |
 | `sample` | See below. |
 
-A `sample` has the fields of `Snapshot` in `engine/types.blood`, by the same names, except:
+A `sample` has the fields of `Snapshot` in `engine/src/snapshot.rs`, by the same names. Among them:
 
-- `cores` is a list of `{"kind":"P","usage":12.5,"mhz":3200}`, and replaces `core_count`.
-- `fans` is a list of rpm, and replaces `fan_count` and `fan_rpm`.
-- `top_cpu` and `top_memory` are lists of `{"pid","cpu","memory","name"}`, and replace the counts. A process without a name is called `pid N`. A sample that didn't rank processes repeats the last ranking.
+- `cores` is a list of `{"kind":"P","usage":12.5,"mhz":3200}`.
+- `fans` is a list of rpm.
+- `top_cpu` and `top_memory` are lists of `{"pid","cpu","memory","name"}`. A process without a name is called `pid N`. A sample that didn't rank processes repeats the last ranking.
 
 A client that stops reading is dropped once 16 MB wait for it. It never holds up a sample.
 

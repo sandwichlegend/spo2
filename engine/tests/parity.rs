@@ -1,0 +1,457 @@
+//! Holds this program against another build of `spo2`, such as the one on the `blood` branch. Both
+//! get the same inputs and must print, save and send the same things.
+//!
+//! ```sh
+//! SPO2_OTHER=/path/to/other/spo2 cargo test --test parity -- --ignored
+//! ```
+
+use std::collections::BTreeMap;
+use std::fs;
+use std::io::{BufRead, BufReader, Write};
+use std::os::unix::fs::PermissionsExt;
+use std::os::unix::net::UnixStream;
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use serde_json::{Value, json};
+
+const FOLDER: &str = if cfg!(target_os = "macos") { "Library/Application Support/SpO2" } else { ".local/share/spo2" };
+
+fn programs() -> [PathBuf; 2] {
+    let other = std::env::var_os("SPO2_OTHER").expect("set SPO2_OTHER to the other program");
+    let ours = std::env::var_os("CARGO_BIN_EXE_spo2").expect("cargo names this program");
+    [ours.into(), fs::canonicalize(other).expect("SPO2_OTHER exists")]
+}
+
+/// A home folder of its own for one program in one test.
+struct Home(PathBuf);
+
+impl Home {
+    fn new(test: &str, side: usize) -> Self {
+        // Short, as a socket's path has to fit in 104 bytes.
+        let path = PathBuf::from(format!("/tmp/spo2-{}-{test}-{side}", std::process::id()));
+        fs::create_dir_all(path.join(FOLDER)).unwrap();
+        Self(fs::canonicalize(path).unwrap())
+    }
+
+    fn data(&self, name: &str) -> PathBuf { self.0.join(FOLDER).join(name) }
+    fn write(&self, name: &str, text: impl AsRef<[u8]>) { fs::write(self.data(name), text).unwrap(); }
+}
+
+impl Drop for Home {
+    fn drop(&mut self) { fs::remove_dir_all(&self.0).ok(); }
+}
+
+#[derive(Debug, PartialEq)]
+struct Said {
+    code: Option<i32>,
+    out: String,
+    err: String,
+}
+
+fn ask(program: &Path, home: &Home, args: &[&str]) -> Said {
+    let done = Command::new(program).args(args).env("HOME", &home.0).current_dir(&home.0).output().unwrap();
+    // Each program and home has a name of its own.
+    let words = |bytes: &[u8]| {
+        let text = String::from_utf8(bytes.to_vec()).unwrap();
+        text.replace(program.to_str().unwrap(), "PROGRAM").replace(home.0.to_str().unwrap(), "HOME")
+    };
+    Said { code: done.status.code(), out: words(&done.stdout), err: words(&done.stderr) }
+}
+
+/// Runs each list of arguments in both programs, after `setup` has filled their homes.
+fn same(test: &str, setup: impl Fn(&Home), cases: &[&[&str]]) {
+    let sides = programs();
+    let homes = [0, 1].map(|side| Home::new(test, side));
+    homes.iter().for_each(&setup);
+    for args in cases {
+        let [mut ours, mut theirs] = [0, 1].map(|i| ask(&sides[i], &homes[i], args));
+        if args.contains(&"--json") && ours.code == Some(0) {
+            // The order of keys and the way whole numbers are written may differ.
+            let [a, b] = [&ours, &theirs].map(|s| numbers(serde_json::from_str(&s.out).expect("valid JSON")));
+            assert_eq!(a, b, "{args:?}");
+            (ours.out, theirs.out) = (String::new(), String::new());
+        }
+        assert_eq!(ours, theirs, "{args:?}");
+    }
+    assert_eq!(tree(&homes[0].0, &sides[0], &homes[0]), tree(&homes[1].0, &sides[1], &homes[1]));
+}
+
+/// Every number as a float, so that 1 equals 1.0.
+fn numbers(v: Value) -> Value {
+    match v {
+        Value::Number(n) => json!(n.as_f64()),
+        Value::Array(all) => all.into_iter().map(numbers).collect(),
+        Value::Object(all) => all.into_iter().map(|(k, v)| (k, numbers(v))).collect(),
+        other => other,
+    }
+}
+
+/// Every file with its contents, or where it links to. The user's data has its mode too.
+fn tree(folder: &Path, program: &Path, home: &Home) -> BTreeMap<String, String> {
+    let plain = |s: String| s.replace(program.to_str().unwrap(), "PROGRAM").replace(home.0.to_str().unwrap(), "HOME");
+    let mut all = BTreeMap::new();
+    for entry in fs::read_dir(folder).unwrap() {
+        let path = entry.unwrap().path();
+        let about = fs::symlink_metadata(&path).unwrap();
+        let name = plain(path.to_string_lossy().into_owned());
+        if about.is_symlink() {
+            all.insert(name, plain(format!("-> {}", fs::read_link(&path).unwrap().display())));
+        } else if about.is_dir() {
+            all.extend(tree(&path, program, home));
+        } else {
+            let text = String::from_utf8_lossy(&fs::read(&path).unwrap_or_default()).into_owned();
+            let mode = if name.contains(FOLDER) { about.permissions().mode() & 0o777 } else { 0 };
+            all.insert(name, plain(format!("{mode:o} {text}")));
+        }
+    }
+    all
+}
+
+fn now() -> u64 { SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs() }
+
+#[test]
+#[ignore = "needs SPO2_OTHER"]
+fn words_and_misuse() {
+    same(
+        "words",
+        |_| {},
+        &[
+            &[],
+            &["help"],
+            &["--help"],
+            &["now", "--help"],
+            &["run", "-h"],
+            &["--version"],
+            &["-V"],
+            &["skill"],
+            &["skill", "remove"],
+            &["frob"],
+            &["--frob"],
+            &["now", "--frob"],
+            &["now", "--for"],
+            &["now", "--for", "30"],
+            &["now", "--for", "-5s"],
+            &["now", "--pid", "x"],
+            &["now", "--pid", "99999999999"],
+            &["now", "--pid", "0"],
+            &["run"],
+            &["run", "true"],
+            &["run", "--runs", "0", "--", "true"],
+            &["run", "--runs", "-1", "--", "true"],
+            &["run", "--frob", "--", "true"],
+            &["run", "--timeout", "soon", "--", "true"],
+            &["run", "--"],
+            &["compare"],
+            &["compare", "a.json"],
+            &["compare", "a.json", "--frob"],
+            &["history"],
+            &["history", "--since", "0s"],
+            &["install", "now"],
+        ],
+    );
+}
+
+#[test]
+#[ignore = "needs SPO2_OTHER"]
+fn installing() {
+    let setup = |home: &Home| {
+        fs::create_dir(home.0.join(".claude")).unwrap();
+    };
+    // The second time it finds its own links.
+    let cases: &[&[&str]] = &[&["install"], &["install"], &["skill", "install"], &["skill", "install"], &["skill", "install", "--project"]];
+    same("install", setup, cases);
+    let blocked = |home: &Home| {
+        fs::create_dir_all(home.0.join(".local/bin")).unwrap();
+        fs::write(home.0.join(".local/bin/spo2"), "a real file").unwrap();
+    };
+    same("blocked", blocked, &[&["install"]]);
+}
+
+#[test]
+#[ignore = "needs SPO2_OTHER"]
+fn comparing() {
+    let run = |wall: f64, code: i32, others: f64, joules: Value, seen: f64| {
+        json!({
+            "exit_code": code, "cut_short": null, "wall_seconds": wall, "cpu_seconds": wall * 3.3, "average_cores": 3.3,
+            "peak_memory_bytes": (wall * 1.7e8) as u64, "largest_process_bytes": 1_048_576, "cpu_joules": joules, "seen": seen,
+            "samples": 9, "still_running": [], "extra": 1,
+            "mac": {"cores": 12, "joules": null, "start_celsius": 42.0, "peak_celsius": null, "memory_was_short": false,
+                    "other_cores": others, "other_top": null},
+        })
+    };
+    let report = |runs: Vec<Value>, command: &str| json!({"schema": 1, "command": [command], "began": 1, "runs": runs}).to_string();
+    let setup = |home: &Home| {
+        let write = |name: &str, text: String| fs::write(home.0.join(name), text).unwrap();
+        write("slow.json", report([1.265, 1.31, 1.295].map(|w| run(w, 0, 0.1, json!(w * 9.05), 0.97)).into(), "make"));
+        write("fast.json", report([0.965, 1.005, 0.91].map(|w| run(w, 0, 0.1, json!(w * 8.95), 0.99)).into(), "make"));
+        write("noisy.json", report(vec![run(120.5, 0, 4.0, json!(2.0), 0.5), run(1.1, 2, 0.0, json!(2.0), 1.0)], "make all"));
+        write("failed.json", report(vec![run(1.0, 1, 0.0, Value::Null, 1.0)], "make"));
+        write("odd.json", "{\"schema\":1}".to_owned());
+    };
+    same(
+        "compare",
+        setup,
+        &[
+            &["compare", "slow.json", "fast.json"],
+            &["compare", "fast.json", "slow.json", "--json"],
+            &["compare", "--json", "slow.json", "slow.json"],
+            &["compare", "slow.json", "noisy.json"],
+            &["compare", "noisy.json", "slow.json", "--json"],
+            &["compare", "slow.json", "failed.json"],
+            &["compare", "slow.json", "odd.json"],
+        ],
+    );
+}
+
+const LONG_AGO: u64 = 5 * 3600;
+
+/// Three hours of made-up minutes that ended a while ago, with runs and incidents.
+fn write_history(home: &Home, end: u64) {
+    home.write("config.json", r#"{"save_history":true,"history_hours":24,"theme":"bondi"}"#);
+    let mut lines = String::new();
+    for i in 0..180u64 {
+        let v = (i * 37 % 100) as f64;
+        let busiest = ["cc", "ld", "node", "rustc", "Web Content"][(i * i % 5) as usize];
+        let heat = if i % 7 == 0 { Value::Null } else { json!(40.0 + v / 4.0) };
+        let minute = json!({
+            "at": end / 60 * 60 - (180 - i) * 60, "cpu": v * 0.83, "cpu_peak": v, "gpu": null, "memory": 61.3, "temperature": heat,
+            "watts": v / 9.0, "net_down": 1234.5, "net_up": 0.0, "disk_read": 1.0, "disk_write": 2.0, "busiest": busiest,
+        });
+        lines += &format!("{minute}\n");
+    }
+    home.write("history.jsonl", lines + "{\"at\":18000");
+    let run = |number: u32, began: u64| {
+        json!({"number": number, "began": began, "secs": 184.6, "cpu_peak": 97.4, "temp_peak": 71.0, "energy": null, "down": 1.5e6,
+               "up": 2.0, "read": 3.0, "written": 4.0, "cpu_secs": 9001.5, "tally": {"cc": 4.5}})
+    };
+    let events = json!({
+        "incidents": [
+            {"trouble": "cpu", "began": end - 600, "secs": 42.0, "peak": 97.5, "culprit": "cc"},
+            {"trouble": "heat", "began": end - 900, "secs": 3725.0, "peak": 91.6, "culprit": null},
+            {"trouble": "memory", "began": end - 90_000, "secs": 12.0, "peak": null, "culprit": "node"},
+        ],
+        "runs": [run(4, end - 1000), run(2, end - 90_000)],
+    });
+    home.write("events.json", events.to_string());
+}
+
+#[test]
+#[ignore = "needs SPO2_OTHER"]
+fn reading_history() {
+    let at = now();
+    let recent: &[&[&str]] = &[&["history"], &["history", "--since", "30m", "--minutes"], &["history", "--since", "3h", "--json", "--minutes"]];
+    same("recent", |home| write_history(home, at), recent);
+    let old: &[&[&str]] = &[&["history"], &["history", "--since", "6h"], &["history", "--since", "2d", "--json"]];
+    same("old", |home| write_history(home, at - LONG_AGO), old);
+    same("damaged", |home| home.write("config.json", "{not json"), &[&["history"]]);
+    if cfg!(target_os = "macos") {
+        same("switch", |_| {}, &[&["history", "on"]]);
+    }
+}
+
+#[test]
+#[ignore = "needs SPO2_OTHER"]
+fn a_measured_command() {
+    let sides = programs();
+    let cases: &[(&[&str], i32)] = &[
+        (&["run", "--", "true"], 0),
+        (&["run", "--", "sh", "-c", "cat; echo out; echo err >&2; exit 7"], 7),
+        (&["run", "--runs", "3", "--", "false"], 1),
+        (&["run", "--", "./missing"], 127),
+        (&["run", "--", "no-such-program"], 127),
+        (&["run", "--", "./plain"], 126),
+        (&["run", "--", "/tmp"], 126),
+        (&["run", "--", "sh", "-c", "kill -TERM $$"], 143),
+        (&["run", "--timeout", "300ms", "--", "sleep", "20"], 124),
+        (&["run", "--warmup", "1", "--runs", "2", "--report", "r.json", "--", "sh", "-c", "sleep 0.3; sleep 0.8 & sleep 0.1"], 0),
+    ];
+    for (i, program) in sides.iter().enumerate() {
+        let home = Home::new("run", i);
+        fs::write(home.0.join("plain"), "not a program").unwrap();
+        for (args, code) in cases {
+            let said = ask(program, &home, args);
+            assert_eq!(said.code, Some(*code), "{} {args:?}: {}", program.display(), said.err);
+            assert_eq!(said.out, if *code == 7 { "out\n" } else { "" });
+        }
+        let report: Value = serde_json::from_slice(&fs::read(home.0.join("r.json")).unwrap()).unwrap();
+        let runs = report["runs"].as_array().unwrap();
+        assert_eq!(runs.len(), 2);
+        for r in runs {
+            let wall = r["wall_seconds"].as_f64().unwrap();
+            assert!((0.4..0.75).contains(&wall), "{} took {wall}", program.display());
+            assert_eq!(r["still_running"][0]["name"], "sleep");
+            assert!(r["peak_memory_bytes"].as_u64() >= r["largest_process_bytes"].as_u64());
+        }
+    }
+}
+
+/// One server and a client of it.
+struct Server {
+    child: Child,
+    lines: BufReader<UnixStream>,
+}
+
+impl Server {
+    fn start(program: &Path, home: &Home) -> Self {
+        let mut child = Command::new(program).arg("serve").env("HOME", &home.0).stdin(Stdio::null()).spawn().unwrap();
+        let until = Instant::now() + Duration::from_secs(10);
+        loop {
+            if let Ok(stream) = UnixStream::connect(home.data("server.sock")) {
+                stream.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+                return Self { child, lines: BufReader::new(stream) };
+            }
+            if let Some(status) = child.try_wait().unwrap() {
+                panic!("{} ended with {status}", program.display());
+            }
+            assert!(Instant::now() < until, "{} didn't listen", program.display());
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    fn send(&mut self, line: &str) { self.lines.get_mut().write_all(format!("{line}\n").as_bytes()).unwrap(); }
+
+    /// The next message of a type.
+    fn next(&mut self, kind: &str) -> Value {
+        loop {
+            let mut line = String::new();
+            assert!(self.lines.read_line(&mut line).unwrap() > 0, "the server hung up before {kind}");
+            let v: Value = serde_json::from_str(&line).unwrap();
+            if v["type"] == kind {
+                return v;
+            }
+        }
+    }
+
+    fn end(&mut self) -> Option<i32> {
+        let until = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < until {
+            if let Some(status) = self.child.try_wait().unwrap() {
+                return status.code();
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        panic!("the server didn't end");
+    }
+}
+
+impl Drop for Server {
+    fn drop(&mut self) {
+        self.child.kill().ok();
+        self.child.wait().ok();
+    }
+}
+
+/// The keys of a message and the kind of value under each, in lists too.
+fn shape(v: &Value) -> Value {
+    match v {
+        Value::Object(all) => all.iter().map(|(k, v)| (k.clone(), shape(v))).collect(),
+        Value::Array(all) => json!([all.first().map(shape)]),
+        Value::Number(_) => json!("number"),
+        Value::String(_) => json!("string"),
+        other => other.clone(),
+    }
+}
+
+#[test]
+#[ignore = "needs SPO2_OTHER"]
+fn serving() {
+    let at = now();
+    let sides = programs();
+    let seen: Vec<_> = sides.iter().enumerate().map(|(i, program)| {
+        let home = Home::new("serve", i);
+        write_history(&home, at);
+        let mut s = Server::start(program, &home);
+        let mode = fs::metadata(home.data("server.sock")).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+        // A second server has nothing to do.
+        assert_eq!(ask(program, &home, &["serve"]).code, Some(0));
+
+        let mut messages = vec![s.next("hello")];
+        assert_eq!(messages[0]["exe"], program.to_str().unwrap());
+        messages.push(numbers(s.next("minutes")));
+        messages.push(numbers(s.next("record")));
+        let mut shapes = vec![shape(&s.next("sample"))];
+        s.send(r#"{"type":"watch","on":true}"#);
+        s.send("not json\n{\"type\":\"future\"}");
+        s.send(r#"{"type":"measure","on":true}"#);
+        let run = s.next("record")["run"].clone();
+        assert_eq!((&run["number"], &run["secs"]), (&json!(5), &json!(0.0)));
+        let sample = s.next("sample");
+        assert!(sample["top_cpu"].as_array().is_some_and(|t| t.len() <= 12));
+        s.next("sample");
+        s.send(r#"{"type":"measure","on":false}"#);
+        // One for the last sample of the run may come first.
+        let record = loop {
+            let record = s.next("record");
+            if record["run"].is_null() {
+                break record;
+            }
+        };
+        assert_eq!(record["runs"].as_array().unwrap().len(), 3);
+        shapes.push(shape(&record));
+        let saved: Value = serde_json::from_slice(&fs::read(home.data("events.json")).unwrap()).unwrap();
+        // What the busiest process was called is the only key that isn't fixed.
+        let plain = |mut v: Value| {
+            v["runs"].as_array_mut().unwrap().iter_mut().for_each(|r| r["tally"] = Value::Null);
+            shape(&v)
+        };
+        shapes.push(plain(saved));
+        shapes[1] = plain(record);
+
+        // Keeping less forgets what is older.
+        home.write("config.json", r#"{"save_history":true,"history_hours":1,"interval_secs":1}"#);
+        s.send(r#"{"type":"reload"}"#);
+        let kept = s.next("minutes")["minutes"].as_array().unwrap().len();
+        assert_eq!(fs::read_to_string(home.data("history.jsonl")).unwrap().lines().count(), kept);
+        // Switching off keeps the files until the user asks.
+        home.write("config.json", r#"{"save_history":false,"history_hours":1,"interval_secs":1}"#);
+        s.send(r#"{"type":"reload"}"#);
+        s.next("sample");
+        assert!(home.data("history.jsonl").exists());
+        s.send(r#"{"type":"forget"}"#);
+        s.next("sample");
+        assert!(!home.data("history.jsonl").exists() && !home.data("events.json").exists());
+        s.send(r#"{"type":"quit"}"#);
+        assert_eq!(s.end(), Some(0));
+        assert!(!home.data("server.sock").exists());
+
+        messages[0].as_object_mut().unwrap().retain(|k, _| k != "exe" && k != "built");
+        (messages, shapes, kept)
+    }).collect();
+    // A clock tick between the two may drop one more minute.
+    assert!(seen[0].2.abs_diff(seen[1].2) <= 1);
+    assert_eq!(seen[0].0, seen[1].0);
+    assert_eq!(seen[0].1, seen[1].1);
+}
+
+#[test]
+#[ignore = "needs SPO2_OTHER"]
+fn ending() {
+    let trees = [0, 1].map(|i| {
+        let program = &programs()[i];
+        let home = Home::new("end", i);
+        home.write("config.json", r#"{"save_history":true}"#);
+        let mut s = Server::start(program, &home);
+        s.next("record");
+        // With history on it outlives its client, and a signal ends it cleanly.
+        let id = s.child.id().to_string();
+        s.lines.get_ref().shutdown(std::net::Shutdown::Both).unwrap();
+        std::thread::sleep(Duration::from_millis(1200));
+        assert!(s.child.try_wait().unwrap().is_none());
+        assert!(Command::new("kill").args(["-TERM", &id]).status().unwrap().success());
+        assert_eq!(s.end(), Some(0));
+        assert!(!home.data("server.sock").exists());
+        let left = tree(&home.0, program, &home);
+
+        // Without history it leaves with its last client.
+        home.write("config.json", r#"{"save_history":false}"#);
+        let mut s = Server::start(program, &home);
+        s.next("record");
+        s.lines.get_ref().shutdown(std::net::Shutdown::Both).unwrap();
+        assert_eq!(s.end(), Some(0));
+        (left, tree(&home.0, program, &home))
+    });
+    assert_eq!(trees[0], trees[1]);
+}

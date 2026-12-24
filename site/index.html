@@ -1,23 +1,28 @@
 <!doctype html>
-<html lang="en">
+<html lang="en" data-theme="macos">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>SpO2: your Mac’s vital signs in the menu bar</title>
 <meta name="description" content="A free, open-source system monitor for Apple Silicon Macs. Build your own menu bar item from CPU, GPU, memory, temperature, power, network and more.">
-<meta name="theme-color" content="#dddddd">
-<link rel="icon" href="assets/icon.png">
-<link rel="preload" href="assets/ChicagoFLF.ttf" as="font" type="font/ttf" crossorigin>
+<meta name="theme-color" content="#c4daf5">
+<link rel="icon" href="assets/favicon.png">
+<script>
+// Before the first paint, so a saved theme doesn't flash.
+try { if (["bondi", "aqua", "classic"].includes(localStorage.theme)) document.documentElement.dataset.theme = localStorage.theme; } catch {}
+</script>
 <link rel="stylesheet" href="style.css">
 </head>
 <body>
 <a class="skip" href="#main">Skip to content</a>
 
 <header class="menubar">
-  <a class="brand" href="#main" aria-label="SpO2, top of page"><i class="icon" style="--at:0"></i></a>
+  <a class="brand" href="#main" aria-label="SpO2, top of page"><i class="icon logo" style="--at:0"></i></a>
   <nav aria-label="Page"><a href="#themes">Themes</a><a href="#recorder">Recorder</a><a href="#cost">Cost</a><a href="#numbers">Numbers</a><a href="#build">Build</a></nav>
   <details class="go"><summary>Go</summary><nav aria-label="Page, short menu"><a href="#themes">Themes</a><a href="#recorder">Recorder</a><a href="#cost">Cost</a><a href="#numbers">Numbers</a><a href="#build">Build</a></nav></details>
-  <div class="tray"><span id="tray" role="img" aria-label="The menu bar item you are composing"></span><time id="clock"></time></div>
+  <div class="tray">
+    <label class="pick"><span class="sr">Theme</span><select id="theme"><option value="macos">macOS</option><option value="bondi">Bondi</option><option value="aqua">Aqua</option><option value="classic">Classic</option></select></label>
+    <span id="tray" role="img" aria-label="The menu bar item you are composing"></span><time id="clock"></time></div>
 </header>
 
 <main id="main" class="desktop">
@@ -35,8 +40,8 @@
     <section class="windoid" aria-labelledby="live-head">
       <div class="bar"></div>
       <div class="pane">
-        <div class="verdict"><i class="icon big" style="--at:0"></i><div><h2 id="live-head">All clear</h2><p id="live-note"></p></div></div>
-        <div class="gauge"><i class="icon" style="--at:1"></i><span>CPU</span><div class="trough" id="g-cpu"></div><b id="v-cpu"></b></div><div class="gauge"><i class="icon" style="--at:3"></i><span>Memory</span><div class="trough" id="g-memory"></div><b id="v-memory"></b></div><div class="gauge"><i class="icon" style="--at:2"></i><span>GPU</span><div class="trough" id="g-gpu"></div><b id="v-gpu"></b></div><div class="gauge"><i class="icon" style="--at:4"></i><span>Heat</span><div class="trough" id="g-temperature"></div><b id="v-temperature"></b></div>
+        <div class="verdict"><i class="icon logo big" style="--at:0"></i><div><h2 id="live-head">All clear</h2><p id="live-note"></p></div></div>
+        <div class="gauges"><div class="gauge"><i class="icon" style="--at:1"></i><span>CPU</span><div class="trough" id="g-cpu"></div><b id="v-cpu"></b></div><div class="gauge"><i class="icon" style="--at:3"></i><span>Memory</span><div class="trough" id="g-memory"></div><b id="v-memory"></b></div><div class="gauge"><i class="icon" style="--at:2"></i><span>GPU</span><div class="trough" id="g-gpu"></div><b id="v-gpu"></b></div><div class="gauge"><i class="icon" style="--at:4"></i><span>Heat</span><div class="trough" id="g-temperature"></div><b id="v-temperature"></b></div></div>
         <div class="well graph" id="scrub" role="slider" tabindex="0" aria-label="CPU, last four minutes. Move back in time" aria-valuemin="0" aria-valuemax="119"></div>
         <div class="pair"><div class="well graph" id="net"></div><div class="well graph" id="dsk"></div></div>
         <div class="rates"><span id="r-net"></span><span id="r-dsk"></span></div>
@@ -65,39 +70,37 @@
     </section>
   </div>
 
-  <div class="row themes" id="themes" data-theme="classic">
+  <div class="row themes" id="themes">
     <section class="window narrow" id="appearance">
       <div class="bar"><h2 class="title">Appearance</h2><button type="button" class="shade" aria-expanded="true" aria-label="Roll up Appearance"></button></div>
       <div class="pane">
-        <p>A Mac app of 1998, or of today.</p>
+        <p>Four themes, three decades of Mac. Pick one and this page changes with it.</p>
         <fieldset class="group"><legend>Theme</legend>
-          <label><input type="radio" name="theme" value="classic" checked> Classic</label>
-          <label><input type="radio" name="theme" value="macos"> macOS</label>
+          <label><input type="radio" name="theme" value="macos" checked> macOS</label>
+          <label><input type="radio" name="theme" value="bondi"> Bondi</label>
+          <label><input type="radio" name="theme" value="aqua"> Aqua</label>
+          <label><input type="radio" name="theme" value="classic"> Classic</label>
         </fieldset>
-        <p class="for-classic">Mac OS 8, down to the ridged title bar, pixel icons and square corners. Double-click the title bar and the window rolls up. It works on this page too.</p>
-        <p class="for-macos">Follows light and dark mode, your accent color and the system font. Each process shows its app icon.</p>
+        <p class="for-macos">A Mac app of today, and the one SpO2 starts with. It follows light and dark mode, your accent color and the system font.</p>
+        <p class="for-bondi">Translucent plastic, after the first iMacs. It comes in seven colors, and you choose how much shows through.</p>
+        <p class="for-aqua">Mac OS X 10.4 Tiger, with brushed metal, blue gel and a process table with stripes.</p>
+        <p class="for-classic">Mac OS 8, down to the ridged title bar, pixel icons and square corners.</p>
         <p>Click the menu bar item for a quick popover. Open the window for everything at once, from each core to the busiest processes.</p>
         <p class="small">Rendered by the app, with sample data.</p>
       </div>
     </section>
     <figure>
-      <picture class="for-classic">
-        <source media="(max-width: 640px)" srcset="assets/popover-classic.png" width="664" height="826">
-        <img src="assets/window-classic.png" width="1840" height="1400" alt="SpO2 in the Classic theme: a Mac OS 8 window with a ridged title bar, pixel icons and etched boxes">
-      </picture>
-      <picture class="for-macos">
-        <source media="(max-width: 640px)" srcset="assets/popover-macos.png" width="664" height="972">
-        <img src="assets/window-macos.png" width="1840" height="1400" alt="SpO2 in the macOS theme: a sidebar of readings beside white cards with graphs">
-      </picture>
+      <picture data-shot="window" class="shot wide"><source media="(prefers-color-scheme: dark)" srcset="assets/shots/macos-dark-window.png"><img src="assets/shots/macos-window.png" width="1840" height="1320" loading="lazy" alt="The SpO2 window with an overview of every reading"></picture>
+      <picture data-shot="popover" class="shot phone"><source media="(prefers-color-scheme: dark)" srcset="assets/shots/macos-dark-popover.png"><img src="assets/shots/macos-popover.png" width="664" height="972" loading="lazy" alt="The SpO2 popover with gauges, graphs and the busiest processes"></picture>
     </figure>
   </div>
 
   <section class="recall" id="recorder" aria-labelledby="recall-head">
     <h2 class="plate" id="recall-head">It remembers what you missed</h2>
-    <img class="shot one" src="assets/travel.png" width="1840" height="1320" loading="lazy" alt="The overview 42 seconds in the past, with a marker on every graph and clang at the top of the process list">
+    <picture data-shot="travel" class="shot one"><source media="(prefers-color-scheme: dark)" srcset="assets/shots/macos-dark-travel.png"><img src="assets/shots/macos-travel.png" width="1840" height="1320" loading="lazy" alt="The overview 42 seconds in the past, with clang at the top of the process list"></picture>
     <div class="sticky yellow"><h3>Point at a spike to go back to it</h3><p>You see what caused the spike, not just that there was one.</p></div>
     <div class="sticky blue"><h3>Trouble gets written down</h3><p>High CPU, a hot chip or short memory lasting ten seconds is logged with its peak and the busiest process.</p></div>
-    <img class="shot two" src="assets/recorder.png" width="1840" height="1320" loading="lazy" alt="The Recorder page comparing two runs, with a list of past incidents below">
+    <picture data-shot="recorder" class="shot two"><source media="(prefers-color-scheme: dark)" srcset="assets/shots/macos-dark-recorder.png"><img src="assets/shots/macos-recorder.png" width="1840" height="1320" loading="lazy" alt="The Recorder page comparing two runs, with a list of past incidents below"></picture>
     <div class="sticky green"><h3>Measure a build, then beat it</h3><p>Start a run, do the work, stop. SpO2 adds up time, CPU, heat, energy and traffic. Put two runs side by side to see which used less.</p></div>
     <div class="sticky pink"><h3>Keep the menu bar quiet</h3><p>Set any part to stay hidden until its reading matters. Temperature, for example, appears above 80°.</p></div>
   </section>
@@ -105,11 +108,11 @@
   <section class="window" id="cost">
       <div class="bar"><h2 class="title">About This Monitor</h2><button type="button" class="shade" aria-expanded="true" aria-label="Roll up About This Monitor"></button></div>
       <div class="pane">
-        <div class="about"><i class="icon huge" style="--at:0"></i><p class="lead">A monitor shouldn’t be the thing slowing you down.</p></div>
+        <div class="about"><i class="icon logo huge" style="--at:0"></i><p class="lead">A monitor shouldn’t be the thing slowing you down.</p></div>
         <div class="well usage">
           <div><i class="icon" style="--at:9"></i><span>Menu bar only</span><b>17 MB</b><div class="trough"><i style="width:26.6%"></i></div></div>
-          <div><i class="icon" style="--at:0"></i><span>Window open, Classic</span><b>49 MB</b><div class="trough"><i style="width:76.6%"></i></div></div>
-          <div><i class="icon" style="--at:0"></i><span>Window open, macOS</span><b>55 MB</b><div class="trough"><i style="width:85.9%"></i></div></div>
+          <div><i class="icon logo" style="--at:0"></i><span>Window open, Classic</span><b>49 MB</b><div class="trough"><i style="width:76.6%"></i></div></div>
+          <div><i class="icon logo" style="--at:0"></i><span>Window open, macOS</span><b>55 MB</b><div class="trough"><i style="width:85.9%"></i></div></div>
         </div>
         <dl><div><dt>CPU, updating every 2 seconds</dt><dd>1% of one core</dd></div><div><dt>Accounts, passwords, trackers</dt><dd>0</dd></div></dl>
         <p class="small">Full bar: 64 MB. Measured on an M6 desktop running macOS 27.3.</p>
@@ -132,9 +135,10 @@
 
   <div class="row build" id="build">
     <section class="alert" aria-labelledby="alert-head"><div>
-      <svg viewBox="0 0 32 32" aria-hidden="true" shape-rendering="crispEdges"><path d="M15 2h2v2h1v2h1v2h1v2h1v2h1v2h1v2h1v2h1v2h1v2h1v2h1v2h1v2h1v3H2v-3h1v-2h1v-2h1v-2h1v-2h1v-2h1v-2h1v-2h1v-2h1v-2h1V8h1V6h1V4h1z" fill="#000"/><path d="M15 5h2v2h1v2h1v2h1v2h1v2h1v2h1v2h1v2h1v2h1v2h1v2h1v1H4v-1h1v-2h1v-2h1v-2h1v-2h1v-2h1v-2h1v-2h1v-2h1V9h1V7h1z" fill="#fc3"/><path d="M14 11h4v9h-4zM14 22h4v3h-4z" fill="#000"/></svg>
+      <svg class="for-classic" viewBox="0 0 32 32" aria-hidden="true" shape-rendering="crispEdges"><path d="M15 2h2v2h1v2h1v2h1v2h1v2h1v2h1v2h1v2h1v2h1v2h1v2h1v2h1v2h1v3H2v-3h1v-2h1v-2h1v-2h1v-2h1v-2h1v-2h1v-2h1v-2h1v-2h1V8h1V6h1V4h1z" fill="#000"/><path d="M15 5h2v2h1v2h1v2h1v2h1v2h1v2h1v2h1v2h1v2h1v2h1v2h1v1H4v-1h1v-2h1v-2h1v-2h1v-2h1v-2h1v-2h1v-2h1v-2h1V9h1V7h1z" fill="#fc3"/><path d="M14 11h4v9h-4zM14 22h4v3h-4z" fill="#000"/></svg>
+      <svg class="for-others" viewBox="0 0 32 32" aria-hidden="true"><path d="M16 4 29 27H3z" fill="#f5b400" stroke="#f5b400" stroke-width="4" stroke-linejoin="round"/><path d="M16 11v8" stroke="#3b2a00" stroke-width="3" stroke-linecap="round"/><circle cx="16" cy="24.5" r="1.8" fill="#3b2a00"/></svg>
       <div><h2 id="alert-head">There’s no ready-made download yet.</h2>
-      <p>You need an Apple Silicon Mac, Xcode’s command line tools, <a href="https://rustup.rs">Rust</a> and <a href="https://github.com/anomalyco/blood">Blood</a> 0.0.19. SpO2 has been tested on one Mac so far.</p>
+      <p>You need an Apple Silicon Mac, Xcode’s command line tools and <a href="https://rustup.rs">Rust</a>. SpO2 has been tested on one Mac so far.</p>
       <p class="actions"><a class="button" href="https://github.com/sandwichlegend/spo2/issues">Report a wrong reading</a></p></div>
     </div></section>
     <section class="window" id="commands-window">
@@ -142,14 +146,14 @@
       <div class="pane">
         <pre id="commands" tabindex="0" aria-label="Build commands"><code>git clone https://github.com/sandwichlegend/spo2.git
 cd spo2
-blood run bundle/mac.blood
+cargo run --manifest-path bundle/Cargo.toml -- mac
 open dist/SpO2.app</code></pre>
         <p class="actions"><button type="button" class="button default" id="copy">Copy</button></p>
       </div>
     </section>
   </div>
 
-  <footer><p>SpO2 is free under the MIT license. The engine is written in Blood and the interface in Rune, hence the name.</p><p>It monitors Macs. It isn’t a medical device.</p></footer>
+  <footer><p>SpO2 is free under the MIT license. It is written in Rust, with an interface in <a href="https://github.com/anomalyco/rune">Rune</a>. SpO₂ is the oxygen in your blood, the number a pulse oximeter shows.</p><p>It monitors Macs. It isn’t a medical device.</p></footer>
 </main>
 <script src="app.js"></script>
 </body>

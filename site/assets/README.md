@@ -1,2 +1,4 @@
 - `ChicagoFLF.ttf` is Robin Casady's drawing of Chicago. Its author put it in the public domain.
-- `icons.png` and `icon.png` are the Classic theme's own icons, from `app/assets/classic-icons.rgba`.
+- `icons.png` holds the Classic theme's own icons, from `app/assets/classic-icons.rgba`.
+- `icon-*.png` and `favicon.png` are from `design/renders/`.
+- `shots/` was drawn by the app: `cargo run --features snapshots -- --snap out.png --scene bondi --theme dark`, with `--panel` for the popovers, which are then trimmed.
