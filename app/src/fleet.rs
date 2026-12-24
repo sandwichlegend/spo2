@@ -21,6 +21,10 @@ use crate::config::Config;
 use crate::engine::Snapshot;
 use crate::frame::{Frame, HISTORY};
 use crate::recorder::Record;
+use crate::ssh_shared::{
+    INSTALL_SCRIPT, SYSTEM_SCRIPT, SshFailure, classify_ssh_error, login_command, probe_script, remote_spo2_script,
+    short_reason,
+};
 
 pub const PROTOCOL: u32 = 1;
 const CONNECT_TIMEOUT_SECS: &str = "8";
@@ -152,53 +156,6 @@ pub struct HostKeyScan {
     pub fingerprint: String,
     pub key_lines: Vec<String>,
     pub known_hosts: PathBuf,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum SshFailureKind {
-    Untrusted,
-    HostKeyChanged,
-    AuthFailed,
-    Unreachable,
-}
-
-fn classify_ssh_error(stderr: &str) -> (SshFailureKind, String) {
-    let lower = stderr.to_ascii_lowercase();
-    if stderr.contains("REMOTE HOST IDENTIFICATION HAS CHANGED")
-        || lower.contains("offending ")
-        || (lower.contains("host key for") && lower.contains("has changed"))
-    {
-        return (SshFailureKind::HostKeyChanged, short_reason(stderr, "server host key has changed"));
-    }
-    if lower.contains("host key verification failed")
-        || (lower.contains("no ") && lower.contains("host key is known for"))
-        || lower.contains("the authenticity of host")
-    {
-        return (SshFailureKind::Untrusted, short_reason(stderr, "host key not trusted"));
-    }
-    if lower.contains("permission denied")
-        || lower.contains("agent refused operation")
-        || lower.contains("signing failed")
-        || lower.contains("too many authentication failures")
-        || lower.contains("no more authentication methods")
-        || lower.contains("authentication failed")
-    {
-        return (SshFailureKind::AuthFailed, short_reason(stderr, "SSH login failed"));
-    }
-    (SshFailureKind::Unreachable, short_reason(stderr, "can't reach server over SSH"))
-}
-
-fn short_reason(stderr: &str, fallback: &str) -> String {
-    for line in stderr.lines().map(str::trim).filter(|l| !l.is_empty()) {
-        if line.starts_with("Warning: Permanently added")
-            || line.starts_with("Pseudo-terminal")
-            || line.bytes().all(|b| b == b'@')
-        {
-            continue;
-        }
-        return line.trim_matches(|c| c == '@' || c == ' ').to_owned();
-    }
-    fallback.to_owned()
 }
 
 fn check_protocol(remote: u32, server: &str) -> Result<(), (bool, String)> {
@@ -403,18 +360,8 @@ pub fn trust_host_key(known_hosts: &Path, key_lines: &[String]) -> io::Result<()
 }
 
 pub fn probe(home: &Path, target: &str) -> ProbeOutcome {
-    let script = concat!(
-        "printf '__SPO2_SYS__\\t%s\\t%s\\n' \"$(uname -s)\" \"$(uname -m)\"; ",
-        "export PATH=\"$HOME/.local/bin:/opt/homebrew/bin:/usr/local/bin:$PATH\"; ",
-        "if [ -x \"$HOME/.local/bin/spo2\" ]; then SPO2=\"$HOME/.local/bin/spo2\"; ",
-        "elif command -v spo2 >/dev/null 2>&1; then SPO2=\"$(command -v spo2)\"; ",
-        "elif [ -z \"${SPO2_NO_APP_FALLBACK:-}\" ] && [ -x /Applications/SpO2.app/Contents/Helpers/spo2 ]; then SPO2=/Applications/SpO2.app/Contents/Helpers/spo2; ",
-        "else echo '__SPO2_MISSING__'; exit 0; fi; ",
-        "printf '__SPO2_VER__\\t'; \"$SPO2\" --version 2>&1 || true; ",
-        "\"$SPO2\" stream --once 2>&1"
-    );
     let mut cmd = ssh_base_command(home);
-    cmd.arg("--").arg(target).arg(script);
+    cmd.arg("--").arg(target).arg(login_command(&probe_script()));
     let out = match cmd.output() {
         Ok(out) => out,
         Err(e) => return ProbeOutcome::Unreachable(format!("can't run ssh: {e}")),
@@ -422,9 +369,8 @@ pub fn probe(home: &Path, target: &str) -> ProbeOutcome {
     let stdout = String::from_utf8_lossy(&out.stdout);
     let stderr = String::from_utf8_lossy(&out.stderr);
     if out.status.code() == Some(255) && !stdout.contains("__SPO2_SYS__") {
-        let (kind, reason) = classify_ssh_error(&stderr);
-        return match kind {
-            SshFailureKind::Untrusted => match scan_host_key(home, target) {
+        return match classify_ssh_error(&stderr) {
+            SshFailure::UntrustedHost => match scan_host_key(home, target) {
                 Ok(scan) => ProbeOutcome::Untrusted {
                     fingerprint: scan.fingerprint,
                     key_lines: scan.key_lines,
@@ -432,9 +378,9 @@ pub fn probe(home: &Path, target: &str) -> ProbeOutcome {
                 },
                 Err(why) => ProbeOutcome::Unreachable(why),
             },
-            SshFailureKind::HostKeyChanged => ProbeOutcome::HostKeyChanged(reason),
-            SshFailureKind::AuthFailed => ProbeOutcome::AuthFailed(reason),
-            SshFailureKind::Unreachable => ProbeOutcome::Unreachable(reason),
+            SshFailure::HostKeyChanged(reason) => ProbeOutcome::HostKeyChanged(reason),
+            SshFailure::AuthFailed(reason) => ProbeOutcome::AuthFailed(reason),
+            SshFailure::Unreachable(reason) => ProbeOutcome::Unreachable(reason),
         };
     }
 
@@ -550,13 +496,13 @@ fn install_remote(
 ) -> Result<InstallReport, String> {
     let binary = locate_binary(os, arch, helper, home)?;
     let bytes = fs::read(&binary).map_err(|e| format!("can't read {}: {e}", binary.display()))?;
-    let script = "mkdir -p \"$HOME/.local/bin\" && \
-cat > \"$HOME/.local/bin/spo2.part\" && \
-chmod 0755 \"$HOME/.local/bin/spo2.part\" && \
-mv -f \"$HOME/.local/bin/spo2.part\" \"$HOME/.local/bin/spo2\" && \
-\"$HOME/.local/bin/spo2\" --version";
     let mut cmd = ssh_base_command(home);
-    cmd.arg("--").arg(target).arg(script).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
+    cmd.arg("--")
+        .arg(target)
+        .arg(login_command(INSTALL_SCRIPT))
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
     let mut child = cmd.spawn().map_err(|e| format!("can't run ssh: {e}"))?;
     if let Some(mut stdin) = child.stdin.take() {
         stdin.write_all(&bytes).map_err(|e| format!("can't copy spo2 to {target}: {e}"))?;
@@ -570,7 +516,8 @@ mv -f \"$HOME/.local/bin/spo2.part\" \"$HOME/.local/bin/spo2\" && \
     let mut power_step = None;
     if enable_history && os.eq_ignore_ascii_case("linux") {
         let mut hcmd = ssh_base_command(home);
-        hcmd.arg("--").arg(target).arg("\"$HOME/.local/bin/spo2\" history on");
+        let script = remote_spo2_script(&["history".to_owned(), "on".to_owned()], None, false);
+        hcmd.arg("--").arg(target).arg(login_command(&script));
         if let Ok(hout) = hcmd.output() {
             let hstdout = String::from_utf8_lossy(&hout.stdout);
             let hstderr = String::from_utf8_lossy(&hout.stderr);
@@ -1180,9 +1127,8 @@ impl FleetManager {
                     return true;
                 }
                 if !was_hello && code == Some(255) {
-                    let (kind, reason) = classify_ssh_error(&stderr);
-                    match kind {
-                        SshFailureKind::Untrusted => {
+                    match classify_ssh_error(&stderr) {
+                        SshFailure::UntrustedHost => {
                             entry.retry_at = None;
                             let home = self.home.clone();
                             let target = name.clone();
@@ -1194,17 +1140,17 @@ impl FleetManager {
                             entry.state = ServerState::Offline { reason: "Checking server fingerprint…".to_owned() };
                             return true;
                         }
-                        SshFailureKind::HostKeyChanged => {
+                        SshFailure::HostKeyChanged(reason) => {
                             entry.retry_at = None;
                             entry.state = ServerState::HostKeyChanged { reason };
                             return true;
                         }
-                        SshFailureKind::AuthFailed => {
+                        SshFailure::AuthFailed(reason) => {
                             entry.retry_at = None;
                             entry.state = ServerState::AuthStopped { reason };
                             return true;
                         }
-                        SshFailureKind::Unreachable => {
+                        SshFailure::Unreachable(reason) => {
                             entry.state = ServerState::Offline { reason };
                             self.schedule_retry(&name);
                             return true;
@@ -1329,19 +1275,12 @@ impl FleetManager {
         entry.started_at = Some(Instant::now());
 
         let interval = self.interval_secs.clamp(1, 60);
-        let script = format!(
-            "printf '__SPO2_SYS__\\t%s\\t%s\\n' \"$(uname -s)\" \"$(uname -m)\"; \
-export PATH=\"$HOME/.local/bin:/opt/homebrew/bin:/usr/local/bin:$PATH\"; \
-if [ -x \"$HOME/.local/bin/spo2\" ]; then SPO2=\"$HOME/.local/bin/spo2\"; \
-elif command -v spo2 >/dev/null 2>&1; then SPO2=\"$(command -v spo2)\"; \
-elif [ -z \"${{SPO2_NO_APP_FALLBACK:-}}\" ] && [ -x /Applications/SpO2.app/Contents/Helpers/spo2 ]; then SPO2=/Applications/SpO2.app/Contents/Helpers/spo2; \
-else echo '__SPO2_MISSING__' >&2; exit 127; fi; \
-exec \"$SPO2\" stream --interval {interval}"
-        );
+        let script = SYSTEM_SCRIPT.to_owned()
+            + &remote_spo2_script(&["stream".to_owned(), "--interval".to_owned(), interval.to_string()], None, false);
         let mut cmd = ssh_base_command(&self.home);
         cmd.arg("--")
             .arg(name)
-            .arg(script)
+            .arg(login_command(&script))
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
@@ -1438,23 +1377,6 @@ fn spawn_stream_reader(name: String, epoch: u64, mut child: Child, tx: Sender<Fl
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn ssh_error_classifier_separates_auth_trust_changed_and_network() {
-        assert_eq!(classify_ssh_error("Host key verification failed.\n").0, SshFailureKind::Untrusted);
-        assert_eq!(
-            classify_ssh_error("@@@@@@\n@ WARNING: REMOTE HOST IDENTIFICATION HAS CHANGED! @\n").0,
-            SshFailureKind::HostKeyChanged
-        );
-        assert_eq!(
-            classify_ssh_error("agent refused operation\nPermission denied (publickey).\n").0,
-            SshFailureKind::AuthFailed
-        );
-        assert_eq!(
-            classify_ssh_error("ssh: connect to host 10.0.0.1 port 22: Operation timed out\n").0,
-            SshFailureKind::Unreachable
-        );
-    }
 
     #[test]
     fn protocol_check_names_side_to_update() {

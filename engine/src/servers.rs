@@ -3,8 +3,9 @@ use std::fs;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 
-use serde::{Deserialize, Serialize};
-use serde_json::{Map, Value};
+use serde::de::DeserializeOwned;
+use serde::{Deserialize, Deserializer, Serialize};
+use serde_json::{Map, Value, json};
 
 use crate::command::{Args, Failure, say, say_json, unknown};
 use crate::settings::{PRIVATE, config_path, home_dir, replace};
@@ -118,12 +119,18 @@ impl MarkerColor {
     }
 }
 
+/// A newer SpO2 may know icons and colors this one doesn't.
+fn known_or_default<'de, D: Deserializer<'de>, T: DeserializeOwned + Default>(from: D) -> Result<T, D::Error> {
+    Ok(serde_json::from_value(Value::deserialize(from)?).unwrap_or_default())
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Marker {
     pub label: String,
+    #[serde(deserialize_with = "known_or_default")]
     pub icon: MarkerIcon,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(deserialize_with = "known_or_default", skip_serializing_if = "Option::is_none")]
     pub color: Option<MarkerColor>,
 }
 
@@ -182,14 +189,23 @@ pub fn validate_name(name: &str) -> Result<(), Failure> {
     Ok(())
 }
 
-pub fn load_list(home: &Path) -> Vec<ServerEntry> {
+/// The whole file, with what this version doesn't know. Only a missing file counts as empty.
+fn read_config(home: &Path) -> io::Result<Map<String, Value>> {
     let path = config_path(home);
-    let Ok(text) = fs::read_to_string(&path) else { return Vec::new() };
-    let Ok(Value::Object(map)) = serde_json::from_str::<Value>(&text) else { return Vec::new() };
-    let Some(raw) = map.get("servers") else { return Vec::new() };
-    serde_json::from_value::<Vec<ServerEntry>>(raw.clone())
-        .unwrap_or_default()
-        .into_iter()
+    match fs::read_to_string(&path) {
+        Ok(text) => serde_json::from_str(&text)
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, format!("{} is not valid ({e})", path.display()))),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(Map::new()),
+        Err(e) => Err(e),
+    }
+}
+
+pub fn load_list(home: &Path) -> Vec<ServerEntry> {
+    let config = read_config(home).unwrap_or_default();
+    let Some(Value::Array(servers)) = config.get("servers") else { return Vec::new() };
+    servers
+        .iter()
+        .filter_map(|raw| ServerEntry::deserialize(raw).ok())
         .filter(|s| validate_name(&s.name).is_ok())
         .map(ServerEntry::repaired)
         .collect()
@@ -203,48 +219,44 @@ pub fn find_server(home: &Path, name: &str) -> Result<ServerEntry, Failure> {
         .ok_or_else(|| Failure::nothing(format!("no server \"{name}\". Add it with: spo2 servers add {name}")))
 }
 
+fn is_named(raw: &Value, name: &str) -> bool { raw.get("name").and_then(Value::as_str) == Some(name) }
+
 pub fn upsert_server(home: &Path, entry: ServerEntry) -> io::Result<bool> {
-    let mut list = load_list(home);
-    let existed = if let Some(existing) = list.iter_mut().find(|s| s.name == entry.name) {
-        *existing = entry.repaired();
-        true
-    } else {
-        list.push(entry.repaired());
-        false
+    let entry = entry.repaired();
+    let raw = serde_json::to_value(&entry)?;
+    let mut config = read_config(home)?;
+    let servers = config.entry("servers").or_insert_with(|| json!([]));
+    let Value::Array(servers) = servers else {
+        return Err(io::Error::new(io::ErrorKind::InvalidData, "\"servers\" in config.json is not a list"));
     };
-    save_list(home, &list, None)?;
+    let existing = servers.iter_mut().find(|s| is_named(s, &entry.name));
+    let existed = existing.is_some();
+    match existing {
+        Some(existing) => *existing = raw,
+        None => servers.push(raw),
+    }
+    save_config(home, config)?;
     Ok(existed)
 }
 
 pub fn remove_server(home: &Path, name: &str) -> io::Result<bool> {
-    let mut list = load_list(home);
-    let before = list.len();
-    list.retain(|s| s.name != name);
-    if list.len() == before {
+    let mut config = read_config(home)?;
+    let Some(Value::Array(servers)) = config.get_mut("servers") else { return Ok(false) };
+    let before = servers.len();
+    servers.retain(|s| !is_named(s, name));
+    if servers.len() == before {
         return Ok(false);
     }
-    save_list(home, &list, Some(name))?;
+    if let Some(Value::Array(items)) = config.get_mut("items") {
+        items.retain(|item| item.get("server").and_then(Value::as_str) != Some(name));
+    }
+    save_config(home, config)?;
     Ok(true)
 }
 
-fn save_list(home: &Path, list: &[ServerEntry], removed: Option<&str>) -> io::Result<()> {
-    let path = config_path(home);
-    let mut map = match fs::read_to_string(&path) {
-        Ok(text) => match serde_json::from_str::<Value>(&text) {
-            Ok(Value::Object(obj)) => obj,
-            _ => Map::new(),
-        },
-        Err(e) if e.kind() == io::ErrorKind::NotFound => Map::new(),
-        Err(e) => return Err(e),
-    };
-    map.insert("servers".to_owned(), serde_json::to_value(list)?);
-    if let Some(gone) = removed
-        && let Some(Value::Array(items)) = map.get_mut("items")
-    {
-        items.retain(|item| item.get("server").and_then(Value::as_str) != Some(gone));
-    }
-    let text = serde_json::to_string_pretty(&Value::Object(map))? + "\n";
-    replace(&path, text.as_bytes(), PRIVATE)
+fn save_config(home: &Path, config: Map<String, Value>) -> io::Result<()> {
+    let text = serde_json::to_string_pretty(&Value::Object(config))? + "\n";
+    replace(&config_path(home), text.as_bytes(), PRIVATE)
 }
 
 pub fn ssh_config_suggestions(home: &Path) -> Vec<String> {
@@ -471,6 +483,7 @@ fn add(rest: &[String]) -> Result<u8, Failure> {
     let interactive = is_terminal();
     let mut trusted_once = false;
     let mut installed_once = false;
+    let mut setup_said = String::new();
     let ready = loop {
         match ssh::probe(&home, name) {
             ProbeOutcome::UntrustedHost { fingerprint, key_lines, known_hosts_path } => {
@@ -504,7 +517,7 @@ fn add(rest: &[String]) -> Result<u8, Failure> {
                 }
                 let ver = ssh::install_remote_spo2(&home, name, &os, &arch)?;
                 say(format!("Installed {ver} on {name}."));
-                offer_linux_history(&home, name, &os)?;
+                setup_said = offer_linux_history(&home, name, &os)?;
                 installed_once = true;
             }
             ProbeOutcome::VersionMismatch { os, arch, update_remote, message } => {
@@ -557,25 +570,30 @@ fn add(rest: &[String]) -> Result<u8, Failure> {
     let reading = ready.1.as_ref().map(sample_words).filter(|s| !s.is_empty());
     let summary = reading.map_or_else(String::new, |r| format!(" · {r}"));
     say(format!("{action} {name} (marker: {}, {}){summary}", entry.marker.label, entry.marker.icon.slug()));
-    if let Some(step) = ready.0 {
+    // Turning history on there says it too.
+    if let Some(step) = ready.0.filter(|step| !setup_said.contains(step.as_str())) {
         say(format!("Power on {name} needs one more step. Run this on {name}:"));
         say(step);
     }
     Ok(0)
 }
 
-fn offer_linux_history(home: &Path, name: &str, os: &str) -> Result<(), Failure> {
-    if !os.eq_ignore_ascii_case("linux") {
-        return Ok(());
+/// Returns what the server said when history went on.
+fn offer_linux_history(home: &Path, name: &str, os: &str) -> Result<String, Failure> {
+    if !os.eq_ignore_ascii_case("linux")
+        || !ask_yes(&format!("Keep 24 hours of history on {name} as a background service?"))?
+    {
+        return Ok(String::new());
     }
-    if ask_yes(&format!("Keep 24 hours of history on {name} as a background service?"))? {
-        match ssh::enable_remote_history(home, name) {
-            Ok(text) if !text.is_empty() => say(text),
-            Ok(_) => say(format!("History enabled on {name}.")),
-            Err(why) => say(format!("note: couldn't enable history on {name}: {}", why.words)),
+    match ssh::enable_remote_history(home, name) {
+        Ok(text) if !text.is_empty() => {
+            say(&text);
+            return Ok(text);
         }
+        Ok(_) => say(format!("History enabled on {name}.")),
+        Err(why) => say(format!("note: couldn't enable history on {name}: {}", why.words)),
     }
-    Ok(())
+    Ok(String::new())
 }
 
 fn remove(rest: &[String]) -> Result<u8, Failure> {
@@ -679,6 +697,33 @@ mod tests {
         assert_eq!(raw["servers"].as_array().unwrap().len(), 1);
         assert_eq!(raw["items"].as_array().unwrap().len(), 2);
         assert!(raw["items"].as_array().unwrap().iter().all(|i| i.get("server").and_then(Value::as_str) != Some("prod")));
+    }
+
+    #[test]
+    fn servers_from_a_newer_version_survive_adding_and_removing_others() {
+        let home = TempHome::new();
+        let cfg = config_path(&home.0);
+        fs::create_dir_all(cfg.parent().unwrap()).unwrap();
+        let newer = json!({"name": "lab", "marker": {"label": "lab", "icon": "gamepad", "color": "beige"}, "new": 1});
+        fs::write(&cfg, json!({"servers": [newer]}).to_string()).unwrap();
+
+        assert_eq!(load_list(&home.0), [ServerEntry::new("lab")]);
+        assert!(!upsert_server(&home.0, ServerEntry::new("prod")).unwrap());
+        assert!(remove_server(&home.0, "prod").unwrap());
+        let raw: Value = serde_json::from_str(&fs::read_to_string(&cfg).unwrap()).unwrap();
+        assert_eq!(raw["servers"], json!([newer]));
+    }
+
+    #[test]
+    fn a_config_that_cant_be_read_is_left_alone() {
+        let home = TempHome::new();
+        let cfg = config_path(&home.0);
+        fs::create_dir_all(cfg.parent().unwrap()).unwrap();
+        for text in [r#"{"theme": "bondi", oops}"#, r#"{"servers": {"name": "prod"}}"#] {
+            fs::write(&cfg, text).unwrap();
+            assert!(upsert_server(&home.0, ServerEntry::new("lab")).is_err());
+            assert_eq!(fs::read_to_string(&cfg).unwrap(), text);
+        }
     }
 
     #[test]

@@ -148,12 +148,7 @@ fn remote_now_args(span_raw: Option<&str>, pid: Option<i32>, json: bool) -> Vec<
 }
 
 fn remote_error(target: &str, code: u8, stderr: &str) -> Failure {
-    let msg = stderr
-        .lines()
-        .map(str::trim)
-        .find(|l| !l.is_empty())
-        .map(|l| l.strip_prefix("spo2: ").unwrap_or(l))
-        .unwrap_or("remote command failed");
+    let msg = ssh::short_reason(stderr, "remote command failed");
     Failure { code: if code == 0 { 1 } else { code }, words: format!("{target}: {msg}") }
 }
 

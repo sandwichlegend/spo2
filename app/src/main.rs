@@ -10,6 +10,8 @@ mod history;
 mod mac;
 mod monitor;
 mod recorder;
+#[path = "../../engine/src/ssh_shared.rs"]
+mod ssh_shared;
 mod strip;
 mod ui;
 

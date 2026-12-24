@@ -7,7 +7,8 @@ use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::{fs, io};
 
-use serde::{Deserialize, Serialize};
+use serde::de::DeserializeOwned;
+use serde::{Deserialize, Deserializer, Serialize};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -204,12 +205,18 @@ impl MarkerColor {
     }
 }
 
+/// The command line may be newer, and know icons and colors this app doesn't.
+fn known_or_default<'de, D: Deserializer<'de>, T: DeserializeOwned + Default>(from: D) -> Result<T, D::Error> {
+    Ok(serde_json::from_value(serde_json::Value::deserialize(from)?).unwrap_or_default())
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Marker {
     pub label: String,
+    #[serde(deserialize_with = "known_or_default")]
     pub icon: MarkerIcon,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(deserialize_with = "known_or_default", skip_serializing_if = "Option::is_none")]
     pub color: Option<MarkerColor>,
 }
 
@@ -517,6 +524,14 @@ mod tests {
             let config: Config = serde_json::from_str(&text).unwrap();
             assert_eq!((config.theme, config.interval_secs, config.items[0].metric), (Theme::Native, 5, Metric::Disk));
         }
+    }
+
+    #[test]
+    fn an_unknown_marker_icon_or_color_keeps_the_server_and_the_other_settings() {
+        let text = r#"{"interval_secs":5,"servers":[{"name":"prod","marker":{"label":"p","icon":"gamepad","color":"beige"}}]}"#;
+        let config: Config = serde_json::from_str(text).unwrap();
+        let marker = Marker { label: "p".to_owned(), icon: MarkerIcon::Server, color: None };
+        assert_eq!((config.interval_secs, &config.servers[0].marker), (5, &marker));
     }
 
     #[test]

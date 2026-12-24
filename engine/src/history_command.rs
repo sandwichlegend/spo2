@@ -227,13 +227,7 @@ fn remote_history(target: &str, since_raw: Option<&str>, show_minutes: bool, jso
     }
     let out = ssh::run_remote_spo2(&home, target, &remote)?;
     if out.code != 0 {
-        let msg = out
-            .stderr
-            .lines()
-            .map(str::trim)
-            .find(|l| !l.is_empty())
-            .map(|l| l.strip_prefix("spo2: ").unwrap_or(l))
-            .unwrap_or("remote history failed");
+        let msg = ssh::short_reason(&out.stderr, "remote history failed");
         return Err(Failure { code: out.code, words: format!("{target}: {msg}") });
     }
     if json {

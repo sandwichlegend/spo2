@@ -10,6 +10,10 @@ use serde::Deserialize;
 use crate::command::Failure;
 use crate::message::PROTOCOL;
 use crate::settings::{PRIVATE, home_dir};
+pub use crate::ssh_shared::short_reason;
+use crate::ssh_shared::{
+    INSTALL_SCRIPT, SshFailure, classify_ssh_error, login_command, probe_script, remote_spo2_script,
+};
 
 #[derive(Clone, Debug, Default, Deserialize)]
 #[serde(default)]
@@ -23,14 +27,6 @@ pub struct ProbeSample {
 const CONNECT_TIMEOUT_SECS: &str = "10";
 const SERVER_ALIVE_INTERVAL: &str = "5";
 const SERVER_ALIVE_COUNT_MAX: &str = "3";
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum SshFailure {
-    UntrustedHost,
-    HostKeyChanged(String),
-    AuthFailed(String),
-    Unreachable(String),
-}
 
 #[derive(Debug)]
 pub enum ProbeOutcome {
@@ -132,101 +128,6 @@ pub fn ssh_base_command(home: &Path) -> Command {
         cmd.args(["-o", "GlobalKnownHostsFile=/dev/null"]);
     }
     cmd
-}
-
-pub fn shell_quote(arg: &str) -> String {
-    if arg.is_empty() {
-        return "''".to_owned();
-    }
-    if arg.bytes().all(|b| {
-        matches!(
-            b,
-            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'/' | b':' | b'+' | b'=' | b',' | b'@' | b'%'
-        )
-    }) {
-        return arg.to_owned();
-    }
-    let mut out = String::with_capacity(arg.len() + 2);
-    out.push('\'');
-    for ch in arg.chars() {
-        if ch == '\'' {
-            out.push_str("'\\''");
-        } else {
-            out.push(ch);
-        }
-    }
-    out.push('\'');
-    out
-}
-
-pub fn remote_spo2_script(args: &[String], dir: Option<&str>, start_home: bool) -> String {
-    let mut script = String::from(
-        "export PATH=\"$HOME/.local/bin:/opt/homebrew/bin:/usr/local/bin:$PATH\"; \
-if [ -x \"$HOME/.local/bin/spo2\" ]; then SPO2=\"$HOME/.local/bin/spo2\"; \
-elif command -v spo2 >/dev/null 2>&1; then SPO2=\"$(command -v spo2)\"; \
-elif [ -z \"${SPO2_NO_APP_FALLBACK:-}\" ] && [ -x /Applications/SpO2.app/Contents/Helpers/spo2 ]; then SPO2=/Applications/SpO2.app/Contents/Helpers/spo2; \
-else echo '__SPO2_MISSING__' >&2; exit 127; fi; ",
-    );
-    if let Some(dir) = dir {
-        let target = if dir == "~" {
-            "\"$HOME\"".to_owned()
-        } else if let Some(rest) = dir.strip_prefix("~/") {
-            format!("\"$HOME/\"{}", shell_quote(rest))
-        } else {
-            shell_quote(dir)
-        };
-        let shown = shell_quote(dir);
-        script.push_str(&format!(
-            "cd -- {target} || {{ printf 'spo2: can'\\''t enter %s\\n' {shown} >&2; exit 125; }}; "
-        ));
-    } else if start_home {
-        script.push_str("cd \"$HOME\" || exit 125; ");
-    }
-    script.push_str("exec \"$SPO2\"");
-    for arg in args {
-        script.push(' ');
-        script.push_str(&shell_quote(arg));
-    }
-    script
-}
-
-pub fn classify_ssh_error(stderr: &str) -> SshFailure {
-    let lower = stderr.to_ascii_lowercase();
-    if stderr.contains("REMOTE HOST IDENTIFICATION HAS CHANGED")
-        || lower.contains("offending ")
-        || (lower.contains("host key for") && lower.contains("has changed"))
-    {
-        return SshFailure::HostKeyChanged(short_reason(stderr, "server host key has changed"));
-    }
-    if lower.contains("host key verification failed")
-        || (lower.contains("no ") && lower.contains("host key is known for"))
-        || lower.contains("the authenticity of host")
-    {
-        return SshFailure::UntrustedHost;
-    }
-    if lower.contains("permission denied")
-        || lower.contains("agent refused operation")
-        || lower.contains("signing failed")
-        || lower.contains("too many authentication failures")
-        || lower.contains("no more authentication methods")
-        || lower.contains("authentication failed")
-    {
-        return SshFailure::AuthFailed(short_reason(stderr, "SSH login failed"));
-    }
-    SshFailure::Unreachable(short_reason(stderr, "can't reach server over SSH"))
-}
-
-pub fn short_reason(stderr: &str, fallback: &str) -> String {
-    for line in stderr.lines().map(str::trim).filter(|l| !l.is_empty()) {
-        if line.starts_with("Warning: Permanently added")
-            || line.starts_with("Pseudo-terminal")
-            || line.bytes().all(|b| b == b'@')
-        {
-            continue;
-        }
-        return line.trim_matches(|c| c == '@' || c == ' ').to_owned();
-    }
-    fallback.to_owned()
 }
 
 pub fn check_protocol(remote: u32, server: &str) -> Result<(), (bool, String)> {
@@ -392,18 +293,8 @@ pub fn trust_host_key(known_hosts_path: &Path, key_lines: &[String]) -> io::Resu
 }
 
 pub fn probe(home: &Path, target: &str) -> ProbeOutcome {
-    let script = concat!(
-        "printf '__SPO2_SYS__\\t%s\\t%s\\n' \"$(uname -s)\" \"$(uname -m)\"; ",
-        "export PATH=\"$HOME/.local/bin:/opt/homebrew/bin:/usr/local/bin:$PATH\"; ",
-        "if [ -x \"$HOME/.local/bin/spo2\" ]; then SPO2=\"$HOME/.local/bin/spo2\"; ",
-        "elif command -v spo2 >/dev/null 2>&1; then SPO2=\"$(command -v spo2)\"; ",
-        "elif [ -z \"${SPO2_NO_APP_FALLBACK:-}\" ] && [ -x /Applications/SpO2.app/Contents/Helpers/spo2 ]; then SPO2=/Applications/SpO2.app/Contents/Helpers/spo2; ",
-        "else echo '__SPO2_MISSING__'; exit 0; fi; ",
-        "printf '__SPO2_VER__\\t'; \"$SPO2\" --version 2>&1 || true; ",
-        "\"$SPO2\" stream --once 2>&1"
-    );
     let mut cmd = ssh_base_command(home);
-    cmd.arg("--").arg(target).arg(script);
+    cmd.arg("--").arg(target).arg(login_command(&probe_script()));
     let out = match cmd.output() {
         Ok(out) => out,
         Err(e) => return ProbeOutcome::Unreachable(format!("can't run ssh: {e}")),
@@ -532,13 +423,13 @@ pub fn install_remote_spo2(home: &Path, target: &str, os: &str, arch: &str) -> R
     let binary = locate_binary(os, arch)?;
     let bytes = fs::read(&binary)
         .map_err(|e| Failure::nothing(format!("can't read {}: {e}", binary.display())))?;
-    let script = "mkdir -p \"$HOME/.local/bin\" && \
-cat > \"$HOME/.local/bin/spo2.part\" && \
-chmod 0755 \"$HOME/.local/bin/spo2.part\" && \
-mv -f \"$HOME/.local/bin/spo2.part\" \"$HOME/.local/bin/spo2\" && \
-\"$HOME/.local/bin/spo2\" --version";
     let mut cmd = ssh_base_command(home);
-    cmd.arg("--").arg(target).arg(script).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
+    cmd.arg("--")
+        .arg(target)
+        .arg(login_command(INSTALL_SCRIPT))
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
     let mut child = cmd.spawn().map_err(|e| Failure::nothing(format!("can't run ssh: {e}")))?;
     if let Some(mut stdin) = child.stdin.take() {
         stdin
@@ -561,7 +452,7 @@ mv -f \"$HOME/.local/bin/spo2.part\" \"$HOME/.local/bin/spo2\" && \
 pub fn enable_remote_history(home: &Path, target: &str) -> Result<String, Failure> {
     let script = remote_spo2_script(&["history".to_owned(), "on".to_owned()], None, false);
     let mut cmd = ssh_base_command(home);
-    cmd.arg("--").arg(target).arg(script);
+    cmd.arg("--").arg(target).arg(login_command(&script));
     let out = cmd.output().map_err(|e| Failure::nothing(format!("can't run ssh: {e}")))?;
     let stdout = String::from_utf8_lossy(&out.stdout);
     let stderr = String::from_utf8_lossy(&out.stderr);
@@ -580,7 +471,7 @@ pub struct RemoteOutput {
 pub fn run_remote_spo2(home: &Path, target: &str, args: &[String]) -> Result<RemoteOutput, Failure> {
     let script = remote_spo2_script(args, None, false);
     let mut cmd = ssh_base_command(home);
-    cmd.arg("--").arg(target).arg(script);
+    cmd.arg("--").arg(target).arg(login_command(&script));
     let out = cmd.output().map_err(|e| Failure::nothing(format!("can't run ssh: {e}")))?;
     let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
     let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
@@ -616,7 +507,7 @@ pub fn spawn_remote_run(
     let mut cmd = ssh_base_command(home);
     cmd.arg("--")
         .arg(target)
-        .arg(script)
+        .arg(login_command(&script))
         .stdin(Stdio::inherit())
         .stdout(Stdio::inherit())
         .stderr(Stdio::piped());
@@ -664,35 +555,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn shell_quote_handles_empty_spaces_quotes_and_metacharacters() {
-        assert_eq!(shell_quote(""), "''");
-        assert_eq!(shell_quote("plain-arg_1.2/foo"), "plain-arg_1.2/foo");
-        assert_eq!(shell_quote("hello world"), "'hello world'");
-        assert_eq!(shell_quote("a'b"), "'a'\\''b'");
-        assert_eq!(shell_quote("$(rm -rf /) `id` $HOME; echo hi\nnext"), "'$(rm -rf /) `id` $HOME; echo hi\nnext'");
-    }
-
-    #[test]
-    fn classify_ssh_error_distinguishes_trust_change_auth_and_network() {
-        assert_eq!(
-            classify_ssh_error("No ED25519 host key is known for 127.0.0.1 and you have requested strict checking.\nHost key verification failed.\n"),
-            SshFailure::UntrustedHost
-        );
-        assert!(matches!(
-            classify_ssh_error("@@@@@@@@@@@@@@@@@\n@ WARNING: REMOTE HOST IDENTIFICATION HAS CHANGED! @\nOffending ED25519 key in /home/u/.ssh/known_hosts:3\n"),
-            SshFailure::HostKeyChanged(_)
-        ));
-        assert!(matches!(
-            classify_ssh_error("sign_and_send_pubkey: signing failed for ED25519: agent refused operation\nPermission denied (publickey).\n"),
-            SshFailure::AuthFailed(_)
-        ));
-        assert!(matches!(
-            classify_ssh_error("ssh: connect to host 10.0.0.9 port 22: Connection timed out\n"),
-            SshFailure::Unreachable(_)
-        ));
-    }
-
-    #[test]
     fn check_protocol_names_which_side_to_update() {
         assert!(check_protocol(PROTOCOL, "prod").is_ok());
         let (update_remote, msg) = check_protocol(0, "prod").unwrap_err();
@@ -706,16 +568,5 @@ mod tests {
         assert!(version_is_older("spo2 0.0.9", "0.1.0"));
         assert!(!version_is_older("spo2 0.1.0", "0.1.0"));
         assert!(!version_is_older("0.2.0", "0.1.0"));
-    }
-
-    #[test]
-    fn remote_script_quotes_dir_and_args_safely() {
-        let script = remote_spo2_script(
-            &["run".into(), "--".into(), "sh".into(), "-c".into(), "echo 'hi $USER'".into()],
-            Some("~/my dir's/proj"),
-            true,
-        );
-        assert!(script.contains("cd -- \"$HOME/\"'my dir'\\''s/proj'"));
-        assert!(script.contains("exec \"$SPO2\" run -- sh -c 'echo '\\''hi $USER'\\'''"));
     }
 }

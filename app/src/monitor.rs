@@ -1266,7 +1266,7 @@ except FileNotFoundError:
         std::fs::write(
             &force_sh,
             format!(
-                "#!/bin/sh\necho CONNECT >> {}\necho $$ >> {}\nexport HOME={}\nexport SPO2_NO_APP_FALLBACK=1\nexport PATH=\"$HOME/.local/bin:/usr/bin:/bin\"\nexec /bin/sh -c \"$SSH_ORIGINAL_COMMAND\"\n",
+                "#!/bin/sh\necho CONNECT >> {}\necho $$ >> {}\nexport HOME={}\nexport SPO2_NO_APP_FALLBACK=1\nexport PATH=\"$HOME/.local/bin:/usr/bin:/bin\"\nexec /bin/tcsh -c \"$SSH_ORIGINAL_COMMAND\"\n",
                 conn_log.display(),
                 pid_log.display(),
                 remote_home.display()

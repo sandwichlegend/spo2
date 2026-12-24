@@ -24,6 +24,7 @@ mod settings;
 mod skill;
 mod snapshot;
 mod ssh;
+mod ssh_shared;
 mod stream;
 mod words;
 
