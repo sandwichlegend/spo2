@@ -12,6 +12,10 @@ You build your own menu bar item. Choose components, drag them into order and pi
 | --- | --- |
 | ![SpO2 in the Aqua theme](docs/aqua.png) | ![SpO2 in the Bondi theme](docs/bondi.png) |
 
+| Popover | Each app's connections |
+| --- | --- |
+| ![The menu bar popover](docs/popover.png) | ![The Network page with an app's servers open](docs/network.png) |
+
 The app drew these from sample data, except Bondi, which is a photograph of it in a virtual machine. A virtual machine has no GPU or sensor readings.
 
 The app needs an Apple Silicon Mac. It is tested on one machine, an M6 desktop with macOS 27.3. The [command line](#on-linux) also runs on Linux.
@@ -38,6 +42,7 @@ Run the first line again to update. Without `--install`, the app stays in `dist/
 - The Recorder also logs high CPU, heat and short memory that last ten seconds or more. It graphs the last 24 hours too, or another length you choose in **General**.
 - Switch on **Notify me of trouble** in **General** to get a notification when one of those starts.
 - The **Network** page lists each interface with its addresses, and it and the **Disk** page rank processes by their traffic.
+- **Apps** on the **Network** page shows what each app sent and received, and the servers it spoke to, also while SpO2 was closed if history is on. Servers are addresses, not names. One an app spoke to for less than two seconds may show as Other traffic. Macs only.
 - SpO2 asks on first launch whether to save history. The switch is in **General**. With history on, the server keeps recording after the app quits and starts at login. Turning history off deletes the files.
 - Set a menu bar component to stay hidden until its reading matters.
 - Change the menu bar in the window's **Menu bar** tab. The previews are drawn by the same code as the real thing.
