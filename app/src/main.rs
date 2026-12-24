@@ -294,6 +294,20 @@ const SCENES: &[Scene] = &[
     ("classic-welcome", |ui| { theme(ui, Theme::Classic); ui.config.save_history = None }),
     // The pointer on the saved history, six hours back.
     ("cpu-day", |ui| { ui.go(Page::Cpu); ui.rewind_day(Some(360)) }),
+    ("network-open", |ui| { ui.go(Page::Network); ui.toggle_app("Safari") }),
+    ("bondi-network-open", |ui| { theme(ui, Theme::Bondi); ui.go(Page::Network); ui.toggle_app("Safari") }),
+    ("aqua-network-open", |ui| { theme(ui, Theme::Aqua); ui.go(Page::Network); ui.toggle_app("Safari") }),
+    ("classic-network-open", |ui| { theme(ui, Theme::Classic); ui.go(Page::Network); ui.toggle_app("Safari") }),
+    ("network-day", |ui| { ui.go(Page::Network); ui.rewind_day(Some(420)) }),
+    ("bondi-network-day", |ui| { theme(ui, Theme::Bondi); ui.go(Page::Network); ui.rewind_day(Some(420)) }),
+    ("aqua-network-day", |ui| { theme(ui, Theme::Aqua); ui.go(Page::Network); ui.rewind_day(Some(420)) }),
+    ("classic-network-day", |ui| { theme(ui, Theme::Classic); ui.go(Page::Network); ui.rewind_day(Some(420)) }),
+    ("network-no-connections", |ui| {
+        ui.go(Page::Network);
+        if let Some(frame) = ui.frame.as_mut().and_then(Arc::get_mut) {
+            frame.connections = None;
+        }
+    }),
     ("week", |ui| { ui.config.history_hours = 7 * 24; ui.go(Page::Cpu) }),
     // The pointer on a graph, 42 seconds back.
     ("time-travel", |ui| ui.rewind(Some(21))),
