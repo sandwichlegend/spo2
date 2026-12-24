@@ -7,7 +7,7 @@ use super::parts::{card, figure, keyed, meter, pair, section, swatch};
 use super::platinum::sunken;
 use super::skin::{Skin, hex};
 use super::{Page, Ui, aqua_pages, icons};
-use crate::engine::{Snapshot, Task, known};
+use crate::engine::{Interface, Snapshot, Task, known};
 use crate::frame::{
     Frame, HISTORY, Series, degrees, duration, ghz, hours, memory, memory_percent, per_second, percent, rpm, scale, storage, uptime, watts,
 };
@@ -309,6 +309,11 @@ pub fn metric(ui: &Ui, skin: &Skin, page: Page, frame: &Frame, s: &Snapshot) -> 
             let list = facts(skin, list.into_iter().map(|(name, value)| (name.to_owned(), value)).collect());
             body.push(section(skin, "power", "Power", String::new(), vec![framed(skin, 60.0, trend, bounds(ui, &[Series::Power]), Series::Power, foot), list]));
         }
+        Page::Network => {
+            if let Some(list) = interfaces(skin, s.interfaces()) {
+                body.push(list);
+            }
+        }
         Page::Disk => {
             let used = 1.0 - s.disk_free as f32 / s.disk_total.max(1) as f32;
             let mut list = vec![("Used", storage(s.disk_total.saturating_sub(s.disk_free))), ("Available", storage(s.disk_free))];
@@ -330,6 +335,16 @@ pub fn metric(ui: &Ui, skin: &Skin, page: Page, frame: &Frame, s: &Snapshot) -> 
     // Aqua's overview has the whole list.
     if matches!(page, Page::Cpu | Page::Memory) && !skin.aqua_look() {
         body.push(processes(ui, skin, s, 12));
+    }
+    if page == Page::Network
+        && let Some(list) = traffic_processes(skin, "network-processes", ["Down", "Up"], s.top_network(), |t| [per_second(t.net_down), per_second(t.net_up)])
+    {
+        body.push(list);
+    }
+    if page == Page::Disk
+        && let Some(list) = traffic_processes(skin, "disk-processes", ["Read", "Write"], s.top_disk(), |t| [per_second(t.disk_read), per_second(t.disk_write)])
+    {
+        body.push(list);
     }
     col().key(page.name()).w_full().gap(if skin.classic_look() { 6.0 } else { skin.gap() }).children(body)
 }
@@ -395,6 +410,122 @@ fn day(ui: &Ui, skin: &Skin, page: Page, frame: &Frame) -> El {
     section(skin, "day", &title, words, vec![framed(skin, 56.0, graph, bounds, plotted[0], hours_foot(skin, end, length))])
 }
 
+/// Network interfaces with their addresses and traffic rates.
+fn interfaces(skin: &Skin, list: &[Interface]) -> Option<El> {
+    if list.is_empty() {
+        return None;
+    }
+    const RATE: f32 = 96.0;
+    if skin.aqua_look() {
+        let columns = [("Interface", 84.0, false), ("Address", 0.0, false), ("Down", RATE, true), ("Up", RATE, true)];
+        let rows = list
+            .iter()
+            .map(|iface| {
+                let (addrs, ink) = if iface.addresses.is_empty() { ("–".into(), skin.dim) } else { (iface.addresses.join(", "), skin.text) };
+                vec![(iface.name.clone(), skin.text), (addrs, ink), (per_second(iface.down), skin.text), (per_second(iface.up), skin.text)]
+            })
+            .collect();
+        return Some(aqua_pages::titled(skin, "interfaces", "Interfaces", vec![aqua_pages::grid(skin, "list", "Interfaces", &columns, rows)]));
+    }
+    let rule = if skin.classic_look() { Color::BLACK } else { skin.hairline };
+    let head = |key: &'static str, words: &'static str, wide: f32| {
+        let cell = row().key(key).child(text(words).key("words").font(skin.small()).color(skin.dim));
+        if wide > 0.0 { cell.w(wide).justify_end() } else { cell.grow(1.0).flex_basis(0.0).min_w(0.0) }
+    };
+    let header = row()
+        .key("head")
+        .w_full()
+        .h(20.0)
+        .center_y()
+        .gap(12.0)
+        .border_sides([0.0, 0.0, if skin.classic_look() { 1.0 } else { 0.5 }, 0.0], rule)
+        .child(head("name", "Interface", 64.0).justify_start())
+        .child(head("address", "Address", 0.0))
+        .child(head("down", "Down", RATE))
+        .child(head("up", "Up", RATE));
+    let lines = list.iter().enumerate().map(|(i, iface)| {
+        let addrs = if iface.addresses.is_empty() { "–".into() } else { iface.addresses.join(", ") };
+        let (down, up) = (per_second(iface.down), per_second(iface.up));
+        row()
+            .key(format!("iface{i}"))
+            .role("row")
+            .label(format!("{}, {addrs}, {down} down, {up} up", iface.name))
+            .w_full()
+            .h(22.0)
+            .center_y()
+            .gap(12.0)
+            .child(text(iface.name.clone()).key("name").w(64.0).truncate().font(skin.strong()).color(skin.text))
+            .child(text(addrs).key("address").grow(1.0).flex_basis(0.0).min_w(0.0).truncate().font(skin.body()).color(skin.dim))
+            .child(row().key("down").w(RATE).justify_end().child(text(down).key("words").font(skin.body()).color(skin.text)))
+            .child(row().key("up").w(RATE).justify_end().child(text(up).key("words").font(skin.body()).color(skin.text)))
+    });
+    let table = col().key("list").role("table").label("Interfaces").w_full().child(header).children(lines);
+    Some(section(skin, "interfaces", "Interfaces", String::new(), vec![table]))
+}
+
+/// The busiest processes for a two-rate metric such as disk or network.
+fn traffic_processes(skin: &Skin, key: &'static str, cols: [&'static str; 2], tasks: &[Task], read: fn(&Task) -> [String; 2]) -> Option<El> {
+    if tasks.is_empty() {
+        return None;
+    }
+    let tasks = &tasks[..tasks.len().min(12)];
+    if skin.aqua_look() {
+        return Some(aqua_pages::tasks(skin, key, cols, tasks, read));
+    }
+    const WIDE: f32 = 104.0;
+    let old = skin.classic_look();
+    let calm = skin.plastic.is_some();
+    let pad = if calm { 0.0 } else if old { 7.0 } else { 14.0 };
+    let head = |name: &'static str, right: bool| {
+        let cell = row().key(name).h_full().px(pad).center_y().child(text(name).key("words").font(skin.small()).color(if old { skin.text } else { skin.dim }));
+        let cell = if right { cell.justify_end() } else { cell };
+        if !old {
+            return cell;
+        }
+        cell.fill(hex(0xdddddd)).shape_with(|[w, h], _| {
+            super::platinum::bevel(rune::Shape::new(), [0.0, 0.0, w - 1.0, h], Color::WHITE, hex(0xaaaaaa)).rect([w - 1.0, 0.0, 1.0, h], Color::BLACK)
+        })
+    };
+    let header = row()
+        .key("head")
+        .w_full()
+        .h(if old { 18.0 } else { 28.0 })
+        .border_sides([0.0, 0.0, if old { 1.0 } else { 0.5 }, 0.0], if old { Color::BLACK } else { skin.hairline })
+        .child(head(if old { "Name" } else { "Busiest processes" }, false).grow(1.0).flex_basis(0.0).min_w(0.0))
+        .child(head(cols[0], true).w(WIDE))
+        .child(head(cols[1], true).w(WIDE));
+    let number = |key: &'static str, words: String| {
+        row().key(key).w(WIDE).px(pad).justify_end().child(text(words).key("words").font(skin.body()).color(skin.text))
+    };
+    let lines = tasks.iter().enumerate().map(|(i, task)| {
+        let [a, b] = read(task);
+        row()
+            .key(format!("task{i}"))
+            .role("row")
+            .label(format!("{}, {a}, {b}", task.name()))
+            .w_full()
+            .h(if old { 18.0 } else { 26.0 })
+            .center_y()
+            .fill(if !old && !calm && i % 2 == 1 { skin.track.alpha(skin.track.a * 0.35) } else { Color::TRANSPARENT })
+            .child(process_name(skin, task).pl(pad))
+            .child(number("a", a))
+            .child(number("b", b))
+    });
+    let table = col().key(key).role("table").label("Busiest processes").w_full().child(header).children(lines);
+    Some(wrap_table(skin, table))
+}
+
+fn wrap_table(skin: &Skin, table: El) -> El {
+    if skin.plastic.is_some() {
+        return card(skin, table);
+    }
+    if skin.classic_look() {
+        el().key("table-well").w_full().mt(6.0).child(sunken(table))
+    } else {
+        card(skin, table.clip_rounded(skin.corner()))
+    }
+}
+
 /// The busiest processes. A press on a column's name sorts by it.
 pub fn processes(ui: &Ui, skin: &Skin, s: &Snapshot, most: usize) -> El {
     let by_memory = ui.by_memory;
@@ -444,10 +575,7 @@ pub fn processes(ui: &Ui, skin: &Skin, s: &Snapshot, most: usize) -> El {
             .child(number("memory", memory(task.memory), memory_wide, by_memory))
     });
     let table = col().key("processes").role("table").label("Busiest processes").w_full().child(header).children(lines);
-    if calm {
-        return card(skin, table);
-    }
-    if old { el().key("table-well").w_full().mt(6.0).child(sunken(table)) } else { card(skin, table.clip_rounded(skin.corner())) }
+    wrap_table(skin, table)
 }
 
 /// A process by its icon and name. Mac OS 8's lists had no room for a modern icon.

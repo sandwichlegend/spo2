@@ -10,7 +10,7 @@ use super::parts::{button, note, swatch, toggle};
 use super::skin::{Skin, hex};
 use super::{Page, Ui, general, icons};
 use crate::config::{HISTORY_HOURS, INTERVALS, Theme};
-use crate::engine::{Snapshot, known};
+use crate::engine::{Snapshot, Task, known};
 use crate::frame::{Series, degrees, duration, ghz, hours, memory, percent, rate, rpm, storage, watts};
 
 /// Greens and reds that can be read on grey, for readings a graph shows in brighter ones.
@@ -217,6 +217,45 @@ pub fn grid(skin: &Skin, key: &'static str, label: &str, columns: &[(&str, f32, 
     });
     let body = col().key("rows").w_full().children(rows).shape_with(move |size, _| aqua::striped(Shape::new(), size, ROW, 0.0, &widths));
     aqua::list_box(col().key(key).role("table").label(label.to_owned()).w_full().child(row().key("head").w_full().children(heads)).child(body))
+}
+
+/// A process list with two right-aligned readings, in a striped pane under a heading.
+pub fn tasks(skin: &Skin, key: &'static str, cols: [&str; 2], list: &[Task], read: fn(&Task) -> [String; 2]) -> El {
+    const WIDE: f32 = 104.0;
+    let header = row()
+        .key("head")
+        .w_full()
+        .h(17.0)
+        .child(aqua::head(skin, "Process Name", false).grow(1.0).flex_basis(0.0).min_w(0.0))
+        .child(aqua::head(skin, cols[0], false).w(WIDE).justify_end())
+        .child(aqua::head(skin, cols[1], false).w(WIDE).justify_end());
+    let words = |key: &'static str, words: String| text(words).key(key).truncate().font(skin.body()).color(Color::BLACK);
+    let rows = list.iter().enumerate().map(|(i, task)| {
+        let [a, b] = read(task);
+        row()
+            .key(format!("task{i}"))
+            .role("row")
+            .label(format!("{}, {a}, {b}", task.name()))
+            .w_full()
+            .h(ROW)
+            .center_y()
+            .child(
+                row()
+                    .key("name")
+                    .grow(1.0)
+                    .flex_basis(0.0)
+                    .min_w(0.0)
+                    .px(8.0)
+                    .center_y()
+                    .gap(6.0)
+                    .child(icons::process(task, true))
+                    .child(words("words", task.name()).grow(1.0).flex_basis(0.0).min_w(0.0)),
+            )
+            .child(row().key("a").w(WIDE).px(8.0).justify_end().child(words("words", a)))
+            .child(row().key("b").w(WIDE).px(8.0).justify_end().child(words("words", b)))
+    });
+    let body = col().key("rows").w_full().children(rows).shape_with(|size, _| aqua::striped(Shape::new(), size, ROW, 0.0, &[WIDE, WIDE]));
+    titled(skin, key, "Busiest processes", vec![aqua::list_box(col().key("table").role("table").label("Busiest processes").w_full().child(header).child(body))])
 }
 
 /// A heading in plain type over something that has a frame of its own.
