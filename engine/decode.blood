@@ -188,20 +188,18 @@ pub fn decode_battery(mut out: Snapshot, v: [i64]) {
     out.battery_minutes = if v[10] > 0 && v[10] < 65535 { v[10].to_u32() } else { 0 }
 }
 
-/// Keeps `list[0..count]` as the largest tasks seen by `rank`, largest first.
-pub fn keep_top(mut list: [Task], mut count: u32, t: Task, rank: |Task| -> f64) {
-    let n: u64 = count.to_u64()
+/// Keeps `list` as the `limit` largest tasks seen by `rank`, largest first.
+pub fn keep_top(mut list: Vec<Task>, limit: u64, t: Task, rank: |Task| -> f64) {
     let value: f64 = rank(t)
-    if value <= 0.0 { return }
-    let at: u64 = n
+    if !(value > 0.0) { return }
+    let at: u64 = list.len()
     while at > 0 && rank(list[at - 1]) < value { at -= 1 }
-    if at >= list.len() { return }
-    let last: u64 = if n < list.len() { n } else { list.len() - 1 }
-    let i: u64 = last
+    if at >= limit { return }
+    list.push(t.clone())
+    let i: u64 = list.len() - 1
     while i > at {
-        list[i] = list[i - 1]
+        list.swap(i - 1, i)
         i -= 1
     }
-    list[at] = t
-    if n < list.len() { count += 1 }
+    if list.len() > limit { list.truncate(limit) }
 }

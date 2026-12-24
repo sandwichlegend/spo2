@@ -360,9 +360,12 @@ priv fn take_tasks(mut st: State, mut out: Snapshot, raw: Raw) {
         }
         st.marks[st.mark_count] = mark
         st.mark_count += 1
-        let t: Task = Task { pid: p.pid, cpu, memory: p.memory, name: [0u8; 40] }
-        keep_top(mut out.top_cpu, mut out.top_cpu_count, t, |t: Task| -> f64 { t.cpu.to_f64() })
-        keep_top(mut out.top_memory, mut out.top_memory_count, t, |t: Task| -> f64 { t.memory.to_f64() })
+        let t: Task = empty_task()
+        t.pid = p.pid
+        t.cpu = cpu
+        t.memory = p.memory
+        keep_top(mut out.top_cpu, TOP_TASKS, t, |t: Task| -> f64 { t.cpu.to_f64() })
+        keep_top(mut out.top_memory, TOP_TASKS, t, |t: Task| -> f64 { t.memory.to_f64() })
     }
 }
 
@@ -381,8 +384,8 @@ priv fn sample_mac(mut st: State, mut out: Snapshot, with_tasks: bool) needs { C
     take_devices(mut out, raw)
     if with_tasks {
         take_tasks(mut st, mut out, raw)
-        for i in 0..out.top_cpu_count.to_u64() { Counters.name(out.top_cpu[i].pid, mut out.top_cpu[i].name) }
-        for i in 0..out.top_memory_count.to_u64() { Counters.name(out.top_memory[i].pid, mut out.top_memory[i].name) }
+        for t in mut out.top_cpu { Counters.name(t.pid, mut t.name) }
+        for t in mut out.top_memory { Counters.name(t.pid, mut t.name) }
     }
     st.taken_ns = raw.now_ns
 }

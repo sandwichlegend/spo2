@@ -83,7 +83,7 @@ test "a reused pid doesn't show as a CPU spike" {
         task_total: 3,
     })
     assert after.task_total == 3
-    assert after.top_cpu_count == 1
+    assert after.top_cpu.len() == 1
     assert after.top_cpu[0].pid == 8 && after.top_cpu[0].cpu == 50.0
 }
 
@@ -101,10 +101,10 @@ test "the busiest and largest processes are ranked and named" {
         RawTask { pid: 3, start: 1, ticks: 6000000, memory: 600 },
     ]
     let after = sample_with(mut st, two_cores(), Raw { now_ns: seconds(2), tasks: busy })
-    assert after.top_cpu_count == 2
+    assert after.top_cpu.len() == 2
     assert after.top_cpu[0].display_name() == "p1" && after.top_cpu[0].cpu == 100.0
     assert after.top_cpu[1].display_name() == "p3" && after.top_cpu[1].cpu == 25.0
-    assert after.top_memory_count == 3
+    assert after.top_memory.len() == 3
     assert after.top_memory[0].pid == 2 && after.top_memory[1].pid == 3 && after.top_memory[2].pid == 1
 }
 

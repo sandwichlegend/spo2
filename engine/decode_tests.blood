@@ -72,15 +72,19 @@ test "network traffic counts physical links once" {
     assert traffic(dump.view_of()) == Traffic { down: 100, up: 20 }
 }
 
-priv fn task(pid: i32, cpu: f32) -> Task { Task { pid, cpu, memory: 0, name: [0u8; 40] } }
+priv fn task(pid: i32, cpu: f32) -> Task {
+    let t = empty_task()
+    t.pid = pid
+    t.cpu = cpu
+    t
+}
 
-test "the top list stays sorted and drops the smallest" {
-    let list: [Task; 3] = [task(0, 0.0); 3]
-    let count: u32 = 0
-    for t in [task(1, 5.0), task(2, 50.0), task(3, 0.0), task(4, 20.0), task(5, 30.0), task(6, 1.0)] {
-        keep_top(mut list, mut count, t, |t: Task| -> f64 { t.cpu.to_f64() })
+test "the top list stays sorted and drops the smallest and NaN" {
+    let list: Vec<Task> = []
+    for t in [task(1, 5.0), task(2, 50.0), task(3, 0.0), task(4, 20.0), task(5, 30.0), task(6, 1.0), task(7, std.f32.NAN)] {
+        keep_top(mut list, 3, t, |t: Task| -> f64 { t.cpu.to_f64() })
     }
-    assert count == 3
+    assert list.len() == 3
     assert list[0].pid == 2 && list[1].pid == 5 && list[2].pid == 4
 }
 

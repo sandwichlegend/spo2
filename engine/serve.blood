@@ -305,10 +305,10 @@ priv fn Server.tick(mut s: Server, mut poller: std.sys.Poller) needs { std.sys.H
     let snap = empty_snapshot()
     Machine.sample(mut s.engine_state, mut snap, with_tasks)
     if !with_tasks && s.has_sample {
-        snap.top_cpu = s.last_sample.top_cpu
-        snap.top_cpu_count = s.last_sample.top_cpu_count
-        snap.top_memory = s.last_sample.top_memory
-        snap.top_memory_count = s.last_sample.top_memory_count
+        snap.top_cpu = s.last_sample.top_cpu.clone()
+        snap.top_memory = s.last_sample.top_memory.clone()
+        snap.top_disk = s.last_sample.top_disk.clone()
+        snap.top_network = s.last_sample.top_network.clone()
     }
 
     let interval_ns = s.settings.interval_secs.to_u64() * 1_000_000_000

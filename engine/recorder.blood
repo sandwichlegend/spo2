@@ -112,7 +112,7 @@ priv fn Trouble.high(t: Trouble, s: Snapshot, already: bool) -> bool {
 }
 
 pub fn Tally.add_cpu(mut t: Tally, s: Snapshot, secs: f32) {
-    for task in s.top_cpu[0..std.num.min(s.top_cpu_count.to_u64(), TOP_TASKS)] {
+    for task in s.top_cpu.view_of()[0..std.num.min(s.top_cpu.len(), TOP_TASKS)] {
         let name = task.display_name()
         let cur = t.entries.lookup(name) ?? 0.0
         t.entries.insert(name, cur + task.cpu * secs)
@@ -120,7 +120,7 @@ pub fn Tally.add_cpu(mut t: Tally, s: Snapshot, secs: f32) {
 }
 
 priv fn Tally.add_memory(mut t: Tally, s: Snapshot) {
-    for task in s.top_memory[0..std.num.min(s.top_memory_count.to_u64(), TOP_TASKS)] {
+    for task in s.top_memory.view_of()[0..std.num.min(s.top_memory.len(), TOP_TASKS)] {
         let name = task.display_name()
         let cur = t.entries.lookup(name) ?? 0.0
         t.entries.insert(name, cur + task.memory.to_f32())
@@ -316,9 +316,14 @@ test "a run adds up energy, averages, and keeps only the winner on stop" {
     s.cpu_temp = 50.0
     s.memory_pressure = 1
     s.system_watts = 36.0
-    s.top_cpu_count = 2
-    s.top_cpu[0] = Task { pid: 1, cpu: 100.0, memory: 0, name: [0u8; 40] }
-    s.top_cpu[1] = Task { pid: 2, cpu: 10.0, memory: 0, name: [0u8; 40] }
+    let t1 = empty_task()
+    t1.pid = 1
+    t1.cpu = 100.0
+    let t2 = empty_task()
+    t2.pid = 2
+    t2.cpu = 10.0
+    s.top_cpu.push(move t1)
+    s.top_cpu.push(move t2)
     s.cpu_usage = 20.0
     for _ in 0..50u64 { let _ = rec.add(s, 2.0, 1800000000) }
     s.cpu_usage = 60.0
