@@ -1,0 +1,125 @@
+/// Linux: what the program needs from the system, from system calls and text files.
+namespace engine
+
+priv const P_PID: i32 = 1
+priv const WNOHANG: i32 = 1
+priv const WEXITED: i32 = 4
+priv const WNOWAIT: i32 = 0x01000000
+priv const SIG_BLOCK: i32 = 0
+priv const SIG_UNBLOCK: i32 = 1
+priv const PIDFD_OPEN: i64 = 434
+/// The kernel itself sent the signal, as it does for a Ctrl-C.
+priv const SI_KERNEL: u32 = 0x80
+
+pub shareable extern service LinuxCalls {
+    priv fn syscall(number: i64, a: i64, b: i64) -> i64 fails { std.os.Errno } = "syscall";
+    priv fn sigprocmask(how: i32, @ptr signals: [u64], old: u64) -> i32 = "sigprocmask";
+    priv fn signalfd(fd: i32, @ptr signals: [u64], flags: i32) -> i32 = "signalfd";
+    priv fn waitid(kind: i32, pid: i32, @ptr mut info: [u32], options: i32) -> i32 = "waitid";
+    priv fn wait4(pid: i32, mut status: i32, options: i32, @ptr mut use: [i64]) -> i32 fails { std.os.Errno } = "wait4";
+    priv fn localtime(mut secs: i64, @ptr mut out: [i32]) -> u64 = "localtime_r";
+    priv fn statfs(path: std.ffi.CStr, @ptr mut out: [u64]) -> i32 = "statfs";
+}
+
+pub layer Linux: Machine needs { LinuxCalls, Posix, std.os.Libc, std.sys.Fs, std.sys.Clock } {
+    fn sample(mut st: State, mut out: Snapshot, with_tasks: bool) { sample_linux(mut st, mut out, with_tasks) }
+    fn process(pid: i32) -> Option<Process> { process_linux(pid) }
+    fn processes() -> Vec<Process> { processes_linux() }
+    fn watch(pid: i32) -> Running { watch_linux(pid) }
+    fn exited(mut w: Running, timeout_ns: u64) -> bool { exited_linux(mut w, timeout_ns) }
+    fn reap(mut w: Running) -> Ended { reap_linux(mut w) }
+    fn short_time(unix_secs: u64) -> str { short_time_linux(unix_secs) }
+    fn data_dir(home: str) -> str { std.path.join(home, ".local/share/spo2") }
+    /// `spo2 history on` does this, as systemd starts the server there.
+    fn start_at_login(home: str, exe: str, on: bool) {}
+}
+
+/// Hangup, interrupt, quit and terminate, as the kernel numbers a set of signals.
+priv fn passed_on() -> [u64; 16] {
+    let set: [u64; 16] = [0; 16]
+    for n in [1u64, 2, 3, 15] { set[0] += 1u64 << (n - 1) }
+    set
+}
+
+/// Signals wait in a descriptor from here until `reap`. The child already runs, so it doesn't
+/// inherit that.
+priv fn watch_linux(pid: i32) -> Running needs { LinuxCalls } {
+    let set = passed_on()
+    LinuxCalls.sigprocmask(SIG_BLOCK, set, 0)
+    let exit_fd = LinuxCalls.syscall(PIDFD_OPEN, pid.to_i64(), 0) catch { std.os.Errno { .. } => -1 }
+    Running { pid, exit_fd: exit_fd.to_i32(), signal_fd: LinuxCalls.signalfd(-1, set, 0) }
+}
+
+priv fn exited_now(pid: i32) -> bool needs { LinuxCalls } {
+    let info: [u32; 32] = [0; 32]
+    LinuxCalls.waitid(P_PID, pid, mut info, WEXITED | WNOWAIT | WNOHANG) == 0 && info[4] == pid.to_u32()
+}
+
+priv fn exited_linux(mut w: Running, timeout_ns: u64) -> bool needs { LinuxCalls, Posix, std.os.Libc, std.sys.Clock } {
+    let until = std.sys.Clock.now() + timeout_ns
+    while true {
+        if exited_now(w.pid) { return true }
+        let left = advance(until, std.sys.Clock.now())
+        let batch = std.os.poll_batch(w.signal_fd, std.os.POLLIN)
+        batch.items[1] = std.os.PollFd { fd: w.exit_fd, events: std.os.POLLIN, revents: 0 }
+        let _ = std.os.Libc.poll(mut batch, std.ffi.CNfds.from_u64(2), ((left + 999_999) / 1_000_000).to_i32()) catch { std.os.Errno { .. } => 0 }
+        if batch.items[0].revents != 0 && take_signal(mut w) { let _ = Posix.kill(w.pid, w.received) }
+        if left == 0 { return exited_now(w.pid) }
+    }
+    false
+}
+
+/// Takes a waiting signal, and says whether the command should get it too. A Ctrl-C reached it
+/// already, and twice makes many tools quit hard.
+priv fn take_signal(mut w: Running) -> bool needs { std.os.Libc } {
+    let info: [u8; 128] = [0; 128]
+    let n = std.os.Libc.read(w.signal_fd, mut info) catch { std.os.Errno { .. } => 0 }
+    if n < 128 { return false }
+    w.received = le_u32(info, 0).to_i32()
+    !(le_u32(info, 8) == SI_KERNEL && (w.received == 2 || w.received == 3))
+}
+
+priv fn reap_linux(mut w: Running) -> Ended needs { LinuxCalls, std.os.Libc } {
+    let use: [i64; 18] = [0; 18]
+    let raw: i32 = 0
+    while true {
+        let got: i32 = LinuxCalls.wait4(w.pid, mut raw, 0, mut use) catch {
+            std.os.Errno { code } => if code == std.os.EINTR { -1 } else { 0 },
+        }
+        if got >= 0 { break }
+    }
+    // One that came since the last look would end this program once let through.
+    let batch = std.os.poll_batch(w.signal_fd, std.os.POLLIN)
+    let waiting = std.os.Libc.poll(mut batch, std.ffi.CNfds.from_u64(1), 0) catch { std.os.Errno { .. } => 0 }
+    if waiting > 0 { let _ = take_signal(mut w) }
+    LinuxCalls.sigprocmask(SIG_UNBLOCK, passed_on(), 0)
+    for fd in [w.signal_fd, w.exit_fd] {
+        if fd >= 0 { std.os.close_quiet(std.os.from_raw(fd)) }
+    }
+    w.signal_fd = -1
+    w.exit_fd = -1
+    let signal = raw & 0x7f
+    Ended {
+        status: if signal != 0 { 128 + signal } else { (raw >> 8) & 0xff },
+        cpu_ns: ((use[0] + use[2]) * 1_000_000_000 + (use[1] + use[3]) * 1000).to_u64(),
+        // Linux gives it in kilobytes.
+        largest: use[4].to_u64() * 1024,
+    }
+}
+
+/// "14:05", or "Dec 23 14:05" on another day.
+priv fn short_time_linux(unix_secs: u64) -> str needs { LinuxCalls, std.sys.Clock } {
+    let today: [i32; 16] = [0; 16]
+    let then: [i32; 16] = [0; 16]
+    let now = wall_secs().to_i64()
+    let at = unix_secs.to_i64()
+    LinuxCalls.localtime(mut now, mut today)
+    LinuxCalls.localtime(mut at, mut then)
+    let clock = "${two(then[2])}:${two(then[1])}"
+    if then[5] == today[5] && then[7] == today[7] { return clock }
+    let months = "JanFebMarAprMayJunJulAugSepOctNovDec"
+    let m = then[4].to_u64() * 3
+    "${months[m..m + 3]} ${then[3]} $clock"
+}
+
+priv fn two(n: i32) -> str { if n < 10 { "0$n" } else { "$n" } }
