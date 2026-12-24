@@ -44,8 +44,7 @@ pub fn main(args: &[String]) -> Result<u8, Failure> {
     }
 
     let signals = stop_signals().map_err(|e| Failure::nothing(format!("can't watch signals: {e}")))?;
-    // Ignore SIGPIPE so a closed SSH stdout returns EPIPE cleanly from write().
-    // SAFETY: ignoring SIGPIPE is standard before handling write errors directly.
+    // SAFETY: ignoring SIGPIPE lets closed-stdout writes return EPIPE cleanly.
     unsafe { libc::signal(libc::SIGPIPE, libc::SIG_IGN) };
 
     let mut sampler = Sampler::new();

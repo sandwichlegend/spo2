@@ -459,13 +459,11 @@ mod tests {
             suggestions: vec!["prod".into()],
         }));
         ui.go(Page::Servers);
-        // Opening Servers page requests a suggestions refresh.
         assert!(matches!(inbox.try_recv(), Ok(Command::RefreshSuggestions)));
 
         let mut rt = Runtime::new(ui, view, (920.0, 960.0), Env::new(true, 2.0));
         settle(&mut rt);
 
-        // Clicking an SSH config suggestion adds it and triggers a TestServer command.
         click(&mut rt, "add-server-section/suggestions-list/suggest-prod");
         let mut saw_cfg = false;
         let mut saw_test = false;
@@ -483,7 +481,6 @@ mod tests {
         }
         assert!(saw_cfg && saw_test);
 
-        // Marker icon, color, and hide_when_offline controls save to config.
         click(&mut rt, "server-prod/marker-editor/icon-row/icons/Cloud");
         click(&mut rt, "server-prod/marker-editor/color-row/colors/Orange");
         click(&mut rt, "server-prod/hide-offline-row/hide-when-offline");
@@ -492,7 +489,6 @@ mod tests {
         assert_eq!(cfg.servers[0].marker.color, Some(MarkerColor::Orange));
         assert!(cfg.servers[0].hide_when_offline);
 
-        // First-contact Untrusted state renders Trust button and dispatches TrustServer.
         rt.update(|ui, _| {
             ui.receive_fleet(Arc::new(FleetSnapshot {
                 servers: BTreeMap::from([(
@@ -515,7 +511,6 @@ mod tests {
         click(&mut rt, "server-prod/trust-prompt/trust-actions/trust-button");
         assert!(matches!(inbox.try_recv(), Ok(Command::TrustServer(n)) if n == "prod"));
 
-        // MissingSpo2 on Linux offers history toggle + Install button and dispatches InstallServer.
         rt.update(|ui, _| {
             ui.receive_fleet(Arc::new(FleetSnapshot {
                 servers: BTreeMap::from([(
@@ -538,7 +533,6 @@ mod tests {
             Ok(Command::InstallServer { name, enable_history: true }) if name == "prod"
         ));
 
-        // Remove button removes the server.
         click(&mut rt, "server-prod/top/actions/remove");
         let Some(Command::Configure(cfg)) = inbox.try_iter().last() else { panic!("expected configure") };
         assert!(cfg.servers.is_empty());
@@ -558,7 +552,6 @@ mod tests {
         let mut rt = Runtime::new(ui, view, (920.0, 820.0), Env::new(true, 2.0));
         settle(&mut rt);
 
-        // Pick `prod` as target server and add CPU component.
         click(&mut rt, "adding/add-server-target/target-prod");
         click(&mut rt, "adding/add/CPU");
         let Some(Command::Configure(cfg)) = inbox.try_iter().last() else { panic!("expected configure") };
@@ -566,7 +559,6 @@ mod tests {
         assert_eq!(added.server.as_deref(), Some("prod"));
         assert!(added.marker.icon && added.marker.label && added.marker.color);
 
-        // Toggle Label and Color off on the picked remote item.
         click(&mut rt, "inspector/marker-parts/marker-label/marker-label-sw");
         click(&mut rt, "inspector/marker-parts/marker-color/marker-color-sw");
         let Some(Command::Configure(cfg)) = inbox.try_iter().last() else { panic!("expected configure") };

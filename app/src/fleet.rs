@@ -1487,7 +1487,6 @@ mod tests {
         assert!(mgr.servers["prod"].retry_at.is_none());
         assert!(mgr.snapshot().online_frame("prod").is_none());
 
-        // Wake and network changes MUST NOT retry AuthStopped!
         assert!(!mgr.on_wake());
         assert!(!mgr.on_network_change(true));
         assert!(matches!(mgr.servers["prod"].state, ServerState::AuthStopped { .. }));

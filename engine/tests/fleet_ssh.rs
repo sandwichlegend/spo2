@@ -235,25 +235,21 @@ impl Drop for LocalSshFixture {
 fn first_contact_trust_prompt_and_changed_host_key_rejection() {
     let Some(fx) = LocalSshFixture::start("trust", true) else { return };
 
-    // Non-terminal (agent) refuses untrusted server without modifying known_hosts or config.json.
     let (code, _, err) = fx.run_cli(&["servers", "add", "box"]);
     assert_eq!(code, 1, "stderr: {err}");
     assert!(err.contains("SHA256:") && err.contains("isn't trusted"), "stderr: {err}");
     assert!(!fx.client_home.join(".ssh/known_hosts").exists());
 
-    // Terminal answering 'n' does not trust or add.
     let (code, out) = fx.run_cli_pty(&["servers", "add", "box"], "n");
     assert_eq!(code, 1, "pty out: {out}");
     assert!(out.contains("SHA256:") && out.contains("Trust box?"), "pty out: {out}");
     assert!(!fx.client_home.join(".ssh/known_hosts").exists());
 
-    // Terminal answering 'y' trusts the exact key and adds the server.
     let (code, out) = fx.run_cli_pty(&["servers", "add", "box", "--color", "blue"], "y");
     assert_eq!(code, 0, "pty out: {out}");
     assert!(out.contains("Added box"), "pty out: {out}");
     assert!(fx.client_home.join(".ssh/known_hosts").is_file());
 
-    // `spo2 servers --json` returns the added server with marker.
     let (code, out, err) = fx.run_cli(&["servers", "--json"]);
     assert_eq!(code, 0, "stderr: {err}");
     let listed: Value = serde_json::from_str(&out).unwrap();
@@ -262,7 +258,6 @@ fn first_contact_trust_prompt_and_changed_host_key_rejection() {
     assert_eq!(listed["servers"][0]["marker"]["icon"], "server");
     assert_eq!(listed["servers"][0]["marker"]["color"], "blue");
 
-    // Corrupt known_hosts with another valid ed25519 key -> changed host key must be rejected!
     let fake_key = fx.root.join("other_key");
     Command::new("ssh-keygen").args(["-q", "-t", "ed25519", "-N", "", "-f"]).arg(&fake_key).status().unwrap();
     let other_pub = fs::read_to_string(fake_key.with_extension("pub")).unwrap();
@@ -286,13 +281,11 @@ fn missing_spo2_requires_yes_and_copies_binary_over_ssh() {
     let Some(fx) = LocalSshFixture::start("setup", false) else { return };
     fx.trust_box();
 
-    // Non-terminal refuses without copying anything.
     let (code, _, err) = fx.run_cli(&["servers", "add", "box"]);
     assert_eq!(code, 1);
     assert!(err.contains("isn't installed on box"), "stderr: {err}");
     assert!(!fx.remote_home.join(".local/bin/spo2").exists());
 
-    // Terminal answering 'y' copies spo2 over SSH and adds server.
     let (code, out) = fx.run_cli_pty(&["servers", "add", "box"], "y");
     assert_eq!(code, 0, "pty out: {out}");
     assert!(out.contains("Installed spo2") && out.contains("Added box"), "pty out: {out}");
@@ -305,7 +298,6 @@ fn version_mismatch_names_which_side_to_update() {
     fx.trust_box();
     let remote_spo2 = fx.remote_home.join(".local/bin/spo2");
 
-    // Newer protocol on server -> tell user to update this computer.
     fs::write(
         &remote_spo2,
         "#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then echo 'spo2 9.0.0'; exit 0; fi\necho '{\"type\":\"hello\",\"protocol\":99,\"version\":\"9.0.0\"}'\n",
@@ -316,7 +308,6 @@ fn version_mismatch_names_which_side_to_update() {
     assert_eq!(code, 1);
     assert!(err.contains("Update SpO2 on this computer"), "stderr: {err}");
 
-    // Older protocol on server -> tell user to update server.
     fs::write(
         &remote_spo2,
         "#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then echo 'spo2 0.0.1'; exit 0; fi\necho '{\"type\":\"hello\",\"protocol\":0,\"version\":\"0.0.1\"}'\n",
@@ -335,7 +326,6 @@ fn now_history_and_all_work_over_ssh_without_saving_remote_history_locally() {
     let (code, _, err) = fx.run_cli(&["servers", "add", "box"]);
     assert_eq!(code, 0, "add box stderr: {err}");
 
-    // Seed remote history directly inside remote sandbox.
     let remote_data = fx.remote_home.join(DATA_REL);
     fs::create_dir_all(&remote_data).unwrap();
     let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs();
@@ -348,14 +338,12 @@ fn now_history_and_all_work_over_ssh_without_saving_remote_history_locally() {
     .unwrap();
     fs::write(remote_data.join("events.json"), r#"{"incidents":[],"runs":[]}"#).unwrap();
 
-    // `now --on box --json`
     let (code, out, err) = fx.run_cli(&["now", "--on", "box", "--for", "200ms", "--json"]);
     assert_eq!(code, 0, "stderr: {err}");
     let reading: Value = serde_json::from_str(&out).unwrap();
     assert_eq!(reading["server"], "box");
     assert!(reading["cores"].as_u64().unwrap_or(0) > 0);
 
-    // `now --on box --pid` on a live process
     let pid = std::process::id().to_string();
     let (code, out, err) = fx.run_cli(&["now", "--on", "box", "--pid", &pid, "--for", "200ms", "--json"]);
     assert_eq!(code, 0, "stderr: {err}");
@@ -363,7 +351,6 @@ fn now_history_and_all_work_over_ssh_without_saving_remote_history_locally() {
     assert_eq!(proc_reading["server"], "box");
     assert_eq!(proc_reading["pid"], std::process::id());
 
-    // `history --on box --json` reads remote history and writes nothing to client disk!
     let (code, out, err) = fx.run_cli(&["history", "--on", "box", "--since", "1h", "--json"]);
     assert_eq!(code, 0, "stderr: {err}");
     let hist: Value = serde_json::from_str(&out).unwrap();
@@ -374,7 +361,6 @@ fn now_history_and_all_work_over_ssh_without_saving_remote_history_locally() {
     assert!(!client_data.join("events.json").exists());
     assert!(!client_data.join("connections.jsonl").exists());
 
-    // Add an unreachable server directly to config.json to prove `now --all` reports partial failure while still answering!
     let cfg_path = client_data.join("config.json");
     let mut cfg: Value = serde_json::from_str(&fs::read_to_string(&cfg_path).unwrap()).unwrap();
     cfg["servers"].as_array_mut().unwrap().push(json!({
@@ -397,7 +383,6 @@ fn now_history_and_all_work_over_ssh_without_saving_remote_history_locally() {
     assert_eq!(list[2]["ok"], false);
     assert!(list[2]["error"].as_str().is_some_and(|e| !e.is_empty()));
 
-    // `servers remove` cleans up.
     let (code, _, err) = fx.run_cli(&["servers", "remove", "offline-box"]);
     assert_eq!(code, 0, "stderr: {err}");
     let (code, out, _) = fx.run_cli(&["servers", "--json"]);
@@ -452,14 +437,12 @@ fn remote_run_handles_dir_quoting_report_and_compare() {
     assert_eq!(fs::canonicalize(first_line).unwrap(), expected_dir, "stdout: {stdout}");
     assert!(stdout.contains(tricky), "quoting mangled! stdout: {stdout}");
     assert!(stdout.contains("from-stdin"), "stdin missing! stdout: {stdout}");
-    // Report exists ONLY on client and names the server.
     assert!(report_path.is_file());
     assert!(!fx.remote_home.join("remote-report.json").exists());
     let report: Value = serde_json::from_str(&fs::read_to_string(&report_path).unwrap()).unwrap();
     assert_eq!(report["server"], "box");
     assert_eq!(report["runs"].as_array().unwrap().len(), 3);
 
-    // Local report + compare across servers notes the different servers.
     let local_report = fx.client_home.join("local-report.json");
     let (code, _, err) = fx.run_cli(&["run", "--runs", "3", "--report", local_report.to_str().unwrap(), "--", "true"]);
     assert_eq!(code, 0, "stderr: {err}");
@@ -492,7 +475,6 @@ fn remote_run_stops_command_and_children_on_sigint_and_lost_connection() {
             .spawn()
             .unwrap();
 
-        // Wait until remote child PIDs are recorded.
         let deadline = Instant::now() + Duration::from_secs(10);
         let pids: Vec<i32> = loop {
             if let Ok(text) = fs::read_to_string(&pid_file) {
@@ -505,20 +487,17 @@ fn remote_run_stops_command_and_children_on_sigint_and_lost_connection() {
             std::thread::sleep(Duration::from_millis(50));
         };
 
-        // Verify children are alive before cancel.
         for &p in &pids {
             // SAFETY: signal 0 checks process existence.
             assert_eq!(unsafe { libc::kill(p, 0) }, 0, "{mode}: child {p} not alive");
         }
 
         if sig == libc::SIGINT {
-            // Simulate Ctrl-C on local `spo2 run`.
             // SAFETY: sending signal to our spawned child process.
             unsafe { libc::kill(child.id() as i32, libc::SIGINT) };
             let status = child.wait().unwrap();
             assert_eq!(status.code(), Some(130));
         } else {
-            // Simulate an abrupt lost SSH connection by SIGKILLing the underlying ssh transport process.
             let ssh_pids = Command::new("pgrep")
                 .args(["-P", &child.id().to_string()])
                 .output()
@@ -536,7 +515,6 @@ fn remote_run_stops_command_and_children_on_sigint_and_lost_connection() {
             assert_ne!(status.code(), Some(0));
         }
 
-        // Wait up to 4 seconds for remote `spo2 run` to kill every child!
         let kill_deadline = Instant::now() + Duration::from_secs(4);
         let all_dead = loop {
             let alive = pids.iter().any(|&p| unsafe { libc::kill(p, 0) == 0 });

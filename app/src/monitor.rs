@@ -1245,7 +1245,6 @@ except FileNotFoundError:
         std::fs::create_dir_all(&data_dir).unwrap();
         std::fs::set_permissions(client_home.join(".ssh"), std::fs::Permissions::from_mode(0o700)).unwrap();
 
-        // Use real engine binary if built, else a faithful minimal stream fixture speaking protocol 1.
         let remote_bin = remote_home.join(".local/bin/spo2");
         let built_engine = Path::new(env!("CARGO_MANIFEST_DIR")).join("../engine/target/debug/spo2");
         if built_engine.is_file() {
@@ -1302,7 +1301,7 @@ except FileNotFoundError:
                 .stdin(Stdio::null())
                 .stdout(Stdio::null())
                 .stderr(Stdio::null());
-            // Put sshd and its session children in one process group so a simulated reboot stops all of them.
+            // SAFETY: `setpgid(0, 0)` is async-signal-safe.
             unsafe {
                 cmd.pre_exec(|| {
                     libc::setpgid(0, 0);
@@ -1393,23 +1392,19 @@ except FileNotFoundError:
             }
         };
 
-        // `box` comes online with 1 shared connection across its 2 items; `idle-box` stays Idle!
         let snap = wait_for(&fleets, &|f| f.online_frame("box").is_some());
         assert_eq!(snap.server("idle-box").unwrap().state, ServerState::Idle);
         let connects = std::fs::read_to_string(&conn_log).unwrap_or_default().lines().count();
         assert_eq!(connects, 1, "expected 1 shared SSH connection for 2 items on box, got {connects}");
 
-        // Asking to test `idle-box` connects on demand and brings back a reading.
         commands.send(Command::TestServer("idle-box".into())).unwrap();
         let _ = wait_for(&fleets, &|f| f.online_frame("idle-box").is_some());
 
-        // Sleep immediately clears live readings; wake recovers automatically!
         commands.send(Command::SystemSleep).unwrap();
         let _ = wait_for(&fleets, &|f| f.online_frame("box").is_none());
         commands.send(Command::SystemWake).unwrap();
         let _ = wait_for(&fleets, &|f| f.online_frame("box").is_some());
 
-        // Rebooting sshd clears live readings and automatically recovers when sshd returns!
         kill_sshd(&mut sshd_proc);
         let _ = wait_for(&fleets, &|f| {
             f.online_frame("box").is_none() && matches!(f.server("box").unwrap().state, ServerState::Offline { .. })
@@ -1417,16 +1412,13 @@ except FileNotFoundError:
         let mut sshd_proc = start_sshd();
         let _ = wait_for(&fleets, &|f| f.online_frame("box").is_some());
 
-        // External CLI edit to config.json is picked up live by monitor.
         let mut external = Config::load(&cfg_path);
         external.servers.push(ServerConfig::new("cli-added"));
-        // Sleep slightly so filesystem mtime advances cleanly.
         thread::sleep(Duration::from_millis(50));
         external.save(&cfg_path).unwrap();
         let synced = configs.recv_timeout(Duration::from_secs(5)).expect("external config sync");
         assert!(synced.server("cli-added").is_some());
 
-        // Client wrote ZERO remote history/reading files to disk.
         assert!(!data_dir.join("history.jsonl").exists());
         assert!(!data_dir.join("events.json").exists());
         assert!(!data_dir.join("connections.jsonl").exists());

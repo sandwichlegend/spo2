@@ -197,7 +197,7 @@ pub fn main(args: &[String]) -> Result<u8, Failure> {
     }
     if let Some(tag) = options.report_tag {
         let line = serde_json::to_string(&report).expect("reports have string keys");
-        writeln!(io::stderr(), "\n{tag}:{line}").ok();
+        writeln!(io::stderr(), "{tag}:{line}").ok();
     }
     Ok(u8::try_from(code).unwrap_or(255))
 }

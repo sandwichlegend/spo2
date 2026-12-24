@@ -126,11 +126,6 @@ impl<'a> Args<'a> {
         value.parse().map_err(|_| Failure::misuse(format!("{flag} needs a whole number, not \"{value}\"")))
     }
 
-    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
-    pub fn time(&mut self, flag: &str) -> Result<Duration, Failure> {
-        Ok(self.time_raw(flag)?.0)
-    }
-
     pub fn time_raw(&mut self, flag: &str) -> Result<(Duration, &'a str), Failure> {
         let value = self.value(flag)?;
         let parsed = parse_time(value)

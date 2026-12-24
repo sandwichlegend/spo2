@@ -29,7 +29,7 @@ pub fn history_switch(on: bool, rest: &[String]) -> Result<u8, Failure> {
         if !on || flag != "--keep" {
             return Err(unknown(flag));
         }
-        let hours = args.time(flag)?.as_secs_f64() / 3600.0;
+        let hours = args.time_raw(flag)?.0.as_secs_f64() / 3600.0;
         if hours > f64::from(LONGEST_HISTORY) {
             return Err(Failure::misuse(format!("--keep goes up to {}d", LONGEST_HISTORY / 24)));
         }

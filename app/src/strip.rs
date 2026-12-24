@@ -50,7 +50,6 @@ impl Strip {
             } else if ia == 0 {
                 out.extend_from_slice(&[cr, cg, cb, ca]);
             } else {
-                // Source-over composite colored marker over monochrome ink in straight RGBA.
                 let (fa, ba) = (f32::from(ca) / 255.0, f32::from(ia) / 255.0);
                 let out_a = fa + ba * (1.0 - fa);
                 let mix = |fg: u8, bg: u8| {
@@ -83,12 +82,6 @@ struct Pen<'a> {
     x: f32,
     theme: Theme,
     alpha: f32,
-}
-
-#[cfg(test)]
-#[allow(dead_code)]
-pub fn render(config: &Config, frame: &Frame) -> Strip {
-    render_fleet(config, frame, &FleetSnapshot::default())
 }
 
 pub fn render_fleet(config: &Config, local: &Frame, fleet: &FleetSnapshot) -> Strip {
@@ -652,7 +645,6 @@ mod tests {
             suggestions: Vec::new(),
         };
 
-        // Quiet item appears dimmed when offline if hide_when_offline is false.
         let cfg_show = Config {
             servers: vec![srv.clone()],
             items: vec![Item::local(Metric::Cpu, Look::Value), quiet_item.clone()],
@@ -660,7 +652,6 @@ mod tests {
         };
         let shown = render_fleet(&cfg_show, &local, &fleet);
 
-        // Quiet item stays hidden when offline if hide_when_offline is true.
         srv.hide_when_offline = true;
         let cfg_hide = Config {
             servers: vec![srv],
