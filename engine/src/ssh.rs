@@ -13,7 +13,7 @@ use crate::message::PROTOCOL;
 use crate::settings::{PRIVATE, home_dir};
 pub use crate::ssh_shared::short_reason;
 use crate::ssh_shared::{
-    INSTALL_SCRIPT, SshFailure, classify_ssh_error, login_command, probe_script, remote_spo2_script,
+    SshFailure, classify_ssh_error, install_script, login_command, probe_script, remote_spo2_script,
 };
 
 #[derive(Clone, Debug, Default, Deserialize)]
@@ -427,7 +427,7 @@ pub fn install_remote_spo2(home: &Path, target: &str, os: &str, arch: &str) -> R
     let mut cmd = ssh_base_command(home);
     cmd.arg("--")
         .arg(target)
-        .arg(login_command(INSTALL_SCRIPT))
+        .arg(login_command(&install_script(bytes.len())))
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());

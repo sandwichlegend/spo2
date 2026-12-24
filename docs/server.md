@@ -113,6 +113,8 @@ A client reaches another server by running the system's `ssh` with `BatchMode=ye
 
 The app keeps one `ssh` connection per server that has menu bar items and shares it across all of that server's items. Servers without menu bar items connect only when tested. If a login is declined or times out, automatic reconnect stops until the user clicks **Reconnect**. On sleep, network drop, server reboot, or a stalled stream, live samples clear immediately so no old reading appears as live.
 
+Installing `spo2` on a server, with history if asked, uses one `ssh` connection. The app stops it after two minutes, or when the server is tested or removed or the app quits. A copy that is cut off, from the app or the CLI, leaves the `spo2` already there in place.
+
 ## Running over SSH
 
 `spo2 run --on NAME` starts `spo2 run --stdio-v1 --report-tag TAG [...] -- COMMAND` on the server. The private `--stdio-v1` flag lets older servers reject an incompatible client before starting the command.

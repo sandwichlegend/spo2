@@ -22,7 +22,7 @@ use crate::engine::Snapshot;
 use crate::frame::{Frame, HISTORY};
 use crate::recorder::Record;
 use crate::ssh_shared::{
-    INSTALL_SCRIPT, SYSTEM_SCRIPT, SshFailure, classify_ssh_error, login_command, probe_script, remote_spo2_script,
+    SYSTEM_SCRIPT, SshFailure, classify_ssh_error, install_script, login_command, probe_script, remote_spo2_script,
     short_reason,
 };
 
@@ -33,6 +33,8 @@ const SERVER_ALIVE_COUNT_MAX: &str = "3";
 const INITIAL_BACKOFF: Duration = Duration::from_secs(1);
 const MAX_BACKOFF: Duration = Duration::from_secs(30);
 const AUTH_TIMEOUT: Duration = Duration::from_secs(25);
+/// Enough to copy the 2 MB binary at 20 KB/s.
+const INSTALL_TIMEOUT: Duration = Duration::from_secs(120);
 const PRIVATE: u32 = 0o600;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -490,54 +492,38 @@ fn locate_binary(os: &str, arch: &str, helper: Option<&Path>, home: &Path) -> Re
     Err(format!("this server runs {os} {arch}; v1 supports Apple Silicon Macs and x86-64 Linux"))
 }
 
-fn install_remote(
-    home: &Path,
-    target: &str,
-    os: &str,
-    arch: &str,
-    helper: Option<&Path>,
-    enable_history: bool,
-) -> Result<InstallReport, String> {
-    let binary = locate_binary(os, arch, helper, home)?;
-    let bytes = fs::read(&binary).map_err(|e| format!("can't read {}: {e}", binary.display()))?;
+/// Starts `ssh`, which then reads the binary from stdin. Turning history on goes in the same
+/// connection, so one process is all there is to stop.
+fn spawn_install(home: &Path, target: &str, size: usize, enable_history: bool) -> io::Result<Child> {
+    let mut script = install_script(size);
+    if enable_history {
+        script = format!("{script} && {{ {}; }}", remote_spo2_script(&["history".to_owned(), "on".to_owned()], None, false));
+    }
     let mut cmd = ssh_base_command(home);
-    cmd.arg("--")
-        .arg(target)
-        .arg(login_command(INSTALL_SCRIPT))
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-    let mut child = cmd.spawn().map_err(|e| format!("can't run ssh: {e}"))?;
-    if let Some(mut stdin) = child.stdin.take() {
-        stdin.write_all(&bytes).map_err(|e| format!("can't copy spo2 to {target}: {e}"))?;
+    cmd.arg("--").arg(target).arg(login_command(&script));
+    cmd.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn()
+}
+
+fn finish_install(mut ssh: Child, binary: &[u8]) -> Result<InstallReport, String> {
+    if let Some(mut stdin) = ssh.stdin.take() {
+        // When this fails, what `ssh` says tells why.
+        stdin.write_all(binary).ok();
     }
-    let out = child.wait_with_output().map_err(|e| format!("install failed: {e}"))?;
-    if !out.status.success() {
-        return Err(short_reason(&String::from_utf8_lossy(&out.stderr), "remote install failed"));
-    }
-    let version = String::from_utf8_lossy(&out.stdout).trim().to_owned();
+    let out = ssh.wait_with_output().map_err(|e| format!("install failed: {e}"))?;
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    // The new `spo2` says its version once in place. What follows is from turning history on.
+    let mut lines = stdout.lines().map(str::trim).skip_while(|l| !l.starts_with("spo2 "));
+    let Some(version) = lines.next() else {
+        return Err(short_reason(&stderr, "remote install failed"));
+    };
     let mut message = format!("Installed {version}.");
-    let mut power_step = None;
-    if enable_history && os.eq_ignore_ascii_case("linux") {
-        let mut hcmd = ssh_base_command(home);
-        let script = remote_spo2_script(&["history".to_owned(), "on".to_owned()], None, false);
-        hcmd.arg("--").arg(target).arg(login_command(&script));
-        if let Ok(hout) = hcmd.output() {
-            let hstdout = String::from_utf8_lossy(&hout.stdout);
-            let hstderr = String::from_utf8_lossy(&hout.stderr);
-            if hout.status.success() {
-                if let Some(step) = extract_sudo_lines(&hstdout) {
-                    power_step = Some(step);
-                }
-                if let Some(first) = hstdout.lines().map(str::trim).find(|l| !l.is_empty()) {
-                    message = format!("{message} {first}");
-                }
-            } else {
-                message = format!("{message} History setup failed: {}", short_reason(&hstderr, "systemctl failed"));
-            }
-        }
+    if !out.status.success() {
+        message = format!("{message} History setup failed: {}", short_reason(&stderr, "systemctl failed"));
+    } else if let Some(first) = lines.find(|l| !l.is_empty()) {
+        message = format!("{message} {first}");
     }
-    Ok(InstallReport { message, power_step })
+    Ok(InstallReport { message, power_step: extract_sudo_lines(&stdout) })
 }
 
 fn extract_sudo_lines(text: &str) -> Option<String> {
@@ -717,7 +703,7 @@ struct ManagedServer {
     watched: bool,
     /// Which attempt's events count. 0 when none do.
     epoch: u64,
-    /// The `ssh` of the open stream or running test.
+    /// The `ssh` of the open stream, or the running test or install.
     ssh_pid: Option<u32>,
     started_at: Option<Instant>,
     got_hello: bool,
@@ -753,7 +739,7 @@ impl ManagedServer {
         }
     }
 
-    /// Ends the stream or test. Its `ssh` still reports that it closed, which is no news by then.
+    /// Ends the stream, test or install. Its `ssh` still reports that it closed, which is no news by then.
     fn disconnect(&mut self) {
         if let Some(pid) = self.ssh_pid.take() {
             // SAFETY: terminating our own spawned ssh child process.
@@ -861,11 +847,12 @@ impl FleetManager {
             entry.watched = watched;
 
             if watched && !self.asleep {
-                let should_start = (!was_watched && !entry.state.is_user_blocked())
-                    || (was_watched && interval_changed && entry.ssh_pid.is_some())
-                    || (entry.ssh_pid.is_none()
-                        && entry.retry_at.is_none()
-                        && matches!(entry.state, ServerState::Idle));
+                let should_start = !entry.state.is_user_blocked()
+                    && (!was_watched
+                        || (interval_changed && entry.ssh_pid.is_some())
+                        || (entry.ssh_pid.is_none()
+                            && entry.retry_at.is_none()
+                            && matches!(entry.state, ServerState::Idle)));
                 if should_start {
                     self.start_stream_for(&cfg.name);
                     changed = true;
@@ -926,17 +913,30 @@ impl FleetManager {
             _ => return false,
         };
         entry.disconnect();
+        entry.note = None;
+        let started = locate_binary(&os, &arch, self.helper.as_deref(), &self.home).and_then(|path| {
+            let binary = fs::read(&path).map_err(|e| format!("can't read {}: {e}", path.display()))?;
+            let history = enable_history && os.eq_ignore_ascii_case("linux");
+            let ssh = spawn_install(&self.home, name, binary.len(), history).map_err(|e| format!("can't run ssh: {e}"))?;
+            Ok((ssh, binary))
+        });
+        let (ssh, binary) = match started {
+            Ok(started) => started,
+            Err(reason) => {
+                entry.state = ServerState::Offline { reason };
+                return true;
+            }
+        };
         self.next_epoch += 1;
         let epoch = self.next_epoch;
         entry.epoch = epoch;
+        entry.ssh_pid = Some(ssh.id());
+        entry.started_at = Some(Instant::now());
         entry.state = ServerState::Installing;
-        entry.note = None;
-        let home = self.home.clone();
-        let helper = self.helper.clone();
         let target = name.to_owned();
         let tx = self.events.clone();
         thread::spawn(move || {
-            let result = install_remote(&home, &target, &os, &arch, helper.as_deref(), enable_history);
+            let result = finish_install(ssh, &binary);
             let _ = tx.send(FleetEvent::InstallDone { name: target, epoch, result });
         });
         true
@@ -946,14 +946,15 @@ impl FleetManager {
         self.asleep = true;
         let mut changed = false;
         for entry in self.servers.values_mut() {
-            if entry.ssh_pid.is_some() || !entry.past.is_empty() {
+            // An install may go on after a short sleep. A longer one ends its connection.
+            if !entry.state.is_user_blocked() && (entry.ssh_pid.is_some() || !entry.past.is_empty()) {
                 entry.disconnect();
                 entry.retry_at = None;
-                if !entry.state.is_user_blocked() && entry.watched {
-                    entry.state = ServerState::Offline { reason: "Asleep".to_owned() };
-                } else if !entry.watched {
-                    entry.state = ServerState::Idle;
-                }
+                entry.state = if entry.watched {
+                    ServerState::Offline { reason: "Asleep".to_owned() }
+                } else {
+                    ServerState::Idle
+                };
                 changed = true;
             }
         }
@@ -1027,13 +1028,19 @@ impl FleetManager {
         let stale_limit = Duration::from_secs(u64::from(self.interval_secs.saturating_mul(3)).max(10));
         let mut retry_due = Vec::new();
         for entry in self.servers.values_mut() {
+            let installing = entry.state == ServerState::Installing;
+            let limit = if installing { INSTALL_TIMEOUT } else { AUTH_TIMEOUT };
             if entry.ssh_pid.is_some()
                 && !entry.got_hello
-                && entry.started_at.is_some_and(|at| now.saturating_duration_since(at) >= AUTH_TIMEOUT)
+                && entry.started_at.is_some_and(|at| now.saturating_duration_since(at) >= limit)
             {
                 entry.disconnect();
                 entry.retry_at = None;
-                entry.state = ServerState::AuthStopped { reason: "SSH login timed out".to_owned() };
+                entry.state = if installing {
+                    ServerState::Offline { reason: "Installing spo2 timed out".to_owned() }
+                } else {
+                    ServerState::AuthStopped { reason: "SSH login timed out".to_owned() }
+                };
                 changed = true;
                 continue;
             }
@@ -1226,6 +1233,8 @@ impl FleetManager {
             }
             FleetEvent::InstallDone { name, epoch, result } => {
                 let Some(entry) = self.servers.get_mut(&name).filter(|e| e.epoch == epoch) else { return false };
+                entry.ssh_pid = None;
+                entry.started_at = None;
                 match result {
                     Ok(report) => {
                         entry.note = Some(report.message);
@@ -1547,6 +1556,60 @@ mod tests {
 
             mgr.test_or_reconnect("box.invalid");
             assert_eq!(state(&mgr), ServerState::Connecting);
+        }
+    }
+
+    #[test]
+    fn an_install_ends_its_ssh_when_it_takes_too_long_or_the_server_or_app_goes() {
+        type Stop = fn(&mut FleetManager);
+        let ways: [(&str, Stop); 3] = [
+            ("timeout", |mgr| {
+                assert!(!mgr.tick(Instant::now() + AUTH_TIMEOUT));
+                assert!(mgr.tick(Instant::now() + INSTALL_TIMEOUT));
+                assert!(matches!(state(mgr), ServerState::Offline { .. }));
+            }),
+            ("removal", |mgr| assert!(mgr.reconcile(&Config::default()))),
+            ("quit", |mgr| mgr.shutdown()),
+        ];
+        for (way, stop) in ways {
+            let home = std::env::temp_dir().join(format!("spo2-install-{way}-{}", std::process::id()));
+            let pid_file = home.join("pid");
+            fs::create_dir_all(home.join(".ssh")).unwrap();
+            // Its ssh waits for a login that never comes.
+            let proxy = format!("ProxyCommand sh -c 'echo $PPID > \"{}\"; exec cat >/dev/null'\n", pid_file.display());
+            fs::write(home.join(".ssh/config"), proxy).unwrap();
+            let binary = home.join("spo2");
+            fs::write(&binary, vec![0; 1 << 20]).unwrap();
+            let mut config = Config::default();
+            config.servers.push(crate::config::ServerConfig::new("box.invalid"));
+            let (tx, events) = std::sync::mpsc::channel();
+            let mut mgr = FleetManager::new(home.clone(), Some(binary), tx, &config);
+            mgr.servers.get_mut("box.invalid").unwrap().state =
+                ServerState::MissingSpo2 { os: "Darwin".into(), arch: "arm64".into() };
+            assert!(mgr.install_spo2("box.invalid", false));
+            let began = Instant::now();
+            let ssh: i32 = loop {
+                if let Ok(pid) = fs::read_to_string(&pid_file).unwrap_or_default().trim().parse() {
+                    break pid;
+                }
+                assert!(began.elapsed() < Duration::from_secs(5), "{way}: ssh never started");
+                thread::sleep(Duration::from_millis(20));
+            };
+            // An interval change restarts streams, and sleep ends them. Neither is about an install.
+            mgr.servers.get_mut("box.invalid").unwrap().watched = true;
+            add_item(&mut config);
+            config.interval_secs += 1;
+            mgr.reconcile(&config);
+            mgr.on_sleep();
+            mgr.on_wake();
+            assert_eq!(state(&mgr), ServerState::Installing);
+
+            stop(&mut mgr);
+            // The install reports back only once its ssh is gone, sooner than ssh gives up by itself.
+            assert!(events.recv_timeout(Duration::from_secs(3)).is_ok(), "{way}: ssh is still running");
+            // SAFETY: signal 0 only checks that the process exists.
+            assert_ne!(unsafe { libc::kill(ssh, 0) }, 0, "{way}");
+            fs::remove_dir_all(&home).unwrap();
         }
     }
 

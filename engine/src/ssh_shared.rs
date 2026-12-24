@@ -1,11 +1,19 @@
 //! The scripts sent over SSH, and how to read what went wrong. The app compiles this file too.
 
-/// Copies the new `spo2` from stdin into place.
-pub const INSTALL_SCRIPT: &str = "mkdir -p \"$HOME/.local/bin\" && \
-cat > \"$HOME/.local/bin/spo2.part\" && \
-chmod 0755 \"$HOME/.local/bin/spo2.part\" && \
-mv -f \"$HOME/.local/bin/spo2.part\" \"$HOME/.local/bin/spo2\" && \
-\"$HOME/.local/bin/spo2\" --version";
+/// Copies the new `spo2` of `size` bytes from stdin into place. A lost connection ends stdin just as
+/// the end of the file does, so only the size tells that all of it came. Each copy has its own file,
+/// as one cut off here may still be writing there when the next starts.
+pub fn install_script(size: usize) -> String {
+    format!(r#"dir="$HOME/.local/bin"
+part="$dir/spo2.part.$$"
+mkdir -p "$dir" &&
+cat > "$part" &&
+[ $(wc -c < "$part") -eq {size} ] &&
+chmod 0755 "$part" &&
+version=$("$part" --version) &&
+mv -f "$part" "$dir/spo2" || {{ rm -f "$part"; exit 1; }}
+printf '%s\n' "$version""#)
+}
 
 /// Prints the system and its processor, tab-separated.
 pub const SYSTEM_SCRIPT: &str = "printf '__SPO2_SYS__\\t%s\\t%s\\n' \"$(uname -s)\" \"$(uname -m)\"; ";
@@ -145,8 +153,10 @@ pub fn short_reason(stderr: &str, fallback: &str) -> String {
 
 #[cfg(test)]
 mod tests {
+    use std::fs;
+    use std::io::Write;
     use std::path::Path;
-    use std::process::Command;
+    use std::process::{Command, Stdio};
 
     use super::*;
 
@@ -170,6 +180,31 @@ mod tests {
             let out = Command::new(path).arg("-c").arg(&command).output().unwrap();
             assert_eq!(String::from_utf8_lossy(&out.stdout), wanted, "{shell}: {}", String::from_utf8_lossy(&out.stderr));
         }
+    }
+
+    #[test]
+    fn a_copy_that_is_cut_off_leaves_the_old_spo2_in_place() {
+        let home = std::env::temp_dir().join(format!("spo2 install {}", std::process::id()));
+        let bin = home.join(".local/bin");
+        fs::create_dir_all(&bin).unwrap();
+        fs::write(bin.join("spo2"), "old").unwrap();
+        let new = "#!/bin/sh\necho spo2 9.9.9\n";
+        let copy = |sent: &str| {
+            let mut sh = Command::new("sh")
+                .args(["-c", &login_command(&install_script(new.len()))])
+                .env("HOME", &home)
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .spawn()
+                .unwrap();
+            sh.stdin.take().unwrap().write_all(sent.as_bytes()).unwrap();
+            let out = sh.wait_with_output().unwrap();
+            let files = fs::read_dir(&bin).unwrap().count();
+            (out.status.success(), String::from_utf8(out.stdout).unwrap(), fs::read_to_string(bin.join("spo2")).unwrap(), files)
+        };
+        assert_eq!(copy(&new[..20]), (false, String::new(), "old".to_owned(), 1));
+        assert_eq!(copy(new), (true, "spo2 9.9.9\n".to_owned(), new.to_owned(), 1));
+        fs::remove_dir_all(&home).unwrap();
     }
 
     #[test]
