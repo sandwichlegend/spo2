@@ -135,3 +135,22 @@ pub fn new_state() -> State {
         marks: [TaskMark { pid: 0, pad: 0, start: 0, ticks: 0 }; 4096],
     }
 }
+
+/// Every reading missing.
+pub fn empty_snapshot() -> Snapshot {
+    let none: f32 = std.f32.NAN
+    let task: Task = Task { pid: 0, cpu: 0.0, memory: 0, name: [0u8; 40] }
+    Snapshot {
+        cpu_usage: none, cpu_user: none, cpu_system: none, load: [none; 3],
+        core_count: 0, cores: [Core { kind: 0, usage: none, mhz: none }; 64],
+        gpu_usage: none, gpu_mhz: none, cpu_temp: none, gpu_temp: none, fan_count: 0, fan_rpm: [none; 8],
+        system_watts: none, cpu_watts: none, gpu_watts: none,
+        net_down: none, net_up: none, disk_read: none, disk_write: none,
+        battery_present: 0, battery_percent: none, battery_health: none, battery_watts: none,
+        battery_cycles: 0, battery_charging: 0, battery_minutes: 0,
+        memory_pressure: 0, top_cpu_count: 0, top_memory_count: 0,
+        gpu_memory: 0, memory_total: 0, memory_used: 0, memory_app: 0, memory_wired: 0, memory_compressed: 0,
+        memory_cached: 0, swap_total: 0, swap_used: 0, disk_total: 0, disk_free: 0, uptime_secs: 0, task_total: 0,
+        top_cpu: [task; 12], top_memory: [task; 12],
+    }
+}

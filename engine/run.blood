@@ -108,7 +108,7 @@ priv fn parse_run_options(list: Vec<str>) -> RunOptions fails { Failure } {
     RunOptions { runs, warmup, timeout_ns, report, command: cmd }
 }
 
-pub fn run_cmd(args: Vec<str>) -> u8 needs { std.sys.Host, std.os.Libc, Proc, Kernel } fails { Failure } {
+pub fn run_cmd(args: Vec<str>) -> u8 needs { std.sys.Host, std.os.Libc, Machine, Posix } fails { Failure } {
     // Here 2 could be the command's own exit code.
     let options: RunOptions = try {
         parse_run_options(args)?
@@ -123,7 +123,7 @@ pub fn run_cmd(args: Vec<str>) -> u8 needs { std.sys.Host, std.os.Libc, Proc, Ke
     }
     let st: State = new_state()
     let init_snap: Snapshot = empty_snapshot()
-    sample(mut st, mut init_snap, false)
+    Machine.sample(mut st, mut init_snap, false)
     let code: i32 = 0
     let total_turns: u32 = options.warmup + options.runs
     for turn in 0..total_turns {
@@ -189,10 +189,10 @@ priv fn spawn_code(kind: std.sys.IoKind) -> u8 {
     }
 }
 
-priv fn measure(options: RunOptions, mut st: State) -> Cost needs { std.sys.Host, std.os.Libc, Proc, Kernel } fails { Failure } {
-    let before: Vec<Process> = process_all()
+priv fn measure(options: RunOptions, mut st: State) -> Cost needs { std.sys.Host, std.os.Libc, Machine, Posix } fails { Failure } {
+    let before: Vec<Process> = Machine.processes()
     let start: Snapshot = empty_snapshot()
-    sample(mut st, mut start, false)
+    Machine.sample(mut st, mut start, false)
     let mac: Meanwhile = Meanwhile {
         secs: 0.0,
         core_secs: 0.0,
@@ -239,9 +239,7 @@ priv fn measure(options: RunOptions, mut st: State) -> Cost needs { std.sys.Host
         }
     }
     let pid: i32 = pid_u32.to_i32()
-    Proc.forward_signals(pid)
-    let kq: i32 = Proc.watch_exit(pid)
-    defer Proc.unwatch_exit(kq)
+    let watch: Running = Machine.watch(pid)
 
     let tree: Tree = Tree.new(pid)
     let samples: u32 = 0
@@ -252,17 +250,17 @@ priv fn measure(options: RunOptions, mut st: State) -> Cost needs { std.sys.Host
     while true {
         // Closest together at first, to catch what a script starts and lets go of.
         let pause_ns: u64 = if samples < 10 { 5_000_000 } else if samples < 50 { 50_000_000 } else { 200_000_000 }
-        if Proc.poll_exit(kq, pid, pause_ns) {
+        if Machine.exited(mut watch, pause_ns) {
             ended = std.sys.Clock.now()
             break
         }
-        tree.update(process_all())
+        tree.update(Machine.processes())
         samples += 1
         let now: u64 = std.sys.Clock.now()
         let since_sample: u64 = advance(now, sampled)
         if since_sample >= 1_000_000_000 {
             let snap: Snapshot = empty_snapshot()
-            sample(mut st, mut snap, false)
+            Machine.sample(mut st, mut snap, false)
             mac.add(snap, since_sample.to_f64() / 1_000_000_000.0)
             sampled = std.sys.Clock.now()
         }
@@ -282,20 +280,20 @@ priv fn measure(options: RunOptions, mut st: State) -> Cost needs { std.sys.Host
         }
     }
     tree.finish_root()
-    let after: Vec<Process> = process_all()
+    let after: Vec<Process> = Machine.processes()
     // Too short a stretch says nothing about a rate.
     let tail_ns: u64 = advance(std.sys.Clock.now(), sampled)
     if tail_ns >= 200_000_000 {
         let snap: Snapshot = empty_snapshot()
-        sample(mut st, mut snap, false)
+        Machine.sample(mut st, mut snap, false)
         mac.add(snap, tail_ns.to_f64() / 1_000_000_000.0)
     }
-    let cpu_ns: u64 = 0
-    let largest: u64 = 0
-    let status: i32 = Proc.reap(pid, mut cpu_ns, mut largest)
+    let end: Ended = Machine.reap(mut watch)
+    let status: i32 = end.status
+    let largest: u64 = end.largest
 
     let wall: f64 = advance(ended, began).to_f64() / 1_000_000_000.0
-    let cpu: f64 = cpu_ns.to_f64() / 1_000_000_000.0
+    let cpu: f64 = end.cpu_ns.to_f64() / 1_000_000_000.0
     let left: Vec<Left> = leftovers(mut tree, pid)
     // Those left behind are still going, so what they used isn't in the exact figure.
     let behind: f64 = 0.0
@@ -312,7 +310,7 @@ priv fn measure(options: RunOptions, mut st: State) -> Cost needs { std.sys.Host
         other == pid || other == my_pid || tree.ever(other)
     })
     let measured: bool = mac.secs > 0.0
-    let signalled: bool = Proc.signalled() != 0
+    let signalled: bool = watch.received != 0
     let cut_short: Option<str> = if timed_out is .Some(_) {
         .Some("timeout")
     } else if signalled || status > 128 {
@@ -361,16 +359,16 @@ priv fn measure(options: RunOptions, mut st: State) -> Cost needs { std.sys.Host
     }
 }
 
-priv fn end_tree(tree: Tree, sig: i32) needs { Proc } {
-    for p in tree.alive_list() { let _ = Proc.kill(p.pid, sig) }
+priv fn end_tree(tree: Tree, sig: i32) needs { Posix } {
+    for p in tree.alive_list() { let _ = Posix.kill(p.pid, sig) }
 }
 
-priv fn leftovers(mut tree: Tree, root: i32) -> Vec<Left> needs { std.sys.Clock, Proc } {
-    tree.update(process_all())
+priv fn leftovers(mut tree: Tree, root: i32) -> Vec<Left> needs { std.sys.Clock, Machine } {
+    tree.update(Machine.processes())
     if has_other_alive(tree, root) {
         // Give those already on their way out a moment to go.
         std.sys.Clock.sleep(std.time.millis(100))
-        tree.update(process_all())
+        tree.update(Machine.processes())
     }
     let out: Vec<Left> = []
     for p in tree.alive_list() {

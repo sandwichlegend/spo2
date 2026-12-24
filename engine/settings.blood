@@ -1,9 +1,7 @@
-/// The settings the server and `spo2 history` read from `config.json`, paths under `HOME`,
-/// the login agent plist, and locale time formatting.
+/// The settings the server and `spo2 history` read from `config.json`, and paths under `HOME`.
 namespace engine
 
 priv const LONGEST_HISTORY: u32 = 30 * 24
-priv const LOGIN_LABEL: str = "dev.spo2.server"
 
 @derive(Copy, Eq)
 priv struct Settings {
@@ -19,11 +17,7 @@ priv struct RawSettings {
     history_hours: u32 = 24
 }
 
-priv fn data_dir(home: str) -> str { std.path.join(home, "Library/Application Support/SpO2") }
-
-priv fn config_path(home: str) -> str { std.path.join(data_dir(home), "config.json") }
-
-priv fn login_agent_path(home: str) -> str { std.path.join(home, "Library/LaunchAgents/$LOGIN_LABEL.plist") }
+priv fn config_path(home: str) -> str needs { Machine } { std.path.join(Machine.data_dir(home), "config.json") }
 
 priv fn home_dir() -> str needs { std.sys.Env } { std.sys.Env.var("HOME") ?? "" }
 
@@ -64,54 +58,6 @@ priv fn load_settings(path: str) -> Settings needs { std.sys.Fs } {
     parse_settings(text)
 }
 
-priv fn xml_escape(s: str) -> str {
-    let out = std.bytes.Bytes.with_capacity(s.len())
-    for i in 0..s.len() {
-        let b = s.byte(i)
-        if b == '&' { out.push_str("&amp;") }
-        else if b == '<' { out.push_str("&lt;") }
-        else if b == '>' { out.push_str("&gt;") }
-        else { out.push_byte(b) }
-    }
-    out.to_str() ?? ""
-}
-
-priv fn login_agent_plist(exe: str) -> str {
-    let escaped = xml_escape(exe)
-    "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n<plist version=\"1.0\">\n<dict>\n\t<key>Label</key>\n\t<string>$LOGIN_LABEL</string>\n\t<key>ProgramArguments</key>\n\t<array>\n\t\t<string>$escaped</string>\n\t\t<string>serve</string>\n\t</array>\n\t<key>RunAtLoad</key>\n\t<true/>\n\t<key>KeepAlive</key>\n\t<dict>\n\t\t<key>SuccessfulExit</key>\n\t\t<false/>\n\t</dict>\n</dict>\n</plist>\n"
-}
-
-/// Keeps `~/Library/LaunchAgents/dev.spo2.server.plist` in sync with `save_history` and `exe`.
-/// Never calls `launchctl`.
-priv fn sync_login_agent(home: str, exe: str, save_history: bool) needs { std.sys.Fs, std.sys.Stdio } {
-    let path = login_agent_path(home)
-    if !save_history {
-        remove_if_exists(path) catch {
-            std.sys.IoError { .. } => std.sys.Stdio.eprintln("spo2: can't remove login agent $path"),
-        }
-        return
-    }
-    let want = login_agent_plist(exe)
-    if read_optional_text(path) is .Some(text) && text == want { return }
-    try {
-        if (try std.path.parent(path)).ok() is .Some(dir) { std.sys.Fs.make_dir_all(dir)? }
-        std.sys.Fs.write_atomic(path, std.bytes.of_str(want).view_of())?
-    } catch {
-        std.sys.IoError { kind: _, path: p } => std.sys.Stdio.eprintln("spo2: can't write login agent $p"),
-    }
-}
-
-/// The time of day at `unix_secs` in the user's locale, with a relative date for other days.
-priv fn short_time(unix_secs: u64) -> str needs { Kernel } {
-    let buf: [u8; 64] = [0u8; 64]
-    shim_short_time(unix_secs.to_f64(), mut buf)
-    let end: u64 = 0
-    while end < 64 && buf[end] != 0 { end += 1 }
-    let raw = std.text.from_utf8_lossy(buf[0..end])
-    // macOS puts a narrow no-break space (U+202F) before "PM".
-    raw.replace(std.text.from_utf8_lossy([226u8, 128u8, 175u8]), " ")
-}
-
 test "settings clamp and ignore unknown fields" {
     let s = parse_settings("{\"theme\":\"glass\",\"interval_secs\":0,\"save_history\":true,\"history_hours\":9999}")
     assert s.interval_secs == 1
@@ -125,12 +71,4 @@ test "settings clamp and ignore unknown fields" {
     assert bad == Settings {}
     let wrong = parse_settings("{\"interval_secs\":\"two\"}")
     assert wrong == Settings {}
-}
-
-test "short_time formats unix timestamps without U+202F" {
-    provide { Kernel } {
-        let s = short_time(1700000000)
-        assert s.len() > 0
-        assert !s.contains(std.text.from_utf8_lossy([226u8, 128u8, 175u8]))
-    }
 }

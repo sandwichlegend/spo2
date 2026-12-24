@@ -13,34 +13,8 @@ pub struct Process {
     pub name: [u8; 32]
 }
 
-pub shareable extern service Proc {
-    pub fn find_raw(pid: i32, @ptr mut out: [Process]) -> bool = "spo2_process";
-    pub fn list_raw(mut out: [Process]) -> u64 = "spo2_processes";
-    pub fn forward_signals(pid: i32) = "spo2_forward_signals";
-    pub fn signalled() -> i32 = "spo2_signalled";
-    pub fn watch_exit(pid: i32) -> i32 = "spo2_watch_exit";
-    pub fn poll_exit(kq: i32, pid: i32, timeout_ns: u64) -> bool = "spo2_poll_exit";
-    pub fn unwatch_exit(kq: i32) = "spo2_unwatch_exit";
-    pub fn reap(pid: i32, mut cpu_ns: u64, mut largest: u64) -> i32 = "spo2_reap";
-    pub fn kill(pid: i32, sig: i32) -> i32 = "kill";
-    pub fn signal(sig: i32, handler: u64) -> u64 = "signal";
-}
-
 pub fn empty_process() -> Process {
     Process { pid: 0, parent: 0, start: 0, cpu_ns: 0, memory: 0, energy_nj: 0, name: [0u8; 32] }
-}
-
-pub fn process_find(pid: i32) -> Option<Process> needs { Proc } {
-    let out: [Process; 1] = [empty_process()]
-    if Proc.find_raw(pid, mut out) { .Some(out[0].clone()) } else { .None }
-}
-
-/// Every process macOS lets this user inspect.
-pub fn process_all() -> Vec<Process> needs { Proc } {
-    let all: Vec<Process> = Vec.with_capacity(8192)
-    for _ in 0..8192u64 { all.push(empty_process()) }
-    let count: u64 = Proc.list_raw(mut all)
-    all.slice(0, std.num.min(count, all.len()))
 }
 
 pub fn c_name(bytes: [u8], pid: i32) -> str {
@@ -145,8 +119,8 @@ pub fn Tree.update(mut t: Tree, all: [Process]) {
 }
 
 /// Takes the last word on the root, which can be read until it is reaped.
-pub fn Tree.finish_root(mut t: Tree) needs { Proc } {
-    if process_find(t.root) is .Some(p) {
+pub fn Tree.finish_root(mut t: Tree) needs { Machine } {
+    if Machine.process(t.root) is .Some(p) {
         let key: ProcKey = ProcKey { pid: p.pid, start: p.start }
         if t.seen.lookup(key) is .Some(old) {
             // Its name is gone by now.
