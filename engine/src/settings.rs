@@ -1,6 +1,6 @@
 //! The settings the server and `spo2 history` read from `config.json`, and small file helpers.
 
-use std::fs::{self, OpenOptions};
+use std::fs::{self, File, OpenOptions};
 use std::io::{self, Write};
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
@@ -62,6 +62,17 @@ pub fn remove_if_exists(path: &Path) -> io::Result<()> {
         Err(e) if e.kind() != io::ErrorKind::NotFound => Err(e),
         _ => Ok(()),
     }
+}
+
+/// Held while `config.json` is read, changed and written. The app holds the same lock.
+pub fn lock_config(home: &Path) -> io::Result<File> {
+    let path = config_path(home).with_extension("lock");
+    if let Some(folder) = path.parent() {
+        fs::create_dir_all(folder)?;
+    }
+    let file = OpenOptions::new().append(true).create(true).mode(PRIVATE).open(path)?;
+    file.lock()?;
+    Ok(file)
 }
 
 /// Writes a file beside `path` and renames it into place, so a reader never sees half of one.

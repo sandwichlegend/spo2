@@ -337,7 +337,7 @@ mod tests {
     }
 
     fn saved(inbox: &Receiver<Command>) -> Vec<(Metric, Look, bool)> {
-        let Some(Command::Configure(config)) = inbox.try_iter().last() else { panic!("nothing was sent to save") };
+        let Some(Command::Configure { after: config, .. }) = inbox.try_iter().last() else { panic!("nothing was sent to save") };
         config.items.iter().map(|i| (i.metric, i.look, i.quiet)).collect()
     }
 
@@ -469,7 +469,7 @@ mod tests {
         let mut saw_test = false;
         for cmd in inbox.try_iter() {
             match cmd {
-                Command::Configure(c) => {
+                Command::Configure { after: c, .. } => {
                     assert_eq!(c.servers.len(), 1);
                     assert_eq!(c.servers[0].name, "prod");
                     assert_eq!(c.servers[0].marker.label, "prod");
@@ -484,7 +484,7 @@ mod tests {
         click(&mut rt, "server-prod/marker-editor/icon-row/icons/Cloud");
         click(&mut rt, "server-prod/marker-editor/color-row/colors/Orange");
         click(&mut rt, "server-prod/hide-offline-row/hide-when-offline");
-        let Some(Command::Configure(cfg)) = inbox.try_iter().last() else { panic!("expected configure") };
+        let Some(Command::Configure { after: cfg, .. }) = inbox.try_iter().last() else { panic!("expected configure") };
         assert_eq!(cfg.servers[0].marker.icon, MarkerIcon::Cloud);
         assert_eq!(cfg.servers[0].marker.color, Some(MarkerColor::Orange));
         assert!(cfg.servers[0].hide_when_offline);
@@ -534,7 +534,7 @@ mod tests {
         ));
 
         click(&mut rt, "server-prod/top/actions/remove");
-        let Some(Command::Configure(cfg)) = inbox.try_iter().last() else { panic!("expected configure") };
+        let Some(Command::Configure { after: cfg, .. }) = inbox.try_iter().last() else { panic!("expected configure") };
         assert!(cfg.servers.is_empty());
     }
 
@@ -554,15 +554,30 @@ mod tests {
 
         click(&mut rt, "adding/add-server-target/target-prod");
         click(&mut rt, "adding/add/CPU");
-        let Some(Command::Configure(cfg)) = inbox.try_iter().last() else { panic!("expected configure") };
+        let Some(Command::Configure { after: cfg, .. }) = inbox.try_iter().last() else { panic!("expected configure") };
         let added = cfg.items.last().unwrap();
         assert_eq!(added.server.as_deref(), Some("prod"));
         assert!(added.marker.icon && added.marker.label && added.marker.color);
 
         click(&mut rt, "inspector/marker-parts/marker-label/marker-label-sw");
         click(&mut rt, "inspector/marker-parts/marker-color/marker-color-sw");
-        let Some(Command::Configure(cfg)) = inbox.try_iter().last() else { panic!("expected configure") };
+        let Some(Command::Configure { after: cfg, .. }) = inbox.try_iter().last() else { panic!("expected configure") };
         let updated = cfg.items.last().unwrap();
         assert!(updated.marker.icon && !updated.marker.label && !updated.marker.color);
+    }
+    #[test]
+    fn a_label_changed_elsewhere_reaches_its_field_unless_the_user_is_typing() {
+        use crate::config::ServerConfig;
+
+        let mut ui = Ui::new(Config { servers: vec![ServerConfig::new("box")], ..Config::default() }, channel().0, |_| {});
+        let renamed = |ui: &mut Ui, label: &str| {
+            let mut config = ui.config.clone();
+            config.servers[0].marker.label = label.into();
+            ui.configure(config);
+            ui.label_edits["box"].text.to_string()
+        };
+        assert_eq!(renamed(&mut ui, "web"), "web");
+        ui.label_edits.insert("box".into(), rune::TextEdit::new("half typ"));
+        assert_eq!(renamed(&mut ui, "db"), "half typ");
     }
 }

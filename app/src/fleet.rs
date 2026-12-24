@@ -359,12 +359,16 @@ pub fn trust_host_key(known_hosts: &Path, key_lines: &[String]) -> io::Result<()
     file.write_all(add.as_bytes())
 }
 
-pub fn probe(home: &Path, target: &str) -> ProbeOutcome {
+fn spawn_probe(home: &Path, target: &str) -> io::Result<Child> {
     let mut cmd = ssh_base_command(home);
     cmd.arg("--").arg(target).arg(login_command(&probe_script()));
-    let out = match cmd.output() {
+    cmd.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn()
+}
+
+fn read_probe(home: &Path, target: &str, ssh: Child) -> ProbeOutcome {
+    let out = match ssh.wait_with_output() {
         Ok(out) => out,
-        Err(e) => return ProbeOutcome::Unreachable(format!("can't run ssh: {e}")),
+        Err(e) => return ProbeOutcome::Unreachable(format!("can't read from ssh: {e}")),
     };
     let stdout = String::from_utf8_lossy(&out.stdout);
     let stderr = String::from_utf8_lossy(&out.stderr);
@@ -711,8 +715,10 @@ fn is_link_local(ip: IpAddr) -> bool {
 struct ManagedServer {
     name: String,
     watched: bool,
+    /// Which attempt's events count. 0 when none do.
     epoch: u64,
-    stream_pid: Option<u32>,
+    /// The `ssh` of the open stream or running test.
+    ssh_pid: Option<u32>,
     started_at: Option<Instant>,
     got_hello: bool,
     last_sample_at: Option<Instant>,
@@ -732,7 +738,7 @@ impl ManagedServer {
             name,
             watched,
             epoch: 0,
-            stream_pid: None,
+            ssh_pid: None,
             started_at: None,
             got_hello: false,
             last_sample_at: None,
@@ -747,11 +753,13 @@ impl ManagedServer {
         }
     }
 
-    fn stop_stream(&mut self) {
-        if let Some(pid) = self.stream_pid.take() {
+    /// Ends the stream or test. Its `ssh` still reports that it closed, which is no news by then.
+    fn disconnect(&mut self) {
+        if let Some(pid) = self.ssh_pid.take() {
             // SAFETY: terminating our own spawned ssh child process.
             unsafe { libc::kill(pid as i32, libc::SIGTERM) };
         }
+        self.epoch = 0;
         self.started_at = None;
         self.got_hello = false;
         self.last_sample_at = None;
@@ -837,7 +845,7 @@ impl FleetManager {
             .collect();
         for name in gone {
             if let Some(mut s) = self.servers.remove(&name) {
-                s.stop_stream();
+                s.disconnect();
                 changed = true;
             }
         }
@@ -853,10 +861,9 @@ impl FleetManager {
             entry.watched = watched;
 
             if watched && !self.asleep {
-                let should_start = (!was_watched
-                    && matches!(entry.state, ServerState::Idle | ServerState::Offline { .. }))
-                    || (was_watched && interval_changed && entry.stream_pid.is_some())
-                    || (entry.stream_pid.is_none()
+                let should_start = (!was_watched && !entry.state.is_user_blocked())
+                    || (was_watched && interval_changed && entry.ssh_pid.is_some())
+                    || (entry.ssh_pid.is_none()
                         && entry.retry_at.is_none()
                         && matches!(entry.state, ServerState::Idle));
                 if should_start {
@@ -864,9 +871,9 @@ impl FleetManager {
                     changed = true;
                 }
             } else if !watched && was_watched {
-                entry.stop_stream();
                 entry.retry_at = None;
-                if matches!(entry.state, ServerState::Online | ServerState::Connecting | ServerState::Offline { .. }) {
+                if !entry.state.is_user_blocked() {
+                    entry.disconnect();
                     entry.state = ServerState::Idle;
                 }
                 changed = true;
@@ -918,7 +925,7 @@ impl FleetManager {
             _ if !entry.os.is_empty() => (entry.os.clone(), entry.arch.clone()),
             _ => return false,
         };
-        entry.stop_stream();
+        entry.disconnect();
         self.next_epoch += 1;
         let epoch = self.next_epoch;
         entry.epoch = epoch;
@@ -939,12 +946,12 @@ impl FleetManager {
         self.asleep = true;
         let mut changed = false;
         for entry in self.servers.values_mut() {
-            if entry.stream_pid.is_some() || !entry.past.is_empty() {
-                entry.stop_stream();
+            if entry.ssh_pid.is_some() || !entry.past.is_empty() {
+                entry.disconnect();
                 entry.retry_at = None;
                 if !entry.state.is_user_blocked() && entry.watched {
                     entry.state = ServerState::Offline { reason: "Asleep".to_owned() };
-                } else if !entry.watched && entry.state.is_online() {
+                } else if !entry.watched {
                     entry.state = ServerState::Idle;
                 }
                 changed = true;
@@ -961,7 +968,7 @@ impl FleetManager {
             .values_mut()
             .filter(|e| e.watched && !e.state.is_user_blocked())
             .map(|e| {
-                e.stop_stream();
+                e.disconnect();
                 e.backoff = INITIAL_BACKOFF;
                 e.retry_at = None;
                 e.name.clone()
@@ -983,7 +990,7 @@ impl FleetManager {
         if !up {
             for entry in self.servers.values_mut() {
                 if entry.watched && !entry.state.is_user_blocked() {
-                    entry.stop_stream();
+                    entry.disconnect();
                     entry.retry_at = None;
                     entry.state = ServerState::Offline { reason: "Network offline".to_owned() };
                     changed = true;
@@ -997,7 +1004,7 @@ impl FleetManager {
             .filter(|e| {
                 e.watched
                     && !e.state.is_user_blocked()
-                    && (e.stream_pid.is_none() || matches!(e.state, ServerState::Offline { .. } | ServerState::Idle))
+                    && (e.ssh_pid.is_none() || matches!(e.state, ServerState::Offline { .. } | ServerState::Idle))
             })
             .map(|e| {
                 e.backoff = INITIAL_BACKOFF;
@@ -1020,30 +1027,34 @@ impl FleetManager {
         let stale_limit = Duration::from_secs(u64::from(self.interval_secs.saturating_mul(3)).max(10));
         let mut retry_due = Vec::new();
         for entry in self.servers.values_mut() {
-            if entry.stream_pid.is_some()
+            if entry.ssh_pid.is_some()
                 && !entry.got_hello
                 && entry.started_at.is_some_and(|at| now.saturating_duration_since(at) >= AUTH_TIMEOUT)
             {
-                entry.stop_stream();
+                entry.disconnect();
                 entry.retry_at = None;
                 entry.state = ServerState::AuthStopped { reason: "SSH login timed out".to_owned() };
                 changed = true;
                 continue;
             }
-            if entry.stream_pid.is_some()
-                && entry.state.is_online()
+            if entry.state.is_online()
                 && entry.last_sample_at.is_some_and(|at| now.saturating_duration_since(at) >= stale_limit)
             {
-                entry.stop_stream();
-                entry.state = ServerState::Offline { reason: "Connection stalled".to_owned() };
-                entry.retry_at = Some(now + entry.backoff);
-                entry.backoff = (entry.backoff * 2).min(MAX_BACKOFF);
+                entry.disconnect();
+                if entry.watched {
+                    entry.state = ServerState::Offline { reason: "Connection stalled".to_owned() };
+                    entry.retry_at = Some(now + entry.backoff);
+                    entry.backoff = (entry.backoff * 2).min(MAX_BACKOFF);
+                } else {
+                    // A test reads once and leaves no connection to renew it.
+                    entry.state = ServerState::Idle;
+                }
                 changed = true;
                 continue;
             }
             if entry.watched
                 && self.network_up
-                && entry.stream_pid.is_none()
+                && entry.ssh_pid.is_none()
                 && !entry.state.is_user_blocked()
                 && entry.retry_at.is_some_and(|at| now >= at)
             {
@@ -1075,7 +1086,7 @@ impl FleetManager {
                 }
                 if let Err((update_remote, reason)) = check_protocol(protocol, &name) {
                     let (os, arch) = (entry.os.clone(), entry.arch.clone());
-                    entry.stop_stream();
+                    entry.disconnect();
                     entry.retry_at = None;
                     entry.state = ServerState::VersionMismatch { os, arch, update_remote, reason };
                     return true;
@@ -1101,7 +1112,7 @@ impl FleetManager {
             FleetEvent::StreamClosed { name, epoch, code, stderr } => {
                 let Some(entry) = self.servers.get_mut(&name).filter(|e| e.epoch == epoch) else { return false };
                 let was_hello = entry.got_hello;
-                entry.stream_pid = None;
+                entry.ssh_pid = None;
                 entry.started_at = None;
                 entry.got_hello = false;
                 entry.last_sample_at = None;
@@ -1181,7 +1192,8 @@ impl FleetManager {
             }
             FleetEvent::ProbeDone { name, epoch, outcome } => {
                 let Some(entry) = self.servers.get_mut(&name).filter(|e| e.epoch == epoch) else { return false };
-                entry.past.clear();
+                entry.ssh_pid = None;
+                entry.started_at = None;
                 match outcome {
                     ProbeOutcome::Ready { os, arch, version, outdated, power_step, sample } => {
                         (entry.os, entry.arch) = (os, arch);
@@ -1189,6 +1201,7 @@ impl FleetManager {
                         entry.note = outdated.then(|| format!("spo2 {version} on {name} is older than this app."));
                         if let Some(s) = sample {
                             entry.past.push_back(Arc::from(s));
+                            entry.last_sample_at = Some(Instant::now());
                             entry.state = ServerState::Online;
                         } else {
                             entry.state = ServerState::Offline { reason: "No reading received".to_owned() };
@@ -1236,7 +1249,7 @@ impl FleetManager {
 
     pub fn shutdown(&mut self) {
         for entry in self.servers.values_mut() {
-            entry.stop_stream();
+            entry.disconnect();
         }
     }
 
@@ -1250,23 +1263,32 @@ impl FleetManager {
 
     fn start_probe_for(&mut self, name: &str) {
         let Some(entry) = self.servers.get_mut(name) else { return };
-        entry.stop_stream();
+        entry.disconnect();
         self.next_epoch += 1;
         let epoch = self.next_epoch;
         entry.epoch = epoch;
+        let ssh = match spawn_probe(&self.home, name) {
+            Ok(ssh) => ssh,
+            Err(e) => {
+                entry.state = ServerState::Offline { reason: format!("can't run ssh: {e}") };
+                return;
+            }
+        };
+        entry.ssh_pid = Some(ssh.id());
+        entry.started_at = Some(Instant::now());
         entry.state = ServerState::Connecting;
         let home = self.home.clone();
         let target = name.to_owned();
         let tx = self.events.clone();
         thread::spawn(move || {
-            let outcome = probe(&home, &target);
+            let outcome = read_probe(&home, &target, ssh);
             let _ = tx.send(FleetEvent::ProbeDone { name: target, epoch, outcome });
         });
     }
 
     fn start_stream_for(&mut self, name: &str) {
         let Some(entry) = self.servers.get_mut(name) else { return };
-        entry.stop_stream();
+        entry.disconnect();
         self.next_epoch += 1;
         let epoch = self.next_epoch;
         entry.epoch = epoch;
@@ -1286,7 +1308,7 @@ impl FleetManager {
             .stderr(Stdio::piped());
         match cmd.spawn() {
             Ok(child) => {
-                entry.stream_pid = Some(child.id());
+                entry.ssh_pid = Some(child.id());
                 spawn_stream_reader(name.to_owned(), epoch, child, self.events.clone());
             }
             Err(e) => {
@@ -1445,5 +1467,110 @@ mod tests {
         assert!(mgr.on_sleep());
         assert!(mgr.snapshot().online_frame("prod").is_none());
         assert!(matches!(mgr.servers["prod"].state, ServerState::Offline { .. }));
+    }
+
+    /// A name that never resolves, with a menu bar item reading from it or not.
+    fn one_server(watched: bool) -> (FleetManager, Config) {
+        let mut config = Config::default();
+        config.servers.push(crate::config::ServerConfig::new("box.invalid"));
+        if watched {
+            add_item(&mut config);
+        }
+        let mgr = FleetManager::new(std::env::temp_dir(), None, std::sync::mpsc::channel().0, &config);
+        (mgr, config)
+    }
+
+    fn add_item(config: &mut Config) {
+        let (metric, look) = (crate::config::Metric::Cpu, crate::config::Look::Value);
+        config.items.push(crate::config::Item::for_server(metric, look, Some("box.invalid".into())));
+    }
+
+    fn state(mgr: &FleetManager) -> ServerState { mgr.snapshot().server("box.invalid").unwrap().state.clone() }
+
+    /// Clicks Test, and has the server answer with one reading.
+    fn test_answers(mgr: &mut FleetManager) {
+        mgr.test_or_reconnect("box.invalid");
+        mgr.handle(FleetEvent::ProbeDone {
+            name: "box.invalid".into(),
+            epoch: mgr.servers["box.invalid"].epoch,
+            outcome: ProbeOutcome::Ready {
+                os: "Linux".into(),
+                arch: "x86_64".into(),
+                version: env!("CARGO_PKG_VERSION").into(),
+                outdated: false,
+                power_step: None,
+                sample: Some(Box::new(Snapshot { cpu_usage: 18.0, ..Snapshot::default() })),
+            },
+        });
+        assert!(mgr.snapshot().online_frame("box.invalid").is_some());
+    }
+
+    /// What a connection's `ssh` reports when it is stopped from here: no exit code, nothing said.
+    fn closed(epoch: u64) -> FleetEvent {
+        FleetEvent::StreamClosed { name: "box.invalid".into(), epoch, code: None, stderr: String::new() }
+    }
+
+    #[test]
+    fn a_tested_server_connects_once_an_item_reads_from_it() {
+        let (mut mgr, mut config) = one_server(false);
+        test_answers(&mut mgr);
+        add_item(&mut config);
+        mgr.reconcile(&config);
+        assert_eq!(state(&mgr), ServerState::Connecting);
+        assert!(mgr.snapshot().online_frame("box.invalid").is_none());
+    }
+
+    #[test]
+    fn a_tested_servers_reading_does_not_stay_on_as_live() {
+        let (mut mgr, _) = one_server(false);
+        test_answers(&mut mgr);
+        mgr.tick(Instant::now() + Duration::from_secs(5));
+        assert!(mgr.snapshot().online_frame("box.invalid").is_some());
+        mgr.tick(Instant::now() + Duration::from_secs(11));
+        assert!(mgr.snapshot().online_frame("box.invalid").is_none());
+        assert_eq!(state(&mgr), ServerState::Idle);
+    }
+
+    #[test]
+    fn a_login_nobody_answers_stops_until_reconnect() {
+        for watched in [true, false] {
+            let (mut mgr, _) = one_server(watched);
+            if !watched {
+                mgr.test_or_reconnect("box.invalid");
+            }
+            let epoch = mgr.servers["box.invalid"].epoch;
+            mgr.tick(Instant::now() + AUTH_TIMEOUT);
+            assert!(matches!(state(&mgr), ServerState::AuthStopped { .. }), "watched: {watched}");
+            mgr.handle(closed(epoch));
+            mgr.tick(Instant::now() + AUTH_TIMEOUT + MAX_BACKOFF);
+            assert!(matches!(state(&mgr), ServerState::AuthStopped { .. }), "watched: {watched}");
+
+            mgr.test_or_reconnect("box.invalid");
+            assert_eq!(state(&mgr), ServerState::Connecting);
+        }
+    }
+
+    #[test]
+    fn stopping_a_connection_does_not_look_like_losing_it() {
+        let (mut mgr, _) = one_server(true);
+        let epoch = mgr.servers["box.invalid"].epoch;
+        mgr.handle(FleetEvent::StreamHello {
+            name: "box.invalid".into(),
+            epoch,
+            protocol: PROTOCOL + 1,
+            version: "9.0.0".into(),
+            os: "linux".into(),
+            arch: "x86_64".into(),
+            power_step: None,
+        });
+        mgr.handle(closed(epoch));
+        assert!(matches!(state(&mgr), ServerState::VersionMismatch { update_remote: false, .. }));
+
+        let (mut mgr, mut config) = one_server(true);
+        let epoch = mgr.servers["box.invalid"].epoch;
+        config.items.retain(|i| i.server.is_none());
+        mgr.reconcile(&config);
+        mgr.handle(closed(epoch));
+        assert_eq!(state(&mgr), ServerState::Idle);
     }
 }

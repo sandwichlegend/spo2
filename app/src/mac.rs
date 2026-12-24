@@ -8,7 +8,7 @@ use std::sync::{Once, OnceLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use block2::{DynBlock, RcBlock};
-use dispatch2::DispatchQueue;
+use dispatch2::{DispatchObject, DispatchQueue, DispatchSource, _dispatch_source_type_signal};
 use objc2::rc::{Retained, autoreleasepool};
 use objc2::runtime::{AnyClass, Bool, NSObject, NSObjectProtocol, ProtocolObject};
 use objc2::{AnyThread, ClassType, MainThreadMarker, define_class, msg_send};
@@ -381,6 +381,23 @@ fn read_menu_bar_dark(main: MainThreadMarker) -> bool {
     let (light, dark) = unsafe { (NSAppearanceNameAqua, NSAppearanceNameDarkAqua) };
     let choices = objc2_foundation::NSArray::from_slice(&[light, dark]);
     appearance.bestMatchFromAppearancesWithNames(&choices).is_some_and(|best| best.isEqualToString(dark))
+}
+
+/// Runs `then` on SIGTERM, which an update quits the app with.
+pub fn catch_sigterm(then: fn()) {
+    // Not `SIG_IGN`: every `ssh` started later would inherit that and could no longer be stopped.
+    extern "C" fn caught(_: i32) {}
+    let block = RcBlock::new(then);
+    // SAFETY: the handler does nothing, a signal source takes a signal's number and no mask, and it
+    // keeps the block.
+    unsafe {
+        libc::signal(libc::SIGTERM, caught as *const () as libc::sighandler_t);
+        let kind = (&raw const _dispatch_source_type_signal).cast_mut();
+        let source = DispatchSource::new(kind, libc::SIGTERM as usize, 0, Some(DispatchQueue::main()));
+        source.set_event_handler_with_block(RcBlock::as_ptr(&block));
+        source.activate();
+        std::mem::forget(source);
+    }
 }
 
 /// Watches macOS sleep, wake, and menu bar light/dark appearance changes for the life of the app.

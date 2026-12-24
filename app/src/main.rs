@@ -171,6 +171,19 @@ fn icon(strip: &Strip, dark_bar: bool) -> TrayIcon {
     }
 }
 
+/// Stops every `ssh`. One that waits at a login has nothing to tell it that the app is gone.
+fn stop_connections() {
+    let Some(live) = LIVE.get() else { return };
+    let (stopping, stopped) = channel();
+    live.commands.send(Command::Quit(stopping)).ok();
+    stopped.recv_timeout(Duration::from_secs(1)).ok();
+}
+
+fn on_sigterm() {
+    stop_connections();
+    std::process::exit(0);
+}
+
 fn on_sleep() {
     if let Some(live) = LIVE.get() {
         live.commands.send(Command::SystemSleep).ok();
@@ -496,6 +509,8 @@ fn main() {
     }
     mac::on_outside_click(clicked_outside);
     mac::watch_system_events(on_sleep, on_wake, on_menu_bar_appearance);
+    mac::catch_sigterm(on_sigterm);
+    rune::fast_exit(stop_connections);
     mac::square_window(config.theme.framed());
     mac::setup_notifications(open_recorder);
     refresh_notifications();

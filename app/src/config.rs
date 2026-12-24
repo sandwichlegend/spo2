@@ -1,7 +1,7 @@
 //! What the user chose: the menu bar's components, the theme, the pace, and added servers.
 
 use std::collections::HashSet;
-use std::fs::OpenOptions;
+use std::fs::{File, OpenOptions};
 use std::io::Write;
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
@@ -439,18 +439,55 @@ impl Config {
         Path::new(&home).join("Library/Application Support/SpO2/config.json")
     }
 
+    /// What the file says, or `None` without one.
+    pub fn read(path: &Path) -> serde_json::Result<Option<Self>> {
+        let Ok(text) = fs::read_to_string(path) else { return Ok(None) };
+        serde_json::from_str::<Self>(&text).map(|config| Some(config.repaired()))
+    }
+
     /// The saved config. A missing file means defaults; an unreadable one is set aside, not lost.
-    pub fn load(path: &Path) -> Self {
-        let Ok(text) = fs::read_to_string(path) else { return Self::default() };
-        match serde_json::from_str::<Self>(&text) {
-            Ok(config) => config.repaired(),
-            Err(e) => {
-                let aside = path.with_extension("json.bad");
-                eprintln!("spo2: {} is not valid ({e}); moved to {}", path.display(), aside.display());
-                fs::rename(path, aside).ok();
-                Self::default()
+    pub fn load(path: &Path) -> Self { Self::read_or_set_aside(path).unwrap_or_default() }
+
+    fn read_or_set_aside(path: &Path) -> Option<Self> {
+        Self::read(path).unwrap_or_else(|e| {
+            let aside = path.with_extension("json.bad");
+            eprintln!("spo2: {} is not valid ({e}); moved to {}", path.display(), aside.display());
+            fs::rename(path, aside).ok();
+            None
+        })
+    }
+
+    /// Saves the user's edit of `before`, keeping what `spo2 servers` did to the file meanwhile.
+    /// Returns what it saved.
+    pub fn commit(&self, before: &Self, path: &Path) -> io::Result<Self> {
+        let _held = lock(path)?;
+        let merged = Self::read_or_set_aside(path).map_or_else(|| self.clone(), |disk| self.onto(before, disk));
+        merged.save(path)?;
+        Ok(merged)
+    }
+
+    fn onto(&self, before: &Self, disk: Self) -> Self {
+        fn change<T: Clone + PartialEq>(now: &mut T, old: &T, new: &T) {
+            if new != old {
+                *now = new.clone();
             }
         }
+        let mut merged = Self { servers: disk.servers, ..self.clone() };
+        merged.servers.retain(|s| self.server(&s.name).is_some() || before.server(&s.name).is_none());
+        for new in &self.servers {
+            match (before.server(&new.name), merged.server_mut(&new.name)) {
+                (Some(old), Some(now)) => {
+                    change(&mut now.marker.label, &old.marker.label, &new.marker.label);
+                    change(&mut now.marker.icon, &old.marker.icon, &new.marker.icon);
+                    change(&mut now.marker.color, &old.marker.color, &new.marker.color);
+                    change(&mut now.hide_when_offline, &old.hide_when_offline, &new.hide_when_offline);
+                }
+                (None, None) => merged.servers.push(new.clone()),
+                // Removed on the command line, or added in both places.
+                _ => {}
+            }
+        }
+        merged.repaired()
     }
 
     pub fn save(&self, path: &Path) -> io::Result<()> {
@@ -513,6 +550,16 @@ impl Config {
     }
 }
 
+/// Held while `config.json` is read, changed and written. `spo2 servers` holds the same lock.
+fn lock(path: &Path) -> io::Result<File> {
+    if let Some(dir) = path.parent() {
+        fs::create_dir_all(dir)?;
+    }
+    let file = OpenOptions::new().append(true).create(true).mode(0o600).open(path.with_extension("lock"))?;
+    file.lock()?;
+    Ok(file)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -562,5 +609,22 @@ mod tests {
         assert!(config.servers[0].hide_when_offline);
         assert_eq!(config.items.len(), 2);
         assert_eq!(config.items[1].server.as_deref(), Some("prod"));
+    }
+
+    #[test]
+    fn adding_and_removing_servers_counts_from_both_sides() {
+        let dir = std::env::temp_dir().join(format!("s2-both-{}", std::process::id()));
+        let path = dir.join("config.json");
+        let of = |names: &[&str]| Config {
+            servers: names.iter().map(|&n| ServerConfig::new(n)).collect(),
+            items: names.iter().map(|&n| Item::for_server(Metric::Cpu, Look::Value, Some(n.into()))).collect(),
+            ..Config::default()
+        };
+        // The command line removes `a` and adds `c`, while the user removes `b` and adds `d`.
+        of(&["b", "c"]).save(&path).unwrap();
+        let saved = of(&["a", "d"]).commit(&of(&["a", "b"]), &path).unwrap();
+        fs::remove_dir_all(dir).unwrap();
+        assert_eq!(saved.servers, of(&["c", "d"]).servers);
+        assert_eq!(saved.items, of(&["d"]).items);
     }
 }

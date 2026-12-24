@@ -288,6 +288,8 @@ impl Ui {
     }
 
     pub fn configure(&mut self, config: Config) {
+        // A label field nobody has typed in follows its label.
+        self.label_edits.retain(|name, edit| self.config.server(name).is_none_or(|s| edit.text != s.marker.label));
         self.config = config;
         if let Some(target) = &self.add_target
             && self.config.server(target).is_none()
@@ -460,10 +462,11 @@ impl Ui {
 
     /// Changes the config here at once, then hands it to the monitor to save and apply.
     fn edit(&mut self, change: impl FnOnce(&mut Config)) {
+        let before = self.config.clone();
         change(&mut self.config);
         self.sync_label_edits();
         self.refresh_previews();
-        self.commands.send(Command::Configure(self.config.clone())).ok();
+        self.commands.send(Command::Configure { before, after: self.config.clone() }).ok();
     }
 
     fn set_theme(&mut self, theme: Theme, tx: &mut Tx) {
@@ -480,12 +483,8 @@ impl Ui {
             let preview_item = Item { look, quiet: false, ..item.clone() };
             Preview::new(strip::render_item_preview(&self.config, &preview_item, &frame, &self.fleet, show_marker))
         };
-        let mut leaders: HashSet<usize> = HashSet::new();
-        for (_, idxs) in strip::grouped_indices(&self.config.items) {
-            if let Some(&first) = idxs.first() {
-                leaders.insert(first);
-            }
-        }
+        let leaders: HashSet<usize> =
+            strip::group_items(&self.config, self.config.items.iter().enumerate()).iter().map(|g| g[0]).collect();
         self.bar_previews = self
             .config
             .items

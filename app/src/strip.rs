@@ -67,8 +67,8 @@ impl Strip {
     }
 }
 
+/// Items of one server that stand behind the same marker.
 struct Group<'a> {
-    server: Option<&'a str>,
     marker: Marker,
     show: MarkerShow,
     frame: Option<&'a Frame>,
@@ -85,17 +85,16 @@ struct Pen<'a> {
 }
 
 pub fn render_fleet(config: &Config, local: &Frame, fleet: &FleetSnapshot) -> Strip {
-    let mut visible: Vec<&Item> = config
-        .items
-        .iter()
-        .filter(|item| item_visible(config, item, local, fleet))
+    let visible = config.items.iter().enumerate().filter(|(_, item)| item_visible(config, item, local, fleet));
+    let mut groups: Vec<Group> = group_items(config, visible)
+        .into_iter()
+        .map(|at| group(config, at.into_iter().map(|at| &config.items[at]).collect(), local, fleet))
         .collect();
     let fallback = Item::local(Metric::Cpu, Look::Bar);
     // An empty status item has no width, so nothing could be clicked to get the app back.
-    if visible.is_empty() {
-        visible.push(&fallback);
+    if groups.is_empty() {
+        groups.push(group(config, vec![&fallback], local, fleet));
     }
-    let groups = group_items(config, &visible, local, fleet);
     draw_groups(config.theme, &groups)
 }
 
@@ -107,23 +106,30 @@ pub fn render_item_preview(
     fleet: &FleetSnapshot,
     show_marker: bool,
 ) -> Strip {
-    let (frame, online, marker) = resolve_source(config, item.server.as_deref(), local, fleet);
-    let show = if show_marker { item.marker } else { MarkerShow::none() };
-    let group = Group { server: item.server.as_deref(), marker, show, frame, online, items: vec![item] };
+    let mut group = group(config, vec![item], local, fleet);
+    if !show_marker {
+        group.show = MarkerShow::none();
+    }
     draw_groups(config.theme, &[group])
 }
 
-/// Orders `config.items` into server groups by first appearance, matching the real menu bar.
-pub fn grouped_indices(items: &[Item]) -> Vec<(Option<String>, Vec<usize>)> {
-    let mut groups: Vec<(Option<String>, Vec<usize>)> = Vec::new();
-    for (idx, item) in items.iter().enumerate() {
-        if let Some((_, list)) = groups.iter_mut().find(|(srv, _)| *srv == item.server) {
-            list.push(idx);
-        } else {
-            groups.push((item.server.clone(), vec![idx]));
+/// Puts each server's items together, where its first one is, and splits them where the marker they
+/// choose changes. Takes and gives positions in `config.items`.
+pub fn group_items<'a>(config: &Config, items: impl IntoIterator<Item = (usize, &'a Item)>) -> Vec<Vec<usize>> {
+    let mut groups: Vec<(Option<&str>, MarkerShow, Vec<usize>)> = Vec::new();
+    for (at, item) in items {
+        let server = item.server.as_deref();
+        let mut show = item.marker;
+        // Color only shows on a part that is there, for a server that has one.
+        show.color &= (show.icon || show.label)
+            && server.and_then(|name| config.server(name)).is_some_and(|s| s.marker.color.is_some());
+        let last = groups.iter().rposition(|g| g.0 == server);
+        match last {
+            Some(last) if groups[last].1 == show => groups[last].2.push(at),
+            _ => groups.insert(last.map_or(groups.len(), |last| last + 1), (server, show, vec![at])),
         }
     }
-    groups
+    groups.into_iter().map(|g| g.2).collect()
 }
 
 fn item_visible(config: &Config, item: &Item, local: &Frame, fleet: &FleetSnapshot) -> bool {
@@ -159,23 +165,9 @@ fn resolve_source<'a>(
     }
 }
 
-fn group_items<'a>(
-    config: &Config,
-    visible: &[&'a Item],
-    local: &'a Frame,
-    fleet: &'a FleetSnapshot,
-) -> Vec<Group<'a>> {
-    let mut groups: Vec<Group<'a>> = Vec::new();
-    for &item in visible {
-        let server = item.server.as_deref();
-        if let Some(group) = groups.iter_mut().find(|g| g.server == server) {
-            group.items.push(item);
-        } else {
-            let (frame, online, marker) = resolve_source(config, server, local, fleet);
-            groups.push(Group { server, marker, show: item.marker, frame, online, items: vec![item] });
-        }
-    }
-    groups
+fn group<'a>(config: &Config, items: Vec<&'a Item>, local: &'a Frame, fleet: &'a FleetSnapshot) -> Group<'a> {
+    let (frame, online, marker) = resolve_source(config, items[0].server.as_deref(), local, fleet);
+    Group { marker, show: items[0].marker, frame, online, items }
 }
 
 fn draw_groups(theme: Theme, groups: &[Group<'_>]) -> Strip {
@@ -663,14 +655,29 @@ mod tests {
     }
 
     #[test]
-    fn server_items_are_grouped_together_behind_one_marker() {
-        let items = vec![
-            Item::local(Metric::Cpu, Look::Value),
-            Item::for_server(Metric::Cpu, Look::Value, Some("prod".into())),
-            Item::local(Metric::Memory, Look::Value),
-            Item::for_server(Metric::Memory, Look::Value, Some("prod".into())),
-        ];
-        let groups = grouped_indices(&items);
-        assert_eq!(groups, vec![(None, vec![0, 2]), (Some("prod".into()), vec![1, 3])]);
+    fn server_items_share_a_marker_until_one_chooses_another() {
+        let local = frame_with_cpu(20.0);
+        let fleet = FleetSnapshot::default();
+        let mut config = Config {
+            servers: vec![ServerConfig::new("prod")],
+            items: vec![
+                Item::for_server(Metric::Cpu, Look::Value, Some("prod".into())),
+                Item::local(Metric::Cpu, Look::Value),
+                Item::for_server(Metric::Memory, Look::Value, Some("prod".into())),
+            ],
+            ..Config::default()
+        };
+        let mut width = |second: MarkerShow| {
+            config.items[2].marker = second;
+            render_fleet(&config, &local, &fleet).width
+        };
+        let all = MarkerShow::remote_default();
+        let shared = width(all);
+        let bare = width(MarkerShow::none());
+        let icon = width(MarkerShow { icon: true, ..MarkerShow::none() });
+        let label = width(MarkerShow { label: true, ..MarkerShow::none() });
+        assert!(shared < bare && bare < icon && bare < label && icon != label, "{shared} {bare} {icon} {label}");
+        // The server has no color, so choosing one doesn't call for a second marker.
+        assert_eq!(width(MarkerShow { color: false, ..all }), shared);
     }
 }

@@ -334,12 +334,12 @@ mod tests {
         ui.finish_notify(NotificationPermission::Allowed);
         assert!(ui.config.notify_trouble && notify_on(&ui));
         assert!(notify_trouble(&ui).is_none());
-        assert!(matches!(rx.try_recv(), Ok(Command::Configure(c)) if c.notify_trouble));
+        assert!(matches!(rx.try_recv(), Ok(Command::Configure { after: c, .. }) if c.notify_trouble));
 
         // Revoking permission in System Settings turns the switch back off.
         ui.sync_notify(NotificationPermission::Denied);
         assert!(!ui.config.notify_trouble && !notify_on(&ui));
         assert!(notify_trouble(&ui).is_some_and(|w| w.contains("System Settings")));
-        assert!(matches!(rx.try_recv(), Ok(Command::Configure(c)) if !c.notify_trouble));
+        assert!(matches!(rx.try_recv(), Ok(Command::Configure { after: c, .. }) if !c.notify_trouble));
     }
 }

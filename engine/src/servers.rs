@@ -8,7 +8,7 @@ use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::{Map, Value, json};
 
 use crate::command::{Args, Failure, say, say_json, unknown};
-use crate::settings::{PRIVATE, config_path, home_dir, replace};
+use crate::settings::{PRIVATE, config_path, home_dir, lock_config, replace};
 use crate::ssh::{self, ProbeOutcome, ProbeSample};
 use crate::words::{degrees, percent};
 
@@ -222,6 +222,7 @@ pub fn find_server(home: &Path, name: &str) -> Result<ServerEntry, Failure> {
 fn is_named(raw: &Value, name: &str) -> bool { raw.get("name").and_then(Value::as_str) == Some(name) }
 
 pub fn upsert_server(home: &Path, entry: ServerEntry) -> io::Result<bool> {
+    let _held = lock_config(home)?;
     let entry = entry.repaired();
     let raw = serde_json::to_value(&entry)?;
     let mut config = read_config(home)?;
@@ -240,6 +241,7 @@ pub fn upsert_server(home: &Path, entry: ServerEntry) -> io::Result<bool> {
 }
 
 pub fn remove_server(home: &Path, name: &str) -> io::Result<bool> {
+    let _held = lock_config(home)?;
     let mut config = read_config(home)?;
     let Some(Value::Array(servers)) = config.get_mut("servers") else { return Ok(false) };
     let before = servers.len();

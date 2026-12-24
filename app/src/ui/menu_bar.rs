@@ -97,7 +97,7 @@ fn preview(ui: &Ui, skin: &Skin) -> El {
             .justify_end()
             .shape_with(|size, _| aqua::menu_bar(size));
     }
-    for (gi, (_, indices)) in strip::grouped_indices(&ui.config.items).into_iter().enumerate() {
+    for (gi, indices) in strip::group_items(&ui.config, ui.config.items.iter().enumerate()).into_iter().enumerate() {
         if gi > 0 {
             strip_el = strip_el.child(el().key(format!("grp-gap-{gi}")).w(5.0));
         }
