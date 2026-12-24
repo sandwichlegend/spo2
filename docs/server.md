@@ -50,7 +50,24 @@ A `sample` has the fields of `Snapshot` in `engine/src/snapshot.rs`, by the same
 
 - `cores` is a list of `{"kind":"P","usage":12.5,"mhz":3200}`.
 - `fans` is a list of rpm.
-- `top_cpu` and `top_memory` are lists of `{"pid","cpu","memory","name"}`. A process without a name is called `pid N`. A sample that didn't rank processes repeats the last ranking.
+- `temps` is a list of `{"name":"P cores","celsius":44.2}`, one for each kind of temperature the computer reports, in the order below. A kind with several sensors gives their mean, as `cpu_temp` does. A kind with no working sensor is left out.
+- `interfaces` is a list of `{"name":"en0","addresses":["192.168.1.5"],"down":1200.0,"up":80.0}`, sorted by name: every interface that is up and has an address, but not the loopback. `addresses` leaves out link-local ones, IPv4 comes first, and it may be empty. `down` and `up` are bytes per second, and `null` in the first sample.
+- `top_cpu`, `top_memory`, `top_disk` and `top_network` are lists of `{"pid","cpu","memory","disk_read","disk_write","net_down","net_up","name"}`, twelve at most. The four rates are bytes per second, and `null` for a process first seen in this sample or one the system doesn't count. `top_disk` ranks by `disk_read` plus `disk_write`, and `top_network` by `net_down` plus `net_up`. A process without a name is called `pid N`. A sample that didn't rank processes repeats the last ranking.
+
+The names in `temps` on macOS, each from the SMC keys that begin with the letters given:
+
+| Name | Keys |
+| --- | --- |
+| `P cores` | `Tp` |
+| `E cores` | `Te` |
+| `GPU` | `Tg` |
+| `SSD` | `TH` |
+| `Battery` | `TB` |
+| `Wi-Fi` | `TW` |
+
+`cpu_temp` stays the mean of `Tp` and `Te` together.
+
+A process's network rates on macOS come from `/usr/bin/nettop -P -L 1 -n -x -J bytes_in,bytes_out`, run once for each sample that ranks processes. It counts the bytes of the connections a process has open, so a rate never goes below 0 when one closes. Without that program every network rate is `null` and `top_network` is empty.
 
 A client that stops reading is dropped once 16 MB wait for it. It never holds up a sample.
 
@@ -60,4 +77,6 @@ A client that stops reading is dropped once 16 MB wait for it. It never holds up
 - A process's memory leaves out what it shares, so a group of them adds up.
 - There is no energy for a single process.
 - `gpu_usage` is there for AMD only. Clocks and the battery aren't read.
+- `temps` has one entry for each temperature under `/sys/class/hwmon`, named by its label, or by its chip when it has none.
+- A process's disk rates come from `/proc/PID/io`, which only the user's own processes show. Its network rates are always `null`, and `top_network` is empty.
 - `memory_pressure` comes from `/proc/pressure/memory`: 2 when some work waited for memory in 10% of the last ten seconds, and 4 when all of it did.
