@@ -80,7 +80,7 @@ On macOS one `nettop` runs for as long as the server does, whether or not anythi
 
 `nettop` gives totals for each process, which include connections that opened and closed between two reports, and for each connection open at the time of a report. Bytes a process moved that no open connection explains go to its row with `remote` `""`, port 0 and protocol `""`. So no bytes are lost, but a server an app spoke to for less than two seconds may not be named.
 
-An app's name is that of the outermost `.app` its program is in, without the ending: a browser's helpers count as the browser. WebKit's processes count as the app they work for. Any other process goes by its own name. `top_network` still ranks processes.
+An app's name is that of the outermost `.app` its program is in, without the ending: a browser's helpers count as the browser. What is under an app's `Contents/Developer`, such as Xcode's `git`, goes by its own name. WebKit's processes count as the app they work for. Any other process goes by its own name. `top_network` still ranks processes.
 
 Each `minute` has `apps`: a list of `{"name":"Dropbox","down":1200.0,"up":80.0}`, the five that moved the most in that minute, most first. The rates are bytes per second over the whole minute, rounded to a tenth. One that moved less than 1 KB is left out. The field is left out when the list is empty, and a reader takes a missing one as empty.
 

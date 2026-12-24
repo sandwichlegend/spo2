@@ -46,7 +46,8 @@ fn outermost_app(path: &str) -> Option<&str> {
 }
 
 fn name_from_path(path: &str) -> Option<&str> {
-    outermost_app(path).or_else(|| Path::new(path).file_name().and_then(|s| s.to_str()).filter(|s| !s.is_empty()))
+    // Xcode carries `git`, `python3` and compilers, which people run on their own.
+    outermost_app(path).filter(|_| !path.contains(".app/Contents/Developer/")).or_else(|| Path::new(path).file_name().and_then(|s| s.to_str()).filter(|s| !s.is_empty()))
 }
 
 fn live_app_name(pid: i32) -> Option<String> {
@@ -480,6 +481,8 @@ mod tests {
             name_from_path("/Applications/1Password.app/Contents/Library/LoginItems/1Password Browser Helper.app/Contents/MacOS/1Password-BrowserSupport"),
             Some("1Password")
         );
+        assert_eq!(name_from_path("/Applications/Xcode.app/Contents/Developer/usr/bin/git"), Some("git"));
+        assert_eq!(name_from_path("/Applications/Xcode.app/Contents/MacOS/Xcode"), Some("Xcode"));
         assert_eq!(name_from_path("/usr/sbin/mDNSResponder"), Some("mDNSResponder"));
         assert_eq!(
             name_from_path(
