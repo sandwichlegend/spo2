@@ -138,7 +138,7 @@ fn open_window(page: Page) {
     }
 }
 
-extern "C" fn clicked_outside() {
+fn clicked_outside() {
     if let Some(live) = LIVE.get() {
         live.hide_panel();
     }
