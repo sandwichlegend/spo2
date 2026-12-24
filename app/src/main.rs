@@ -222,6 +222,9 @@ const SCENES: &[Scene] = &[
     ("bondi-recorder", |ui| { theme(ui, Theme::Bondi); ui.go(Page::Recorder) }),
     ("bondi-menu-bar", |ui| { theme(ui, Theme::Bondi); ui.go(Page::MenuBar) }),
     ("bondi-memory", |ui| { theme(ui, Theme::Bondi); ui.go(Page::Memory) }),
+    ("bondi-sensors", |ui| { theme(ui, Theme::Bondi); ui.go(Page::Sensors) }),
+    ("bondi-network", |ui| { theme(ui, Theme::Bondi); ui.go(Page::Network) }),
+    ("bondi-disk", |ui| { theme(ui, Theme::Bondi); ui.go(Page::Disk) }),
     ("bondi-grape", |ui| { ui.config.flavor = config::Flavor::Grape; theme(ui, Theme::Bondi) }),
     ("bondi-tangerine", |ui| { ui.config.flavor = config::Flavor::Tangerine; theme(ui, Theme::Bondi) }),
     ("bondi-welcome", |ui| { theme(ui, Theme::Bondi); ui.config.save_history = None }),
@@ -257,6 +260,7 @@ const SCENES: &[Scene] = &[
     ("week", |ui| { ui.config.history_hours = 7 * 24; ui.go(Page::Cpu) }),
     // The pointer on a graph, 42 seconds back.
     ("time-travel", |ui| ui.rewind(Some(21))),
+    ("network-time-travel", |ui| { ui.go(Page::Network); ui.rewind(Some(21)) }),
     ("classic-time-travel", |ui| { theme(ui, Theme::Classic); ui.rewind(Some(21)) }),
     ("trouble", |ui| record(ui, |r| r.incidents[0].ongoing = true)),
     ("idle", |ui| record(ui, |r| r.run = None)),

@@ -126,8 +126,10 @@ fn native(ui: &Ui, skin: &Skin, body: El, s: &Snapshot) -> El {
         (format!("fan {value}"), reading(format!("fan{i}"), "fan", "", value, skin.text))
     }));
     let said = sensors.iter().map(|(words, _)| words.as_str()).collect::<Vec<_>>().join(", ");
-    let sensors = (!sensors.is_empty())
-        .then(|| opens(row().key("sensors").w_full().min_h(23.0).px(8.0).center_y().flex_wrap().gap(14.0).radius(6.0).hover(skin.hover), Page::Sensors, said).children(sensors.into_iter().map(|(_, made)| made)));
+    let sensors = (!sensors.is_empty()).then(|| {
+        opens(row().key("sensors").w_full().min_h(23.0).px(8.0).py(4.0).center_y().flex_wrap().gaps(4.0, 14.0).radius(6.0).hover(skin.hover), Page::Sensors, said)
+            .children(sensors.into_iter().map(|(_, made)| made))
+    });
     // A graph in a well of its own, under its name.
     let caption = |words: &str| text(words.to_uppercase()).key("caption").font(skin.font(9.5, 600.0).tracking(0.8)).color(skin.dim).a11y_hidden();
     let well = |page: Page, key: &'static str, label: String, series: &'static [Series], tall: f32, beside: Vec<El>| {

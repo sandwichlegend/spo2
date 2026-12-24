@@ -454,7 +454,7 @@ fn interfaces(skin: &Skin, list: &[Interface]) -> Option<El> {
             .h(22.0)
             .center_y()
             .gap(12.0)
-            .child(text(iface.name.clone()).key("name").w(64.0).truncate().font(skin.strong()).color(skin.text))
+            .child(text(iface.name.clone()).key("name").w(64.0).truncate().font(if skin.classic_look() { skin.body() } else { skin.strong() }).color(skin.text))
             .child(text(addrs).key("address").grow(1.0).flex_basis(0.0).min_w(0.0).truncate().font(skin.body()).color(skin.dim))
             .child(row().key("down").w(RATE).justify_end().child(text(down).key("words").font(skin.body()).color(skin.text)))
             .child(row().key("up").w(RATE).justify_end().child(text(up).key("words").font(skin.body()).color(skin.text)))
