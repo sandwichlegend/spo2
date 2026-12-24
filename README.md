@@ -21,13 +21,13 @@ SpO2 needs an Apple Silicon Mac. It is tested on one machine, an M6 desktop with
 You need Xcode's command line tools, [Rust](https://rustup.rs) and [Blood](https://github.com/anomalyco/blood) 0.0.19.
 
 ```sh
-bundle/build.sh --install
+blood run bundle/mac.blood -- --install
 open /Applications/SpO2.app
 ```
 
 Run the first line again to update. Without `--install`, the app stays in `dist/`.
 
-`bundle/build.sh` builds the Rust app and the Blood `spo2` program, puts `spo2` at `Contents/Helpers/spo2` inside the bundle, and signs both. The default build is signed for your own Mac only. To share the app, sign it with a Developer ID certificate through `SIGN_IDENTITY` and notarize it.
+`bundle/mac.blood` builds the Rust app and the Blood `spo2` program, draws the icon, puts `spo2` at `Contents/Helpers/spo2` inside the bundle, and signs both. The default build is signed for your own Mac only. To share the app, sign it with a Developer ID certificate through `SIGN_IDENTITY` and notarize it.
 
 ## Use
 
@@ -79,8 +79,7 @@ spo2 skill install                                     # teaches coding agents w
 
 | Part | Language | Job |
 | --- | --- | --- |
-| `engine/` | [Blood](https://github.com/anomalyco/blood) | The `spo2` program. Samples the Mac, keeps history and the recorder, serves the app and runs every command |
-| `engine/shim/` | C | Fetches raw counters from Apple's frameworks and follows processes |
+| `engine/` | [Blood](https://github.com/anomalyco/blood) | The `spo2` program. Samples the Mac through Apple's frameworks, keeps history and the recorder, serves the app and runs every command |
 | `app/` | Rust with [Rune](https://github.com/anomalyco/rune) | Client of the server. Draws the menu bar, popover and window, and writes `config.json` |
 | `app/native/mac.m` | Objective-C | Draws menu bar text and icons, and finds the menu bar item |
 

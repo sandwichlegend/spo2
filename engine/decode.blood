@@ -172,7 +172,7 @@ pub fn memory_of(vm: [u8], page: u64) -> Memory {
     Memory { used: app + wired + compressed, app, wired, compressed, cached: external + purgeable }
 }
 
-/// The battery's registry values, in the order `spo2_shim_battery` writes them.
+/// The battery's registry values, in the order `darwin.battery` writes them.
 pub fn decode_battery(mut out: Snapshot, v: [i64]) {
     out.battery_present = 1
     // CurrentCapacity / MaxCapacity is the percentage macOS shows; the other capacities are mAh.

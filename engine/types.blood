@@ -8,7 +8,7 @@ pub const MAX_CPUS: u64 = 64
 pub const MAX_FANS: u64 = 8
 pub const TOP_TASKS: u64 = 12
 pub const NAME_BYTES: u64 = 40
-/// Slots per row of clock tables and state residencies (`STATES` in shim/apple.c).
+/// Slots per row of clock tables and state residencies (`engine.darwin.report`).
 pub const STATES: u64 = 32
 pub const MAX_SENSORS: u64 = 128
 pub const MAX_TASKS: u64 = 4096
@@ -124,6 +124,8 @@ pub struct State {
     cpu_sensors: [u32; 128]
     gpu_sensors: [u32; 128]
     marks: [TaskMark; 4096]
+    /// macOS: the IOReport subscription and SMC connection the first sample opens.
+    handles: darwin.Handles
 }
 
 /// What the first sample starts from.
@@ -133,5 +135,25 @@ pub fn new_state() -> State {
         taken_ns: 0, tasks_ns: 0, net_down: 0, net_up: 0, disk_read: 0, disk_write: 0, mark_count: 0,
         kinds: [0u8; 64], ticks: [0u32; 256], clocks: [0u32; 96], cpu_sensors: [0u32; 128], gpu_sensors: [0u32; 128],
         marks: [TaskMark { pid: 0, pad: 0, start: 0, ticks: 0 }; 4096],
+        handles: darwin.Handles {},
+    }
+}
+
+/// Every reading missing.
+pub fn empty_snapshot() -> Snapshot {
+    let none: f32 = std.f32.NAN
+    let task: Task = Task { pid: 0, cpu: 0.0, memory: 0, name: [0u8; 40] }
+    Snapshot {
+        cpu_usage: none, cpu_user: none, cpu_system: none, load: [none; 3],
+        core_count: 0, cores: [Core { kind: 0, usage: none, mhz: none }; 64],
+        gpu_usage: none, gpu_mhz: none, cpu_temp: none, gpu_temp: none, fan_count: 0, fan_rpm: [none; 8],
+        system_watts: none, cpu_watts: none, gpu_watts: none,
+        net_down: none, net_up: none, disk_read: none, disk_write: none,
+        battery_present: 0, battery_percent: none, battery_health: none, battery_watts: none,
+        battery_cycles: 0, battery_charging: 0, battery_minutes: 0,
+        memory_pressure: 0, top_cpu_count: 0, top_memory_count: 0,
+        gpu_memory: 0, memory_total: 0, memory_used: 0, memory_app: 0, memory_wired: 0, memory_compressed: 0,
+        memory_cached: 0, swap_total: 0, swap_used: 0, disk_total: 0, disk_free: 0, uptime_secs: 0, task_total: 0,
+        top_cpu: [task; 12], top_memory: [task; 12],
     }
 }

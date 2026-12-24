@@ -1,0 +1,65 @@
+/// What the program needs from the system it runs on. `mac.blood` answers for macOS and `linux/`
+/// for Linux; everything else is shared.
+namespace engine
+
+pub service Machine {
+    /// Takes one sample, comparing it with the previous one in `st`. Ranks processes if asked.
+    fn sample(mut st: State, mut out: Snapshot, with_tasks: bool);
+    fn process(pid: i32) -> Option<Process>;
+    /// Every process this user may inspect.
+    fn processes() -> Vec<Process>;
+    /// Follows a child just started, and passes on the signals this program receives. A terminal
+    /// sends Ctrl-C to both, so that one isn't passed on.
+    fn watch(pid: i32) -> Running;
+    /// Waits up to `timeout_ns` for it to exit. True once it has, and it can still be measured.
+    fn exited(mut w: Running, timeout_ns: u64) -> bool;
+    /// Collects a child that has exited.
+    fn reap(mut w: Running) -> Ended;
+    /// The time of day where the user is, with the date for other days.
+    fn short_time(unix_secs: u64) -> str;
+    /// The folder for settings, history and the socket.
+    fn data_dir(home: str) -> str;
+    /// Has the system start `exe serve` when the user logs in, or no longer does.
+    fn start_at_login(home: str, exe: str, on: bool);
+}
+
+/// C library functions both systems have.
+pub shareable extern service Posix {
+    fn chmod(path: std.ffi.CStr, mode: u32) -> i32 fails { std.os.Errno } = "chmod";
+    fn kill(pid: i32, sig: i32) -> i32 = "kill";
+    fn signal(sig: i32, handler: u64) -> u64 = "signal";
+}
+
+@derive(Copy)
+pub struct Running {
+    pid: i32
+    /// What tells of its exit, or -1.
+    exit_fd: i32
+    /// Linux: where signals sent to this program arrive.
+    signal_fd: i32 = -1
+    /// The signal last received, or 0.
+    received: i32 = 0
+}
+
+@derive(Copy)
+pub struct Ended {
+    /// Its exit code, or 128 and the signal that ended it.
+    status: i32
+    /// CPU time of the child and everything it started and waited for.
+    cpu_ns: u64
+    /// The most memory any one of those held.
+    largest: u64
+}
+
+/// How to refer to the computer.
+pub fn computer() -> str { if std.os.target() is .MacOs { "Mac" } else { "computer" } }
+
+/// Whether the system says how much energy each process used.
+pub fn knows_process_energy() -> bool { std.os.target() is .MacOs }
+
+priv fn set_mode(path: str, mode: u32) needs { Posix } {
+    provide { std.mem.Arena } {
+        let cpath = std.ffi.CStr.from_str(path) catch { std.Malformed { .. } => return }
+        let _ = Posix.chmod(cpath, mode) catch { std.os.Errno { .. } => 0 }
+    }
+}
