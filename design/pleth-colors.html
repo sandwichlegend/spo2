@@ -1,0 +1,143 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Pleth colorways</title>
+<style>
+  :root {
+    --page-card: var(--card, #fff); --ink: var(--foreground, #1d1d1f); --dim: var(--muted-foreground, #6e6e73);
+    --line: var(--border, rgba(0,0,0,.12)); --font: var(--font-sans, -apple-system, BlinkMacSystemFont, "Helvetica Neue", sans-serif);
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; color: var(--ink); font: 14px/1.45 var(--font); }
+  #root { max-width: 980px; margin: 0 auto; display: grid; grid-template-columns: repeat(2, 1fr); gap: 12px; }
+  @media (max-width: 600px) { #root { grid-template-columns: 1fr; } }
+  .way { background: var(--page-card); border: 1px solid var(--line); border-radius: var(--radius, 14px); padding: 16px; }
+  .way h2 { font-size: 16px; margin: 0; }
+  .way p { margin: 2px 0 12px; color: var(--dim); min-height: 2.9em; }
+  .tiles { display: grid; grid-template-columns: repeat(3, 1fr); gap: 8px; padding: 14px 8px 8px; border-radius: 10px;
+    background: linear-gradient(135deg, #dbe6f7, #f3e4ee); color: #333; font-size: 12px; font-weight: 600; }
+  figure { margin: 0; display: grid; justify-items: center; gap: 8px; }
+  .ico { display: block; width: 84px; height: 84px; filter: drop-shadow(0 3px 5px rgba(0,0,0,.28)); }
+  figcaption { display: flex; align-items: center; gap: 6px; }
+  figcaption .ico { width: 16px; height: 16px; filter: none; }
+
+  .bg { fill: var(--bg); }
+  .grid { stroke: var(--w); stroke-opacity: .16; stroke-width: 5; }
+  .glowline { stroke: var(--w); stroke-width: 110; opacity: .5; }
+  .core { stroke: var(--core, color-mix(in srgb, var(--w), #fff 45%)); stroke-width: 46; }
+  .wave { stroke: var(--w); stroke-width: 46; }
+  .line { fill: none; stroke-linecap: round; stroke-linejoin: round; }
+  .area { fill: var(--w); opacity: .38; }
+  .pd { fill: color-mix(in srgb, var(--w) 30%, var(--bg)); }
+  .pw { fill: var(--w); }
+</style>
+</head>
+<body>
+
+<svg width="0" height="0" style="position:absolute" aria-hidden="true">
+  <defs>
+    <clipPath id="sq"><rect width="1024" height="1024" rx="230"/></clipPath>
+    <linearGradient id="sheen" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#fff" stop-opacity=".2"/>
+      <stop offset=".6" stop-color="#fff" stop-opacity="0"/>
+      <stop offset="1" stop-color="#000" stop-opacity=".18"/>
+    </linearGradient>
+    <radialGradient id="tubeLight" cx=".5" cy=".45" r=".7">
+      <stop offset="0" stop-color="#fff" stop-opacity=".14"/><stop offset="1" stop-color="#000" stop-opacity=".3"/>
+    </radialGradient>
+    <filter id="glass" filterUnits="userSpaceOnUse" x="0" y="0" width="1024" height="1024" color-interpolation-filters="sRGB">
+      <feGaussianBlur in="SourceAlpha" stdDeviation="16"/>
+      <feOffset dy="14"/>
+      <feComponentTransfer result="shadow"><feFuncA type="linear" slope=".3"/></feComponentTransfer>
+      <feOffset in="SourceAlpha" dy="8" result="down"/>
+      <feComposite in="SourceAlpha" in2="down" operator="out" result="rim"/>
+      <feFlood flood-color="#fff" flood-opacity=".7"/>
+      <feComposite in2="rim" operator="in" result="light"/>
+      <feMerge><feMergeNode in="shadow"/><feMergeNode in="SourceGraphic"/><feMergeNode in="light"/></feMerge>
+    </filter>
+    <linearGradient id="fadeG" gradientUnits="userSpaceOnUse" x1="0" y1="330" x2="0" y2="760">
+      <stop offset="0" stop-color="#fff"/><stop offset="1" stop-color="#000"/>
+    </linearGradient>
+    <mask id="fade" maskUnits="userSpaceOnUse" x="0" y="0" width="1024" height="1024"><rect width="1024" height="1024" fill="url(#fadeG)"/></mask>
+    <path id="pleth" d="M112 640C160 640 180 330 232 330C280 330 290 520 340 520C365 520 375 492 400 492C450 492 470 640 512 640C560 640 580 330 632 330C680 330 690 520 740 520C765 520 775 492 800 492C850 492 870 640 912 640"/>
+    <path id="plethArea" d="M112 640C160 640 180 330 232 330C280 330 290 520 340 520C365 520 375 492 400 492C450 492 470 640 512 640C560 640 580 330 632 330C680 330 690 520 740 520C765 520 775 492 800 492C850 492 870 640 912 640V760H112Z"/>
+    <filter id="glowBig" filterUnits="userSpaceOnUse" x="0" y="0" width="1024" height="1024"><feGaussianBlur stdDeviation="20"/></filter>
+    <linearGradient id="gloss" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#fff" stop-opacity=".9"/><stop offset="1" stop-color="#fff" stop-opacity=".05"/>
+    </linearGradient>
+    <linearGradient id="chrome" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#fdfdfe"/><stop offset=".5" stop-color="#9aa3ad"/><stop offset="1" stop-color="#eef1f4"/>
+    </linearGradient>
+    <g id="platinum">
+      <rect width="1024" height="1024" fill="#fff"/>
+      <rect x="28" y="28" width="1024" height="1024" rx="230" fill="#888"/>
+      <rect x="28" y="28" width="968" height="968" rx="202" fill="#ddd"/>
+    </g>
+  </defs>
+</svg>
+
+<div id="root"></div>
+
+<script>
+const WAYS = [
+  ['Phosphor green', 'What we have now. Reads as "monitor" at once, and as a heart trace, which is the wrong signal.', '#0d140f', '#5fe37a'],
+  ['Monitor cyan', 'The color most patient monitors give the SpO2 trace. Green is the heart, cyan is the oxygen.', '#08131a', '#35d6f5'],
+  ['Sensor red', 'The red light of the fingertip clip, and the color of the Droplet and O₂ ideas.', '#1a0a0c', '#ff4d5e'],
+  ['Amber', 'An old amber terminal. Warm, and nothing else in a Dock looks like it.', '#171006', '#ffb02e'],
+  ['Bondi', 'A white trace on Bondi blue. The only one with a colored tile, so it stands out among dark icons.', '#0fa9b8', '#ffffff'],
+  ['Paper', 'The app\'s own blue on white, as the macOS theme draws its graphs. Quiet next to the others.', '#f4f5f7', '#257de0', ';--core:#1f6fd0'],
+];
+
+// The Classic screen, pixel by pixel on a 32-pixel grid: 'b' screen, 'd' grid dot, 'w' wave.
+const g = Array.from({ length: 32 }, () => Array(32).fill(null));
+const px = (x, y, c) => { g[y][x] = c; };
+const rect = (x, y, w, h, c) => { for (let j = y; j < y + h; j++) for (let i = x; i < x + w; i++) px(i, j, c); };
+function line(x0, y0, x1, y1, c) {
+  const dx = Math.abs(x1 - x0), dy = -Math.abs(y1 - y0), sx = x0 < x1 ? 1 : -1, sy = y0 < y1 ? 1 : -1;
+  for (let e = dx + dy; ;) {
+    px(x0, y0, c);
+    if (x0 === x1 && y0 === y1) return;
+    const e2 = 2 * e;
+    if (e2 >= dy) { e += dy; x0 += sx; }
+    if (e2 <= dx) { e += dx; y0 += sy; }
+  }
+}
+const WAVE = [[0, 9], [3, 9], [6, 0], [9, 6], [10, 5], [12, 9], [15, 9], [18, 0], [21, 6], [22, 5], [23, 9]];
+rect(3, 5, 27, 23, '#fff'); rect(2, 4, 27, 23, '#000'); rect(3, 5, 25, 21, 'b');
+for (let y = 9; y < 26; y += 4) for (let x = 7; x < 28; x += 4) px(x, y, 'd');
+[0, 1].forEach(d => WAVE.slice(1).forEach((p, i) => line(WAVE[i][0] + 4, WAVE[i][1] + 10 + d, p[0] + 4, p[1] + 10 + d, 'w')));
+const paint = { b: 'class="bg"', d: 'class="pd"', w: 'class="pw"' };
+let screen = '';
+g.forEach((row, y) => {
+  for (let x = 0; x < 32;) {
+    let end = x + 1;
+    while (end < 32 && row[end] === row[x]) end++;
+    if (row[x]) screen += `<rect x="${x}" y="${y}" width="${end - x}" height="1" ${paint[row[x]] || `fill="${row[x]}"`}/>`;
+    x = end;
+  }
+});
+
+const classic = `<svg class="ico" viewBox="0 0 1024 1024"><g clip-path="url(#sq)">
+  <use href="#platinum"/><g transform="translate(96 96) scale(26)" shape-rendering="crispEdges">${screen}</g></g></svg>`;
+const aqua = `<svg class="ico" viewBox="0 0 1024 1024"><g clip-path="url(#sq)">
+  <rect class="bg" width="1024" height="1024"/><rect width="1024" height="1024" fill="url(#tubeLight)"/>
+  <path class="grid" d="M0 256H1024M0 512H1024M0 768H1024M256 0V1024M512 0V1024M768 0V1024"/>
+  <use href="#pleth" class="line glowline" filter="url(#glowBig)"/><use href="#pleth" class="line core"/>
+  <ellipse cx="512" cy="60" rx="720" ry="400" fill="url(#gloss)" opacity=".32"/>
+  <rect x="16" y="16" width="992" height="992" rx="214" fill="none" stroke="url(#chrome)" stroke-width="32"/></g></svg>`;
+const today = `<svg class="ico" viewBox="0 0 1024 1024"><g clip-path="url(#sq)">
+  <rect class="bg" width="1024" height="1024"/><rect width="1024" height="1024" fill="url(#sheen)"/>
+  <use href="#plethArea" class="area" mask="url(#fade)"/>
+  <g filter="url(#glass)"><use href="#pleth" class="line wave"/></g></g></svg>`;
+const figure = (name, art) => `<figure>${art}<figcaption>${name}${art}</figcaption></figure>`;
+
+document.getElementById('root').innerHTML = WAYS.map(([name, why, bg, wave, more = '']) => `
+  <section class="way" style="--bg:${bg};--w:${wave}${more}">
+    <h2>${name}</h2><p>${why}</p>
+    <div class="tiles">${figure('Classic', classic)}${figure('Aqua', aqua)}${figure('Today', today)}</div>
+  </section>`).join('');
+</script>
+</body>
+</html>

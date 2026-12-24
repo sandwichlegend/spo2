@@ -1,0 +1,132 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Pleth, more dynamic</title>
+<style>
+  :root {
+    --page-card: var(--card, #fff); --ink: var(--foreground, #1d1d1f); --dim: var(--muted-foreground, #6e6e73);
+    --line: var(--border, rgba(0,0,0,.12)); --font: var(--font-sans, -apple-system, BlinkMacSystemFont, "Helvetica Neue", sans-serif);
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; color: var(--ink); font: 14px/1.45 var(--font); }
+  #root { max-width: 980px; margin: 0 auto; --bg: #08131a; --w: #35d6f5; }
+  .bar { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; margin-bottom: 14px; color: var(--dim); }
+  .chip { font: inherit; color: var(--ink); background: var(--page-card); border: 1px solid var(--line); border-radius: 999px; padding: 4px 12px 4px 6px;
+    display: inline-flex; align-items: center; gap: 6px; cursor: pointer; }
+  .chip i { width: 16px; height: 16px; border-radius: 50%; border: 3px solid var(--cbg); background: var(--cw); box-shadow: 0 0 0 1px var(--line); }
+  .chip[aria-pressed=true] { border-color: #257de0; box-shadow: 0 0 0 1px #257de0; }
+  .grid { display: grid; grid-template-columns: repeat(3, 1fr); gap: 12px; }
+  @media (max-width: 600px) { .grid { grid-template-columns: 1fr; } }
+  .way { background: var(--page-card); border: 1px solid var(--line); border-radius: var(--radius, 14px); padding: 16px; display: grid; gap: 10px; align-content: start; }
+  .way h2 { font-size: 16px; margin: 0; }
+  .way p { margin: 0; color: var(--dim); }
+  .stage { border-radius: 10px; padding: 16px 10px 10px; display: grid; justify-items: center; gap: 12px; background: linear-gradient(135deg, #dbe6f7, #f3e4ee); }
+  .ico { display: block; width: 128px; height: 128px; filter: drop-shadow(0 3px 5px rgba(0,0,0,.28)); }
+  .sizes { display: flex; align-items: flex-end; gap: 10px; }
+  .sizes .ico { filter: none; }
+  .s48 { width: 48px; height: 48px; } .s32 { width: 32px; height: 32px; } .s16 { width: 16px; height: 16px; }
+
+  .bg { fill: var(--bg); }
+  .f { fill: var(--w); }
+  .s { fill: none; stroke: var(--w); stroke-linecap: round; stroke-linejoin: round; }
+  .hot { fill: color-mix(in srgb, var(--w), #fff 70%); }
+</style>
+</head>
+<body>
+<div id="root">
+  <!-- The definitions live inside #root so their colours follow the chosen colorway -->
+  <svg width="0" height="0" style="position:absolute" aria-hidden="true">
+    <defs>
+      <clipPath id="sq"><rect width="1024" height="1024" rx="230"/></clipPath>
+      <linearGradient id="sheen" x1="0" y1="0" x2="0" y2="1">
+        <stop offset="0" stop-color="#fff" stop-opacity=".2"/>
+        <stop offset=".6" stop-color="#fff" stop-opacity="0"/>
+        <stop offset="1" stop-color="#000" stop-opacity=".18"/>
+      </linearGradient>
+      <!-- Stands in for Liquid Glass: a soft shadow below and a lit rim on top -->
+      <filter id="glass" filterUnits="userSpaceOnUse" x="-100" y="-100" width="1224" height="1224" color-interpolation-filters="sRGB">
+        <feGaussianBlur in="SourceAlpha" stdDeviation="16"/>
+        <feOffset dy="14"/>
+        <feComponentTransfer result="shadow"><feFuncA type="linear" slope=".3"/></feComponentTransfer>
+        <feOffset in="SourceAlpha" dy="8" result="down"/>
+        <feComposite in="SourceAlpha" in2="down" operator="out" result="rim"/>
+        <feFlood flood-color="#fff" flood-opacity=".7"/>
+        <feComposite in2="rim" operator="in" result="light"/>
+        <feMerge><feMergeNode in="shadow"/><feMergeNode in="SourceGraphic"/><feMergeNode in="light"/></feMerge>
+      </filter>
+      <filter id="halo" filterUnits="userSpaceOnUse" x="0" y="0" width="1024" height="1024"><feGaussianBlur stdDeviation="34"/></filter>
+      <linearGradient id="fadeG" gradientUnits="userSpaceOnUse" x1="0" y1="300" x2="0" y2="820">
+        <stop offset="0" stop-color="#fff"/><stop offset="1" stop-color="#000"/>
+      </linearGradient>
+      <mask id="fade" maskUnits="userSpaceOnUse" x="0" y="0" width="1024" height="1024"><rect width="1024" height="1024" fill="url(#fadeG)"/></mask>
+      <linearGradient id="tail" gradientUnits="userSpaceOnUse" x1="20" y1="0" x2="640" y2="0">
+        <stop offset="0" style="stop-color:var(--w)" stop-opacity="0"/><stop offset="1" style="stop-color:var(--w)"/>
+      </linearGradient>
+    </defs>
+  </svg>
+
+  <div class="bar" id="chips">Color</div>
+  <div class="grid" id="grid"></div>
+</div>
+
+<script>
+// One beat of the wave from x0, a period wide: a steep rise to the top, the notch, a slow fall back to the base.
+function beat(x0, period, base, amp, riseOnly) {
+  const s = period / 400, top = base - amp, n1 = base - amp * .39, n2 = base - amp * .48;
+  const x = v => Math.round(x0 + v * s);
+  const rise = `C${x(48)} ${base} ${x(68)} ${top} ${x(120)} ${top}`;
+  return riseOnly ? rise : rise +
+    `C${x(168)} ${top} ${x(178)} ${n1} ${x(228)} ${n1}C${x(253)} ${n1} ${x(263)} ${n2} ${x(288)} ${n2}C${x(338)} ${n2} ${x(358)} ${base} ${x(400)} ${base}`;
+}
+const beats = (x0, period, base, amps) => `M${x0} ${base}` + amps.map((amp, i) => beat(x0 + i * period, period, base, amp)).join('');
+const range = (x0, period, base, amp) => beats(x0, period, base, [amp, amp, amp, amp]) + 'V1100H-400Z';
+const glass = inner => `<g filter="url(#glass)">${inner}</g>`;
+const steady = beats(112, 400, 640, [310, 310]);
+
+const WAYS = [
+  ['Now', 'The current drawing, for comparison. Two even beats, centred.',
+    `<path class="f" opacity=".38" mask="url(#fade)" d="${steady}V760H112Z"/>` + glass(`<path class="s" stroke-width="46" d="${steady}"/>`)],
+  ['Sweep', 'The trace is being drawn. It fades in from the left and ends at a bright point on the rise.',
+    `<path stroke="url(#tail)" fill="none" stroke-width="46" stroke-linecap="round" d="${beats(-40, 340, 660, [330, 330])}${beat(640, 340, 660, 330, true)}"/>
+     <circle class="f" cx="742" cy="330" r="110" opacity=".55" filter="url(#halo)"/>` + glass(`<circle class="hot" cx="742" cy="330" r="54"/>`)],
+  ['Surge', 'Each beat is taller than the last, on a slight climb. It says load is rising.',
+    `<g transform="rotate(-6 512 512)"><path class="f" opacity=".3" mask="url(#fade)" d="${beats(100, 272, 700, [120, 220, 340])}V860H100Z"/>` +
+      glass(`<path class="s" stroke-width="46" d="${beats(100, 272, 700, [120, 220, 340])}"/>`) + '</g>'],
+  ['Echo', 'Three traces stacked in depth, the older ones fainter. Each is its own glass layer.',
+    `<g transform="translate(72 -190) scale(.86)" opacity=".22">${glass(`<path class="s" stroke-width="46" d="${steady}"/>`)}</g>
+     <g transform="translate(36 -70) scale(.93)" opacity=".5">${glass(`<path class="s" stroke-width="46" d="${steady}"/>`)}</g>
+     <g transform="translate(0 70)">${glass(`<path class="s" stroke-width="50" d="${steady}"/>`)}</g>`],
+  ['Close-up', 'One beat, large enough to run off both edges. The notch becomes the subject.',
+    `<path class="f" opacity=".3" mask="url(#fade)" d="${beats(-20, 800, 740, [500])}${beat(780, 800, 740, 500, true)}V1100H-20Z"/>` +
+      glass(`<path class="s" stroke-width="72" d="${beats(-20, 800, 740, [500])}${beat(780, 800, 740, 500, true)}"/>`)],
+  ['Ranges', 'The wave as three sheets of glass, one behind the other. No line at all.',
+    `<g opacity=".28">${glass(`<path class="f" d="${range(-250, 430, 600, 300)}"/>`)}</g>
+     <g opacity=".55">${glass(`<path class="f" d="${range(-60, 400, 700, 300)}"/>`)}</g>` + glass(`<path class="f" d="${range(-330, 450, 820, 290)}"/>`)],
+];
+
+const icon = (art, size = '') => `<svg class="ico ${size}" viewBox="0 0 1024 1024"><g clip-path="url(#sq)">
+  <rect class="bg" width="1024" height="1024"/><rect width="1024" height="1024" fill="url(#sheen)"/>${art}</g></svg>`;
+document.getElementById('grid').innerHTML = WAYS.map(([name, why, art]) => `
+  <section class="way"><div class="stage">${icon(art)}<div class="sizes">${icon(art, 's48')}${icon(art, 's32')}${icon(art, 's16')}</div></div>
+  <h2>${name}</h2><p>${why}</p></section>`).join('');
+
+const COLORS = [['Cyan', '#08131a', '#35d6f5'], ['Green', '#0d140f', '#5fe37a'], ['Red', '#1a0a0c', '#ff4d5e'],
+  ['Amber', '#171006', '#ffb02e'], ['Bondi', '#0fa9b8', '#ffffff'], ['Paper', '#f4f5f7', '#257de0']];
+const root = document.getElementById('root'), chips = document.getElementById('chips');
+COLORS.forEach(([name, bg, wave], i) => {
+  const chip = document.createElement('button');
+  chip.className = 'chip';
+  chip.setAttribute('aria-pressed', i === 0);
+  chip.innerHTML = `<i style="--cbg:${bg};--cw:${wave}"></i>${name}`;
+  chip.addEventListener('click', () => {
+    root.style.setProperty('--bg', bg);
+    root.style.setProperty('--w', wave);
+    chips.querySelectorAll('.chip').forEach(c => c.setAttribute('aria-pressed', c === chip));
+  });
+  chips.append(chip);
+});
+</script>
+</body>
+</html>
