@@ -21,6 +21,7 @@ priv const SIGHUP: i32 = 1
 priv const SIGINT: i32 = 2
 priv const SIGQUIT: i32 = 3
 priv const SIGTERM: i32 = 15
+priv const EINTR: i32 = 4
 priv const FORWARDED: [i32; 4] = [SIGINT, SIGTERM, SIGHUP, SIGQUIT]
 
 pub shareable extern service Proc {
@@ -35,7 +36,8 @@ pub shareable extern service Proc {
     priv fn close(fd: i32) -> i32 = "close";
     priv fn signal(sig: i32, handler: u64) -> u64 = "signal";
     priv fn kill(pid: i32, sig: i32) -> i32 = "kill";
-    priv fn waitid(kind: i32, id: u32, @ptr mut info: [u8], options: i32) -> i32 = "waitid";
+    priv fn waitid(kind: i32, id: u32, @ptr mut info: [u8], options: i32) -> i32 fails { std.os.Errno } = "waitid";
+    priv fn foreground(fd: i32) -> i32 = "tcgetpgrp";
     priv fn wait4(pid: i32, mut status: i32, options: i32, @ptr mut use: [u8]) -> i32 fails { std.os.Errno } = "wait4";
     priv fn getpgid(pid: i32) -> i32 = "getpgid";
     priv fn getpgrp() -> i32 = "getpgrp";
@@ -91,7 +93,6 @@ pub fn watch_mac(pid: i32) -> engine.Running needs { Proc } {
     let child = kevent_change(pid.to_u64(), EVFILT_PROC, EV_ADD | EV_CLEAR, NOTE_EXIT | NOTE_SIGNAL)
     for k in 0..4u64 { changes[k] = child[k] }
     for i in 0..4u64 {
-        let _ = Proc.signal(FORWARDED[i], SIG_IGN)
         let own = kevent_change(FORWARDED[i].to_u64(), EVFILT_SIGNAL, EV_ADD, 0)
         for k in 0..4u64 { changes[(i + 1) * 4 + k] = own[k] }
     }
@@ -100,19 +101,27 @@ pub fn watch_mac(pid: i32) -> engine.Running needs { Proc } {
         let _ = Proc.close(kq)
         return engine.Running { pid, exit_fd: -1 }
     }
+    // Only once the kqueue records them, or they'd be lost.
+    for sig in FORWARDED { let _ = Proc.signal(sig, SIG_IGN) }
     engine.Running { pid, exit_fd: kq }
 }
 
 /// Exited and not yet reaped, so it can still be measured.
 priv fn exited_now(pid: i32) -> bool needs { Proc } {
     let info: [u8; 104] = [0u8; 104]
-    Proc.waitid(P_PID, pid.to_u32(), mut info, WEXITED | WNOWAIT | WNOHANG) == 0 && engine.le_u32(info[0..104], 12).to_i32() == pid
+    let found: i32 = Proc.waitid(P_PID, pid.to_u32(), mut info, WEXITED | WNOWAIT | WNOHANG) catch { std.os.Errno { .. } => -1 }
+    found == 0 && engine.le_u32(info[0..104], 12).to_i32() == pid
 }
 
 /// Blocks until `pid` exits, leaving it unreaped.
 priv fn await_exit(pid: i32) needs { Proc } {
     let info: [u8; 104] = [0u8; 104]
-    while Proc.waitid(P_PID, pid.to_u32(), mut info, WEXITED | WNOWAIT) != 0 && !exited_now(pid) {}
+    while true {
+        let _: i32 = Proc.waitid(P_PID, pid.to_u32(), mut info, WEXITED | WNOWAIT) catch {
+            std.os.Errno { code } => if code == EINTR { continue } else { 0 },
+        }
+        break
+    }
 }
 
 /// What one look at the kqueue found.
@@ -140,12 +149,15 @@ priv fn take_events(kq: i32, timeout_ns: u64, mut ev: Events) needs { Proc } {
 }
 
 /// Passes on what this program received. A Ctrl-C reached the command as well, since both are in
-/// the terminal's foreground group, and twice makes many tools quit hard; the kernel tells of the
-/// child's copy in the same look, or the next.
+/// the terminal's foreground group, and twice makes many tools quit hard. The kernel tells of the
+/// child's copy in the same look, or the next, though not which signal it was: a direct interrupt
+/// that lands just as the child gets another signal is held back too.
 priv fn forward(mut w: engine.Running, mut ev: Events) needs { Proc } {
     if ev.own.len() == 0 { return }
     if !ev.child_signalled { take_events(w.exit_fd, 0, mut ev) }
-    let together: bool = ev.child_signalled && Proc.getpgid(w.pid) == Proc.getpgrp()
+    let group: i32 = Proc.getpgrp()
+    let foreground: bool = Proc.foreground(0) == group || Proc.foreground(1) == group || Proc.foreground(2) == group
+    let together: bool = ev.child_signalled && foreground && Proc.getpgid(w.pid) == group
     for i in 0..ev.own.len() {
         let sig: i32 = ev.own[i]
         w.received = sig
@@ -187,13 +199,13 @@ pub fn reap_mac(mut w: engine.Running) -> engine.Ended needs { Proc } {
     let raw: i32 = 0
     while true {
         let _: i32 = Proc.wait4(w.pid, mut raw, 0, mut use) catch {
-            std.os.Errno { code } => if code == 4 { continue } else { -1 },
+            std.os.Errno { code } => if code == EINTR { continue } else { -1 },
         }
         break
     }
     let r: [u8] = use[0..144]
-    // `struct timeval`: seconds, then microseconds in the next word.
-    let cpu_us: u64 = (engine.le_u64(r, 0) + engine.le_u64(r, 16)) * 1000000 + engine.le_u64(r, 8) + engine.le_u64(r, 24)
+    // `struct timeval`: 8 bytes of seconds, then 4 of microseconds.
+    let cpu_us: u64 = (engine.le_u64(r, 0) + engine.le_u64(r, 16)) * 1000000 + engine.le_u32(r, 8).to_u64() + engine.le_u32(r, 24).to_u64()
     let signal: i32 = raw & 0x7f
     engine.Ended {
         status: if signal != 0 { 128 + signal } else { (raw >> 8) & 0xff },

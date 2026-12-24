@@ -23,7 +23,7 @@ pub shareable extern service Kernel {
 }
 
 /// A named sysctl's bytes, zeros past what the kernel wrote.
-priv fn sysctl_bytes(name: std.ffi.CStr, size: u64) -> std.bytes.Bytes needs { Kernel, darwin.Apple } {
+priv fn sysctl_bytes(name: std.ffi.CStr, size: u64) -> std.bytes.Bytes needs { Kernel } {
     let out: std.bytes.Bytes = std.bytes.Bytes.zeroed(size)
     let len: u64 = size
     let slice: [u8] = out.slice_mut(0, size)
@@ -72,7 +72,7 @@ priv fn discover(mut st: State) needs { Kernel, darwin.Apple } {
 
 priv fn read_cpu(mut st: State, mut out: Snapshot, first: bool) needs { Kernel, darwin.Apple } {
     let now: [u32; 256] = [0u32; 256]
-    let cpus: u64 = std.num.min(darwin.cpu_ticks(mut now), MAX_CPUS)
+    let cpus: u64 = std.num.min(darwin.cpu_ticks(st.host, mut now), MAX_CPUS)
     out.core_count = cpus.to_u32()
     let all: Load = Load { user: 0, system: 0, idle: 0 }
     for c in 0..cpus {
@@ -133,7 +133,7 @@ priv fn read_sensors(st: State, mut out: Snapshot) needs { Kernel, darwin.Apple 
     }
 }
 
-priv fn read_memory(st: State, mut out: Snapshot) needs { Kernel, darwin.Apple } {
+priv fn read_memory(st: State, mut out: Snapshot) needs { Kernel } {
     let vm: std.bytes.Bytes = std.bytes.Bytes.zeroed(VM_WORDS * 4)
     let words: u32 = VM_WORDS.to_u32()
     let slice: [u8] = vm.slice_mut(0, VM_WORDS * 4)
@@ -155,7 +155,7 @@ priv fn read_memory(st: State, mut out: Snapshot) needs { Kernel, darwin.Apple }
     out.memory_pressure = le_u32(pressure.view_of(), 0)
 }
 
-priv fn read_traffic() -> Traffic needs { Kernel, darwin.Apple } {
+priv fn read_traffic() -> Traffic needs { Kernel } {
     let mib: [i32; 6] = [CTL_NET, PF_ROUTE, 0, 0, NET_RT_IFLIST2, 0]
     // Interfaces can appear between a sizing call and the read, so start roomy and grow.
     let size: u64 = 32768
@@ -208,7 +208,7 @@ priv fn read_devices(mut out: Snapshot) needs { Kernel, darwin.Apple } {
 
 /// Ranks processes by CPU and by memory footprint. macOS refuses the details of other users'
 /// processes, so those are counted in `task_total` and not ranked.
-priv fn read_tasks(mut st: State, mut out: Snapshot, now: u64) needs { Kernel, darwin.Apple } {
+priv fn read_tasks(mut st: State, mut out: Snapshot, now: u64) needs { Kernel } {
     // Tasks may be sampled less often than everything else, so they keep their own clock.
     let first: bool = st.tasks_ns == 0
     let span_ns: u64 = advance(now, st.tasks_ns)
