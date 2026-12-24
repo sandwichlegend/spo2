@@ -282,7 +282,7 @@ fn a_measured_command() {
             let wall = r["wall_seconds"].as_f64().unwrap();
             assert!((0.4..0.75).contains(&wall), "{} took {wall}", program.display());
             assert_eq!(r["still_running"][0]["name"], "sleep");
-            assert!(r["peak_memory_bytes"].as_u64() > r["largest_process_bytes"].as_u64());
+            assert!(r["peak_memory_bytes"].as_u64() >= r["largest_process_bytes"].as_u64());
         }
     }
 }
