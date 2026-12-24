@@ -2,6 +2,7 @@
 //! server, and Rune draws the results.
 
 mod config;
+mod connections;
 mod engine;
 mod frame;
 mod history;
@@ -206,7 +207,12 @@ fn on_reopen(_: &mut Ui, window_visible: bool, _: &mut Tx) -> bool {
 /// An empty frame for tests that don't build the snapshot scenes.
 #[cfg(not(feature = "snapshots"))]
 fn sample_frame() -> Arc<Frame> {
-    Arc::new(Frame::new(std::collections::VecDeque::from([Arc::new(engine::Snapshot::default())]), recorder::Record::default(), Arc::default()))
+    Arc::new(Frame::new(
+        std::collections::VecDeque::from([Arc::new(engine::Snapshot::default())]),
+        recorder::Record::default(),
+        Arc::default(),
+        None,
+    ))
 }
 
 /// Four made-up minutes, so pictures of the app show no one's processes.

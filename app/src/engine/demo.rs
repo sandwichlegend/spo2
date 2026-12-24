@@ -33,7 +33,7 @@ pub fn frame() -> Arc<Frame> {
         run: Some(measure(3, &base, 100..HISTORY)),
         runs: vec![measure(2, &base, 44..80), measure(1, &base, 40..90)],
     };
-    Arc::new(Frame::new((0..HISTORY).map(|t| Arc::new(at(&base, t as f32))).collect(), record, Arc::new(day())))
+    Arc::new(Frame::new((0..HISTORY).map(|t| Arc::new(at(&base, t as f32))).collect(), record, Arc::new(day()), None))
 }
 
 fn measure(number: u32, base: &Snapshot, range: std::ops::Range<usize>) -> Run {
@@ -78,6 +78,7 @@ fn day() -> Vec<Minute> {
             watts: Some(9.0 + 3.0 * noise(4.0) + 38.0 * busy), net_down: Some(4e5 * noise(5.0) + 9e6 * burst(420.0, 9.0)),
             net_up: Some(1e5 * noise(6.0) + 2e6 * burst(300.0, 7.0)), disk_read: Some(3e6 * noise(7.0) + 9e7 * busy),
             disk_write: Some(2e6 * noise(8.0) + 5e7 * busy), busiest: Some(if busy > 0.2 { "clang" } else { "Safari" }.into()),
+            apps: Vec::new(),
         }
     }).collect()
 }

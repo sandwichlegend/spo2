@@ -309,7 +309,7 @@ fn run_with(
                             past.pop_front();
                         }
                         past.push_back(Arc::from(now));
-                        let new = Arc::new(Frame::new(past.clone(), record.clone().unwrap_or_default(), minutes.clone()));
+                        let new = Arc::new(Frame::new(past.clone(), record.clone().unwrap_or_default(), minutes.clone(), None));
                         let watched = surfaces.watched();
                         if watched {
                             surfaces.show(&new);
