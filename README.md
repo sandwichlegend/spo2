@@ -20,6 +20,18 @@ The app drew these from sample data, except Bondi, which is a photograph of it i
 
 The app needs an Apple Silicon Mac. It is tested on one machine, an M6 desktop with macOS 27.3. The [command line](#on-linux) also runs on Linux.
 
+## Install
+
+Download the signed app with the [GitHub CLI](https://cli.github.com) and unzip it into `/Applications`:
+
+```sh
+gh release download --repo sandwichlegend/spo2 --pattern SpO2.zip
+ditto -x -k SpO2.zip /Applications
+open /Applications/SpO2.app
+```
+
+Or build from source below.
+
 ## Build
 
 You need Xcode's command line tools and [Rust](https://rustup.rs).
@@ -31,7 +43,7 @@ open /Applications/SpO2.app
 
 Run the first line again to update. Without `--install`, the app stays in `dist/`.
 
-`bundle/` builds the app and the `spo2` program, draws the icon, puts `spo2` at `Contents/Helpers/spo2` inside the bundle, and signs both. The default build is signed for your own Mac only. To share the app, sign it with a Developer ID certificate through `SIGN_IDENTITY` and notarize it.
+`bundle/` builds the app and the `spo2` program, draws the icon, puts `spo2` at `Contents/Helpers/spo2` inside the bundle, and signs both. The default build is signed for your own Mac only. To build a signed and notarized app for other Macs, use [Release](#release).
 
 ## Use
 
@@ -77,18 +89,20 @@ spo2 skill install                                     # teaches coding agents w
 
 ### On Linux
 
-The same commands run on x86-64 Linux, without the app. Build the program on a Mac:
+The same commands run on x86-64 Linux, without the app. Download the binary and install it:
+
+```sh
+gh release download --repo sandwichlegend/spo2 --pattern spo2-linux-x86_64 --output spo2
+chmod +x spo2
+./spo2 install                 # links ~/.local/bin/spo2
+spo2 history on --keep 7d      # keeps history, 24 hours unless you say otherwise
+```
+
+It is one static file that needs nothing else. To build it from source on a Mac instead, install the target, build the binary, and copy `dist/spo2-linux-x86_64` to the Linux computer as `spo2`:
 
 ```sh
 rustup target add x86_64-unknown-linux-musl
 cargo run --manifest-path bundle/Cargo.toml -- linux   # makes dist/spo2-linux-x86_64
-```
-
-It is one file that needs nothing else. Copy it to the Linux computer as `spo2`, then:
-
-```sh
-./spo2 install                 # links ~/.local/bin/spo2
-spo2 history on --keep 7d      # keeps history, 24 hours unless you say otherwise
 ```
 
 `history on` starts the server as a systemd service under your own account. It keeps recording after you log out and starts with the computer. `spo2 history off` stops it and deletes the saved history. Everything is kept in `~/.local/share/spo2`.
@@ -127,6 +141,22 @@ cd app && cargo run --features snapshots -- --snap out.png --scene classic
 `SPO2_HELPER` points a development build of the app at a local `spo2` binary.
 
 The last command draws a scene to a file without opening a window. Add `--panel` for the popover, or use `--list-scenes` to see the choices.
+
+### Release
+
+You build and publish releases from a Mac. One-time setup is a `Developer ID Application` certificate in your keychain and a notarytool profile named `spo2`:
+
+```sh
+xcrun notarytool store-credentials spo2
+```
+
+To cut a release, bump `version` in `app/Cargo.toml`, `engine/Cargo.toml`, and `bundle/Cargo.toml`, update their `Cargo.lock` files, and merge to `main`. From a clean, up-to-date `main` checkout, run:
+
+```sh
+cargo run --manifest-path bundle/Cargo.toml -- release
+```
+
+The command builds the Linux binary and the Mac app, signs and notarizes the app, and publishes both to GitHub as `v<version>`. Set `SIGN_IDENTITY` if your keychain holds more than one `Developer ID Application` certificate.
 
 ### The Blood version
 
