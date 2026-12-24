@@ -115,7 +115,7 @@ impl Series {
             Series::Clock => ghz(v),
             Series::Temperature => degrees(v),
             Series::Power => watts(v),
-            Series::NetDown | Series::NetUp | Series::DiskRead | Series::DiskWrite => rate(v) + "/s",
+            Series::NetDown | Series::NetUp | Series::DiskRead | Series::DiskWrite => per_second(v),
         }
     }
 }
@@ -227,6 +227,11 @@ pub fn rate(v: f32) -> String {
     or_missing(v, |v| scaled(f64::from(v), 1000.0, &["KB", "MB", "GB"]))
 }
 
+/// Bytes per second, with "/s".
+pub fn per_second(v: f32) -> String {
+    or_missing(v, |v| scaled(f64::from(v), 1000.0, &["KB", "MB", "GB"]) + "/s")
+}
+
 /// Memory, in the 1024-based units macOS uses for it.
 pub fn memory(bytes: u64) -> String { scaled(bytes as f64, 1024.0, &["KB", "MB", "GB", "TB"]) }
 
@@ -294,5 +299,7 @@ mod tests {
     fn a_missing_reading_is_never_a_zero() {
         assert_eq!(percent(f32::NAN), MISSING);
         assert_eq!(rate(f32::NAN), MISSING);
+        assert_eq!(per_second(f32::NAN), MISSING);
+        assert_eq!(per_second(1_200_000.0), "1.2 MB/s");
     }
 }
