@@ -24,7 +24,8 @@ fn running(path: str) -> Vec<i32> needs { std.sys.Process } fails { Stop } {
     }
     let pids: Vec<i32> = Vec.new()
     // pgrep exits 1 when nothing matches.
-    if !(done.status is .Code(0)) { return pids }
+    if done.status is .Code(1) { return pids }
+    if !(done.status is .Code(0)) { fail Stop { why: "pgrep failed" } }
     for line in done.stdout.lines() {
         let pid = std.num.parse_i64(line.trim()) catch { _ => fail Stop { why: "pgrep printed $line" } }
         pids.push(pid.to_i32())
@@ -229,7 +230,8 @@ fn install() needs { std.sys.Host } fails { Stop, std.sys.IoError } {
         if alive(pid) { fail Stop { why: "SpO2 did not quit, so $installed is unchanged" } }
     }
     if std.sys.Fs.exists(installed)? { std.sys.Fs.remove_tree(installed)? }
-    std.sys.Fs.rename(app, installed)?
+    // mv, not rename, so a checkout on another volume works too.
+    run("mv", [app.clone(), installed.clone()], "")?
     std.sys.Stdio.eprintln("Installed $installed")
     if !pids.is_empty() { run("open", ["-g", installed.clone()], "")? }
 }
