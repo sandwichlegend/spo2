@@ -94,7 +94,7 @@ pub fn saving(ui: &Ui, skin: &Skin, on: bool, act: impl Fn(&mut Ui, &mut Tx) + '
     vec![
         setting(skin, "save", "Save history on this Mac", toggle(skin, "save-switch", "Save history on this Mac", on, act)),
         note(skin, "save-about", format!(
-            "Keeps the last {} by the minute, and your latest runs and incidents, after SpO2 quits. That includes the names of busy processes. Nothing leaves your Mac.",
+            "Keeps the last {} by the minute, and your latest runs and incidents, after SpO2 quits. That includes the names of busy processes and the servers each app connects to. Nothing leaves your Mac.",
             hours(ui.config.history_hours),
         )),
     ]

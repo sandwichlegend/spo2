@@ -407,7 +407,7 @@ pub fn set_up(ui: &Ui, skin: &Skin) -> Vec<El> {
     let about = |key: &'static str, words: String| row().key(key).w_full().pl(21.0).child(note(skin, "words", words));
     let mut all = vec![
         check(skin, "save", "Save history on this Mac", on, move |ui, _| ui.save_choice = !on),
-        about("save-about", format!("Keeps the last {}, with the names of busy processes. Nothing leaves your Mac.", hours(ui.config.history_hours))),
+        about("save-about", format!("Keeps the last {}, with the names of busy processes and the servers each app connects to. Nothing leaves your Mac.", hours(ui.config.history_hours))),
         check(skin, "login", "Open SpO2 at login", login, move |ui, _| general::set_login(ui, !login)),
     ];
     all.extend(general::login_trouble(ui).map(|words| about("login-trouble", words.into())));
@@ -464,7 +464,7 @@ pub fn general(ui: &Ui, skin: &Skin) -> El {
         line("line1"),
         preference(skin, "save-row", "History", check(skin, "save", "Save history on this Mac", on, move |ui, _| ui.edit(|c| c.save_history = Some(!on)))),
         small("save-about", format!(
-            "Includes the names of busy processes. Nothing leaves your Mac.{}",
+            "Includes the names of busy processes and the servers each app connects to. Nothing leaves your Mac.{}",
             if on { " Turning this off deletes what was saved." } else { "" },
         )),
         preference(skin, "keep-row", "Keep history for", keep),
