@@ -508,7 +508,7 @@ pub fn spawn_remote_run(
     cmd.arg("--")
         .arg(target)
         .arg(login_command(&script))
-        .stdin(Stdio::inherit())
+        .stdin(Stdio::piped())
         .stdout(Stdio::inherit())
         .stderr(Stdio::piped());
     cmd.spawn().map_err(|e| Failure { code: 125, words: format!("can't run ssh: {e}") })

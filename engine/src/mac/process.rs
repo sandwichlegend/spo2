@@ -12,6 +12,7 @@ use crate::processes::{Process, name_or_pid};
 
 const RUSAGE_INFO_V6: i32 = 6;
 const PROC_PIDT_SHORTBSDINFO: i32 = 13;
+const PROC_PIDFDPIPEINFO: i32 = 6;
 
 /// `struct rusage_info_v6`, all 64-bit words after a 16-byte id.
 type Usage = [u64; 58];
@@ -111,6 +112,28 @@ pub fn process(pid: i32) -> Option<Process> {
 }
 
 pub fn processes() -> Vec<Process> { pids().into_iter().filter_map(process).collect() }
+
+pub fn pipes(pid: i32) -> Vec<(i32, u64)> {
+    let list = |out: *mut libc::proc_fdinfo, count: usize| {
+        let size = (count * size_of::<libc::proc_fdinfo>()) as i32;
+        // SAFETY: `out` has room for `count`. With no buffer it only says how much room to make.
+        let size = unsafe { libc::proc_pidinfo(pid, libc::PROC_PIDLISTFDS, 0, out.cast(), size) };
+        usize::try_from(size).unwrap_or(0) / size_of::<libc::proc_fdinfo>()
+    };
+    let mut all = vec![libc::proc_fdinfo { proc_fd: 0, proc_fdtype: 0 }; list(null_mut(), 0)];
+    let count = list(all.as_mut_ptr(), all.len());
+    all.truncate(count);
+    all.retain(|fd| fd.proc_fdtype == libc::PROX_FDTYPE_PIPE as u32);
+    let id = |fd: i32| {
+        // `struct pipe_fdinfo`, whose 21st word names this end of the pipe.
+        let mut info = [0u64; 23];
+        let size = size_of_val(&info) as i32;
+        // SAFETY: the size given is that of the buffer.
+        let got = unsafe { libc::proc_pidfdinfo(pid, fd, PROC_PIDFDPIPEINFO, info.as_mut_ptr().cast(), size) };
+        (got == size).then_some(info[20])
+    };
+    all.iter().filter_map(|fd| Some((fd.proc_fd, id(fd.proc_fd)?))).collect()
+}
 
 const FORWARDED: [i32; 4] = [libc::SIGINT, libc::SIGTERM, libc::SIGHUP, libc::SIGQUIT];
 

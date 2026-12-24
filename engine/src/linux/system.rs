@@ -41,6 +41,16 @@ pub fn processes() -> Vec<Process> {
     entries.filter_map(|e| process(e.file_name().to_str()?.parse().ok()?)).collect()
 }
 
+/// Sockets too, as some builds of sshd use those instead.
+pub fn pipes(pid: i32) -> Vec<(i32, u64)> {
+    let entries = fs::read_dir(format!("/proc/{pid}/fd")).into_iter().flatten().flatten();
+    let id = |link: &Path| {
+        let (kind, id) = link.to_str()?.split_once(":[")?;
+        matches!(kind, "pipe" | "socket").then(|| id.trim_end_matches(']').parse().ok())?
+    };
+    entries.filter_map(|e| Some((e.file_name().to_str()?.parse().ok()?, id(&fs::read_link(e.path()).ok()?)?))).collect()
+}
+
 /// "14:05", or "Dec 23 14:05" on another day.
 pub fn short_time(unix_secs: u64) -> String {
     let local = |secs: u64| {

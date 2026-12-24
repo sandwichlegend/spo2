@@ -1,10 +1,12 @@
 use std::fs;
-use std::io::Write;
-use std::net::TcpListener;
+use std::io::{Read, Write};
+use std::net::{TcpListener, TcpStream};
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde_json::{Value, json};
@@ -28,6 +30,71 @@ fn sshd_path() -> Option<&'static Path> {
 
 fn free_port() -> u16 {
     TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port()
+}
+
+/// Passes connections on to `port`, until the switch it returns is set. Then nothing gets through
+/// either way, and nothing is closed.
+fn relay(port: u16) -> (u16, Arc<AtomicBool>) {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let own_port = listener.local_addr().unwrap().port();
+    let silent = Arc::new(AtomicBool::new(false));
+    let switch = Arc::clone(&silent);
+    thread::spawn(move || {
+        for near in listener.incoming().flatten() {
+            let far = TcpStream::connect(("127.0.0.1", port)).unwrap();
+            for (mut from, mut to) in [(near.try_clone().unwrap(), far.try_clone().unwrap()), (far, near)] {
+                let silent = Arc::clone(&silent);
+                thread::spawn(move || {
+                    let mut data = [0; 65536];
+                    while let Ok(len @ 1..) = from.read(&mut data) {
+                        while silent.load(Ordering::Relaxed) {
+                            thread::sleep(Duration::from_millis(100));
+                        }
+                        if to.write_all(&data[..len]).is_err() {
+                            break;
+                        }
+                    }
+                    to.shutdown(std::net::Shutdown::Both).ok();
+                });
+            }
+        }
+    });
+    (own_port, switch)
+}
+
+/// The process ids a remote command wrote to `file`, once there are `count`.
+fn wait_for_pids(file: &Path, count: usize) -> Vec<i32> {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let text = fs::read_to_string(file).unwrap_or_default();
+        let pids: Vec<i32> = text.split_whitespace().filter_map(|pid| pid.parse().ok()).collect();
+        if pids.len() == count {
+            return pids;
+        }
+        assert!(Instant::now() < deadline, "{}: remote children never started", file.display());
+        thread::sleep(Duration::from_millis(50));
+    }
+}
+
+fn alive(pid: i32) -> bool {
+    // SAFETY: signal 0 only checks that the process exists.
+    unsafe { libc::kill(pid, 0) == 0 }
+}
+
+/// Whether all of them end in time. Kills them if not.
+fn all_end(pids: &[i32], within: Duration) -> bool {
+    let deadline = Instant::now() + within;
+    while pids.iter().any(|&pid| alive(pid)) {
+        if Instant::now() >= deadline {
+            for &pid in pids {
+                // SAFETY: the test started these.
+                unsafe { libc::kill(pid, libc::SIGKILL) };
+            }
+            return false;
+        }
+        thread::sleep(Duration::from_millis(50));
+    }
+    true
 }
 
 struct LocalSshFixture {
@@ -119,13 +186,13 @@ Subsystem sftp internal-sftp\n",
 
         let deadline = Instant::now() + Duration::from_secs(5);
         while Instant::now() < deadline {
-            if std::net::TcpStream::connect(("127.0.0.1", port)).is_ok() {
+            if TcpStream::connect(("127.0.0.1", port)).is_ok() {
                 break;
             }
             if let Some(st) = sshd_child.try_wait().unwrap() {
                 panic!("sshd exited early: {st}");
             }
-            std::thread::sleep(Duration::from_millis(30));
+            thread::sleep(Duration::from_millis(30));
         }
 
         let dead_port = free_port();
@@ -174,6 +241,18 @@ Host offline-box\n\
             String::from_utf8_lossy(&out.stdout).into_owned(),
             String::from_utf8_lossy(&out.stderr).into_owned(),
         )
+    }
+
+    fn start_cli(&self, args: &[&str]) -> Child {
+        Command::new(spo2_bin())
+            .args(args)
+            .env("HOME", &self.client_home)
+            .current_dir(&self.client_home)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap()
     }
 
     fn run_cli_pty(&self, args: &[&str], input: &str) -> (i32, String) {
@@ -427,7 +506,8 @@ fn remote_run_handles_dir_quoting_report_and_compare() {
         .stderr(Stdio::piped())
         .spawn()
         .unwrap();
-    child.stdin.take().unwrap().write_all(b"from-stdin\n").unwrap();
+    let input = "from-stdin\n".repeat(20_000);
+    child.stdin.take().unwrap().write_all(input.as_bytes()).unwrap();
     let out = child.wait_with_output().unwrap();
     let stdout = String::from_utf8_lossy(&out.stdout);
     let stderr = String::from_utf8_lossy(&out.stderr);
@@ -436,7 +516,7 @@ fn remote_run_handles_dir_quoting_report_and_compare() {
     let first_line = stdout.lines().next().unwrap_or("");
     assert_eq!(fs::canonicalize(first_line).unwrap(), expected_dir, "stdout: {stdout}");
     assert!(stdout.contains(tricky), "quoting mangled! stdout: {stdout}");
-    assert!(stdout.contains("from-stdin"), "stdin missing! stdout: {stdout}");
+    assert!(stdout.contains(&input), "stdin mangled! {} bytes of stdout", stdout.len());
     assert!(report_path.is_file());
     assert!(!fx.remote_home.join("remote-report.json").exists());
     let report: Value = serde_json::from_str(&fs::read_to_string(&report_path).unwrap()).unwrap();
@@ -460,37 +540,10 @@ fn remote_run_stops_command_and_children_on_sigint_and_lost_connection() {
 
     for (mode, sig) in [("sigint", libc::SIGINT), ("lost-conn", libc::SIGKILL)] {
         let pid_file = fx.remote_home.join(format!("pids-{mode}.txt"));
-        fs::remove_file(&pid_file).ok();
-        let script = format!(
-            "sleep 30 & p1=$!; sleep 30 & p2=$!; printf '%s\\n%s\\n' \"$p1\" \"$p2\" > {}; wait",
-            pid_file.display()
-        );
-        let mut child = Command::new(spo2_bin())
-            .args(["run", "--on", "box", "--", "sh", "-c", &script])
-            .env("HOME", &fx.client_home)
-            .current_dir(&fx.client_home)
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-            .unwrap();
-
-        let deadline = Instant::now() + Duration::from_secs(10);
-        let pids: Vec<i32> = loop {
-            if let Ok(text) = fs::read_to_string(&pid_file) {
-                let parsed: Vec<i32> = text.lines().filter_map(|l| l.trim().parse().ok()).collect();
-                if parsed.len() == 2 {
-                    break parsed;
-                }
-            }
-            assert!(Instant::now() < deadline, "{mode}: remote children never started");
-            std::thread::sleep(Duration::from_millis(50));
-        };
-
-        for &p in &pids {
-            // SAFETY: signal 0 checks process existence.
-            assert_eq!(unsafe { libc::kill(p, 0) }, 0, "{mode}: child {p} not alive");
-        }
+        let script = format!("sleep 30 & p1=$!; sleep 30 & echo $p1 $! > {}; wait", pid_file.display());
+        let mut child = fx.start_cli(&["run", "--on", "box", "--", "sh", "-c", &script]);
+        let pids = wait_for_pids(&pid_file, 2);
+        assert!(pids.iter().all(|&pid| alive(pid)), "{mode}: {pids:?} not alive");
 
         if sig == libc::SIGINT {
             // SAFETY: sending signal to our spawned child process.
@@ -515,20 +568,92 @@ fn remote_run_stops_command_and_children_on_sigint_and_lost_connection() {
             assert_ne!(status.code(), Some(0));
         }
 
-        let kill_deadline = Instant::now() + Duration::from_secs(4);
-        let all_dead = loop {
-            let alive = pids.iter().any(|&p| unsafe { libc::kill(p, 0) == 0 });
-            if !alive {
-                break true;
-            }
-            if Instant::now() >= kill_deadline {
-                break false;
-            }
-            std::thread::sleep(Duration::from_millis(50));
-        };
-        for &p in &pids {
-            unsafe { libc::kill(p, libc::SIGKILL) };
-        }
-        assert!(all_dead, "{mode}: remote children {pids:?} survived cancellation!");
+        assert!(all_end(&pids, Duration::from_secs(4)), "{mode}: remote children {pids:?} survived cancellation!");
     }
+}
+
+#[test]
+fn remote_run_stops_command_when_the_network_goes_silent() {
+    let Some(fx) = LocalSshFixture::start("silent", true) else { return };
+    fx.trust_box();
+    let (port, silent) = relay(fx.port);
+    let config = fx.client_home.join(".ssh/config");
+    let direct = fs::read_to_string(&config).unwrap();
+    let relayed = format!("Port {port}\nHostKeyAlias [127.0.0.1]:{}\n", fx.port);
+    let relayed = direct.replace(&format!("Port {}\n", fx.port), &relayed);
+    assert_ne!(relayed, direct);
+    fs::write(&config, relayed).unwrap();
+    assert_eq!(fx.run_cli(&["servers", "add", "box"]).0, 0);
+
+    let pid_file = fx.remote_home.join("pids.txt");
+    let script = format!("sleep 90 & echo $$ $! > {}; wait", pid_file.display());
+    let mut child = fx.start_cli(&["run", "--on", "box", "--", "sh", "-c", &script]);
+    let pids = wait_for_pids(&pid_file, 2);
+    silent.store(true, Ordering::Relaxed);
+    let ended = all_end(&pids, Duration::from_secs(45));
+    assert_eq!(child.wait().unwrap().code(), Some(125));
+    assert!(ended, "remote children {pids:?} outlived the connection");
+}
+
+#[test]
+fn remote_run_reports_a_command_that_exits_255() {
+    let Some(fx) = LocalSshFixture::start("exit255", true) else { return };
+    fx.trust_box();
+    assert_eq!(fx.run_cli(&["servers", "add", "box"]).0, 0);
+
+    let report_path = fx.client_home.join("report.json");
+    let script = "yes noise | head -n 4000 >&2; exit 255";
+    let (code, _, err) =
+        fx.run_cli(&["run", "--on", "box", "--report", report_path.to_str().unwrap(), "--", "sh", "-c", script]);
+    assert_eq!(code, 255);
+    assert!(!err.contains("spo2: box: "), "blamed the connection: {}", err.lines().last().unwrap_or(""));
+    let report: Value = serde_json::from_str(&fs::read_to_string(&report_path).unwrap()).unwrap();
+    assert_eq!(report["runs"][0]["exit_code"], 255);
+}
+
+#[test]
+fn an_interrupted_command_that_exits_0_does_not_run_again() {
+    let Some(fx) = LocalSshFixture::start("again", true) else { return };
+    fx.trust_box();
+    assert_eq!(fx.run_cli(&["servers", "add", "box"]).0, 0);
+
+    let command = r#"
+import os, signal, sys, time
+for s in (signal.SIGINT, signal.SIGTERM):
+    signal.signal(s, lambda *_: sys.exit(0))
+print(os.getpid(), file=open(sys.argv[1], "a"), flush=True)
+time.sleep(5)
+"#;
+    for (on, code) in [(&["--on", "box"][..], 130), (&[], 0)] {
+        let starts = fx.root.join(format!("starts-{code}"));
+        let run = [&["run", "--runs", "3"], on, &["--", "python3", "-c", command, starts.to_str().unwrap()]].concat();
+        let mut child = fx.start_cli(&run);
+        wait_for_pids(&starts, 1);
+        // SAFETY: sending a signal to our own child.
+        unsafe { libc::kill(child.id() as i32, libc::SIGINT) };
+        assert_eq!(child.wait().unwrap().code(), Some(code));
+        thread::sleep(Duration::from_secs(1));
+        assert_eq!(fs::read_to_string(&starts).unwrap().lines().count(), 1, "ran again with {on:?}");
+    }
+}
+
+#[test]
+fn remote_run_ends_a_background_child_only_if_it_holds_the_connection_open() {
+    let Some(fx) = LocalSshFixture::start("background", true) else { return };
+    fx.trust_box();
+    assert_eq!(fx.run_cli(&["servers", "add", "box"]).0, 0);
+
+    let pid_file = fx.remote_home.join("pids.txt");
+    let script = format!("sleep 30 & held=$!; sleep 30 >/dev/null 2>&1 & echo $held $! > {}", pid_file.display());
+    let began = Instant::now();
+    let (code, _, err) = fx.run_cli(&["run", "--on", "box", "--", "sh", "-c", &script]);
+    let took = began.elapsed();
+    let pids = wait_for_pids(&pid_file, 2);
+    let detached_lives = alive(pids[1]);
+    all_end(&pids[1..], Duration::ZERO);
+    assert_eq!(code, 0, "stderr: {err}");
+    assert!(took < Duration::from_secs(15), "the client waited {took:?}");
+    assert!(all_end(&pids[..1], Duration::ZERO), "the child that held the connection open survived");
+    assert!(err.contains(&format!("sleep ({})", pids[0])), "stderr: {err}");
+    assert!(detached_lives, "a child that sent its output elsewhere was stopped");
 }

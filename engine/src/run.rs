@@ -10,6 +10,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use serde::{Deserialize, Serialize};
 
 use crate::command::{Args, Failure, round, tops_text, unknown};
+use crate::link::{self, Client};
 use crate::machine::{self, KNOWS_PROCESS_ENERGY, Sampler, Watch};
 use crate::processes::{Tree, busiest};
 use crate::servers;
@@ -146,7 +147,7 @@ impl<'a> Options<'a> {
 }
 
 /// A line on stderr, which may be mixed with the command's own. The other end may be gone.
-fn note(words: impl AsRef<str>) { writeln!(io::stderr(), "spo2: {}", words.as_ref()).ok(); }
+pub fn note(words: impl AsRef<str>) { writeln!(io::stderr(), "spo2: {}", words.as_ref()).ok(); }
 
 fn local_hostname() -> Option<String> {
     let mut buf = [0u8; 256];
@@ -165,6 +166,8 @@ pub fn main(args: &[String]) -> Result<u8, Failure> {
     if let Some(target) = options.on {
         return run_on(target, &options);
     }
+    let client = options.stop_on_disconnect.then(Client::listen).transpose();
+    let client = client.map_err(|e| Failure { code: 125, words: format!("can't listen to the client: {e}") })?;
     let mut report = Report {
         schema: 1,
         server: local_hostname(),
@@ -176,8 +179,15 @@ pub fn main(args: &[String]) -> Result<u8, Failure> {
     sampler.sample(false);
     let mut code = 0;
     for turn in 0..options.warmup.saturating_add(options.runs) {
-        let cost = measure(&options, &mut sampler)?;
+        let cost = measure(&options, client.as_ref(), &mut sampler)?;
         code = cost.exit_code;
+        if let Some(client) = client.as_ref().filter(|c| c.gone()) {
+            // Nobody is left to tell, and words could wait forever for a dead connection.
+            client.end_output();
+            return Ok(255);
+        }
+        // A command may answer an interrupt with 0, which is no reason to start it again.
+        let last = code != 0 || cost.cut_short.is_some();
         match turn.checked_sub(options.warmup) {
             None => note(format!("warm-up {} of {}, not counted", turn + 1, options.warmup)),
             Some(n) if options.runs > 1 => note(format!("run {} of {}", n + 1, options.runs)),
@@ -185,10 +195,10 @@ pub fn main(args: &[String]) -> Result<u8, Failure> {
         }
         tell(&cost);
         // A failed warm-up is kept, or the report would hide why it is empty.
-        if turn >= options.warmup || code != 0 {
+        if turn >= options.warmup || last {
             report.runs.push(cost);
         }
-        if code != 0 {
+        if last {
             break;
         }
     }
@@ -198,6 +208,9 @@ pub fn main(args: &[String]) -> Result<u8, Failure> {
     if let Some(tag) = options.report_tag {
         let line = serde_json::to_string(&report).expect("reports have string keys");
         writeln!(io::stderr(), "{tag}:{line}").ok();
+    }
+    if let Some(client) = client {
+        client.end_output();
     }
     Ok(u8::try_from(code).unwrap_or(255))
 }
@@ -221,7 +234,7 @@ fn run_on(target: &str, options: &Options) -> Result<u8, Failure> {
     let home = home_dir();
     servers::find_server(&home, target).map_err(|f| Failure { code: 125, ..f })?;
     let nanos = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_nanos());
-    let tag = options.report.map(|_| format!("__SPO2_REPORT_{}_{}__", std::process::id(), nanos));
+    let tag = format!("__SPO2_REPORT_{}_{nanos}__", std::process::id());
 
     let mut remote_args = vec!["run".to_owned(), "--stop-on-disconnect".to_owned()];
     if options.runs != 1 {
@@ -236,11 +249,7 @@ fn run_on(target: &str, options: &Options) -> Result<u8, Failure> {
         remote_args.push("--timeout".to_owned());
         remote_args.push(timeout.to_owned());
     }
-    if let Some(t) = &tag {
-        remote_args.push("--report-tag".to_owned());
-        remote_args.push(t.clone());
-    }
-    remote_args.push("--".to_owned());
+    remote_args.extend(["--report-tag".to_owned(), tag.clone(), "--".to_owned()]);
     remote_args.extend(options.command.iter().cloned());
 
     REMOTE_CANCEL_SIGNAL.store(0, Ordering::Relaxed);
@@ -250,9 +259,9 @@ fn run_on(target: &str, options: &Options) -> Result<u8, Failure> {
     }
 
     let mut child = ssh::spawn_remote_run(&home, target, &remote_args, options.dir)?;
+    link::send_input(child.stdin.take().expect("stdin is piped"));
     let stderr = child.stderr.take().expect("stderr is piped");
-    let tag_clone = tag.clone();
-    let reader = thread::spawn(move || ssh::drain_tagged_stderr(stderr, tag_clone.as_deref()));
+    let reader = thread::spawn(move || ssh::drain_tagged_stderr(stderr, Some(&tag)));
 
     let mut cancel_started: Option<(i32, Instant)> = None;
     let status = loop {
@@ -282,7 +291,7 @@ fn run_on(target: &str, options: &Options) -> Result<u8, Failure> {
     if let Some((sig, _)) = cancel_started {
         return Ok(128u8.saturating_add(u8::try_from(sig).unwrap_or(2)));
     }
-    let code = status.code().unwrap_or(255);
+    let mut code = status.code().unwrap_or(255);
     if code == 127 && captured_err.contains("__SPO2_MISSING__") {
         return Err(Failure {
             code: 125,
@@ -297,9 +306,16 @@ fn run_on(target: &str, options: &Options) -> Result<u8, Failure> {
             words: format!("{target} has an older spo2 that doesn't support remote runs. Update spo2 on {target}."),
         });
     }
-    if code == 255 && !captured_err.contains("spo2: exit 255") {
-        let err = ssh::ssh_failure_to_error(target, &captured_err);
-        return Err(Failure { code: 125, ..err });
+    if code == 255 {
+        // The server's spo2 reports once the command has ended, so without that it was ssh that failed.
+        let Some(raw) = &tagged else {
+            let err = ssh::ssh_failure_to_error(target, &captured_err);
+            return Err(Failure { code: 125, ..err });
+        };
+        // With it, ssh may still have failed afterwards.
+        if let Ok(report) = serde_json::from_str::<Report>(raw) {
+            code = report.runs.last().map_or(code, |run| run.exit_code);
+        }
     }
     if let Some(file) = options.report {
         if let Some(raw) = tagged {
@@ -344,13 +360,15 @@ impl Meanwhile {
     }
 }
 
-fn spawn(command: &[String], dir: Option<&str>, own_group: bool) -> Result<i32, Failure> {
+fn spawn(command: &[String], dir: Option<&str>, client: Option<&Client>) -> Result<i32, Failure> {
     let mut cmd = Command::new(&command[0]);
     cmd.args(&command[1..]);
     if let Some(dir) = dir {
         cmd.current_dir(dir);
     }
-    if own_group {
+    if let Some(client) = client {
+        let input = client.input().map_err(|e| Failure { code: 125, words: format!("can't pass on the input: {e}") })?;
+        cmd.stdin(input);
         // SAFETY: `setpgid(0, 0)` is async-signal-safe and isolates the child's process group for tree cleanup.
         unsafe {
             cmd.pre_exec(|| {
@@ -374,21 +392,13 @@ fn spawn(command: &[String], dir: Option<&str>, own_group: bool) -> Result<i32, 
     Ok(child.id() as i32)
 }
 
-fn pipe_closed(fd: i32) -> bool {
-    let mut pfd = libc::pollfd { fd, events: libc::POLLOUT, revents: 0 };
-    // SAFETY: single valid pollfd entry.
-    unsafe { libc::poll(&mut pfd, 1, 0) > 0 && (pfd.revents & (libc::POLLHUP | libc::POLLERR | libc::POLLNVAL)) != 0 }
-}
-
-fn disconnected() -> bool { pipe_closed(libc::STDOUT_FILENO) || pipe_closed(libc::STDERR_FILENO) }
-
-fn measure(options: &Options, sampler: &mut Sampler) -> Result<Cost, Failure> {
+fn measure(options: &Options, client: Option<&Client>, sampler: &mut Sampler) -> Result<Cost, Failure> {
     let before = machine::processes();
     let start = sampler.sample(false);
     let cores = start.cores.len();
     let mut mac = Meanwhile { secs: 0.0, core_secs: 0.0, joules: 0.0, peak: start.cpu_temp, short: false };
     let began = Instant::now();
-    let pid = spawn(options.command, options.dir, options.stop_on_disconnect)?;
+    let pid = spawn(options.command, options.dir, client)?;
     let mut watch = Watch::new(pid);
 
     let mut tree = Tree::new(pid);
@@ -406,7 +416,7 @@ fn measure(options: &Options, sampler: &mut Sampler) -> Result<Cost, Failure> {
             mac.add(&sampler.sample(false), secs);
             sampled = Instant::now();
         }
-        if options.stop_on_disconnect && (disconnected() || watch.signalled()) {
+        if client.is_some_and(|c| c.gone() || watch.signalled()) {
             let since = *stopped.get_or_insert_with(|| {
                 end_tree(pid, &tree, libc::SIGTERM, true);
                 Instant::now()
@@ -418,18 +428,18 @@ fn measure(options: &Options, sampler: &mut Sampler) -> Result<Cost, Failure> {
         }
         if options.timeout.is_some_and(|most| began.elapsed() > most) {
             let since = *timed_out.get_or_insert_with(|| {
-                end_tree(pid, &tree, libc::SIGTERM, options.stop_on_disconnect);
+                end_tree(pid, &tree, libc::SIGTERM, client.is_some());
                 Instant::now()
             });
             if !killed && since.elapsed() > Duration::from_secs(5) {
                 killed = true;
-                end_tree(pid, &tree, libc::SIGKILL, options.stop_on_disconnect);
+                end_tree(pid, &tree, libc::SIGKILL, client.is_some());
             }
         }
     }
     let wall = began.elapsed().as_secs_f64();
     tree.finish_root();
-    if options.stop_on_disconnect && (stopped.is_some() || disconnected() || watch.signalled()) {
+    if client.is_some_and(|c| stopped.is_some() || c.gone() || watch.signalled()) {
         tree.update(&machine::processes());
         end_tree(pid, &tree, libc::SIGTERM, true);
         thread::sleep(Duration::from_millis(100));

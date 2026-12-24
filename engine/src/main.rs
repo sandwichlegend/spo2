@@ -8,6 +8,7 @@ mod decode;
 mod history;
 mod history_command;
 mod install;
+mod link;
 #[cfg(any(target_os = "linux", test))]
 mod linux;
 #[cfg(target_os = "macos")]

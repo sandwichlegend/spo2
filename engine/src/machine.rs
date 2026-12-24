@@ -4,6 +4,7 @@
 //! - `Sampler::new()`, and `sample(with_tasks)`, which compares with the sample before it and ranks
 //!   processes if asked.
 //! - `process(pid)` and `processes()`, for those this user may inspect.
+//! - `pipes(pid)`: the pipes a process has open, each as its descriptor and what tells it from others.
 //! - `Watch`, which follows a child and passes on the signals this program receives.
 //! - `short_time(unix_secs)`: the time of day where the user is, with the date for other days.
 //! - `data_dir(home)`: the folder for settings, history and the socket.

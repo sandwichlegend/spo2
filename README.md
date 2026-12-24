@@ -134,7 +134,7 @@ On Mac, run this command to link `spo2` into `~/.local/bin`. Make sure that dire
 | `spo2 history --since 30m` | The last 30 minutes of saved history, if enabled |
 | `spo2 history --on NAME --since 30m` | Saved history read from an added server without saving locally |
 
-`spo2 run` preserves the command's output and exit code and writes its report to stderr. CPU time is exact for processes the command waits for. Memory and energy samples can miss short-lived processes. The report flags missed samples. A remote `run` starts in the server's home directory unless `--dir` is given, copies no files, and stops the command and its children on Ctrl-C or a lost connection.
+`spo2 run` preserves the command's output and exit code and writes its report to stderr. CPU time is exact for processes the command waits for. Memory and energy samples can miss short-lived processes. The report flags missed samples. A remote `run` starts in the server's home directory unless `--dir` is given, copies no files, and stops the command and its children on Ctrl-C or a lost connection. A background process that outlasts the command is stopped too, unless its output is redirected.
 
 To compare a change, pick a command you can safely repeat. Run it before and after the change under the same conditions.
 

@@ -11,7 +11,7 @@ use std::path::{Path, PathBuf};
 
 pub use apple::short_time;
 pub use network::Follower;
-pub use process::{Watch, process, processes};
+pub use process::{Watch, pipes, process, processes};
 pub use sample::Sampler;
 
 use crate::settings::{remove_if_exists, replace};
