@@ -3,7 +3,7 @@ namespace engine
 
 priv const LOGIN_LABEL: str = "dev.spo2.server"
 
-pub layer MacOs: Machine needs { Kernel, darwin.Apple, darwin.Proc, std.sys.Fs, std.sys.Stdio, std.sys.Clock } {
+pub layer MacOs: Machine needs { Counters, darwin.Apple, darwin.Proc, std.sys.Fs, std.sys.Stdio, std.sys.Clock } {
     fn sample(mut st: State, mut out: Snapshot, with_tasks: bool) { sample_mac(mut st, mut out, with_tasks) }
 
     fn process(pid: i32) -> Option<Process> { darwin.find_process(pid) }
