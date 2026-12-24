@@ -13,6 +13,7 @@ static CTLineRef make_line(const char *text, double size, int bold, int face) {
     NSFontWeight weight = bold ? NSFontWeightSemibold : NSFontWeightMedium;
     NSFont *font = nil;
     if (face == SPO2_GENEVA) font = [NSFont fontWithName:@"Geneva" size:size];
+    if (face == SPO2_LUCIDA_GRANDE) font = [NSFont fontWithName:bold ? @"LucidaGrande-Bold" : @"LucidaGrande" size:size];
     if (font == nil) font = [NSFont monospacedDigitSystemFontOfSize:size weight:weight];
     NSDictionary *attributes = @{
         (__bridge id)kCTFontAttributeName : font,
@@ -128,21 +129,38 @@ void spo2_symbol_draw(uint8_t *rgba, int width, int height, double scale, const 
     }
 }
 
+static void unmultiply(uint8_t *rgba, int side) {
+    for (uint8_t *p = rgba; p < rgba + side * side * 4; p += 4)
+        for (int i = 0; i < 3 && p[3] != 0; i++) p[i] = (uint8_t)MIN(255, p[i] * 255 / p[3]);
+}
+
+bool spo2_picture_draw(const char *path, uint8_t *rgba, int side) {
+    @autoreleasepool {
+        NSImage *picture = [[NSImage alloc] initWithContentsOfFile:@(path)];
+        if (picture == nil) return false;
+        CGContextRef context = begin_image(rgba, side, side);
+        [picture drawInRect:NSMakeRect(0, 0, side, side)];
+        end_image(context);
+        unmultiply(rgba, side);
+        return true;
+    }
+}
+
 void spo2_file_icon(const char *path, uint8_t *rgba, int side) {
     @autoreleasepool {
         CGContextRef context = begin_image(rgba, side, side);
         [[NSWorkspace.sharedWorkspace iconForFile:@(path)] drawInRect:NSMakeRect(0, 0, side, side)];
         end_image(context);
-        for (uint8_t *p = rgba; p < rgba + side * side * 4; p += 4)
-            for (int i = 0; i < 3 && p[3] != 0; i++) p[i] = (uint8_t)MIN(255, p[i] * 255 / p[3]);
+        unmultiply(rgba, side);
     }
 }
 
-bool spo2_process_icon(int32_t pid, uint8_t *rgba, int side) {
+bool spo2_process_icon(int32_t pid, bool app_only, uint8_t *rgba, int side) {
     char path[PROC_PIDPATHINFO_MAXSIZE];
     if (proc_pidpath(pid, path, sizeof path) <= 0) return false;
     char *bundle = strstr(path, ".app/");
     if (bundle != NULL) bundle[4] = 0;
+    else if (app_only) return false;
     spo2_file_icon(path, rgba, side);
     return true;
 }
@@ -168,6 +186,12 @@ void spo2_square_window(bool square) {
     });
     square_window = square;
     for (NSWindow *window in NSApp.windows) shape_window(window);
+}
+
+void spo2_dark_popover(bool dark) {
+    NSAppearance *appearance = dark ? [NSAppearance appearanceNamed:NSAppearanceNameDarkAqua] : nil;
+    for (NSWindow *window in NSApp.windows)
+        if ([window isKindOfClass:NSPanel.class]) window.appearance = appearance;
 }
 
 double spo2_utc_offset(double unix_secs) {

@@ -18,7 +18,7 @@ use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
 
 use rune::{
-    App, AppHandle, AppSpec, Key, KeyEvent, KeyPolicy, MenuItem, OverlayHandle, OverlayOptions, OverlayPlacement, OverlaySpec,
+    App, AppHandle, AppSpec, Key, KeyEvent, KeyPolicy, MenuItem, OverlayHandle, OverlayInput, OverlayOptions, OverlayPlacement, OverlaySpec,
     Titlebar, Tray, TrayEvent, TrayIcon, TrayItem, TraySpec, Tx,
 };
 
@@ -79,6 +79,7 @@ impl Live {
             }
             self.panel_open.store(true, Ordering::Relaxed);
             self.commands.send(Command::Shown).ok();
+            self.panel.update(|ui, _| mac::dark_popover(ui.config.theme.scheme() == rune::ColorScheme::Dark));
             self.panel.show();
             self.panel.request_keys();
             self.with_tray(|t| t.set_highlighted(true));
@@ -90,9 +91,9 @@ impl Live {
 fn under(place: &mac::Place) -> OverlayPlacement {
     const MARGIN: f32 = 8.0;
     let centre = (place.item[0] + place.item[1]) / 2.0;
-    let x = (centre - panel::WIDTH / 2.0).min(place.screen[1] - panel::WIDTH - MARGIN).max(place.screen[0] + MARGIN);
+    let x = (centre - panel::OUTER / 2.0).min(place.screen[1] - panel::OUTER + panel::ROOM - MARGIN).max(place.screen[0] - panel::ROOM + MARGIN);
     // The popover is as tall as its content, whatever height this says.
-    OverlayPlacement::Rect { x, y: place.item_bottom + 6.0, width: panel::WIDTH, height: 0.0 }
+    OverlayPlacement::Rect { x, y: place.item_bottom, width: panel::OUTER, height: 0.0 }
 }
 
 struct Outputs;
@@ -216,6 +217,28 @@ const SCENES: &[Scene] = &[
     ("recorder", |ui| ui.go(Page::Recorder)),
     ("menu-bar", |ui| ui.go(Page::MenuBar)),
     ("general", |ui| ui.go(Page::General)),
+    ("bondi", |ui| theme(ui, Theme::Bondi)),
+    ("bondi-cpu", |ui| { theme(ui, Theme::Bondi); ui.go(Page::Cpu) }),
+    ("bondi-recorder", |ui| { theme(ui, Theme::Bondi); ui.go(Page::Recorder) }),
+    ("bondi-menu-bar", |ui| { theme(ui, Theme::Bondi); ui.go(Page::MenuBar) }),
+    ("bondi-memory", |ui| { theme(ui, Theme::Bondi); ui.go(Page::Memory) }),
+    ("bondi-grape", |ui| { ui.config.flavor = config::Flavor::Grape; theme(ui, Theme::Bondi) }),
+    ("bondi-tangerine", |ui| { ui.config.flavor = config::Flavor::Tangerine; theme(ui, Theme::Bondi) }),
+    ("bondi-welcome", |ui| { theme(ui, Theme::Bondi); ui.config.save_history = None }),
+    ("bondi-general", |ui| { theme(ui, Theme::Bondi); ui.go(Page::General) }),
+    ("aqua", |ui| theme(ui, Theme::Aqua)),
+    ("aqua-cpu", |ui| { theme(ui, Theme::Aqua); ui.go(Page::Cpu) }),
+    ("aqua-gpu", |ui| { theme(ui, Theme::Aqua); ui.go(Page::Gpu) }),
+    ("aqua-sensors", |ui| { theme(ui, Theme::Aqua); ui.go(Page::Sensors) }),
+    ("aqua-disk", |ui| { theme(ui, Theme::Aqua); ui.go(Page::Disk) }),
+    ("aqua-tab-memory", |ui| { theme(ui, Theme::Aqua); ui.show_tab(Page::Memory) }),
+    ("aqua-memory", |ui| { theme(ui, Theme::Aqua); ui.go(Page::Memory) }),
+    ("aqua-network", |ui| { theme(ui, Theme::Aqua); ui.go(Page::Network) }),
+    ("aqua-recorder", |ui| { theme(ui, Theme::Aqua); ui.go(Page::Recorder) }),
+    ("aqua-menu-bar", |ui| { theme(ui, Theme::Aqua); ui.go(Page::MenuBar) }),
+    ("aqua-general", |ui| { theme(ui, Theme::Aqua); ui.go(Page::General) }),
+    ("aqua-welcome", |ui| { theme(ui, Theme::Aqua); ui.config.save_history = None }),
+    ("aqua-time-travel", |ui| { theme(ui, Theme::Aqua); ui.rewind(Some(21)) }),
     ("classic", |ui| theme(ui, Theme::Classic)),
     ("classic-cpu", |ui| { theme(ui, Theme::Classic); ui.go(Page::Cpu) }),
     ("classic-gpu", |ui| { theme(ui, Theme::Classic); ui.go(Page::Gpu) }),
@@ -277,7 +300,7 @@ fn main() {
         ..AppSpec::new("SpO2", window::SIZE, sample, window::view)
     };
     if headless {
-        let popover = AppSpec { scenes: SCENES, fonts: CHICAGO, ..AppSpec::new("SpO2", (panel::WIDTH, 480.0), sample, panel::view) };
+        let popover = AppSpec { scenes: SCENES, fonts: CHICAGO, ..AppSpec::new("SpO2", (panel::OUTER, 520.0), sample, panel::view) };
         if has("--panel") { App::new(popover).fit_content_height().run() } else { App::new(window).titlebar(Titlebar::new(window::BAR)).run() }
         return;
     }
@@ -292,6 +315,8 @@ fn main() {
     let (state, sender) = (config.clone(), commands.clone());
     let mut app = App::new(window)
         .titlebar(Titlebar::new(window::BAR))
+        // Or nothing behind the window can show through it.
+        .transparent(true)
         .color_scheme(config.theme.scheme())
         .init(move || {
             let mut ui = Ui::new(state, sender, open_window);
@@ -315,9 +340,9 @@ fn main() {
     if !first_run && !has("--window") {
         app = app.accessory().windowless();
     }
-    let popover = OverlaySpec::new("spo2-panel", (panel::WIDTH, 0.0), panel::view)
+    let popover = OverlaySpec::new("spo2-panel", (panel::OUTER, 0.0), panel::view)
         .interactive(true)
-        .options(OverlayOptions { keys: KeyPolicy::OnDemand, ..OverlayOptions::default() })
+        .options(OverlayOptions { keys: KeyPolicy::OnDemand, input: OverlayInput::Regions, ..OverlayOptions::default() })
         .fit_content_height()
         .on_key(on_panel_key);
     let panel = app.overlay(popover, Ui::new(config.clone(), commands.clone(), open_window));
@@ -358,7 +383,7 @@ fn main() {
         Err(e) => eprintln!("spo2: no menu bar item: {e}"),
     }
     mac::on_outside_click(clicked_outside);
-    mac::square_window(config.theme == Theme::Classic);
+    mac::square_window(config.theme.framed());
     std::thread::Builder::new()
         .name("monitor".into())
         .spawn(move || monitor::run(config, path, inbox, Outputs))

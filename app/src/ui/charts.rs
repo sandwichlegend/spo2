@@ -4,9 +4,10 @@ use std::f32::consts::{FRAC_PI_2, PI, TAU};
 
 use rune::{Color, El, LineCap, Shape, ShapeGradient, Tx, col, el, row, text};
 
-use super::Ui;
+use super::{Ui, aqua};
 use super::platinum::{column, well};
 use super::skin::{Skin, hex};
+use crate::config::Theme;
 use crate::engine::{Core, known};
 use crate::frame::{HISTORY, Series, ghz, scale};
 use crate::history::Minute;
@@ -26,10 +27,15 @@ pub enum Fit {
 /// History over the last [`HISTORY`] samples. The first series has a wash under its line. Pointing
 /// at any graph takes every reading on screen back to that moment, and all of them mark it.
 pub fn graph(ui: &Ui, skin: &Skin, key: &'static str, series: &'static [Series], fit: Fit) -> El {
-    let lines: Vec<Vec<f32>> = ui.frame.iter().flat_map(|f| series.iter().map(|&s| f.line(s, HISTORY))).collect();
+    let mut lines: Vec<Vec<f32>> = ui.frame.iter().flat_map(|f| series.iter().map(|&s| f.line(s, HISTORY))).collect();
     let bounds = scale(series, lines.iter().flatten().copied());
+    // Activity Monitor's own graph: the system's share in red, at the foot of the columns.
+    let stacked = skin.aqua_look() && series == [Series::Cpu];
+    if stacked {
+        lines.extend(ui.frame.iter().map(|f| (0..f.samples().min(HISTORY)).rev().map(|back| f.back(back).cpu_system).collect()));
+    }
     let name = series.iter().map(|s| s.name()).collect::<Vec<_>>().join(" and ");
-    plot(skin, key, lines, bounds, HISTORY, ui.back, fit)
+    plot(skin, key, lines, bounds, HISTORY, ui.back, fit, stacked)
         .role("img")
         .label(format!("{name} over the last {HISTORY} readings"))
         .on_pointer_move_local(|ui: &mut Ui, at, _: &mut Tx| ui.rewind(Some(points_back(at.x, at.w, HISTORY))))
@@ -47,7 +53,7 @@ pub fn day_graph(ui: &Ui, skin: &Skin, series: &[Series], points: &[Option<&Minu
         series.iter().map(|&s| points.iter().map(|m| m.map_or(f32::NAN, |m| m.read(s))).collect()).collect();
     let bounds = scale(series, lines.iter().flatten().copied());
     let count = points.len();
-    plot(skin, "day-graph", lines, bounds, count, ui.day_back, Fit::Page)
+    plot(skin, "day-graph", lines, bounds, count, ui.day_back, Fit::Page, false)
         .role("img")
         .label(label)
         .on_pointer_move_local(move |ui: &mut Ui, at, _: &mut Tx| ui.rewind_day(Some(points_back(at.x, at.w, count))))
@@ -63,10 +69,15 @@ fn points_back(x: f32, width: f32, count: usize) -> usize {
     ((1.0 - x / width.max(1.0)).clamp(0.0, 1.0) * (count - 1) as f32).round() as usize
 }
 
-fn plot(skin: &Skin, key: &'static str, lines: Vec<Vec<f32>>, bounds: (f32, f32), span: usize, back: Option<usize>, fit: Fit) -> El {
+#[allow(clippy::too_many_arguments)]
+fn plot(skin: &Skin, key: &'static str, lines: Vec<Vec<f32>>, bounds: (f32, f32), span: usize, back: Option<usize>, fit: Fit, stacked: bool) -> El {
     let look = *skin;
     el().key(key).w_full().shape_with(move |size, _| {
-        if look.classic_look() { stepped(size, &lines, bounds, span, back, fit) } else { smooth(&look, size, &lines, bounds, span, back, fit) }
+        match look.theme {
+            Theme::Aqua => aqua::blocks(size, &lines, bounds, span, back, stacked),
+            Theme::Classic => stepped(size, &lines, bounds, span, back, fit),
+            Theme::Native | Theme::Bondi => smooth(&look, size, &lines, bounds, span, back, fit),
+        }
     })
 }
 
@@ -156,7 +167,7 @@ fn stepped([w, h]: [f32; 2], lines: &[Vec<f32>], (low, high): (f32, f32), span: 
 }
 
 /// Each line's reading `back` points ago, for those that have one.
-fn then(lines: &[Vec<f32>], back: usize) -> Vec<(usize, f32)> {
+pub fn then(lines: &[Vec<f32>], back: usize) -> Vec<(usize, f32)> {
     lines.iter().enumerate().filter_map(|(n, line)| Some((n, line[line.len().checked_sub(back + 1)?])).filter(|(_, v)| v.is_finite())).collect()
 }
 
@@ -257,7 +268,7 @@ pub fn ring(skin: &Skin, key: &'static str, size: f32, dial: bool, parts: Vec<(f
 }
 
 /// Points along a circle from one angle to another, in radians clockwise from three o'clock.
-fn arc(centre: [f32; 2], r: f32, from: f32, to: f32) -> Vec<[f32; 2]> {
+pub fn arc(centre: [f32; 2], r: f32, from: f32, to: f32) -> Vec<[f32; 2]> {
     // A point for every two points of arc keeps the curve smooth.
     let steps = (((to - from).abs() * r / 2.0).ceil() as usize).max(2);
     (0..=steps)
@@ -270,14 +281,16 @@ fn arc(centre: [f32; 2], r: f32, from: f32, to: f32) -> Vec<[f32; 2]> {
 
 /// One column per core, grouped by cluster, with each cluster's name and clock.
 pub fn cores(skin: &Skin, cores: &[Core], height: f32) -> El {
-    let (classic, track, fill) = (skin.classic_look(), skin.track, skin.series[0]);
+    let (theme, track, fill) = (skin.theme, skin.track, skin.series[0]);
     let mut groups = row().key("cores").w_full().gap(14.0);
     for cluster in cores.chunk_by(|a, b| a.kind() == b.kind()) {
         let bars = cluster.iter().enumerate().map(|(i, core)| {
             let used = known(core.usage).unwrap_or(0.0).clamp(0.0, 100.0) / 100.0;
             let bar = el().key(format!("core{i}")).grow(1.0).flex_basis(0.0).h(height);
-            if classic {
-                return bar.shape_with(move |size, _| column(Shape::new(), size, used, fill));
+            match theme {
+                Theme::Aqua => return bar.shape_with(move |size, _| aqua::column(size, used)),
+                Theme::Classic => return bar.shape_with(move |size, _| column(Shape::new(), size, used, fill)),
+                Theme::Native | Theme::Bondi => {}
             }
             bar.radius(4.0).clip_rounded(4.0).fill(track).shape_with(move |[w, h], _| {
                 let level = (h * used).round();

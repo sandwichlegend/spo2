@@ -21,8 +21,10 @@ const MOST_PROCESSES: usize = 128;
 struct Drawn {
     symbols: HashMap<(&'static str, u32), Pixels>,
     art: HashMap<u8, Pixels>,
+    /// `None` where this macOS has no such picture.
+    system: HashMap<(&'static str, u32), Option<Pixels>>,
     /// `None` for a process that had gone before it could be asked.
-    processes: HashMap<(i32, String), Option<Pixels>>,
+    processes: HashMap<(i32, String, bool), Option<Pixels>>,
 }
 
 thread_local! {
@@ -54,16 +56,26 @@ pub fn art(page: Page, side: f32) -> El {
     el().key("art").size(side, side).pixels(&pixels).image_filter(ImageFilter::Nearest).a11y_hidden()
 }
 
-/// The icon of the app a process belongs to, or a plain program's.
-pub fn process(task: &Task) -> El {
+/// One of the pictures macOS itself keeps, `side` points square.
+pub fn system(path: &'static str, side: f32) -> Option<El> {
+    let pixels = DRAWN.with_borrow_mut(|drawn| {
+        let pixels = (side * SCALE) as u32;
+        let draw = || Some(Pixels::from_rgba(pixels, pixels, mac::picture(path, pixels as usize)?));
+        drawn.system.entry((path, pixels)).or_insert_with(draw).clone()
+    })?;
+    Some(el().key("picture").size(side, side).pixels(&pixels).a11y_hidden())
+}
+
+/// The icon of the app a process belongs to. A plain program has one of its own, unless `app_only`.
+pub fn process(task: &Task, app_only: bool) -> El {
     const SIDE: f32 = 16.0;
     let pixels = DRAWN.with_borrow_mut(|drawn| {
         if drawn.processes.len() > MOST_PROCESSES {
             drawn.processes.clear();
         }
         let side = (SIDE * SCALE) as usize;
-        let draw = || Some(Pixels::from_rgba(side as u32, side as u32, mac::process_icon(task.pid, &task.name(), side)?));
-        drawn.processes.entry((task.pid, task.name())).or_insert_with(draw).clone()
+        let draw = || Some(Pixels::from_rgba(side as u32, side as u32, mac::process_icon(task.pid, &task.name(), app_only, side)?));
+        drawn.processes.entry((task.pid, task.name(), app_only)).or_insert_with(draw).clone()
     });
     let place = el().key("icon").size(SIDE, SIDE).a11y_hidden();
     match pixels {
