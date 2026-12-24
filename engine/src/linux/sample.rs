@@ -155,6 +155,11 @@ fn load_between(now: Load, before: Load) -> Load {
 impl Sampler {
     pub fn new() -> Self { Self { hardware: Hardware::find(), looked: Instant::now(), before: None, tasks: None } }
 
+    #[cfg(target_os = "linux")]
+    pub fn sample_with_net(&mut self, with_tasks: bool, _: Option<&HashMap<i32, Traffic>>) -> Snapshot {
+        self.sample(with_tasks)
+    }
+
     pub fn sample(&mut self, with_tasks: bool) -> Snapshot {
         if self.looked.elapsed() >= LOOK_AGAIN {
             (self.hardware, self.looked) = (Hardware::find(), Instant::now());

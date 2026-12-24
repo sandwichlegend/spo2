@@ -1,6 +1,7 @@
 //! macOS: what `machine.rs` lists, and starting at login through launchd.
 
 mod apple;
+mod network;
 mod process;
 mod report;
 mod sample;
@@ -9,6 +10,7 @@ mod smc;
 use std::path::{Path, PathBuf};
 
 pub use apple::short_time;
+pub use network::Follower;
 pub use process::{Watch, process, processes};
 pub use sample::Sampler;
 

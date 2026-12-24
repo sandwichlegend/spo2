@@ -9,9 +9,19 @@ use std::time::{Duration, Instant};
 
 use super::parse;
 pub use super::sample::Sampler;
+use crate::connections::Event;
 use crate::machine::Ended;
 use crate::processes::Process;
 use crate::settings::wall_secs;
+
+/// Linux does not follow per-socket connections.
+pub struct Follower;
+
+impl Follower {
+    pub fn open() -> Option<Self> { None }
+    pub fn refresh(&self) {}
+    pub fn drain(&self) -> Vec<Event> { Vec::new() }
+}
 
 pub fn data_dir(home: &Path) -> PathBuf { home.join(".local/share/spo2") }
 

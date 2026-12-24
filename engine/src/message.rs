@@ -2,6 +2,7 @@
 
 use serde::{Deserialize, Serialize};
 
+use crate::connections::ConnectionRow;
 use crate::history::Minute;
 use crate::recorder::{Record, Run, WireIncident};
 use crate::snapshot::Snapshot;
@@ -12,6 +13,7 @@ pub enum ClientMessage {
     Watch { on: bool },
     Measure { on: bool },
     Reload,
+    Connections { since: u64 },
     Forget,
     Quit,
 }
@@ -22,6 +24,7 @@ pub enum ServerMessage<'a> {
     Hello { protocol: u32, exe: &'a str, built: u64 },
     Minutes { minutes: &'a [Minute] },
     Minute { minute: &'a Minute },
+    Connections { since: u64, connections: &'a [ConnectionRow] },
     Record { incidents: &'a [WireIncident], runs: &'a [Run], run: Option<&'a Run> },
     Sample(&'a Snapshot),
 }
@@ -71,7 +74,30 @@ mod tests {
     fn unknown_fields_and_types_are_ignored() {
         let read = |line| serde_json::from_str::<ClientMessage>(line).ok();
         assert_eq!(read(r#"{"type":"watch","on":true,"extra":1}"#), Some(ClientMessage::Watch { on: true }));
+        assert_eq!(read(r#"{"type":"connections","since":1800000000}"#), Some(ClientMessage::Connections { since: 1_800_000_000 }));
         assert_eq!(read(r#"{"type":"reload","extra":1}"#), Some(ClientMessage::Reload));
         assert_eq!(read(r#"{"type":"future"}"#), None);
+    }
+
+    #[test]
+    fn connections_message_keeps_asked_since_and_row_shape() {
+        use crate::connections::Protocol;
+        let row = ConnectionRow {
+            at: 1_800_000_000,
+            app: "Dropbox".into(),
+            remote: "162.125.6.1".into(),
+            port: 443,
+            protocol: Protocol::Tcp,
+            count: 3,
+            down: 18_230,
+            up: 4_200,
+            first: 1_800_000_012,
+            last: 1_800_003_011,
+        };
+        let line = ServerMessage::Connections { since: 1_800_001_234, connections: &[row] }.line();
+        assert_eq!(
+            line,
+            "{\"type\":\"connections\",\"since\":1800001234,\"connections\":[{\"at\":1800000000,\"app\":\"Dropbox\",\"remote\":\"162.125.6.1\",\"port\":443,\"protocol\":\"tcp\",\"count\":3,\"down\":18230,\"up\":4200,\"first\":1800000012,\"last\":1800003011}]}\n"
+        );
     }
 }

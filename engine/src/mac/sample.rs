@@ -91,8 +91,10 @@ impl Sampler {
         Self { reader, ledger: Ledger { hardware, before: None, tasks: None } }
     }
 
-    pub fn sample(&mut self, with_tasks: bool) -> Snapshot {
-        let raw = self.reader.read(&self.ledger.hardware.kinds, with_tasks);
+    pub fn sample(&mut self, with_tasks: bool) -> Snapshot { self.sample_with_net(with_tasks, None) }
+
+    pub fn sample_with_net(&mut self, with_tasks: bool, net: Option<&HashMap<i32, Traffic>>) -> Snapshot {
+        let raw = self.reader.read(&self.ledger.hardware.kinds, with_tasks, net);
         let mut s = self.ledger.take(raw);
         // A name costs a call, so only the ranked have theirs looked up.
         for t in s.top_cpu.iter_mut().chain(&mut s.top_memory).chain(&mut s.top_disk).chain(&mut s.top_network) {
@@ -134,13 +136,12 @@ impl Reader {
         (Self { host, reporter: Reporter::open(), smc, sensors, fans: fans.min(10) }, hardware)
     }
 
-    fn read(&mut self, kinds: &[u8], with_tasks: bool) -> Raw {
+    fn read(&mut self, kinds: &[u8], with_tasks: bool, net: Option<&HashMap<i32, Traffic>>) -> Raw {
         let smc = |key| self.smc.as_ref().map_or(f32::NAN, |s| s.read(key));
         let pids = if with_tasks { process::pids() } else { Vec::new() };
-        let net = with_tasks.then(process::nettop).flatten();
         let task = |pid| {
             let c = process::counted(pid)?;
-            let net = net.as_ref().map(|by_pid| by_pid.get(&pid).copied().unwrap_or_default());
+            let net = net.map(|by_pid| by_pid.get(&pid).copied().unwrap_or_default());
             Some(RawTask {
                 pid,
                 memory: c.memory,
