@@ -74,6 +74,15 @@ pub fn live_name(pid: i32) -> Option<String> {
     (len > 0).then(|| String::from_utf8_lossy(&out[..len]).into_owned())
 }
 
+/// A live process's executable path from `proc_pidpath`, or `None` when it has exited.
+pub fn path(pid: i32) -> Option<String> {
+    let mut out = [0u8; 4096];
+    // SAFETY: at most `out.len()` bytes are written.
+    let len = unsafe { libc::proc_pidpath(pid, out.as_mut_ptr().cast(), out.len() as u32) };
+    let len = usize::try_from(len).unwrap_or(0).min(out.len());
+    (len > 0).then(|| String::from_utf8_lossy(&out[..len]).into_owned())
+}
+
 pub fn name(pid: i32) -> String { live_name(pid).unwrap_or_else(|| name_or_pid(&[], pid)) }
 
 /// Every process, including those that can't be inspected.

@@ -1,479 +1,457 @@
-//! macOS connection follower through the private `NetworkStatistics` framework, loaded at run time
-//! with `dlopen`/`dlsym`. Callbacks only extract a few fields into a mutex-protected queue so all
-//! accounting stays single-threaded and portable.
+//! macOS connection follower driven by one long-lived `/usr/bin/nettop` on a pty.
+//!
+//! `nettop` holds the private `NetworkStatistics` entitlement, so it sees Apple user-space
+//! networking (`URLSession`, `Network.framework`) as well as BSD sockets. Giving it a pty as its
+//! controlling terminal (own session, with `SIGHUP` reset to `SIG_DFL`) both keeps stdout
+//! line-buffered and ensures the kernel kills it immediately if this server dies by `SIGKILL`.
 
-use std::collections::HashMap;
-use std::ffi::{CStr, c_char, c_void};
+use std::io::{self, ErrorKind};
 use std::net::{Ipv4Addr, Ipv6Addr};
-use std::ptr::{null, read_unaligned};
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Condvar, Mutex};
-use std::time::Duration;
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
+use std::os::unix::process::CommandExt;
+use std::path::Path;
+use std::process::{Child, Command, Stdio};
+use std::ptr::null_mut;
+use std::sync::OnceLock;
+use std::time::{Duration, Instant};
 
-use super::apple::{Object, Ref, dict_data, dict_number, dict_str};
 use super::process;
-use crate::connections::{ConnectionUpdate, Event, Protocol};
+use crate::connections::{Connections, ProcessIdentity, ProcessReport, Protocol, SocketReport, Tracker};
 use crate::settings::wall_secs;
 
-const FRAMEWORK: &CStr = c"/System/Library/PrivateFrameworks/NetworkStatistics.framework/NetworkStatistics";
-const BLOCK_HAS_COPY_DISPOSE: i32 = 1 << 25;
-const REFRESH_TIMEOUT: Duration = Duration::from_millis(200);
+const NETTOP: &str = "/usr/bin/nettop";
+const NETTOP_ARGS: &[&str] = &["-n", "-x", "-t", "external", "-J", "bytes_in,bytes_out", "-L", "0", "-s", "2"];
+const HEADER: &str = "time,,bytes_in,bytes_out,";
+const RESTART_DELAY: Duration = Duration::from_secs(5);
+/// Reports stream in ~2 ms with 2 s pauses between them; flush the last process after this quiet gap.
+const QUIET_FLUSH: Duration = Duration::from_millis(150);
 
-unsafe extern "C" {
-    static _NSConcreteStackBlock: c_void;
-    fn dispatch_queue_create(label: *const c_char, attr: *const c_void) -> *mut c_void;
-    fn dispatch_release(object: *mut c_void);
-    fn mach_absolute_time() -> u64;
+type ResponsibleFn = unsafe extern "C" fn(libc::pid_t) -> libc::pid_t;
+
+fn responsible_pid(pid: i32) -> Option<i32> {
+    static FN: OnceLock<Option<ResponsibleFn>> = OnceLock::new();
+    let f = (*FN.get_or_init(|| {
+        // SAFETY: `RTLD_DEFAULT` searches loaded system libraries for this optional symbol.
+        let sym = unsafe { libc::dlsym(libc::RTLD_DEFAULT, c"responsibility_get_pid_responsible_for_pid".as_ptr()) };
+        (!sym.is_null()).then(|| unsafe { std::mem::transmute::<*mut libc::c_void, ResponsibleFn>(sym) })
+    }))?;
+    // SAFETY: takes and returns a pid.
+    let owner = unsafe { f(pid) };
+    (owner > 0).then_some(owner)
 }
 
-type ManagerCreateFn = unsafe extern "C" fn(Ref, *mut c_void, *const c_void) -> *mut c_void;
-type ManagerDestroyFn = unsafe extern "C" fn(*mut c_void);
-type ManagerSetFlagsFn = unsafe extern "C" fn(*mut c_void, i32) -> i32;
-type ManagerAddFn = unsafe extern "C" fn(*mut c_void);
-type ManagerQueryFn = unsafe extern "C" fn(*mut c_void, *const c_void);
-type SourceSetBlockFn = unsafe extern "C" fn(*mut c_void, *const c_void);
-type SourceQueryFn = unsafe extern "C" fn(*mut c_void);
-
-#[derive(Clone, Copy)]
-struct Api {
-    create: ManagerCreateFn,
-    destroy: ManagerDestroyFn,
-    set_flags: ManagerSetFlagsFn,
-    add_tcp: ManagerAddFn,
-    add_udp: ManagerAddFn,
-    query_all_update: ManagerQueryFn,
-    set_counts: SourceSetBlockFn,
-    set_removed: SourceSetBlockFn,
-    query_update: SourceQueryFn,
+/// Name of the outermost `.app` bundle in `path`, without the `.app` ending.
+fn outermost_app(path: &str) -> Option<&str> {
+    path.split('/').find_map(|part| part.strip_suffix(".app").filter(|s| !s.is_empty()))
 }
 
-impl Api {
-    fn load() -> Option<Self> { Self::load_path(FRAMEWORK) }
+fn name_from_path(path: &str) -> Option<&str> {
+    outermost_app(path).or_else(|| Path::new(path).file_name().and_then(|s| s.to_str()).filter(|s| !s.is_empty()))
+}
 
-    fn load_path(path: &CStr) -> Option<Self> {
-        // SAFETY: `path` is NUL-terminated. The framework stays loaded for the process's life.
-        let handle = unsafe { libc::dlopen(path.as_ptr(), libc::RTLD_LAZY) };
-        if handle.is_null() {
-            return None;
+fn live_app_name(pid: i32) -> Option<String> {
+    if let Some(path) = process::path(pid)
+        && let Some(name) = name_from_path(&path)
+    {
+        return Some(name.to_owned());
+    }
+    process::live_name(pid)
+}
+
+fn resolve_process(pid: i32, fallback: &str) -> ProcessIdentity {
+    let start = process::counted(pid).map(|c| c.start);
+    if let Some(path) = process::path(pid) {
+        let base = Path::new(&path).file_name().and_then(|s| s.to_str()).unwrap_or("");
+        if base.starts_with("com.apple.WebKit.")
+            && let Some(owner) = responsible_pid(pid).filter(|&o| o != pid)
+            && let Some(app) = live_app_name(owner)
+        {
+            return ProcessIdentity { app, start };
         }
-        let sym = |name: &CStr| -> Option<*mut c_void> {
-            // SAFETY: `handle` came from `dlopen` and `name` is NUL-terminated.
-            let p = unsafe { libc::dlsym(handle, name.as_ptr()) };
-            (!p.is_null()).then_some(p)
-        };
-        // SAFETY: each symbol matches the C signature of `NetworkStatistics`.
-        unsafe {
-            let loaded = (|| {
-                Some(Self {
-                    create: std::mem::transmute::<*mut c_void, ManagerCreateFn>(sym(c"NStatManagerCreate")?),
-                    destroy: std::mem::transmute::<*mut c_void, ManagerDestroyFn>(sym(c"NStatManagerDestroy")?),
-                    set_flags: std::mem::transmute::<*mut c_void, ManagerSetFlagsFn>(sym(c"NStatManagerSetFlags")?),
-                    add_tcp: std::mem::transmute::<*mut c_void, ManagerAddFn>(sym(c"NStatManagerAddAllTCP")?),
-                    add_udp: std::mem::transmute::<*mut c_void, ManagerAddFn>(sym(c"NStatManagerAddAllUDP")?),
-                    query_all_update: std::mem::transmute::<*mut c_void, ManagerQueryFn>(sym(
-                        c"NStatManagerQueryAllSourcesUpdate",
-                    )?),
-                    set_counts: std::mem::transmute::<*mut c_void, SourceSetBlockFn>(sym(c"NStatSourceSetCountsBlock")?),
-                    set_removed: std::mem::transmute::<*mut c_void, SourceSetBlockFn>(sym(c"NStatSourceSetRemovedBlock")?),
-                    query_update: std::mem::transmute::<*mut c_void, SourceQueryFn>(sym(c"NStatSourceQueryUpdate")?),
-                })
-            })();
-            if loaded.is_none() {
-                libc::dlclose(handle);
-            }
-            loaded
+        if let Some(app) = name_from_path(&path) {
+            return ProcessIdentity { app: app.to_owned(), start };
         }
     }
+    if let Some(live) = process::live_name(pid) {
+        return ProcessIdentity { app: live, start };
+    }
+    let app = if fallback.is_empty() { format!("pid {pid}") } else { fallback.to_owned() };
+    ProcessIdentity { app, start }
 }
 
-/// Cached immutable `CFString` keys so callbacks never allocate keys per socket.
-struct Keys {
-    pid: Object,
-    process_name: Object,
-    provider: Object,
-    tcp_state: Object,
-    if_loopback: Object,
-    remote: Object,
-    rx_bytes: Object,
-    tx_bytes: Object,
-    start_time: Object,
+#[derive(Debug, PartialEq, Eq)]
+enum Line {
+    Header,
+    Process { pid: i32, name: String, down: u64, up: u64 },
+    Socket(SocketReport),
+    Skip,
 }
 
-// SAFETY: immutable `CFString` objects are safe to read concurrently from any thread.
-unsafe impl Send for Keys {}
-unsafe impl Sync for Keys {}
+fn parse_bytes(s: &str) -> Option<u64> {
+    if s.is_empty() { Some(0) } else { s.parse().ok() }
+}
 
-impl Keys {
-    fn new() -> Self {
-        Self {
-            pid: Object::string(c"processID"),
-            process_name: Object::string(c"processName"),
-            provider: Object::string(c"provider"),
-            tcp_state: Object::string(c"TCPState"),
-            if_loopback: Object::string(c"ifLoopback"),
-            remote: Object::string(c"remoteAddress"),
-            rx_bytes: Object::string(c"rxBytes"),
-            tx_bytes: Object::string(c"txBytes"),
-            start_time: Object::string(c"startAbsoluteTime"),
+/// Parses an IPv4 endpoint (`ip:port` or `*:*`) into `(ip, port, is_loopback)`.
+fn parse_v4(ep: &str) -> Option<(String, u16, bool)> {
+    let (host, port_s) = ep.rsplit_once(':')?;
+    if host == "*" || port_s == "*" {
+        return Some((String::new(), 0, false));
+    }
+    let ip: Ipv4Addr = host.parse().ok()?;
+    let port: u16 = port_s.parse().ok()?;
+    if ip.is_unspecified() {
+        return Some((String::new(), 0, false));
+    }
+    Some((ip.to_string(), port, ip.is_loopback()))
+}
+
+/// Parses an IPv6 endpoint (`ip.port`, `ip%zone.port`, or `*.*`) into `(ip, port, is_loopback)`.
+fn parse_v6(ep: &str) -> Option<(String, u16, bool)> {
+    let (host, port_s) = ep.rsplit_once('.')?;
+    if host == "*" || port_s == "*" {
+        return Some((String::new(), 0, false));
+    }
+    let host = host.split_once('%').map_or(host, |(ip, _)| ip);
+    let ip6: Ipv6Addr = host.parse().ok()?;
+    let port: u16 = port_s.parse().ok()?;
+    if let Some(v4) = ip6.to_ipv4_mapped() {
+        if v4.is_unspecified() {
+            return Some((String::new(), 0, false));
         }
+        return Some((v4.to_string(), port, v4.is_loopback()));
     }
-}
-
-#[derive(Default)]
-struct Shared {
-    events: Vec<Event>,
-    /// Resolved app name per live source id, looked up when the connection first appears.
-    names: HashMap<u64, String>,
-}
-
-struct State {
-    api: Api,
-    keys: Keys,
-    started_abs: u64,
-    initial_done: AtomicBool,
-    shared: Mutex<Shared>,
-}
-
-struct Done {
-    ready: Mutex<bool>,
-    wake: Condvar,
-}
-
-#[repr(C)]
-struct BlockDescriptor {
-    reserved: usize,
-    size: usize,
-    copy: unsafe extern "C" fn(*mut c_void, *const c_void),
-    dispose: unsafe extern "C" fn(*mut c_void),
-}
-
-#[repr(C)]
-struct ManagerBlock {
-    isa: *const c_void,
-    flags: i32,
-    reserved: i32,
-    invoke: unsafe extern "C" fn(*mut ManagerBlock, *mut c_void, *mut c_void),
-    descriptor: *const BlockDescriptor,
-    state: *const State,
-}
-
-#[repr(C)]
-struct SourceBlock {
-    isa: *const c_void,
-    flags: i32,
-    reserved: i32,
-    invoke: *const c_void,
-    descriptor: *const BlockDescriptor,
-    state: *const State,
-    source: u64,
-}
-
-#[repr(C)]
-struct DoneBlock {
-    isa: *const c_void,
-    flags: i32,
-    reserved: i32,
-    invoke: unsafe extern "C" fn(*mut DoneBlock),
-    descriptor: *const BlockDescriptor,
-    done: *const Done,
-}
-
-unsafe extern "C" fn copy_manager(dst: *mut c_void, src: *const c_void) {
-    // SAFETY: `libclosure` invokes `copy` once when moving a stack block to the heap.
-    unsafe {
-        let state = (*src.cast::<ManagerBlock>()).state;
-        (*dst.cast::<ManagerBlock>()).state = state;
-        Arc::increment_strong_count(state);
+    if ip6.is_unspecified() {
+        return Some((String::new(), 0, false));
     }
+    Some((ip6.to_string(), port, ip6.is_loopback()))
 }
 
-unsafe extern "C" fn dispose_manager(blk: *mut c_void) {
-    // SAFETY: pairs with `copy_manager` when the heap block's refcount reaches zero.
-    unsafe { Arc::decrement_strong_count((*blk.cast::<ManagerBlock>()).state) };
-}
-
-unsafe extern "C" fn copy_source(dst: *mut c_void, src: *const c_void) {
-    // SAFETY: `libclosure` invokes `copy` once when moving a stack block to the heap.
-    unsafe {
-        let state = (*src.cast::<SourceBlock>()).state;
-        (*dst.cast::<SourceBlock>()).state = state;
-        Arc::increment_strong_count(state);
-    }
-}
-
-unsafe extern "C" fn dispose_source(blk: *mut c_void) {
-    // SAFETY: pairs with `copy_source` when the heap block's refcount reaches zero.
-    unsafe { Arc::decrement_strong_count((*blk.cast::<SourceBlock>()).state) };
-}
-
-unsafe extern "C" fn copy_done(dst: *mut c_void, src: *const c_void) {
-    // SAFETY: `libclosure` invokes `copy` once when moving a stack block to the heap.
-    unsafe {
-        let done = (*src.cast::<DoneBlock>()).done;
-        (*dst.cast::<DoneBlock>()).done = done;
-        Arc::increment_strong_count(done);
-    }
-}
-
-unsafe extern "C" fn dispose_done(blk: *mut c_void) {
-    // SAFETY: pairs with `copy_done` when the heap block's refcount reaches zero.
-    unsafe { Arc::decrement_strong_count((*blk.cast::<DoneBlock>()).done) };
-}
-
-static MANAGER_DESC: BlockDescriptor = BlockDescriptor {
-    reserved: 0,
-    size: size_of::<ManagerBlock>(),
-    copy: copy_manager,
-    dispose: dispose_manager,
-};
-
-static SOURCE_DESC: BlockDescriptor = BlockDescriptor {
-    reserved: 0,
-    size: size_of::<SourceBlock>(),
-    copy: copy_source,
-    dispose: dispose_source,
-};
-
-static DONE_DESC: BlockDescriptor = BlockDescriptor {
-    reserved: 0,
-    size: size_of::<DoneBlock>(),
-    copy: copy_done,
-    dispose: dispose_done,
-};
-
-unsafe extern "C" fn on_source_added(block: *mut ManagerBlock, source: *mut c_void, _ctx: *mut c_void) {
-    if source.is_null() {
-        return;
-    }
-    // SAFETY: `block` owns an `Arc<State>`, and `source` is a live `NStatSourceRef`.
-    let state_ptr = unsafe { (*block).state };
-    let state = unsafe { &*state_ptr };
-    let id = source as usize as u64;
-    let counts = SourceBlock {
-        isa: &raw const _NSConcreteStackBlock,
-        flags: BLOCK_HAS_COPY_DISPOSE,
-        reserved: 0,
-        invoke: on_counts as unsafe extern "C" fn(*mut SourceBlock, Ref) as *const c_void,
-        descriptor: &raw const SOURCE_DESC,
-        state: state_ptr,
-        source: id,
+fn parse_socket(field: &str, down: u64, up: u64) -> Option<Line> {
+    let (proto_tag, rest) = field.split_once(' ')?;
+    let (protocol, v6) = match proto_tag {
+        "tcp4" => (Protocol::Tcp, false),
+        "tcp6" => (Protocol::Tcp, true),
+        "udp4" => (Protocol::Udp, false),
+        "udp6" => (Protocol::Udp, true),
+        "quic4" => (Protocol::Quic, false),
+        "quic6" => (Protocol::Quic, true),
+        _ => return None,
     };
-    let removed = SourceBlock {
-        isa: &raw const _NSConcreteStackBlock,
-        flags: BLOCK_HAS_COPY_DISPOSE,
-        reserved: 0,
-        invoke: on_removed as unsafe extern "C" fn(*mut SourceBlock) as *const c_void,
-        descriptor: &raw const SOURCE_DESC,
-        state: state_ptr,
-        source: id,
-    };
-    // SAFETY: `NetworkStatistics` copies both stack blocks before returning.
-    unsafe {
-        (state.api.set_counts)(source, (&raw const counts).cast());
-        (state.api.set_removed)(source, (&raw const removed).cast());
-        // Startup runs a bulk `query_all_update`; query individually only for connections opened afterwards
-        // so we resolve `proc_name(pid)` before a short-lived process exits.
-        if state.initial_done.load(Ordering::Acquire) {
-            (state.api.query_update)(source);
-        }
+    let (local_s, remote_s) = rest.split_once("<->")?;
+    let (_, _, local_lo) = if v6 { parse_v6(local_s)? } else { parse_v4(local_s)? };
+    let (remote, port, remote_lo) = if v6 { parse_v6(remote_s)? } else { parse_v4(remote_s)? };
+    // Listening or unbound TCP sockets (`*:*` / `*.*` remote) don't count.
+    if protocol == Protocol::Tcp && remote.is_empty() {
+        return Some(Line::Skip);
     }
-}
-
-unsafe extern "C" fn on_counts(block: *mut SourceBlock, dict: Ref) {
-    if dict.is_null() {
-        return;
-    }
-    // SAFETY: `block` owns an `Arc<State>` and `dict` is a live `CFDictionary`.
-    let (state, id) = unsafe { (&*(*block).state, (*block).source) };
-    let keys = &state.keys;
-    let mut prov_buf = [0u8; 16];
-    let protocol = match unsafe { dict_str(dict, keys.provider.get(), &mut prov_buf) } {
-        Some("TCP") => Protocol::Tcp,
-        Some("UDP") => Protocol::Udp,
-        _ => return,
-    };
-    let pid = unsafe { dict_number(dict, keys.pid.get()) }.unwrap_or(0) as i32;
-    let mut state_buf = [0u8; 32];
-    let listening = protocol == Protocol::Tcp
-        && unsafe { dict_str(dict, keys.tcp_state.get(), &mut state_buf) } == Some("Listen");
-    let if_loopback = unsafe { dict_number(dict, keys.if_loopback.get()) }.unwrap_or(0) != 0;
-    let mut addr_buf = [0u8; 32];
-    let addr_bytes = unsafe { dict_data(dict, keys.remote.get(), &mut addr_buf) };
-    let (remote, port, ip_loopback) = parse_remote(addr_bytes);
-    let ignored = listening || if_loopback || ip_loopback;
-    let down = unsafe { dict_number(dict, keys.rx_bytes.get()) }.unwrap_or(0).max(0) as u64;
-    let up = unsafe { dict_number(dict, keys.tx_bytes.get()) }.unwrap_or(0).max(0) as u64;
-    let start_abs = unsafe { dict_number(dict, keys.start_time.get()) }.unwrap_or(0).max(0) as u64;
-    let pre_existing = !state.initial_done.load(Ordering::Acquire) || (start_abs > 0 && start_abs < state.started_abs);
-    let now = wall_secs();
-
-    let Ok(mut shared) = state.shared.lock() else { return };
-    let app = if ignored {
-        String::new()
-    } else if let Some(cached) = shared.names.get(&id) {
-        cached.clone()
-    } else {
-        let mut fallback_buf = [0u8; 128];
-        let name = process::live_name(pid)
-            .or_else(|| {
-                let s = unsafe { dict_str(dict, keys.process_name.get(), &mut fallback_buf) }?;
-                (!s.is_empty()).then(|| s.to_owned())
-            })
-            .unwrap_or_else(|| format!("pid {pid}"));
-        shared.names.insert(id, name.clone());
-        name
-    };
-    shared.events.push(Event::Update(ConnectionUpdate {
-        id,
-        pid,
-        app,
+    Some(Line::Socket(SocketReport {
         protocol,
+        key: field.to_owned(),
         remote,
         port,
         down,
         up,
-        pre_existing,
-        ignored,
-        now,
-    }));
+        loopback: local_lo || remote_lo,
+    }))
 }
 
-unsafe extern "C" fn on_removed(block: *mut SourceBlock) {
-    // SAFETY: `block` owns an `Arc<State>`.
-    let (state, id) = unsafe { (&*(*block).state, (*block).source) };
-    if let Ok(mut shared) = state.shared.lock() {
-        shared.names.remove(&id);
-        shared.events.push(Event::Removed { id });
+/// Parses one line of `nettop -n -x -t external -J bytes_in,bytes_out -L 0 -s 2` from the right so
+/// process names containing spaces, dots, parentheses, or commas stay intact.
+fn parse_line(raw: &str) -> Option<Line> {
+    let line = raw.trim_end_matches('\r');
+    if line.is_empty() {
+        return Some(Line::Skip);
     }
+    if line == HEADER {
+        return Some(Line::Header);
+    }
+    let rest = line.strip_suffix(',')?;
+    let (rest, up_s) = rest.rsplit_once(',')?;
+    let (rest, down_s) = rest.rsplit_once(',')?;
+    let (_, field) = rest.split_once(',')?;
+    let down = parse_bytes(down_s)?;
+    let up = parse_bytes(up_s)?;
+    if let Some(socket) = parse_socket(field, down, up) {
+        return Some(socket);
+    }
+    let (name, pid_s) = field.rsplit_once('.')?;
+    let pid: i32 = pid_s.parse().ok()?;
+    (pid >= 0).then(|| Line::Process { pid, name: name.to_owned(), down, up })
 }
 
-unsafe extern "C" fn on_query_done(block: *mut DoneBlock) {
-    // SAFETY: `block` owns an `Arc<Done>`.
-    let done = unsafe { &*(*block).done };
-    if let Ok(mut ready) = done.ready.lock() {
-        *ready = true;
-        done.wake.notify_one();
-    }
+#[derive(Default)]
+struct StreamParser {
+    buf: Vec<u8>,
+    in_report: bool,
+    report_now: u64,
+    current: Option<ProcessReport>,
+    last_activity: Option<Instant>,
 }
 
-/// Parses a macOS `sockaddr` into `(ip, port, is_loopback)`. Unspecified addresses (`0.0.0.0`, `::`)
-/// return `("", 0, false)`.
-fn parse_remote(bytes: &[u8]) -> (String, u16, bool) {
-    if bytes.len() < 2 {
-        return (String::new(), 0, false);
-    }
-    let family = i32::from(bytes[1]);
-    if family == libc::AF_INET && bytes.len() >= size_of::<libc::sockaddr_in>() {
-        // SAFETY: length was checked above and `read_unaligned` handles arbitrary alignment.
-        let sin = unsafe { read_unaligned(bytes.as_ptr().cast::<libc::sockaddr_in>()) };
-        let ip = Ipv4Addr::from(u32::from_be(sin.sin_addr.s_addr));
-        if ip.is_unspecified() {
-            return (String::new(), 0, false);
+impl StreamParser {
+    fn push(
+        &mut self,
+        bytes: &[u8],
+        now: u64,
+        at: Instant,
+        tracker: &mut Tracker,
+        connections: &mut Connections,
+        resolve: &mut impl FnMut(i32, &str) -> ProcessIdentity,
+    ) {
+        if bytes.is_empty() {
+            return;
         }
-        (ip.to_string(), u16::from_be(sin.sin_port), ip.is_loopback())
-    } else if family == libc::AF_INET6 && bytes.len() >= size_of::<libc::sockaddr_in6>() {
-        // SAFETY: length was checked above and `read_unaligned` handles arbitrary alignment.
-        let sin6 = unsafe { read_unaligned(bytes.as_ptr().cast::<libc::sockaddr_in6>()) };
-        let ip6 = Ipv6Addr::from(sin6.sin6_addr.s6_addr);
-        let port = u16::from_be(sin6.sin6_port);
-        if let Some(v4) = ip6.to_ipv4_mapped() {
-            if v4.is_unspecified() {
-                return (String::new(), 0, false);
+        self.buf.extend_from_slice(bytes);
+        self.last_activity = Some(at);
+        let mut start = 0;
+        while let Some(rel) = self.buf[start..].iter().position(|&b| b == b'\n') {
+            let end = start + rel;
+            let parsed = parse_line(&String::from_utf8_lossy(&self.buf[start..end]));
+            if let Some(parsed) = parsed {
+                self.feed(parsed, now, tracker, connections, resolve);
             }
-            return (v4.to_string(), port, v4.is_loopback());
+            start = end + 1;
         }
-        if ip6.is_unspecified() {
-            return (String::new(), 0, false);
+        if start > 0 {
+            self.buf.drain(..start);
         }
-        (ip6.to_string(), port, ip6.is_loopback())
-    } else {
-        (String::new(), 0, false)
+    }
+
+    fn feed(
+        &mut self,
+        parsed: Line,
+        now: u64,
+        tracker: &mut Tracker,
+        connections: &mut Connections,
+        resolve: &mut impl FnMut(i32, &str) -> ProcessIdentity,
+    ) {
+        match parsed {
+            Line::Header => {
+                if let Some(proc) = self.current.take() {
+                    tracker.apply_process(&proc, self.report_now, connections, resolve);
+                }
+                tracker.begin_report();
+                self.in_report = true;
+                self.report_now = now;
+            }
+            Line::Process { pid, name, down, up } => {
+                if !self.in_report {
+                    return;
+                }
+                if let Some(proc) = self.current.take() {
+                    tracker.apply_process(&proc, self.report_now, connections, resolve);
+                }
+                self.current = Some(ProcessReport { pid, fallback_name: name, down, up, sockets: Vec::new() });
+            }
+            Line::Socket(sock) => {
+                if let Some(proc) = &mut self.current {
+                    proc.sockets.push(sock);
+                }
+            }
+            Line::Skip => {}
+        }
+    }
+
+    fn flush_if_quiet(
+        &mut self,
+        at: Instant,
+        tracker: &mut Tracker,
+        connections: &mut Connections,
+        resolve: &mut impl FnMut(i32, &str) -> ProcessIdentity,
+    ) {
+        if self.current.is_some()
+            && self.buf.is_empty()
+            && self.last_activity.is_some_and(|t| at.saturating_duration_since(t) >= QUIET_FLUSH)
+        {
+            if let Some(proc) = self.current.take() {
+                tracker.apply_process(&proc, self.report_now, connections, resolve);
+            }
+            self.last_activity = None;
+        }
+    }
+
+    fn flush_pending(
+        &mut self,
+        tracker: &mut Tracker,
+        connections: &mut Connections,
+        resolve: &mut impl FnMut(i32, &str) -> ProcessIdentity,
+    ) {
+        if self.buf.is_empty()
+            && let Some(proc) = self.current.take()
+        {
+            tracker.apply_process(&proc, self.report_now, connections, resolve);
+        }
+        self.last_activity = None;
+    }
+
+    fn next_flush(&self) -> Option<Instant> {
+        if self.current.is_some() && self.buf.is_empty() {
+            self.last_activity.map(|t| t + QUIET_FLUSH)
+        } else {
+            None
+        }
     }
 }
 
-/// Live `NetworkStatistics` follower. `Drop` tears down the manager and releases the queue.
+struct Running {
+    child: Child,
+    master: OwnedFd,
+}
+
+impl Running {
+    fn stop(mut self) {
+        // Closing the pty master sends SIGHUP to nettop's session immediately.
+        drop(self.master);
+        // SAFETY: `id` is our live child pid, not yet reaped.
+        unsafe { libc::kill(self.child.id() as i32, libc::SIGTERM) };
+        let deadline = Instant::now() + Duration::from_secs(1);
+        loop {
+            match self.child.try_wait() {
+                Ok(Some(_)) | Err(_) => return,
+                Ok(None) if Instant::now() >= deadline => break,
+                Ok(None) => std::thread::sleep(Duration::from_millis(10)),
+            }
+        }
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+fn spawn_nettop() -> io::Result<Running> {
+    let (mut master_raw, mut slave_raw) = (-1, -1);
+    // SAFETY: `openpty` writes two new file descriptors on success.
+    if unsafe { libc::openpty(&mut master_raw, &mut slave_raw, null_mut(), null_mut(), null_mut()) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: both descriptors were just created by `openpty`.
+    let master = unsafe { OwnedFd::from_raw_fd(master_raw) };
+    let slave = unsafe { OwnedFd::from_raw_fd(slave_raw) };
+
+    // SAFETY: valid open descriptors; set close-on-exec on both and nonblocking on master.
+    unsafe {
+        libc::fcntl(master.as_raw_fd(), libc::F_SETFD, libc::FD_CLOEXEC);
+        libc::fcntl(slave.as_raw_fd(), libc::F_SETFD, libc::FD_CLOEXEC);
+        let flags = libc::fcntl(master.as_raw_fd(), libc::F_GETFL);
+        if flags < 0 || libc::fcntl(master.as_raw_fd(), libc::F_SETFL, flags | libc::O_NONBLOCK) < 0 {
+            return Err(io::Error::last_os_error());
+        }
+    }
+
+    let mut cmd = Command::new(NETTOP);
+    cmd.args(NETTOP_ARGS).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
+    let sfd = slave.as_raw_fd();
+    // SAFETY: runs in the forked child before `exec` using only async-signal-safe POSIX calls.
+    unsafe {
+        cmd.pre_exec(move || {
+            let mut empty: libc::sigset_t = std::mem::zeroed();
+            libc::sigemptyset(&mut empty);
+            libc::sigprocmask(libc::SIG_SETMASK, &empty, null_mut());
+            for sig in [libc::SIGHUP, libc::SIGINT, libc::SIGTERM, libc::SIGPIPE] {
+                libc::signal(sig, libc::SIG_DFL);
+            }
+            if libc::setsid() < 0 {
+                return Err(io::Error::last_os_error());
+            }
+            if libc::ioctl(sfd, libc::TIOCSCTTY as libc::c_ulong, 0) < 0 {
+                return Err(io::Error::last_os_error());
+            }
+            if libc::dup2(sfd, 0) < 0 || libc::dup2(sfd, 1) < 0 {
+                return Err(io::Error::last_os_error());
+            }
+            if sfd > 2 {
+                libc::close(sfd);
+            }
+            Ok(())
+        });
+    }
+    let child = cmd.spawn()?;
+    drop(slave);
+    Ok(Running { child, master })
+}
+
+/// Long-lived `/usr/bin/nettop` follower. Never blocks the server loop and restarts `nettop` after
+/// a delay if it exits. `Drop` tears down the pty and reaps the child.
 pub struct Follower {
-    api: Api,
-    manager: *mut c_void,
-    queue: *mut c_void,
-    state: Arc<State>,
+    running: Option<Running>,
+    restart_at: Option<Instant>,
+    parser: StreamParser,
 }
 
 impl Follower {
-    /// Starts following TCP and UDP sockets, or returns `None` when `NetworkStatistics` is absent.
+    /// Starts `/usr/bin/nettop`, or returns `None` if it cannot be started.
     pub fn open() -> Option<Self> {
-        let api = Api::load()?;
-        // SAFETY: creates a serial dispatch queue owned until `Drop`.
-        let queue = unsafe { dispatch_queue_create(c"dev.spo2.network".as_ptr(), null()) };
-        if queue.is_null() {
-            return None;
-        }
-        // SAFETY: takes and returns a counter.
-        let started_abs = unsafe { mach_absolute_time() };
-        let state = Arc::new(State {
-            api,
-            keys: Keys::new(),
-            started_abs,
-            initial_done: AtomicBool::new(false),
-            shared: Mutex::new(Shared::default()),
-        });
-        let added = ManagerBlock {
-            isa: &raw const _NSConcreteStackBlock,
-            flags: BLOCK_HAS_COPY_DISPOSE,
-            reserved: 0,
-            invoke: on_source_added,
-            descriptor: &raw const MANAGER_DESC,
-            state: Arc::as_ptr(&state),
-        };
-        // SAFETY: `queue` is live and `NStatManagerCreate` copies `added` before returning.
-        let manager = unsafe { (api.create)(null(), queue, (&raw const added).cast()) };
-        if manager.is_null() {
-            unsafe { dispatch_release(queue) };
-            return None;
-        }
-        // SAFETY: `manager` is live.
-        unsafe {
-            (api.set_flags)(manager, 0);
-            (api.add_tcp)(manager);
-            (api.add_udp)(manager);
-        }
-        let follower = Self { api, manager, queue, state };
-        // Capture initial counts for all pre-existing sockets before counting new traffic.
-        follower.refresh();
-        follower.state.initial_done.store(true, Ordering::Release);
-        Some(follower)
+        let running = spawn_nettop().ok()?;
+        Some(Self { running: Some(running), restart_at: None, parser: StreamParser::default() })
     }
 
-    /// Queries all live sockets and waits briefly for the dispatch queue to deliver their counts.
-    pub fn refresh(&self) {
-        let done = Arc::new(Done { ready: Mutex::new(false), wake: Condvar::new() });
-        let block = DoneBlock {
-            isa: &raw const _NSConcreteStackBlock,
-            flags: BLOCK_HAS_COPY_DISPOSE,
-            reserved: 0,
-            invoke: on_query_done,
-            descriptor: &raw const DONE_DESC,
-            done: Arc::as_ptr(&done),
-        };
-        // SAFETY: `self.manager` is live and `query_all_update` copies `block` before returning.
-        unsafe { (self.api.query_all_update)(self.manager, (&raw const block).cast()) };
-        if let Ok(guard) = done.ready.lock() {
-            let _ = done.wake.wait_timeout_while(guard, REFRESH_TIMEOUT, |ready| !*ready);
-        }
-    }
+    /// Nonblocking pty descriptor for the server's `poll` loop.
+    pub fn fd(&self) -> Option<RawFd> { self.running.as_ref().map(|r| r.master.as_raw_fd()) }
 
-    /// Takes every event queued by the callbacks since the last call.
-    pub fn drain(&self) -> Vec<Event> {
-        self.state.shared.lock().map(|mut s| std::mem::take(&mut s.events)).unwrap_or_default()
+    /// Earliest time the server loop should wake to flush a quiet report or restart `nettop`.
+    pub fn next_wake(&self) -> Option<Instant> { self.parser.next_flush().or(self.restart_at) }
+
+    /// Drains any available output without blocking, flushes quiet reports, and restarts `nettop`
+    /// once its backoff delay has elapsed.
+    pub fn poll(&mut self, tracker: &mut Tracker, connections: &mut Connections) {
+        let at = Instant::now();
+        let now = wall_secs();
+        let mut exited = false;
+
+        if let Some(run) = &self.running {
+            let mut buf = [0u8; 16_384];
+            loop {
+                // SAFETY: `buf` is valid for `buf.len()` bytes and `master` is open and nonblocking.
+                let n = unsafe { libc::read(run.master.as_raw_fd(), buf.as_mut_ptr().cast(), buf.len()) };
+                if n > 0 {
+                    self.parser.push(&buf[..n as usize], now, at, tracker, connections, &mut resolve_process);
+                } else if n == 0 {
+                    exited = true;
+                    break;
+                } else {
+                    let err = io::Error::last_os_error();
+                    if err.kind() == ErrorKind::Interrupted {
+                        continue;
+                    }
+                    if err.kind() == ErrorKind::WouldBlock {
+                        break;
+                    }
+                    // macOS returns EIO on the pty master once the slave side closes.
+                    exited = true;
+                    break;
+                }
+            }
+        }
+
+        if exited {
+            self.parser.flush_pending(tracker, connections, &mut resolve_process);
+            if let Some(run) = self.running.take() {
+                run.stop();
+            }
+            self.parser = StreamParser::default();
+            self.restart_at = Some(at + RESTART_DELAY);
+            return;
+        }
+
+        if self.running.is_some() {
+            self.parser.flush_if_quiet(at, tracker, connections, &mut resolve_process);
+        } else if self.restart_at.is_some_and(|due| at >= due) {
+            match spawn_nettop() {
+                Ok(run) => {
+                    self.running = Some(run);
+                    self.restart_at = None;
+                    self.parser = StreamParser::default();
+                    tracker.reset_baseline();
+                }
+                Err(_) => self.restart_at = Some(at + RESTART_DELAY),
+            }
+        }
     }
 }
 
 impl Drop for Follower {
     fn drop(&mut self) {
-        // SAFETY: both handles were created in `open` and are torn down once.
-        unsafe {
-            (self.api.destroy)(self.manager);
-            dispatch_release(self.queue);
+        if let Some(run) = self.running.take() {
+            run.stop();
         }
     }
 }
@@ -481,44 +459,195 @@ impl Drop for Follower {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::connections::ConnectionRow;
+    use crate::decode::Traffic;
 
-    fn sockaddr_v4(ip: [u8; 4], port: u16) -> Vec<u8> {
-        let mut sin: libc::sockaddr_in = unsafe { std::mem::zeroed() };
-        sin.sin_len = size_of::<libc::sockaddr_in>() as u8;
-        sin.sin_family = libc::AF_INET as u8;
-        sin.sin_port = port.to_be();
-        sin.sin_addr = libc::in_addr { s_addr: u32::from_be_bytes(ip).to_be() };
-        unsafe { std::slice::from_raw_parts((&raw const sin).cast::<u8>(), size_of_val(&sin)).to_vec() }
-    }
-
-    fn sockaddr_v6(ip: [u8; 16], port: u16) -> Vec<u8> {
-        let mut sin6: libc::sockaddr_in6 = unsafe { std::mem::zeroed() };
-        sin6.sin6_len = size_of::<libc::sockaddr_in6>() as u8;
-        sin6.sin6_family = libc::AF_INET6 as u8;
-        sin6.sin6_port = port.to_be();
-        sin6.sin6_addr = libc::in6_addr { s6_addr: ip };
-        unsafe { std::slice::from_raw_parts((&raw const sin6).cast::<u8>(), size_of_val(&sin6)).to_vec() }
-    }
+    const HOUR: u64 = 1_800_000_000;
 
     #[test]
-    fn parse_remote_handles_v4_v6_mapped_loopback_and_unspecified() {
-        assert_eq!(parse_remote(&sockaddr_v4([162, 125, 6, 1], 443)), ("162.125.6.1".into(), 443, false));
-        assert_eq!(parse_remote(&sockaddr_v4([127, 0, 0, 1], 8080)), ("127.0.0.1".into(), 8080, true));
-        assert_eq!(parse_remote(&sockaddr_v4([0, 0, 0, 0], 0)), (String::new(), 0, false));
+    fn outermost_app_and_path_names() {
         assert_eq!(
-            parse_remote(&sockaddr_v6(Ipv6Addr::LOCALHOST.octets(), 3773)),
-            ("::1".into(), 3773, true)
+            name_from_path(
+                "/Applications/Dia.app/Contents/Frameworks/ArcCore.framework/Versions/A/Helpers/Browser Helper (Aperitif).app/Contents/MacOS/Browser Helper (Aperitif)"
+            ),
+            Some("Dia")
         );
-        assert_eq!(parse_remote(&sockaddr_v6(Ipv6Addr::UNSPECIFIED.octets(), 0)), (String::new(), 0, false));
-        let mapped = Ipv4Addr::new(93, 184, 216, 34).to_ipv6_mapped();
-        assert_eq!(parse_remote(&sockaddr_v6(mapped.octets(), 443)), ("93.184.216.34".into(), 443, false));
-        let mapped_lo = Ipv4Addr::LOCALHOST.to_ipv6_mapped();
-        assert_eq!(parse_remote(&sockaddr_v6(mapped_lo.octets(), 80)), ("127.0.0.1".into(), 80, true));
-        assert_eq!(parse_remote(&[]), (String::new(), 0, false));
+        assert_eq!(
+            name_from_path("/Applications/Grok Bot.app/Contents/Frameworks/Grok Bot Helper.app/Contents/MacOS/Grok Bot Helper"),
+            Some("Grok Bot")
+        );
+        assert_eq!(
+            name_from_path("/Applications/1Password.app/Contents/Library/LoginItems/1Password Browser Helper.app/Contents/MacOS/1Password-BrowserSupport"),
+            Some("1Password")
+        );
+        assert_eq!(name_from_path("/usr/sbin/mDNSResponder"), Some("mDNSResponder"));
+        assert_eq!(
+            name_from_path(
+                "/Library/SystemExtensions/uuid/io.tailscale.ipn.macsys.network-extension.systemextension/Contents/MacOS/io.tailscale.ipn.macsys.network-extension"
+            ),
+            Some("io.tailscale.ipn.macsys.network-extension")
+        );
     }
 
     #[test]
-    fn missing_framework_returns_none() {
-        assert!(Api::load_path(c"/System/Library/PrivateFrameworks/NoSuchFramework.framework/NoSuchFramework").is_none());
+    fn parses_real_nettop_lines_including_special_names_ipv6_zones_quic_and_listening() {
+        assert_eq!(parse_line("time,,bytes_in,bytes_out,\r"), Some(Line::Header));
+        assert_eq!(
+            parse_line("11:34:44.104489,Browser Helper (Aperitif, v1.2).2702,68107941,7695,\r"),
+            Some(Line::Process { pid: 2702, name: "Browser Helper (Aperitif, v1.2)".into(), down: 68_107_941, up: 7_695 })
+        );
+        // Listening TCP socket with empty byte counts is skipped.
+        assert_eq!(parse_line("11:34:44.103419,tcp6 fd00::1.8944<->*.*,,,"), Some(Line::Skip));
+        assert_eq!(parse_line("11:34:44.103400,tcp4 100.64.0.1:8944<->*:*,,,"), Some(Line::Skip));
+        // IPv6 link-local with `%en0` zone strips zone and keeps canonical IP.
+        assert_eq!(
+            parse_line(
+                "11:34:44.103953,tcp6 fe80::5:6:7:8%en0.49187<->fe80::1:2:3:4%en0.61922,4074,3959,"
+            ),
+            Some(Line::Socket(SocketReport {
+                protocol: Protocol::Tcp,
+                key: "tcp6 fe80::5:6:7:8%en0.49187<->fe80::1:2:3:4%en0.61922".into(),
+                remote: "fe80::1:2:3:4".into(),
+                port: 61922,
+                down: 4074,
+                up: 3959,
+                loopback: false,
+            }))
+        );
+        // QUIC over IPv6 and IPv4.
+        assert_eq!(
+            parse_line(
+                "11:34:44.102772,quic6 2001:db8:1:2:3:4:5:6.52066<->2620:149:a41:880::2:3.443,20390,13427,"
+            ),
+            Some(Line::Socket(SocketReport {
+                protocol: Protocol::Quic,
+                key: "quic6 2001:db8:1:2:3:4:5:6.52066<->2620:149:a41:880::2:3.443".into(),
+                remote: "2620:149:a41:880::2:3".into(),
+                port: 443,
+                down: 20_390,
+                up: 13_427,
+                loopback: false,
+            }))
+        );
+        assert_eq!(
+            parse_line("11:38:14.897089,quic4 192.168.1.24:63929<->1.1.1.1:443,10044,5641,"),
+            Some(Line::Socket(SocketReport {
+                protocol: Protocol::Quic,
+                key: "quic4 192.168.1.24:63929<->1.1.1.1:443".into(),
+                remote: "1.1.1.1".into(),
+                port: 443,
+                down: 10_044,
+                up: 5_641,
+                loopback: false,
+            }))
+        );
+        // Unconnected UDP keeps empty remote and port 0.
+        assert_eq!(
+            parse_line("11:34:44.102827,udp6 *.5353<->*.*,212291024,18313289,"),
+            Some(Line::Socket(SocketReport {
+                protocol: Protocol::Udp,
+                key: "udp6 *.5353<->*.*".into(),
+                remote: String::new(),
+                port: 0,
+                down: 212_291_024,
+                up: 18_313_289,
+                loopback: false,
+            }))
+        );
+        // Loopback sockets (v4 and v6) are flagged even if they ever slip past `-t external`.
+        assert!(matches!(
+            parse_line("11:34:44.102827,tcp4 127.0.0.1:50000<->127.0.0.1:8080,1000,500,"),
+            Some(Line::Socket(SocketReport { loopback: true, .. }))
+        ));
+        assert!(matches!(
+            parse_line("11:34:44.102827,tcp6 ::1.50000<->::1.8080,1000,500,"),
+            Some(Line::Socket(SocketReport { loopback: true, .. }))
+        ));
+        // Truncated line is rejected.
+        assert_eq!(parse_line("11:35:"), None);
+    }
+
+    #[test]
+    fn streams_multi_report_sample_matching_real_nettop_output() {
+        let sample = concat!(
+            "time,,bytes_in,bytes_out,\r\n",
+            "11:34:44.104456,mDNSResponder.681,434711171,49202046,\r\n",
+            "11:34:44.102827,udp6 *.5353<->*.*,212291024,18313289,\r\n",
+            "11:34:44.102814,udp4 *:5353<->*:*,222420147,30888757,\r\n",
+            "11:34:44.104459,syspolicyd.727,20390,13427,\r\n",
+            "11:34:44.102772,quic6 2001:db8:1:2:3:4:5:6.52066<->2620:149:a41:880::2:3.443,20390,13427,\r\n",
+            "11:34:44.104489,Browser Helper .2702,68107941,7695,\r\n",
+            "11:34:44.102939,udp4 *:5353<->*:*,23694787,0,\r\n",
+            "11:34:44.102926,udp6 *.5353<->*.*,20709392,0,\r\n",
+            "11:34:44.102913,udp4 *:5353<->*:*,23694787,0,\r\n",
+            "time,,bytes_in,bytes_out,\r\n",
+            "11:34:46.113582,mDNSResponder.681,434714409,49202116,\r\n",
+            "11:34:46.106269,udp6 *.5353<->*.*,212292516,18313289,\r\n",
+            "11:34:46.106207,udp4 *:5353<->*:*,222421723,30888757,\r\n",
+            "11:34:46.113597,syspolicyd.727,21340,13954,\r\n",
+            "11:34:46.105961,quic6 2001:db8:1:2:3:4:5:6.52066<->2620:149:a41:880::2:3.443,21340,13954,\r\n",
+            "11:34:46.113726,Browser Helper .2702,68112585,7695,\r\n",
+            "11:34:46.106817,udp4 *:5353<->*:*,23696363,0,\r\n",
+            "11:34:46.106751,udp6 *.5353<->*.*,20710884,0,\r\n",
+            "11:34:46.106684,udp4 *:5353<->*:*,23696363,0,\r\n",
+            "11:34:46.113839,dlh2.9999,6015000,45000,\r\n",
+        );
+        let mut parser = StreamParser::default();
+        let mut tracker = Tracker::default();
+        let mut conns = Connections::new(24);
+        let t0 = Instant::now();
+        let mut resolve = |pid: i32, name: &str| ProcessIdentity {
+            app: if pid == 2702 { "Dia".into() } else { name.to_owned() },
+            start: Some(pid as u64),
+        };
+        // Feed in small irregular chunks to verify line buffering across PTY reads.
+        for chunk in sample.as_bytes().chunks(37) {
+            parser.push(chunk, HOUR + 10, t0, &mut tracker, &mut conns, &mut resolve);
+        }
+        parser.flush_if_quiet(t0 + QUIET_FLUSH, &mut tracker, &mut conns, &mut resolve);
+
+        // mDNSResponder grew by 3238 in / 70 out: 3068 in on open UDP sockets + 170 in / 70 out unexplained.
+        assert_eq!(tracker.by_pid().get(&681), Some(&Traffic { down: 3_238, up: 70 }));
+        let mdns: Vec<_> = conns.all().into_iter().filter(|r| r.app == "mDNSResponder").collect();
+        assert_eq!(
+            mdns,
+            [
+                ConnectionRow {
+                    at: HOUR,
+                    app: "mDNSResponder".into(),
+                    remote: String::new(),
+                    port: 0,
+                    protocol: Protocol::Unknown,
+                    count: 0,
+                    down: 170,
+                    up: 70,
+                    first: HOUR + 10,
+                    last: HOUR + 10,
+                },
+                ConnectionRow {
+                    at: HOUR,
+                    app: "mDNSResponder".into(),
+                    remote: String::new(),
+                    port: 0,
+                    protocol: Protocol::Udp,
+                    count: 0,
+                    down: 3_068,
+                    up: 0,
+                    first: HOUR + 10,
+                    last: HOUR + 10,
+                },
+            ]
+        );
+        // syspolicyd pre-existing QUIC socket: count = 0, exact delta.
+        let sysp: Vec<_> = conns.all().into_iter().filter(|r| r.app == "syspolicyd").collect();
+        assert_eq!((sysp.len(), sysp[0].protocol, sysp[0].count, sysp[0].down, sysp[0].up), (1, Protocol::Quic, 0, 950, 527));
+        // Dia (Browser Helper .2702) had two duplicate udp4 *:5353 + one udp6 *.5353 = 4644 total.
+        assert_eq!(tracker.by_pid().get(&2702), Some(&Traffic { down: 4_644, up: 0 }));
+        let dia: Vec<_> = conns.all().into_iter().filter(|r| r.app == "Dia").collect();
+        assert_eq!((dia.len(), dia[0].protocol, dia[0].down), (1, Protocol::Udp, 4_644));
+        // Short-lived dlh2 with no open sockets still recorded completely under unexplained.
+        assert_eq!(tracker.by_pid().get(&9999), Some(&Traffic { down: 6_015_000, up: 45_000 }));
+        let dlh2: Vec<_> = conns.all().into_iter().filter(|r| r.app == "dlh2").collect();
+        assert_eq!((dlh2.len(), dlh2[0].remote.as_str(), dlh2[0].protocol, dlh2[0].count, dlh2[0].down), (1, "", Protocol::Unknown, 0, 6_015_000));
     }
 }
