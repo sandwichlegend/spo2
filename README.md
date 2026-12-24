@@ -48,6 +48,7 @@ Saved history sits next to it, readable only by you. Nothing is sent anywhere.
 
 - `history.jsonl` has one line per minute for as long as you keep history: averages for each reading, the CPU's peak and the busiest process. Percentages are 0 to 100, temperatures are Celsius, and traffic is bytes per second. `at` is seconds since 1970.
 - `events.json` has the latest 30 runs and incidents.
+- `connections.jsonl` has the servers each app connected to, by the hour: addresses, ports, times and bytes.
 
 To keep a length of history that **General** doesn't offer, set `history_hours` in `config.json` to anything from 1 to 720 and reopen SpO2.
 
