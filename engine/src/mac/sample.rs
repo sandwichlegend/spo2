@@ -9,7 +9,7 @@ use super::apple::Entry;
 use super::process;
 use super::report::{Clocks, Report, Reporter};
 use super::smc::{self, Sensor, Smc, code, sensor_of};
-use crate::decode::{Disk, Load, Traffic, advance, interface_rates, per_second, percent};
+use crate::decode::{Disk, Load, ProcessCounters, Traffic, advance, interface_rates, per_second, percent, process_rates};
 use crate::machine::active_interfaces;
 use crate::snapshot::{Core, Snapshot, Task, Temp};
 
@@ -23,10 +23,8 @@ struct Hardware {
 
 struct RawTask {
     pid: i32,
-    /// Tells a reused pid from the process that had it.
-    start: u64,
-    cpu_ns: u64,
     memory: u64,
+    counters: ProcessCounters,
 }
 
 /// Activity Monitor's breakdown.
@@ -97,7 +95,7 @@ impl Sampler {
         let raw = self.reader.read(&self.ledger.hardware.kinds, with_tasks);
         let mut s = self.ledger.take(raw);
         // A name costs a call, so only the ranked have theirs looked up.
-        for t in s.top_cpu.iter_mut().chain(&mut s.top_memory) {
+        for t in s.top_cpu.iter_mut().chain(&mut s.top_memory).chain(&mut s.top_disk).chain(&mut s.top_network) {
             t.name = process::name(t.pid);
         }
         s
@@ -139,9 +137,15 @@ impl Reader {
     fn read(&mut self, kinds: &[u8], with_tasks: bool) -> Raw {
         let smc = |key| self.smc.as_ref().map_or(f32::NAN, |s| s.read(key));
         let pids = if with_tasks { process::pids() } else { Vec::new() };
+        let net = with_tasks.then(process::nettop).flatten();
         let task = |pid| {
             let c = process::counted(pid)?;
-            Some(RawTask { pid, start: c.start, cpu_ns: c.cpu_ns, memory: c.memory })
+            let net = net.as_ref().map(|by_pid| by_pid.get(&pid).copied().unwrap_or_default());
+            Some(RawTask {
+                pid,
+                memory: c.memory,
+                counters: ProcessCounters { start: c.start, cpu_ns: c.cpu_ns, disk: Some(c.disk), net },
+            })
         };
         // SAFETY: the struct is only numbers.
         let swap = sysctl(c"vm.swapusage", unsafe { std::mem::zeroed::<libc::xsw_usage>() });
@@ -354,11 +358,11 @@ struct Before {
     disk: Disk,
 }
 
-/// Each process's start and CPU time, and when they were read. Processes may be asked for less often
-/// than everything else, so they keep their own clock.
+/// Each process's counters, and when they were read. Processes may be asked for less often than
+/// everything else, so they keep their own clock.
 struct TasksBefore {
     now_ns: u64,
-    seen: HashMap<i32, (u64, u64)>,
+    seen: HashMap<i32, ProcessCounters>,
 }
 
 struct Ledger {
@@ -437,30 +441,29 @@ impl Ledger {
         s
     }
 
-    /// Ranks processes by CPU and by memory footprint. macOS refuses the details of other users'
-    /// processes, so those are counted in `task_total` and not ranked.
+    /// Ranks processes by CPU, memory footprint, disk and network. macOS refuses the details of
+    /// other users' processes, so those are counted in `task_total` and not ranked.
     fn rank(&mut self, now_ns: u64, tasks: Vec<RawTask>, s: &mut Snapshot) {
-        let cpu = |t: &RawTask| {
-            let before = self.tasks.as_ref()?;
-            let (_, spent) = before.seen.get(&t.pid).filter(|(start, _)| *start == t.start)?;
-            let span = advance(now_ns, before.now_ns);
-            (span > 0).then(|| (advance(t.cpu_ns, *spent) as f64 * 100.0 / span as f64) as f32)
-        };
+        let span = self.tasks.as_ref().map_or(0, |b| advance(now_ns, b.now_ns));
         let ranked: Vec<Task> = tasks
             .iter()
-            .map(|t| Task {
-                pid: t.pid,
-                cpu: cpu(t).unwrap_or(0.0),
-                memory: t.memory,
-                disk_read: f32::NAN,
-                disk_write: f32::NAN,
-                net_down: f32::NAN,
-                net_up: f32::NAN,
-                name: String::new(),
+            .map(|t| {
+                let before = self.tasks.as_ref().and_then(|b| b.seen.get(&t.pid).copied());
+                let r = process_rates(t.counters, before, span);
+                Task {
+                    pid: t.pid,
+                    cpu: r.cpu,
+                    memory: t.memory,
+                    disk_read: r.disk_read,
+                    disk_write: r.disk_write,
+                    net_down: r.net_down,
+                    net_up: r.net_up,
+                    name: String::new(),
+                }
             })
             .collect();
         s.rank(&ranked);
-        let seen = tasks.iter().map(|t| (t.pid, (t.start, t.cpu_ns))).collect();
+        let seen = tasks.into_iter().map(|t| (t.pid, t.counters)).collect();
         self.tasks = Some(TasksBefore { now_ns, seen });
     }
 }
@@ -596,12 +599,65 @@ mod tests {
     #[test]
     fn a_reused_pid_does_not_show_as_a_cpu_spike() {
         let mut mac = two_cores();
-        let task = |pid, start, cpu_ns| RawTask { pid, start, cpu_ns, memory: 0 };
+        let task = |pid, start, cpu_ns| RawTask {
+            pid,
+            memory: 0,
+            counters: ProcessCounters { start, cpu_ns, disk: None, net: None },
+        };
         mac.take(Raw { tasks: Some(vec![task(7, 100, 1000), task(8, 50, 0)]), ..raw(1) });
         // Pid 7 is a new process that has run for a long time already. Pid 8 ran half of the second.
         let after = mac.take(Raw { tasks: Some(vec![task(7, 900, seconds(10)), task(8, 50, 500_000_000)]), ..raw(2) });
         let top: Vec<_> = after.top_cpu.iter().map(|t| (t.pid, t.cpu)).collect();
         assert_eq!(top, [(8, 50.0)]);
+    }
+
+    #[test]
+    fn process_disk_and_network_rates_rank_and_handle_vanished_or_uncounted_pids() {
+        let mut mac = two_cores();
+        let task = |pid, start, disk, net| RawTask {
+            pid,
+            memory: 100,
+            counters: ProcessCounters { start, cpu_ns: 0, disk, net },
+        };
+        let first = mac.take(Raw {
+            tasks: Some(vec![
+                task(10, 1, Some(Disk { read: 1000, written: 500 }), Some(Traffic { down: 200, up: 400 })),
+                task(11, 2, Some(Disk { read: 0, written: 0 }), Some(Traffic { down: 5000, up: 100 })),
+                task(12, 3, Some(Disk { read: 100, written: 100 }), Some(Traffic { down: 100, up: 100 })),
+            ]),
+            ..raw(10)
+        });
+        assert!(first.top_disk.is_empty() && first.top_network.is_empty());
+        assert!(first.top_memory[0].disk_read.is_nan() && first.top_memory[0].net_down.is_nan());
+
+        // Pid 12 vanished; pid 13 is new; pid 11 closed a connection so its net down dropped.
+        let second = mac.take(Raw {
+            tasks: Some(vec![
+                task(10, 1, Some(Disk { read: 5000, written: 1500 }), Some(Traffic { down: 600, up: 400 })),
+                task(11, 2, Some(Disk { read: 0, written: 1000 }), Some(Traffic { down: 1000, up: 1100 })),
+                task(13, 4, Some(Disk { read: 9000, written: 9000 }), Some(Traffic { down: 9000, up: 9000 })),
+            ]),
+            ..raw(12)
+        });
+        assert_eq!(
+            second.top_disk.iter().map(|t| (t.pid, t.disk_read, t.disk_write)).collect::<Vec<_>>(),
+            [(10, 2000.0, 500.0), (11, 0.0, 500.0)]
+        );
+        assert_eq!(
+            second.top_network.iter().map(|t| (t.pid, t.net_down, t.net_up)).collect::<Vec<_>>(),
+            [(11, 0.0, 500.0), (10, 200.0, 0.0)]
+        );
+        let newbie = second.top_memory.iter().find(|t| t.pid == 13).unwrap();
+        assert!(newbie.disk_read.is_nan() && newbie.net_down.is_nan());
+
+        // Without nettop, every network rate is null and top_network is empty, while disk stays.
+        let no_net = mac.take(Raw {
+            tasks: Some(vec![task(10, 1, Some(Disk { read: 9000, written: 1500 }), None)]),
+            ..raw(14)
+        });
+        assert!(no_net.top_network.is_empty());
+        assert_eq!(no_net.top_disk[0].disk_read, 2000.0);
+        assert!(no_net.top_disk[0].net_down.is_nan() && no_net.top_disk[0].net_up.is_nan());
     }
 
     #[test]

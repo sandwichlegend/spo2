@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 
 use super::parse::{self, is_numbered};
 use super::system::processes;
-use crate::decode::{Disk, Load, Traffic, advance, interface_rates, per_second, percent};
+use crate::decode::{Disk, Load, ProcessCounters, Traffic, advance, interface_rates, per_second, percent, process_rates};
 use crate::machine::active_interfaces;
 use crate::snapshot::{Core, Snapshot, Task, Temp};
 
@@ -138,10 +138,10 @@ pub struct Sampler {
     tasks: Option<TasksBefore>,
 }
 
-/// Each process's start and CPU time, and when they were read.
+/// Each process's counters, and when they were read.
 struct TasksBefore {
     at: Instant,
-    seen: HashMap<i32, (u64, u64)>,
+    seen: HashMap<i32, ProcessCounters>,
 }
 
 fn load_between(now: Load, before: Load) -> Load {
@@ -229,28 +229,30 @@ impl Sampler {
 
     fn rank(&mut self, now: Instant, s: &mut Snapshot) {
         let all = processes();
-        let cpu = |pid, start, spent| {
-            let tasks = self.tasks.as_ref()?;
-            let (_, before) = tasks.seen.get(&pid).filter(|(old, _)| *old == start)?;
-            let span = (now - tasks.at).as_nanos() as f64;
-            (span > 0.0).then(|| (advance(spent, *before) as f64 * 100.0 / span) as f32)
-        };
+        let span = self.tasks.as_ref().map_or(0, |b| (now - b.at).as_nanos() as u64);
+        let mut seen = HashMap::with_capacity(all.len());
         let tasks: Vec<Task> = all
             .iter()
-            .map(|p| Task {
-                pid: p.pid,
-                cpu: cpu(p.pid, p.start, p.cpu_ns).unwrap_or(0.0),
-                memory: p.memory,
-                disk_read: f32::NAN,
-                disk_write: f32::NAN,
-                net_down: f32::NAN,
-                net_up: f32::NAN,
-                name: p.name.clone(),
+            .map(|p| {
+                let disk = fs::read_to_string(format!("/proc/{}/io", p.pid)).ok().and_then(|t| parse::process_io(&t));
+                let counters = ProcessCounters { start: p.start, cpu_ns: p.cpu_ns, disk, net: None };
+                let before = self.tasks.as_ref().and_then(|b| b.seen.get(&p.pid).copied());
+                let r = process_rates(counters, before, span);
+                seen.insert(p.pid, counters);
+                Task {
+                    pid: p.pid,
+                    cpu: r.cpu,
+                    memory: p.memory,
+                    disk_read: r.disk_read,
+                    disk_write: r.disk_write,
+                    net_down: r.net_down,
+                    net_up: r.net_up,
+                    name: p.name.clone(),
+                }
             })
             .collect();
         s.task_total = all.len() as u64;
         s.rank(&tasks);
-        let seen = all.into_iter().map(|p| (p.pid, (p.start, p.cpu_ns))).collect();
         self.tasks = Some(TasksBefore { at: now, seen });
     }
 }

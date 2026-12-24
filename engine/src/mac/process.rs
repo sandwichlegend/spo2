@@ -1,11 +1,14 @@
 //! macOS: processes through libproc, and following a command through kqueue.
 
+use std::collections::HashMap;
 use std::io;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+use std::process::{Command, Stdio};
 use std::ptr::{null, null_mut};
 use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
+use crate::decode::{Disk, Traffic};
 use crate::machine::Ended;
 use crate::processes::{Process, name_or_pid};
 
@@ -18,6 +21,8 @@ const USER: usize = 2;
 const SYSTEM: usize = 3;
 const FOOTPRINT: usize = 9;
 const START: usize = 10;
+const DISK_READ: usize = 18;
+const DISK_WRITTEN: usize = 19;
 const ENERGY_NJ: usize = 42;
 
 unsafe extern "C" {
@@ -30,6 +35,7 @@ pub struct Counted {
     pub start: u64,
     pub cpu_ns: u64,
     pub memory: u64,
+    pub disk: Disk,
     energy_nj: u64,
 }
 
@@ -40,7 +46,46 @@ pub fn counted(pid: i32) -> Option<Counted> {
     if pid <= 0 || unsafe { proc_pid_rusage(pid, RUSAGE_INFO_V6, &mut u) } != 0 {
         return None;
     }
-    Some(Counted { start: u[START], cpu_ns: nanoseconds(u[USER] + u[SYSTEM]), memory: u[FOOTPRINT], energy_nj: u[ENERGY_NJ] })
+    Some(Counted {
+        start: u[START],
+        cpu_ns: nanoseconds(u[USER] + u[SYSTEM]),
+        memory: u[FOOTPRINT],
+        disk: Disk { read: u[DISK_READ], written: u[DISK_WRITTEN] },
+        energy_nj: u[ENERGY_NJ],
+    })
+}
+
+/// One-shot per-process socket totals from `/usr/bin/nettop`. `None` when missing or failing.
+pub fn nettop() -> Option<HashMap<i32, Traffic>> {
+    let out = Command::new("/usr/bin/nettop")
+        .args(["-P", "-L", "1", "-n", "-x", "-J", "bytes_in,bytes_out"])
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output()
+        .ok()?;
+    out.status.success().then(|| parse_nettop(&String::from_utf8_lossy(&out.stdout)))
+}
+
+/// Parses `nettop -P -L 1 -n -x -J bytes_in,bytes_out` output by pid.
+pub fn parse_nettop(text: &str) -> HashMap<i32, Traffic> {
+    let mut by_pid: HashMap<i32, Traffic> = HashMap::new();
+    for line in text.lines() {
+        let line = line.trim_end();
+        let line = line.strip_suffix(',').unwrap_or(line);
+        let mut fields = line.rsplitn(3, ',');
+        let (Some(up), Some(down), Some(who)) = (fields.next(), fields.next(), fields.next()) else { continue };
+        let Some((_, pid)) = who.rsplit_once('.') else { continue };
+        let (Ok(pid), Ok(down), Ok(up)) = (pid.parse::<i32>(), down.parse::<u64>(), up.parse::<u64>()) else {
+            continue;
+        };
+        if pid <= 0 {
+            continue;
+        }
+        let entry = by_pid.entry(pid).or_default();
+        entry.down += down;
+        entry.up += up;
+    }
+    by_pid
 }
 
 /// Mach absolute time in nanoseconds: 125/3 ns a tick on Apple Silicon.
@@ -220,5 +265,30 @@ impl Watch {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn nettop_matches_by_pid_with_dots_spaces_and_commas_in_names() {
+        let out = "\
+,bytes_in,bytes_out,
+launchd.1,0,0,
+Browser Helper .2702,64465843,541458,
+io.tailscale.ip.42384,4865365,83962276,
+a,b.900,12,34,
+badline,10,20,
+zero.0,5,6,
+cut.77,10,
+";
+        let got = parse_nettop(out);
+        assert_eq!(got.get(&1), Some(&Traffic { down: 0, up: 0 }));
+        assert_eq!(got.get(&2702), Some(&Traffic { down: 64_465_843, up: 541_458 }));
+        assert_eq!(got.get(&42384), Some(&Traffic { down: 4_865_365, up: 83_962_276 }));
+        assert_eq!(got.get(&900), Some(&Traffic { down: 12, up: 34 }));
+        assert_eq!(got.len(), 4);
     }
 }

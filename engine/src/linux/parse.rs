@@ -40,6 +40,14 @@ pub fn own_memory(statm: &str) -> u64 {
     advance(resident, number(words.next())) * PAGE
 }
 
+/// `/proc/PID/io`: bytes fetched from and sent to storage.
+pub fn process_io(text: &str) -> Option<Disk> {
+    let field = |name: &str| {
+        text.lines().find_map(|l| l.strip_prefix(name)?.strip_prefix(':'))?.trim().parse().ok()
+    };
+    Some(Disk { read: field("read_bytes")?, written: field("write_bytes")? })
+}
+
 /// A list of CPUs, such as "8-10,14".
 pub fn cpu_list(text: &str) -> HashSet<u32> {
     let mut all = HashSet::new();
@@ -217,6 +225,11 @@ mod tests {
         let p = process("42 (a (b) c) S 7 1 1 0 -1 0 0 0 0 0 30 12 0 0 20 0 1 0 999 1000 5 0 0").unwrap();
         assert_eq!((p.pid, p.parent, p.start, p.cpu_ns, p.name.as_str()), (42, 7, 999, 420_000_000, "a (b) c"));
         assert_eq!(own_memory("1000 50 20 1 0 5 0\n"), 30 * 4096);
+        assert_eq!(
+            process_io("rchar: 99\nwchar: 88\nread_bytes: 4096\nwrite_bytes: 8192\n"),
+            Some(Disk { read: 4096, written: 8192 })
+        );
+        assert_eq!(process_io(""), None);
     }
 
     #[test]
