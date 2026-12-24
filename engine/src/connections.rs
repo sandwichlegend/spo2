@@ -1,6 +1,6 @@
 //! Hourly connection rows and per-minute app traffic. See `docs/server.md`.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use serde::{Deserialize, Serialize};
 
@@ -16,11 +16,16 @@ const TOP_MINUTE_APPS: usize = 5;
 /// An app that moved less than this in a minute is left out of `Minute.apps`.
 const MIN_APP_BYTES: u64 = 1024;
 
-/// Transport protocol of a connection.
+/// Transport protocol of a connection, ordered to match JSON string sorting (`""`, `quic`, `tcp`, `udp`).
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
 pub enum Protocol {
+    #[serde(rename = "")]
+    Unknown,
+    #[serde(rename = "quic")]
+    Quic,
+    #[serde(rename = "tcp")]
     Tcp,
+    #[serde(rename = "udp")]
     Udp,
 }
 
@@ -59,11 +64,11 @@ struct RowKey {
 
 impl RowKey {
     fn hour_start(at: u64) -> Self {
-        Self { at, app: String::new(), remote: String::new(), port: 0, protocol: Protocol::Tcp }
+        Self { at, app: String::new(), remote: String::new(), port: 0, protocol: Protocol::Unknown }
     }
 
     fn app_start(at: u64, app: &str) -> Self {
-        Self { at, app: app.to_owned(), remote: String::new(), port: 0, protocol: Protocol::Tcp }
+        Self { at, app: app.to_owned(), remote: String::new(), port: 0, protocol: Protocol::Unknown }
     }
 }
 
@@ -196,121 +201,248 @@ impl Connections {
     }
 }
 
-/// One update for a tracked connection, from the platform follower.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct ConnectionUpdate {
-    /// Opaque id unique to a live socket.
-    pub id: u64,
-    pub pid: i32,
-    pub app: String,
-    pub protocol: Protocol,
-    /// Remote IP as text, or `""` when there is no single remote end (such as unconnected UDP).
-    pub remote: String,
-    pub port: u16,
-    /// Cumulative bytes received and sent over the connection's whole life.
-    pub down: u64,
-    pub up: u64,
-    /// Already open before the follower started: first update only sets the baseline.
-    pub pre_existing: bool,
-    /// Loopback traffic or a listening socket that must not count.
-    pub ignored: bool,
-    /// Wall clock seconds since 1970.
-    pub now: u64,
-}
-
-/// What the platform follower hands to `Tracker`.
+/// Resolved app name and optional process start timestamp (for same-tick pid reuse detection).
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub enum Event {
-    Update(ConnectionUpdate),
-    Removed { id: u64 },
+pub struct ProcessIdentity {
+    pub app: String,
+    pub start: Option<u64>,
 }
 
-struct Live {
-    pid: i32,
+/// One open socket reported under a process by `nettop`.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SocketReport {
+    pub protocol: Protocol,
+    /// Raw socket description (protocol + endpoints) to match the same socket across reports.
+    pub key: String,
+    /// Remote IP as text, or `""` when there is no single other end (such as unconnected UDP).
+    pub remote: String,
+    pub port: u16,
+    pub down: u64,
+    pub up: u64,
+    pub loopback: bool,
+}
+
+/// One process block from a `nettop` report: process cumulative totals and its open sockets.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ProcessReport {
+    pub pid: i32,
+    pub fallback_name: String,
+    pub down: u64,
+    pub up: u64,
+    pub sockets: Vec<SocketReport>,
+}
+
+struct ProcState {
     app: String,
-    protocol: Protocol,
-    remote: String,
-    port: u16,
-    down: u64,
-    up: u64,
-    counted: bool,
-    pre_existing: bool,
-    ignored: bool,
+    fallback_name: String,
+    start: Option<u64>,
+    /// High-water mark of `nettop`'s cumulative process total in the current run.
+    proc_total: Traffic,
+    /// Cumulative non-loopback process growth counted since the run's baseline.
+    proc_moved: Traffic,
+    /// Cumulative bytes already recorded across all rows (sockets + unexplained) for this process.
+    emitted: Traffic,
+    /// High-water marks of currently open non-loopback sockets, keyed by `(key, occurrence)`.
+    sockets: HashMap<(String, usize), Traffic>,
+    /// High-water marks of currently open loopback sockets, subtracted from process totals.
+    loopback_sockets: HashMap<(String, usize), Traffic>,
 }
 
-/// Turns raw connection events into per-process cumulative totals, per-minute app rankings, and
-/// hourly connection rows.
-#[derive(Default)]
+/// Turns periodic `nettop` reports into per-process cumulative totals, per-minute app rankings,
+/// and hourly connection rows.
 pub struct Tracker {
-    live: HashMap<u64, Live>,
+    need_baseline: bool,
+    in_report: bool,
+    seen_in_report: HashSet<i32>,
+    run: HashMap<i32, ProcState>,
     by_pid: HashMap<i32, Traffic>,
     by_minute: BTreeMap<u64, HashMap<String, Traffic>>,
 }
 
+impl Default for Tracker {
+    fn default() -> Self {
+        Self {
+            need_baseline: true,
+            in_report: false,
+            seen_in_report: HashSet::new(),
+            run: HashMap::new(),
+            by_pid: HashMap::new(),
+            by_minute: BTreeMap::new(),
+        }
+    }
+}
+
 impl Tracker {
-    pub fn apply(&mut self, event: Event, connections: &mut Connections) {
-        let u = match event {
-            Event::Update(u) => u,
-            Event::Removed { id } => {
-                self.live.remove(&id);
-                return;
+    /// Clears current-run baselines so the next `nettop` report establishes fresh baselines without
+    /// losing accumulated `by_pid`, `by_minute`, or hourly connection data.
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    pub fn reset_baseline(&mut self) {
+        self.need_baseline = true;
+        self.in_report = false;
+        self.seen_in_report.clear();
+        self.run.clear();
+    }
+
+    /// Marks the start of a new `nettop` report, finalizing the previous one.
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    pub fn begin_report(&mut self) {
+        if self.in_report {
+            if self.need_baseline {
+                self.need_baseline = false;
+            } else {
+                self.run.retain(|pid, _| self.seen_in_report.contains(pid));
             }
-        };
-        let first_time = !self.live.contains_key(&u.id);
-        let live = self.live.entry(u.id).or_insert_with(|| Live {
-            pid: u.pid,
-            app: u.app.clone(),
-            protocol: u.protocol,
-            remote: u.remote.clone(),
-            port: if u.remote.is_empty() { 0 } else { u.port },
-            down: if u.pre_existing { u.down } else { 0 },
-            up: if u.pre_existing { u.up } else { 0 },
-            counted: u.pre_existing,
-            pre_existing: u.pre_existing,
-            ignored: u.ignored,
-        });
-        live.ignored |= u.ignored;
-        if !u.app.is_empty() && live.app.is_empty() {
-            live.app = u.app;
         }
-        if !u.remote.is_empty() {
-            live.remote = u.remote;
-            live.port = u.port;
-        }
-        let drx = advance(u.down, live.down);
-        let dtx = advance(u.up, live.up);
-        live.down = live.down.max(u.down);
-        live.up = live.up.max(u.up);
-        if live.ignored || (first_time && live.pre_existing) {
+        self.seen_in_report.clear();
+        self.in_report = true;
+    }
+
+    /// Applies one complete process block from the current report.
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    pub fn apply_process(
+        &mut self,
+        proc: &ProcessReport,
+        now: u64,
+        connections: &mut Connections,
+        resolve: &mut impl FnMut(i32, &str) -> ProcessIdentity,
+    ) {
+        self.seen_in_report.insert(proc.pid);
+
+        if self.need_baseline {
+            let id = resolve(proc.pid, &proc.fallback_name);
+            let mut sockets = HashMap::new();
+            let mut loopback_sockets = HashMap::new();
+            let mut occ: HashMap<&str, usize> = HashMap::new();
+            for s in &proc.sockets {
+                let n = occ.entry(s.key.as_str()).or_insert(0);
+                let k = (s.key.clone(), *n);
+                *n += 1;
+                let t = Traffic { down: s.down, up: s.up };
+                if s.loopback {
+                    loopback_sockets.insert(k, t);
+                } else {
+                    sockets.insert(k, t);
+                }
+            }
+            self.run.insert(
+                proc.pid,
+                ProcState {
+                    app: id.app,
+                    fallback_name: proc.fallback_name.clone(),
+                    start: id.start,
+                    proc_total: Traffic { down: proc.down, up: proc.up },
+                    proc_moved: Traffic::default(),
+                    emitted: Traffic::default(),
+                    sockets,
+                    loopback_sockets,
+                },
+            );
             return;
         }
-        let moved = drx > 0 || dtx > 0;
-        if moved {
-            let p = self.by_pid.entry(live.pid).or_default();
-            p.down += drx;
-            p.up += dtx;
-            let m = self.by_minute.entry(minute_of(u.now)).or_default().entry(live.app.clone()).or_default();
-            m.down += drx;
-            m.up += dtx;
+
+        let mut resolved = None;
+        if let Some(prev) = self.run.get(&proc.pid) {
+            if prev.fallback_name != proc.fallback_name {
+                self.run.remove(&proc.pid);
+            } else if proc.down < prev.proc_total.down || proc.up < prev.proc_total.up {
+                let id = resolve(proc.pid, &proc.fallback_name);
+                if id.start.is_some() && prev.start.is_some() && id.start != prev.start {
+                    self.run.remove(&proc.pid);
+                    resolved = Some(id);
+                }
+            }
         }
-        let count = if !live.counted && (!live.remote.is_empty() || moved) {
-            live.counted = true;
-            1
-        } else {
-            0
-        };
-        if count > 0 || moved {
-            connections.record(&live.app, &live.remote, live.port, live.protocol, count, drx, dtx, u.now);
+
+        let state = self.run.entry(proc.pid).or_insert_with(|| {
+            let id = resolved.unwrap_or_else(|| resolve(proc.pid, &proc.fallback_name));
+            ProcState {
+                app: id.app,
+                fallback_name: proc.fallback_name.clone(),
+                start: id.start,
+                proc_total: Traffic::default(),
+                proc_moved: Traffic::default(),
+                emitted: Traffic::default(),
+                sockets: HashMap::new(),
+                loopback_sockets: HashMap::new(),
+            }
+        });
+
+        let mut occ: HashMap<&str, usize> = HashMap::new();
+        let keyed: Vec<((String, usize), &SocketReport)> = proc
+            .sockets
+            .iter()
+            .map(|s| {
+                let n = occ.entry(s.key.as_str()).or_insert(0);
+                let k = (s.key.clone(), *n);
+                *n += 1;
+                (k, s)
+            })
+            .collect();
+
+        let mut d_lo = Traffic::default();
+        let mut next_loopback = HashMap::new();
+        for (k, s) in keyed.iter().filter(|(_, s)| s.loopback) {
+            let prev = state.loopback_sockets.get(k).copied().unwrap_or_default();
+            d_lo.down += advance(s.down, prev.down);
+            d_lo.up += advance(s.up, prev.up);
+            next_loopback.insert(k.clone(), Traffic { down: prev.down.max(s.down), up: prev.up.max(s.up) });
+        }
+        state.loopback_sockets = next_loopback;
+
+        let d_down = advance(proc.down, state.proc_total.down).saturating_sub(d_lo.down);
+        let d_up = advance(proc.up, state.proc_total.up).saturating_sub(d_lo.up);
+        state.proc_total.down = state.proc_total.down.max(proc.down);
+        state.proc_total.up = state.proc_total.up.max(proc.up);
+        state.proc_moved.down += d_down;
+        state.proc_moved.up += d_up;
+
+        if d_down > 0 || d_up > 0 {
+            let p = self.by_pid.entry(proc.pid).or_default();
+            p.down += d_down;
+            p.up += d_up;
+            let m = self.by_minute.entry(minute_of(now)).or_default().entry(state.app.clone()).or_default();
+            m.down += d_down;
+            m.up += d_up;
+        }
+
+        let mut next_sockets = HashMap::new();
+        for (k, s) in keyed.into_iter().filter(|(_, s)| !s.loopback) {
+            let existed = state.sockets.get(&k).copied();
+            let prev = existed.unwrap_or_default();
+            let raw_down = advance(s.down, prev.down);
+            let raw_up = advance(s.up, prev.up);
+            next_sockets.insert(k, Traffic { down: prev.down.max(s.down), up: prev.up.max(s.up) });
+
+            let sd = raw_down.min(state.proc_moved.down.saturating_sub(state.emitted.down));
+            let su = raw_up.min(state.proc_moved.up.saturating_sub(state.emitted.up));
+            state.emitted.down += sd;
+            state.emitted.up += su;
+
+            let count = if existed.is_none() && !s.remote.is_empty() { 1 } else { 0 };
+            if count > 0 || sd > 0 || su > 0 {
+                connections.record(&state.app, &s.remote, s.port, s.protocol, count, sd, su, now);
+            }
+        }
+        state.sockets = next_sockets;
+
+        let un_down = state.proc_moved.down.saturating_sub(state.emitted.down);
+        let un_up = state.proc_moved.up.saturating_sub(state.emitted.up);
+        if un_down > 0 || un_up > 0 {
+            state.emitted.down += un_down;
+            state.emitted.up += un_up;
+            connections.record(&state.app, "", 0, Protocol::Unknown, 0, un_down, un_up, now);
         }
     }
 
     /// Cumulative non-loopback bytes per pid since the tracker started, including closed sockets.
     pub fn by_pid(&self) -> &HashMap<i32, Traffic> { &self.by_pid }
 
-    /// Drops cumulative totals for pids that have exited and have no open connections.
+    /// Drops cumulative totals for pids that have exited and are no longer in the current run.
     pub fn prune_pids(&mut self, is_alive: impl Fn(i32) -> bool) {
-        self.by_pid.retain(|&pid, _| is_alive(pid) || self.live.values().any(|l| l.pid == pid));
+        self.by_pid.retain(|&pid, _| is_alive(pid) || self.run.contains_key(&pid));
     }
 
     /// The five apps that moved the most in `minute_at`, dropping anything older.
@@ -342,6 +474,27 @@ mod tests {
     use super::*;
 
     const HOUR: u64 = 1_800_000_000;
+
+    fn resolve_plain(_: i32, name: &str) -> ProcessIdentity {
+        ProcessIdentity { app: name.to_owned(), start: Some(100) }
+    }
+
+    fn apply_all(
+        t: &mut Tracker,
+        c: &mut Connections,
+        now: u64,
+        procs: &[ProcessReport],
+        mut resolve: impl FnMut(i32, &str) -> ProcessIdentity,
+    ) {
+        t.begin_report();
+        for p in procs {
+            t.apply_process(p, now, c, &mut resolve);
+        }
+    }
+
+    fn sock(protocol: Protocol, key: &str, remote: &str, port: u16, down: u64, up: u64) -> SocketReport {
+        SocketReport { protocol, key: key.into(), remote: remote.into(), port, down, up, loopback: false }
+    }
 
     #[test]
     fn rows_past_200_per_app_per_hour_overflow_by_protocol() {
@@ -408,6 +561,8 @@ mod tests {
         c.record("a", "1.1.1.1", 443, Protocol::Tcp, 1, 10, 0, HOUR + 3605);
         c.record("a", "1.1.1.1", 80, Protocol::Udp, 1, 10, 0, HOUR + 3605);
         c.record("a", "1.1.1.1", 80, Protocol::Tcp, 1, 10, 0, HOUR + 3605);
+        c.record("a", "1.1.1.1", 80, Protocol::Quic, 1, 10, 0, HOUR + 3605);
+        c.record("a", "", 0, Protocol::Unknown, 0, 10, 0, HOUR + 3605);
 
         // Asking mid-way through hour 1 includes all of hour 1, not hour 0.
         let rows = c.since(HOUR + 4500);
@@ -415,6 +570,8 @@ mod tests {
         assert_eq!(
             keys,
             [
+                (HOUR + 3600, "a", "", 0, Protocol::Unknown),
+                (HOUR + 3600, "a", "1.1.1.1", 80, Protocol::Quic),
                 (HOUR + 3600, "a", "1.1.1.1", 80, Protocol::Tcp),
                 (HOUR + 3600, "a", "1.1.1.1", 80, Protocol::Udp),
                 (HOUR + 3600, "a", "1.1.1.1", 443, Protocol::Tcp),
@@ -422,61 +579,28 @@ mod tests {
         );
     }
 
-    fn update(id: u64, app: &str, remote: &str, port: u16, down: u64, up: u64, now: u64) -> Event {
-        Event::Update(ConnectionUpdate {
-            id,
-            pid: 42,
-            app: app.into(),
-            protocol: Protocol::Tcp,
-            remote: remote.into(),
-            port,
-            down,
-            up,
-            pre_existing: false,
-            ignored: false,
-            now,
-        })
-    }
-
     #[test]
-    fn connection_open_before_start_counts_only_later_bytes_and_no_open_count() {
+    fn first_report_and_restart_set_baselines_without_counting_old_traffic() {
         let mut t = Tracker::default();
         let mut c = Connections::new(24);
-        t.apply(
-            Event::Update(ConnectionUpdate {
-                id: 1,
-                pid: 10,
-                app: "Safari".into(),
-                protocol: Protocol::Tcp,
-                remote: "93.184.216.34".into(),
-                port: 443,
-                down: 50_000,
-                up: 10_000,
-                pre_existing: true,
-                ignored: false,
-                now: HOUR + 1,
-            }),
-            &mut c,
-        );
-        assert!(c.is_empty());
-        assert!(t.by_pid().is_empty());
+        let base = [ProcessReport {
+            pid: 10,
+            fallback_name: "Safari".into(),
+            down: 50_000,
+            up: 10_000,
+            sockets: vec![sock(Protocol::Tcp, "tcp4 192.168.1.5:50000<->93.184.216.34:443", "93.184.216.34", 443, 50_000, 10_000)],
+        }];
+        apply_all(&mut t, &mut c, HOUR + 1, &base, resolve_plain);
+        assert!(c.is_empty() && t.by_pid().is_empty());
 
-        t.apply(
-            Event::Update(ConnectionUpdate {
-                id: 1,
-                pid: 10,
-                app: "Safari".into(),
-                protocol: Protocol::Tcp,
-                remote: "93.184.216.34".into(),
-                port: 443,
-                down: 56_000,
-                up: 11_200,
-                pre_existing: true,
-                ignored: false,
-                now: HOUR + 20,
-            }),
-            &mut c,
-        );
+        let next = [ProcessReport {
+            pid: 10,
+            fallback_name: "Safari".into(),
+            down: 56_000,
+            up: 11_200,
+            sockets: vec![sock(Protocol::Tcp, "tcp4 192.168.1.5:50000<->93.184.216.34:443", "93.184.216.34", 443, 56_000, 11_200)],
+        }];
+        apply_all(&mut t, &mut c, HOUR + 20, &next, resolve_plain);
         assert_eq!(t.by_pid().get(&10), Some(&Traffic { down: 6_000, up: 1_200 }));
         assert_eq!(
             c.all(),
@@ -493,139 +617,176 @@ mod tests {
                 last: HOUR + 20,
             }]
         );
+
+        // After a nettop restart, the first report sets fresh baselines without re-counting.
+        t.reset_baseline();
+        let after_restart = [ProcessReport {
+            pid: 10,
+            fallback_name: "Safari".into(),
+            down: 70_000,
+            up: 15_000,
+            sockets: vec![sock(Protocol::Tcp, "tcp4 192.168.1.5:50000<->93.184.216.34:443", "93.184.216.34", 443, 70_000, 15_000)],
+        }];
+        apply_all(&mut t, &mut c, HOUR + 30, &after_restart, resolve_plain);
+        assert_eq!(t.by_pid().get(&10), Some(&Traffic { down: 6_000, up: 1_200 }));
+
+        let after_restart_2 = [ProcessReport {
+            pid: 10,
+            fallback_name: "Safari".into(),
+            down: 72_000,
+            up: 15_500,
+            sockets: vec![sock(Protocol::Tcp, "tcp4 192.168.1.5:50000<->93.184.216.34:443", "93.184.216.34", 443, 72_000, 15_500)],
+        }];
+        apply_all(&mut t, &mut c, HOUR + 32, &after_restart_2, resolve_plain);
+        assert_eq!(t.by_pid().get(&10), Some(&Traffic { down: 8_000, up: 1_700 }));
+        assert_eq!(c.all()[0].down, 8_000);
     }
 
     #[test]
-    fn short_lived_connections_count_in_pid_totals_minutes_and_hours() {
+    fn unexplained_bytes_capture_closed_sockets_and_stay_monotonic_under_jitter() {
         let mut t = Tracker::default();
         let mut c = Connections::new(24);
-        for i in 0..40u64 {
-            t.apply(update(100 + i, "Python", "198.51.100.1", 8080, 200_000, 2, HOUR + 10), &mut c);
-            t.apply(Event::Removed { id: 100 + i }, &mut c);
-        }
-        assert_eq!(t.by_pid().get(&42), Some(&Traffic { down: 8_000_000, up: 80 }));
-        let rows = c.all();
-        assert_eq!(rows.len(), 1);
-        assert_eq!((rows[0].count, rows[0].down, rows[0].up), (40, 8_000_000, 80));
-        let apps = t.take_minute_apps(HOUR);
-        assert_eq!(apps, [AppTraffic { name: "Python".into(), down: 133_333.3, up: 1.3 }]);
-    }
+        // Empty baseline report.
+        apply_all(&mut t, &mut c, HOUR, &[], resolve_plain);
 
-    #[test]
-    fn connection_crossing_an_hour_adds_bytes_without_count_in_the_new_hour() {
-        let mut t = Tracker::default();
-        let mut c = Connections::new(24);
-        t.apply(update(7, "Dropbox", "162.125.6.1", 443, 1_000, 200, HOUR + 3590), &mut c);
-        t.apply(update(7, "Dropbox", "162.125.6.1", 443, 4_500, 700, HOUR + 3610), &mut c);
-        // Idle in hour 2 adds no row.
-        t.apply(update(7, "Dropbox", "162.125.6.1", 443, 4_500, 700, HOUR + 7210), &mut c);
+        // New short-lived download: 6,036,647 total, 6,015,611 on open TCP, 21,036 unexplained.
+        let r1 = [ProcessReport {
+            pid: 20333,
+            fallback_name: "dlslow".into(),
+            down: 6_036_647,
+            up: 65_443,
+            sockets: vec![sock(
+                Protocol::Tcp,
+                "tcp6 2606::1.52720<->2606:4700:7::da.443",
+                "2606:4700:7::da",
+                443,
+                6_015_611,
+                48_131,
+            )],
+        }];
+        apply_all(&mut t, &mut c, HOUR + 2, &r1, resolve_plain);
+
+        // Connection closes while process total remains listed -> must add 0 unexplained bytes.
+        let r2 = [ProcessReport { pid: 20333, fallback_name: "dlslow".into(), down: 6_036_647, up: 65_443, sockets: vec![] }];
+        apply_all(&mut t, &mut c, HOUR + 4, &r2, resolve_plain);
+
         let rows = c.all();
         assert_eq!(rows.len(), 2);
-        assert_eq!((rows[0].at, rows[0].count, rows[0].down, rows[0].up), (HOUR, 1, 1_000, 200));
-        assert_eq!((rows[1].at, rows[1].count, rows[1].down, rows[1].up), (HOUR + 3600, 0, 3_500, 500));
+        assert_eq!((rows[0].remote.as_str(), rows[0].protocol, rows[0].count, rows[0].down, rows[0].up), ("", Protocol::Unknown, 0, 21_036, 17_312));
+        assert_eq!((rows[1].remote.as_str(), rows[1].protocol, rows[1].count, rows[1].down, rows[1].up), ("2606:4700:7::da", Protocol::Tcp, 1, 6_015_611, 48_131));
+        assert_eq!(rows.iter().map(|r| r.down).sum::<u64>(), 6_036_647);
+        assert_eq!(rows.iter().map(|r| r.up).sum::<u64>(), 65_443);
+
+        // Jitter: process leads socket by 200 in one report, then socket catches up by 200 in the next.
+        let j1 = [ProcessReport {
+            pid: 99,
+            fallback_name: "app".into(),
+            down: 500,
+            up: 0,
+            sockets: vec![sock(Protocol::Tcp, "tcp4 a:1<->1.1.1.1:443", "1.1.1.1", 443, 300, 0)],
+        }];
+        let j2 = [ProcessReport {
+            pid: 99,
+            fallback_name: "app".into(),
+            down: 500,
+            up: 0,
+            sockets: vec![sock(Protocol::Tcp, "tcp4 a:1<->1.1.1.1:443", "1.1.1.1", 443, 500, 0)],
+        }];
+        apply_all(&mut t, &mut c, HOUR + 6, &j1, resolve_plain);
+        apply_all(&mut t, &mut c, HOUR + 8, &j2, resolve_plain);
+        let app_down: u64 = c.all().iter().filter(|r| r.app == "app").map(|r| r.down).sum();
+        assert_eq!(app_down, 500);
+        assert_eq!(t.by_pid().get(&99), Some(&Traffic { down: 500, up: 0 }));
     }
 
     #[test]
-    fn backwards_counter_adds_zero_and_does_not_double_count() {
+    fn backwards_counters_and_reused_pids_are_distinguished() {
         let mut t = Tracker::default();
         let mut c = Connections::new(24);
-        t.apply(update(9, "curl", "1.1.1.1", 443, 5_000, 500, HOUR + 1), &mut c);
-        t.apply(update(9, "curl", "1.1.1.1", 443, 3_000, 600, HOUR + 2), &mut c);
-        t.apply(update(9, "curl", "1.1.1.1", 443, 5_500, 600, HOUR + 3), &mut c);
+        apply_all(&mut t, &mut c, HOUR, &[], resolve_plain);
+
+        // Same process whose counter drops from 5000 to 3000 then rises to 5500 -> total 5500.
+        let s1 = [ProcessReport {
+            pid: 42,
+            fallback_name: "curl".into(),
+            down: 5_000,
+            up: 500,
+            sockets: vec![sock(Protocol::Tcp, "tcp4 a:1<->1.1.1.1:443", "1.1.1.1", 443, 5_000, 500)],
+        }];
+        let s2 = [ProcessReport {
+            pid: 42,
+            fallback_name: "curl".into(),
+            down: 3_000,
+            up: 600,
+            sockets: vec![sock(Protocol::Tcp, "tcp4 a:1<->1.1.1.1:443", "1.1.1.1", 443, 3_000, 600)],
+        }];
+        let s3 = [ProcessReport {
+            pid: 42,
+            fallback_name: "curl".into(),
+            down: 5_500,
+            up: 600,
+            sockets: vec![sock(Protocol::Tcp, "tcp4 a:1<->1.1.1.1:443", "1.1.1.1", 443, 5_500, 600)],
+        }];
+        apply_all(&mut t, &mut c, HOUR + 1, &s1, resolve_plain);
+        apply_all(&mut t, &mut c, HOUR + 2, &s2, resolve_plain);
+        apply_all(&mut t, &mut c, HOUR + 3, &s3, resolve_plain);
         assert_eq!(t.by_pid().get(&42), Some(&Traffic { down: 5_500, up: 600 }));
-        let rows = c.all();
-        assert_eq!((rows[0].count, rows[0].down, rows[0].up), (1, 5_500, 600));
+
+        // Pid 42 is reused immediately by a new process (different start time) with 2000 bytes -> counted from 0.
+        let reused = [ProcessReport {
+            pid: 42,
+            fallback_name: "curl".into(),
+            down: 2_000,
+            up: 100,
+            sockets: vec![sock(Protocol::Tcp, "tcp4 a:2<->1.1.1.1:443", "1.1.1.1", 443, 2_000, 100)],
+        }];
+        apply_all(&mut t, &mut c, HOUR + 4, &reused, |_, name| ProcessIdentity { app: name.into(), start: Some(200) });
+        assert_eq!(t.by_pid().get(&42), Some(&Traffic { down: 7_500, up: 700 }));
+        let row = c.all().into_iter().find(|r| r.remote == "1.1.1.1").unwrap();
+        assert_eq!((row.count, row.down, row.up), (2, 7_500, 700));
     }
 
     #[test]
-    fn loopback_listening_and_idle_unconnected_sockets_are_ignored() {
+    fn duplicate_udp_sockets_and_unconnected_zero_byte_sockets() {
         let mut t = Tracker::default();
         let mut c = Connections::new(24);
-        // Listening socket, later closed with empty remote.
-        t.apply(
-            Event::Update(ConnectionUpdate {
-                id: 1,
-                pid: 1,
-                app: "sshd".into(),
-                protocol: Protocol::Tcp,
-                remote: String::new(),
-                port: 0,
-                down: 0,
-                up: 0,
-                pre_existing: false,
-                ignored: true,
-                now: HOUR + 1,
-            }),
-            &mut c,
-        );
-        t.apply(update(1, "sshd", "", 0, 0, 0, HOUR + 2), &mut c);
-        t.apply(Event::Removed { id: 1 }, &mut c);
-        // Loopback socket.
-        t.apply(
-            Event::Update(ConnectionUpdate {
-                id: 2,
-                pid: 2,
-                app: "t3".into(),
-                protocol: Protocol::Tcp,
-                remote: "127.0.0.1".into(),
-                port: 3773,
-                down: 100_000,
-                up: 100_000,
-                pre_existing: false,
-                ignored: true,
-                now: HOUR + 3,
-            }),
-            &mut c,
-        );
-        // Unconnected UDP with 0 bytes is omitted until bytes move.
-        t.apply(
-            Event::Update(ConnectionUpdate {
-                id: 3,
-                pid: 3,
-                app: "mDNSResponder".into(),
-                protocol: Protocol::Udp,
-                remote: String::new(),
-                port: 0,
-                down: 0,
-                up: 0,
-                pre_existing: false,
-                ignored: false,
-                now: HOUR + 4,
-            }),
-            &mut c,
-        );
-        assert!(c.is_empty() && t.by_pid().is_empty());
-
-        // Once the unconnected UDP socket sends bytes, it appears with remote "" and port 0.
-        t.apply(
-            Event::Update(ConnectionUpdate {
-                id: 3,
-                pid: 3,
-                app: "mDNSResponder".into(),
-                protocol: Protocol::Udp,
-                remote: String::new(),
-                port: 0,
-                down: 0,
-                up: 2_048,
-                pre_existing: false,
-                ignored: false,
-                now: HOUR + 5,
-            }),
-            &mut c,
-        );
+        // Mirrors Browser Helper .2702 having two identical `udp4 *:5353<->*:*` rows.
+        let r0 = [ProcessReport {
+            pid: 2702,
+            fallback_name: "Browser Helper ".into(),
+            down: 20_000,
+            up: 0,
+            sockets: vec![
+                sock(Protocol::Udp, "udp4 *:5353<->*:*", "", 0, 10_000, 0),
+                sock(Protocol::Udp, "udp4 *:5353<->*:*", "", 0, 10_000, 0),
+            ],
+        }];
+        let r1 = [ProcessReport {
+            pid: 2702,
+            fallback_name: "Browser Helper ".into(),
+            down: 23_152,
+            up: 0,
+            sockets: vec![
+                sock(Protocol::Udp, "udp4 *:5353<->*:*", "", 0, 11_576, 0),
+                sock(Protocol::Udp, "udp4 *:5353<->*:*", "", 0, 11_576, 0),
+            ],
+        }];
+        let resolve_dia = |_: i32, _: &str| ProcessIdentity { app: "Dia".into(), start: Some(1) };
+        apply_all(&mut t, &mut c, HOUR + 1, &r0, resolve_dia);
+        apply_all(&mut t, &mut c, HOUR + 3, &r1, resolve_dia);
         assert_eq!(
             c.all(),
             [ConnectionRow {
                 at: HOUR,
-                app: "mDNSResponder".into(),
+                app: "Dia".into(),
                 remote: String::new(),
                 port: 0,
                 protocol: Protocol::Udp,
-                count: 1,
-                down: 0,
-                up: 2_048,
-                first: HOUR + 5,
-                last: HOUR + 5,
+                count: 0,
+                down: 3_152,
+                up: 0,
+                first: HOUR + 3,
+                last: HOUR + 3,
             }]
         );
     }
@@ -634,11 +795,18 @@ mod tests {
     fn minute_apps_keeps_top_five_over_one_kb() {
         let mut t = Tracker::default();
         let mut c = Connections::new(24);
-        // Below 1 KB cutoff -> excluded.
-        t.apply(update(1, "tiny", "1.1.1.1", 443, 1023, 0, HOUR + 1), &mut c);
+        apply_all(&mut t, &mut c, HOUR, &[], resolve_plain);
+        let mut procs = vec![ProcessReport { pid: 1, fallback_name: "tiny".into(), down: 1023, up: 0, sockets: vec![] }];
         for i in 1..=6u64 {
-            t.apply(update(10 + i, &format!("app{i}"), "1.1.1.1", 443, i * 6_000, 0, HOUR + 1), &mut c);
+            procs.push(ProcessReport {
+                pid: 10 + i as i32,
+                fallback_name: format!("app{i}"),
+                down: i * 6_000,
+                up: 0,
+                sockets: vec![],
+            });
         }
+        apply_all(&mut t, &mut c, HOUR + 1, &procs, resolve_plain);
         let apps = t.take_minute_apps(HOUR);
         assert_eq!(apps.len(), 5);
         let names: Vec<_> = apps.iter().map(|a| (a.name.as_str(), a.down)).collect();

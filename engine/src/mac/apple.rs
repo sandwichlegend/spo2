@@ -27,7 +27,6 @@ unsafe extern "C" {
     fn CFGetTypeID(x: Ref) -> usize;
     fn CFBooleanGetTypeID() -> usize;
     fn CFNumberGetTypeID() -> usize;
-    fn CFStringGetTypeID() -> usize;
     fn CFDataGetTypeID() -> usize;
     fn CFDictionaryGetTypeID() -> usize;
     fn CFBooleanGetValue(b: Ref) -> u8;
@@ -120,70 +119,6 @@ fn bytes(v: Ref) -> Vec<u8> {
         let mut out = vec![0; len as usize];
         CFDataGetBytes(v, Range { at: 0, len }, out.as_mut_ptr());
         out
-    }
-}
-
-/// Looks up a number or boolean in a borrowed `CFDictionary` using a cached `CFString` key.
-///
-/// # Safety
-/// `dict` and `key` are live CoreFoundation objects.
-pub unsafe fn dict_number(dict: Ref, key: Ref) -> Option<i64> {
-    if dict.is_null() {
-        return None;
-    }
-    // SAFETY: `dict` and `key` are live, and the value's type is checked before reading.
-    unsafe {
-        let v = CFDictionaryGetValue(dict, key);
-        if v.is_null() {
-            return None;
-        }
-        let kind = CFGetTypeID(v);
-        if kind == CFBooleanGetTypeID() {
-            return Some(CFBooleanGetValue(v).into());
-        }
-        let mut out = 0;
-        (kind == CFNumberGetTypeID() && CFNumberGetValue(v, SINT64, &mut out) != 0).then_some(out)
-    }
-}
-
-/// Copies a short string value from a borrowed `CFDictionary` into `out`, returning its byte length.
-///
-/// # Safety
-/// `dict` and `key` are live CoreFoundation objects.
-pub unsafe fn dict_str(dict: Ref, key: Ref, out: &mut [u8]) -> Option<&str> {
-    if dict.is_null() || out.is_empty() {
-        return None;
-    }
-    // SAFETY: `dict` and `key` are live, and at most `out.len()` bytes (NUL-terminated) are written.
-    unsafe {
-        let v = CFDictionaryGetValue(dict, key);
-        if v.is_null() || CFGetTypeID(v) != CFStringGetTypeID() {
-            return None;
-        }
-        if CFStringGetCString(v, out.as_mut_ptr().cast(), out.len() as isize, UTF8) == 0 {
-            return None;
-        }
-        CStr::from_bytes_until_nul(out).ok()?.to_str().ok()
-    }
-}
-
-/// Copies up to `out.len()` bytes of a `CFData` value from a borrowed `CFDictionary`.
-///
-/// # Safety
-/// `dict` and `key` are live CoreFoundation objects.
-pub unsafe fn dict_data(dict: Ref, key: Ref, out: &mut [u8]) -> &[u8] {
-    if dict.is_null() {
-        return &[];
-    }
-    // SAFETY: `dict` and `key` are live, and `len` is clamped to `out.len()`.
-    unsafe {
-        let v = CFDictionaryGetValue(dict, key);
-        if v.is_null() || CFGetTypeID(v) != CFDataGetTypeID() {
-            return &[];
-        }
-        let len = usize::try_from(CFDataGetLength(v)).unwrap_or(0).min(out.len());
-        CFDataGetBytes(v, Range { at: 0, len: len as isize }, out.as_mut_ptr());
-        &out[..len]
     }
 }
 

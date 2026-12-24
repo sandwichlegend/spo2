@@ -30,7 +30,6 @@ const IDLE_EXIT: Duration = Duration::from_secs(10);
 const PRIMING_DELAY: Duration = Duration::from_millis(500);
 const CONNECTIONS_APPEND: Duration = Duration::from_secs(5 * 60);
 const CONNECTIONS_REWRITE: Duration = Duration::from_secs(60 * 60);
-const NET_QUERY_INTERVAL: Duration = Duration::from_secs(10);
 
 /// Says what went wrong, and goes on.
 fn report(what: &str, result: Result<(), impl Display>) {
@@ -105,7 +104,6 @@ struct Server {
     started: Instant,
     sampled: Instant,
     due: Instant,
-    net_queried: Instant,
     connections_appended: Instant,
     connections_rewritten: Instant,
     last_hour: u64,
@@ -150,14 +148,9 @@ impl Server {
         }
     }
 
-    fn sync_connections(&mut self, refresh: bool) {
-        let Some(follower) = &self.follower else { return };
-        if refresh {
-            follower.refresh();
-            self.net_queried = Instant::now();
-        }
-        for event in follower.drain() {
-            self.tracker.apply(event, &mut self.connections);
+    fn sync_connections(&mut self) {
+        if let Some(follower) = &mut self.follower {
+            follower.poll(&mut self.tracker, &mut self.connections);
         }
     }
 
@@ -170,7 +163,7 @@ impl Server {
             }
             ClientMessage::Reload => self.reload(),
             ClientMessage::Connections { since } => {
-                self.sync_connections(true);
+                self.sync_connections();
                 self.connections.keep(self.settings.history_hours, wall_secs());
                 let rows = self.connections.since(since);
                 self.clients[client].send(&ServerMessage::Connections { since, connections: &rows }.line());
@@ -196,7 +189,7 @@ impl Server {
             self.connections.keep(new.history_hours, now);
         }
         if new.save_history && (!old.save_history || new.history_hours != old.history_hours) {
-            self.sync_connections(true);
+            self.sync_connections();
             report("update the saved history", self.store.save_minutes(&self.history));
             if self.store.has_connections_file() || !self.connections.is_empty() {
                 report("update the saved connections", self.store.save_connections(&mut self.connections));
@@ -218,7 +211,7 @@ impl Server {
             || self.recorder.curious()
             || self.samples.is_multiple_of(IDLE_TASK_SAMPLES);
         self.samples += 1;
-        self.sync_connections(with_tasks || self.net_queried.elapsed() >= NET_QUERY_INTERVAL);
+        self.sync_connections();
         let net = self.follower.is_some().then(|| self.tracker.by_pid());
         let mut s = self.sampler.sample_with_net(with_tasks, net);
         if let Some(latest) = self.latest.take().filter(|_| !with_tasks) {
@@ -293,19 +286,27 @@ impl Server {
             if !self.settings.save_history && !self.had_client {
                 wake = wake.min(self.started + IDLE_EXIT);
             }
+            if let Some(net_wake) = self.follower.as_ref().and_then(Follower::next_wake) {
+                wake = wake.min(net_wake);
+            }
             let ready = |fd: &dyn AsRawFd, events| libc::pollfd { fd: fd.as_raw_fd(), events, revents: 0 };
-            let mut fds = vec![ready(signals, libc::POLLIN), ready(listener, libc::POLLIN)];
+            let net_fd = self.follower.as_ref().and_then(Follower::fd).unwrap_or(-1);
+            let mut fds = vec![
+                ready(signals, libc::POLLIN),
+                ready(listener, libc::POLLIN),
+                libc::pollfd { fd: net_fd, events: libc::POLLIN, revents: 0 },
+            ];
             fds.extend(self.clients.iter().map(|c| {
                 ready(&c.stream, if c.unsent.is_empty() { libc::POLLIN } else { libc::POLLIN | libc::POLLOUT })
             }));
             // Rounded up, or the last millisecond would spin.
             let wait = wake.saturating_duration_since(Instant::now()).as_micros().div_ceil(1000) as i32;
-            // SAFETY: `fds` holds `fds.len()` descriptors, all open.
+            // SAFETY: `fds` holds `fds.len()` descriptors, all open (or -1, which `poll` skips).
             if unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, wait) } > 0 {
                 if fds[0].revents != 0 {
                     return;
                 }
-                for (i, fd) in fds[2..].iter().enumerate() {
+                for (i, fd) in fds[3..].iter().enumerate() {
                     if fd.revents & libc::POLLOUT != 0 {
                         self.clients[i].flush();
                     }
@@ -319,6 +320,7 @@ impl Server {
                     self.accept(listener);
                 }
             }
+            self.sync_connections();
             self.clients.retain(|c| !c.gone);
             if !self.done() && Instant::now() >= self.due {
                 self.tick();
@@ -409,12 +411,10 @@ pub fn serve() -> u8 {
     if settings.save_history && (store.has_connections_file() || !connections.is_empty()) {
         report("rewrite connections", store.save_connections(&mut connections));
     }
-    let follower = Follower::open();
+    let mut follower = Follower::open();
     let mut tracker = Tracker::default();
-    if let Some(f) = &follower {
-        for event in f.drain() {
-            tracker.apply(event, &mut connections);
-        }
+    if let Some(f) = &mut follower {
+        f.poll(&mut tracker, &mut connections);
     }
     let mut sampler = Sampler::new();
     sampler.sample_with_net(true, follower.is_some().then(|| tracker.by_pid()));
@@ -435,7 +435,6 @@ pub fn serve() -> u8 {
         started,
         sampled: started,
         due: started + PRIMING_DELAY,
-        net_queried: started,
         connections_appended: started,
         connections_rewritten: started,
         last_hour: hour_of(now),
@@ -449,7 +448,7 @@ pub fn serve() -> u8 {
     };
     server.run(&listener, &signals);
     if server.settings.save_history {
-        server.sync_connections(true);
+        server.sync_connections();
         report("save connections", server.store.append_connections(&mut server.connections));
     }
     report("remove the socket", remove_if_exists(&socket));
