@@ -1,8 +1,7 @@
 /// Processes one by one, and a command together with everything it starts.
 namespace engine
 
-/// Mirrors `Spo2Process` in `shim/proc.h`.
-@repr(C)
+/// One process, as libproc reports it.
 pub struct Process {
     pub pid: i32
     pub parent: i32

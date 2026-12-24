@@ -4,7 +4,7 @@ use rune::{Color, Cx, El, Key, KeyEvent, ScrollSpec, SystemMaterial, Titlebar, T
 
 use super::parts::{Mark, mark, pill};
 use super::skin::{Skin, hex};
-use super::{Page, Ui, general, icons, menu_bar, pages, platinum, recorder, welcome};
+use super::{Page, Ui, aqua, aqua_pages, general, icons, menu_bar, pages, platinum, recorder, welcome};
 use crate::frame::duration;
 
 pub const SIZE: (f32, f32) = (920.0, 660.0);
@@ -16,18 +16,38 @@ const SIDEBAR: f32 = 212.0;
 pub fn view(ui: &Ui, cx: &mut Cx<Ui>) -> El {
     let skin = Skin { active: cx.window_focused(), ..ui.skin(cx) };
     ui.size.set(cx.window_size());
-    let classic = skin.classic_look();
+    let framed = skin.framed();
     cx.focus_ring(2.0, 1.0, skin.accent);
-    // Classic has its own close, zoom and collapse boxes, so the traffic lights go.
-    cx.set_titlebar(Titlebar::new(if classic { platinum::TITLE } else { BAR }).controls(!classic));
+    // A frame of our own has its own buttons, so the traffic lights go.
+    cx.set_titlebar(Titlebar::new(if framed { platinum::TITLE } else { BAR }).controls(!framed));
     // Until the first questions are answered they are all there is.
     if ui.config.save_history.is_none() {
         let page = scroller("Welcome", 0.0).child(welcome::page(ui, &skin, cx.system_dark(), cx.accent()));
-        return if classic {
-            platinum::window(ui, &skin, "SpO2", col().key("welcome-page").child(page.pt(28.0)))
+        let inside = |page: El| col().key("welcome-page").child(page.pt(28.0));
+        return if skin.aqua_look() {
+            aqua::window(ui, &skin, "Welcome", None, String::new(), inside(page))
+        } else if framed {
+            platinum::window(ui, &skin, "SpO2", inside(page))
         } else {
-            col().key("window").w_full().h_full().fill(skin.window).child(el().key("bar").w_full().h(BAR).window_drag()).child(page)
+            made_of(ui, &skin, cx, col().key("window").fill(skin.window).child(el().key("bar").w_full().h(BAR).window_drag()).child(page))
         };
+    }
+    if skin.aqua_look() {
+        let (title, page) = match (ui.page, ui.shown()) {
+            (Page::Overview, Some(s)) => ("SpO2", aqua_pages::overview(ui, &skin, s)),
+            (page, s) => {
+                let made = match (page, &ui.frame, s) {
+                    (Page::General, ..) => aqua_pages::general(ui, &skin),
+                    (Page::MenuBar, ..) => menu_bar::page(ui, &skin),
+                    (Page::Recorder, Some(frame), _) => recorder::page(ui, &skin, frame),
+                    (page, Some(frame), Some(s)) => pages::metric(ui, &skin, page, frame, s),
+                    _ => pages::waiting(&skin),
+                };
+                let inside = col().key("page").w_full().px(7.0).pt(4.0).pb(10.0).child(made);
+                (page.name(), col().key("page-cell").child(aqua::scrolled(ui, page.name(), true, inside)))
+            }
+        };
+        return aqua::window(ui, &skin, title, Some(source_list(ui, &skin)), aqua_pages::status(ui), page);
     }
     let page = match (ui.page, &ui.frame, ui.shown()) {
         (Page::General, ..) => general::page(ui, &skin, cx.system_dark(), cx.accent()),
@@ -39,7 +59,7 @@ pub fn view(ui: &Ui, cx: &mut Cx<Ui>) -> El {
         },
         _ => pages::waiting(&skin),
     };
-    if classic {
+    if framed {
         let body = row()
             .key("body")
             .w_full()
@@ -58,7 +78,16 @@ pub fn view(ui: &Ui, cx: &mut Cx<Ui>) -> El {
         .fill(skin.window)
         .child(header(ui, &skin))
         .child(scroller(ui.page.name(), 20.0).pt(4.0).child(page));
-    row().key("window").w_full().h_full().child(sidebar(ui, &skin)).child(main)
+    made_of(ui, &skin, cx, row().key("window").child(sidebar(ui, &skin)).child(main))
+}
+
+/// The whole window, on what the theme makes it of. The macOS theme's sidebar is a material of its own, so nothing goes behind it.
+fn made_of(ui: &Ui, skin: &Skin, cx: &Cx<Ui>, inside: El) -> El {
+    let inside = inside.w_full().h_full();
+    match skin.plastic {
+        Some(plastic) => plastic.behind(inside, 0.0, ui.load(), cx.system_reduced_transparency()),
+        None => inside,
+    }
 }
 
 /// Where a page goes. Each keeps its own scroll position.
@@ -81,13 +110,16 @@ fn groups(ui: &Ui) -> [(&'static str, Vec<Page>); 4] {
 pub fn pages(ui: &Ui) -> Vec<Page> { groups(ui).into_iter().flat_map(|(_, pages)| pages).collect() }
 
 /// The list of pages, whichever theme draws it. The arrows walk it, as they do a Finder list.
-fn list(key: &'static str) -> El {
-    col().key(key).role("tablist").label("Pages").on_key(|ui: &mut Ui, event: &KeyEvent, _: &mut Tx| {
+fn list(key: &'static str) -> El { walked(col().key(key)) }
+
+/// Lets the arrow keys walk the pages listed in `el`.
+fn walked(el: El) -> El {
+    el.role("tablist").label("Pages").on_key(|ui: &mut Ui, event: &KeyEvent, _: &mut Tx| {
         let all = pages(ui);
         let at = all.iter().position(|&p| p == ui.page).unwrap_or(0);
         let to = match event.key {
-            Key::Up => at.saturating_sub(1),
-            Key::Down => (at + 1).min(all.len() - 1),
+            Key::Up | Key::Left => at.saturating_sub(1),
+            Key::Down | Key::Right => (at + 1).min(all.len() - 1),
             _ => return false,
         };
         ui.go(all[to]);
@@ -109,6 +141,32 @@ fn entry(ui: &Ui, page: Page) -> El {
 
 /// What a page's row says at its end.
 fn reading(ui: &Ui, page: Page) -> String { ui.shown().map_or(String::new(), |s| pages::glance(page, s).0) }
+
+/// Aqua's pages: a picture and a name each down a white pane, as the Finder listed places.
+fn source_list(ui: &Ui, skin: &Skin) -> El {
+    let [tall, picture] = aqua::SOURCE;
+    let live = skin.active;
+    let mut all = list("source-list").w_full();
+    for (at, (_, group)) in groups(ui).into_iter().enumerate() {
+        if at > 0 {
+            all = all.child(aqua::source_line(format!("line{at}")));
+        }
+        for page in group {
+            let on = ui.page == page;
+            all = all.child(
+                entry(ui, page)
+                    .h(tall)
+                    .pl(6.0)
+                    .pr(8.0)
+                    .gap(6.0)
+                    .shape_with(move |size, _| if on { aqua::chosen_source(rune::Shape::new(), size, live) } else { rune::Shape::new() })
+                    .child(aqua::icon(page, picture))
+                    .child(text(page.name()).key("name").truncate().font(skin.font(13.0, 400.0)).color(if on { Color::WHITE } else { Color::BLACK }).a11y_hidden()),
+            );
+        }
+    }
+    aqua::list_box(col().key("source").w(132.0).h_full().child(all))
+}
 
 fn sidebar(ui: &Ui, skin: &Skin) -> El {
     let accent = if skin.active { skin.accent } else { skin.dim };
@@ -133,14 +191,14 @@ fn sidebar(ui: &Ui, skin: &Skin) -> El {
             );
         }
     }
-    col()
-        .key("sidebar")
-        .w(SIDEBAR)
-        .h_full()
-        
-        // What stands in for the material where there is no desktop behind, as in a snapshot.
-        .fill(if skin.dark { hex(0x2a2a2d) } else { hex(0xeceef2) })
-        .system_material(SystemMaterial::Sidebar)
+    let side = col().key("sidebar").w(SIDEBAR).h_full();
+    let side = if skin.plastic.is_some() {
+        side.fill(Color::BLACK.alpha(0.07))
+    } else {
+        // The fill stands in for the material where there is no desktop behind, as in a snapshot.
+        side.fill(if skin.dark { hex(0x2a2a2d) } else { hex(0xeceef2) }).system_material(SystemMaterial::Sidebar)
+    };
+    side
         .border_sides([0.0, 0.5, 0.0, 0.0], skin.hairline)
         .child(el().key("drag").w_full().h(BAR).window_drag())
         .child(all.scroll(ScrollSpec::default()).grow(1.0).min_h(0.0).pb(10.0))
@@ -155,7 +213,7 @@ fn header(ui: &Ui, skin: &Skin) -> El {
     let Some(frame) = &ui.frame else { return bar.child(words) };
     let trouble = !pages::verdict(frame).0;
     let about = pages::about(ui, ui.page, frame).join(" · ");
-    let color = if trouble && ui.page == Page::Overview { skin.bad } else { skin.dim };
+    let color = if trouble && ui.page == Page::Overview && skin.plastic.is_none() { skin.bad } else { skin.dim };
     bar = bar.child(words.child(text(about).key("about").truncate().font(skin.font(11.0, 400.0).lh(14.0)).color(color)));
     // Pages with no readings of the moment have no moment to show.
     let timeless = matches!(ui.page, Page::Recorder | Page::MenuBar | Page::General);
@@ -186,10 +244,9 @@ fn info_line(ui: &Ui, skin: &Skin) -> El {
         .key("info")
         .w_full()
         .h(22.0)
-        
         .center()
-        .gap(22.0)
-        .border_sides([0.0, 0.0, 1.0, 0.0], Color::BLACK);
+        .gap(22.0);
+    line = line.border_sides([0.0, 0.0, 1.0, 0.0], Color::BLACK);
     let Some(frame) = &ui.frame else { return line };
     let mut words = pages::about(ui, ui.page, frame);
     if ui.page == Page::Overview {

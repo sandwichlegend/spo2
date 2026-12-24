@@ -1,5 +1,5 @@
-/// macOS: takes one sample of the machine: reads every counter, compares it with the previous sample in
-/// `State`, and fills a `Snapshot`.
+/// macOS: takes one sample of the machine. `Counters.Live` reads every counter; the rest compares
+/// them with the previous sample in `State` and fills a `Snapshot`. Tests swap in their own counters.
 namespace engine
 
 priv const HOST_VM_INFO64: i32 = 4
@@ -11,17 +11,6 @@ priv const RUSAGE_SIZE: u64 = 96
 priv const STATFS_SIZE: u64 = 2168
 
 pub shareable extern service Kernel {
-    priv fn open(mut kinds: [u8]) -> i32 = "spo2_shim_open";
-    priv fn host() -> u32 = "spo2_shim_host";
-    priv fn now() -> u64 = "spo2_shim_now";
-    priv fn ticks(mut out: [u32], host: u32) -> i32 = "spo2_shim_ticks";
-    priv fn clocks(mut out: [u32]) -> i32 = "spo2_shim_clocks";
-    priv fn report(mut states: [u64], mut energy: [i64]) -> i32 = "spo2_shim_report";
-    priv fn smc_name(index: u32) -> u32 = "spo2_shim_smc_name";
-    priv fn smc_read(key: u32, mut bytes: [u8]) -> u32 = "spo2_shim_smc_read";
-    priv fn disk(mut out: [i64]) -> i32 = "spo2_shim_disk";
-    priv fn gpu(mut out: [i64]) -> i32 = "spo2_shim_gpu";
-    priv fn battery(mut out: [i64]) -> i32 = "spo2_shim_battery";
     priv fn timebase(@ptr mut out: [u32]) -> i32 = "mach_timebase_info";
     priv fn vm(host: u32, flavor: i32, @ptr mut out: [u8], mut words: u32) -> i32 = "host_statistics64";
     priv fn sysctl(mut mib: [i32], @ptr mut out: [u8], mut len: u64, newp: u64, newlen: u64) -> i32 = "sysctl";
@@ -31,7 +20,88 @@ pub shareable extern service Kernel {
     priv fn pids(@ptr mut out: [i32], bytes: i32) -> i32 = "proc_listallpids";
     priv fn usage(pid: i32, flavor: i32, @ptr mut out: [u8]) -> i32 = "proc_pid_rusage";
     priv fn name(pid: i32, @ptr mut out: [u8], size: u32) -> i32 = "proc_name";
-    priv fn short_time(unix_secs: f64, mut out: [u8]) = "spo2_short_time";
+}
+
+/// What the sampler asks of a Mac. `Counters.Live` asks the real one; tests hand in their own.
+pub service Counters {
+    /// What doesn't change while the program runs. Opens the handles later reads use.
+    fn discover(mut handles: darwin.Handles) -> Hardware;
+    /// Every counter, now.
+    fn read(mut st: State, with_tasks: bool) -> Raw;
+    /// A process's name, asked only for the few ranked at the top.
+    fn name(pid: i32, mut out: [u8]);
+}
+
+/// What this Mac has.
+pub struct Hardware {
+    /// One core kind per logical CPU: `E`, `P` or `M`.
+    kinds: Vec<u8> = []
+    /// Clock tables: efficiency cores, performance cores, GPU, `STATES` slots each.
+    clocks: [u32; 96] = [0u32; 96]
+    /// Mach ticks to nanoseconds: numerator, denominator.
+    timebase: [u32; 2] = [1, 1]
+    cpu_sensors: Vec<u32> = []
+    gpu_sensors: Vec<u32> = []
+    fans: u32 = 0
+    host: u32 = 0
+}
+
+/// One process this user may inspect.
+@derive(Copy)
+pub struct RawTask {
+    pid: i32
+    /// Tells a reused pid from the process that had it.
+    start: u64
+    /// CPU time in Mach ticks.
+    ticks: u64
+    memory: u64
+}
+
+@derive(Copy)
+pub struct Space {
+    total: u64
+    free: u64
+}
+
+/// Every counter at one moment, as the Mac reports it: totals since boot, not rates.
+pub struct Raw {
+    /// The raw monotonic clock, which keeps running through sleep.
+    now_ns: u64 = 0
+    /// User, system, idle and nice ticks, four per CPU.
+    ticks: Vec<u32> = []
+    load: [f32; 3] = [std.f32.NAN; 3]
+    /// Time in each performance state since the previous read, `STATES` slots per CPU and then the
+    /// GPU's. Empty when IOReport didn't answer.
+    states: Vec<u64> = []
+    /// CPU and GPU energy in nanojoules since the previous read, or -1.
+    energy: [i64; 2] = [-1; 2]
+    /// Every sensor's reading, unpowered ones included.
+    cpu_temps: Vec<f32> = []
+    gpu_temps: Vec<f32> = []
+    system_watts: f32 = std.f32.NAN
+    fan_rpm: Vec<f32> = []
+    memory: Option<Memory> = .None
+    memory_total: u64 = 0
+    swap_total: u64 = 0
+    swap_used: u64 = 0
+    pressure: u32 = 0
+    traffic: Traffic = Traffic { down: 0, up: 0 }
+    disk_read: u64 = 0
+    disk_written: u64 = 0
+    space: Option<Space> = .None
+    /// The driver's GPU utilization in percent.
+    gpu_busy: Option<f32> = .None
+    gpu_memory: u64 = 0
+    battery: Option<[i64; 11]> = .None
+    tasks: Vec<RawTask> = []
+    /// Every process, including those of other users that can't be inspected.
+    task_total: u64 = 0
+}
+
+pub layer Counters.Live: Counters needs { Kernel, darwin.Apple } {
+    fn discover(mut handles: darwin.Handles) -> Hardware { discover_live(mut handles) }
+    fn read(mut st: State, with_tasks: bool) -> Raw { read_live(mut st, with_tasks) }
+    fn name(pid: i32, mut out: [u8]) { let _ = Kernel.name(pid, mut out, out.len().to_u32()) }
 }
 
 /// A named sysctl's bytes, zeros past what the kernel wrote.
@@ -43,129 +113,31 @@ priv fn sysctl_bytes(name: std.ffi.CStr, size: u64) -> std.bytes.Bytes needs { K
     out
 }
 
-priv fn smc_number(key: u32) -> f32 needs { Kernel } {
+priv fn smc_number(conn: u32, key: u32) -> f32 needs { darwin.Apple } {
     let bytes: [u8; 4] = [0u8; 4]
-    let kind: u32 = Kernel.smc_read(key, mut bytes)
+    let kind: u32 = darwin.smc_read(conn, key, mut bytes)
     if kind == 0 { std.f32.NAN } else { smc_value(kind, bytes[0..4]) }
 }
 
-/// Finds what this Mac has: core kinds, clock tables, temperature sensors and fans.
-priv fn discover(mut st: State) needs { Kernel } {
-    let cpus: i32 = Kernel.open(mut st.kinds)
-    st.cpus = if cpus > 0 { cpus.to_u32() } else { 0 }
-    st.host = Kernel.host()
-    let _ = Kernel.clocks(mut st.clocks)
-    let tb: [u32; 2] = [1, 1]
-    let _ = Kernel.timebase(mut tb)
-    st.timebase_numer = tb[0]
-    st.timebase_denom = if tb[1] == 0 { 1 } else { tb[1] }
-    let fans: f32 = smc_number(smc_code("FNum"))
-    if fans > 0.0 { st.fan_count = std.num.min(fans.to_u32(), MAX_FANS.to_u32()) }
+priv fn discover_live(mut handles: darwin.Handles) -> Hardware needs { Kernel, darwin.Apple } {
+    let kinds: [u8; 64] = [0u8; 64]
+    let cpus: u32 = darwin.open(mut kinds, mut handles)
+    let hw: Hardware = Hardware { host: darwin.host() }
+    for k in kinds[0..cpus.to_u64()] { hw.kinds.push(k) }
+    darwin.clocks(mut hw.clocks)
+    let _ = Kernel.timebase(mut hw.timebase)
+    let fans: f32 = smc_number(handles.smc, smc_code("FNum"))
+    if fans > 0.0 { hw.fans = fans.to_u32() }
     for i in 0..8192u32 {
-        let key: u32 = Kernel.smc_name(i)
+        let key: u32 = darwin.smc_name(handles.smc, i)
         if key == 0 { break }
         match sensor_of(key) {
-            .Cpu => {
-                if st.cpu_sensor_count.to_u64() < MAX_SENSORS {
-                    st.cpu_sensors[st.cpu_sensor_count.to_u64()] = key
-                    st.cpu_sensor_count += 1
-                }
-            }
-            .Gpu => {
-                if st.gpu_sensor_count.to_u64() < MAX_SENSORS {
-                    st.gpu_sensors[st.gpu_sensor_count.to_u64()] = key
-                    st.gpu_sensor_count += 1
-                }
-            }
+            .Cpu => hw.cpu_sensors.push(key),
+            .Gpu => hw.gpu_sensors.push(key),
             .Other => {}
         }
     }
-    st.ready = 1
-}
-
-priv fn read_cpu(mut st: State, mut out: Snapshot, first: bool) needs { Kernel } {
-    let now: [u32; 256] = [0u32; 256]
-    let cpus: u64 = std.num.min(Kernel.ticks(mut now, st.host).to_u64(), MAX_CPUS)
-    out.core_count = cpus.to_u32()
-    let all: Load = Load { user: 0, system: 0, idle: 0 }
-    for c in 0..cpus {
-        out.cores[c].kind = st.kinds[c].to_u32()
-        if first { continue }
-        let l: Load = load_between(now[c * 4..c * 4 + 4], st.ticks[c * 4..c * 4 + 4])
-        out.cores[c].usage = percent(l.user + l.system, l.total())
-        all.user += l.user
-        all.system += l.system
-        all.idle += l.idle
-    }
-    if !first {
-        out.cpu_user = percent(all.user, all.total())
-        out.cpu_system = percent(all.system, all.total())
-        out.cpu_usage = out.cpu_user + out.cpu_system
-    }
-    st.ticks = now
-    let load: [f64; 3] = [0.0; 3]
-    if Kernel.load(mut load, 3) == 3 {
-        for i in 0..3u64 { out.load[i] = load[i].to_f32() }
-    }
-}
-
-/// Clocks and energy, which IOReport answers as time and joules since the previous call.
-priv fn read_report(st: State, mut out: Snapshot, first: bool, span_ns: u64) needs { Kernel } {
-    let rows: u64 = st.cpus.to_u64() + 1
-    let times: Vec<u64> = Vec.with_capacity(rows * STATES)
-    for _ in 0..rows * STATES { times.push(0) }
-    let energy: [i64; 2] = [-1; 2]
-    let answered: i32 = Kernel.report(mut times, mut energy)
-    if answered == 0 || first { return }
-    for c in 0..st.cpus.to_u64() {
-        let table: u64 = if st.kinds[c] == 'E' { 0 } else { STATES }
-        out.cores[c].mhz = average_mhz(times.view_of()[c * STATES..(c + 1) * STATES], st.clocks[table..table + STATES])
-    }
-    let gpu: u64 = st.cpus.to_u64() * STATES
-    let active: u64 = 0
-    for k in 1..STATES { active += times[gpu + k] }
-    if active + times[gpu] > 0 { out.gpu_usage = percent(active, active + times[gpu]) }
-    out.gpu_mhz = average_mhz(times.view_of()[gpu..gpu + STATES], st.clocks[2 * STATES..3 * STATES])
-    // Nanojoules per second, then watts.
-    if energy[0] >= 0 { out.cpu_watts = per_second(energy[0].to_u64(), span_ns) / 1000000000.0 }
-    if energy[1] >= 0 { out.gpu_watts = per_second(energy[1].to_u64(), span_ns) / 1000000000.0 }
-}
-
-priv fn read_sensors(st: State, mut out: Snapshot) needs { Kernel } {
-    let cpu: Mean = Mean {}
-    for key in st.cpu_sensors[0..st.cpu_sensor_count.to_u64()] { cpu.add_celsius(smc_number(key)) }
-    let gpu: Mean = Mean {}
-    for key in st.gpu_sensors[0..st.gpu_sensor_count.to_u64()] { gpu.add_celsius(smc_number(key)) }
-    out.cpu_temp = cpu.value()
-    out.gpu_temp = gpu.value()
-    out.system_watts = smc_number(smc_code("PSTR"))
-    out.fan_count = st.fan_count
-    for i in 0..st.fan_count {
-        // "F0Ac": fan 0's actual speed.
-        out.fan_rpm[i.to_u64()] = smc_number(smc_code("F0Ac") + (i << 16))
-    }
-}
-
-priv fn read_memory(st: State, mut out: Snapshot) needs { Kernel } {
-    let vm: std.bytes.Bytes = std.bytes.Bytes.zeroed(VM_WORDS * 4)
-    let words: u32 = VM_WORDS.to_u32()
-    let slice: [u8] = vm.slice_mut(0, VM_WORDS * 4)
-    if Kernel.vm(st.host, HOST_VM_INFO64, mut slice, mut words) == 0 {
-        let page: std.bytes.Bytes = sysctl_bytes(c"hw.pagesize", 8)
-        let m: Memory = memory_of(vm.view_of(), le_u64(page.view_of(), 0))
-        out.memory_used = m.used
-        out.memory_app = m.app
-        out.memory_wired = m.wired
-        out.memory_compressed = m.compressed
-        out.memory_cached = m.cached
-    }
-    let total: std.bytes.Bytes = sysctl_bytes(c"hw.memsize", 8)
-    out.memory_total = le_u64(total.view_of(), 0)
-    let swap: std.bytes.Bytes = sysctl_bytes(c"vm.swapusage", 32)
-    out.swap_total = le_u64(swap.view_of(), 0)
-    out.swap_used = le_u64(swap.view_of(), 16)
-    let pressure: std.bytes.Bytes = sysctl_bytes(c"kern.memorystatus_vm_pressure_level", 4)
-    out.memory_pressure = le_u32(pressure.view_of(), 0)
+    hw
 }
 
 priv fn read_traffic() -> Traffic needs { Kernel } {
@@ -182,97 +154,235 @@ priv fn read_traffic() -> Traffic needs { Kernel } {
     Traffic { down: 0, up: 0 }
 }
 
-priv fn read_flows(mut st: State, mut out: Snapshot, first: bool, span_ns: u64) needs { Kernel } {
-    let net: Traffic = read_traffic()
-    let disk: [i64; 2] = [0; 2]
-    let _ = Kernel.disk(mut disk)
-    let read: u64 = disk[0].to_u64()
-    let written: u64 = disk[1].to_u64()
-    if !first {
-        out.net_down = per_second(advance(net.down, st.net_down), span_ns)
-        out.net_up = per_second(advance(net.up, st.net_up), span_ns)
-        out.disk_read = per_second(advance(read, st.disk_read), span_ns)
-        out.disk_write = per_second(advance(written, st.disk_write), span_ns)
+priv fn read_live(mut st: State, with_tasks: bool) -> Raw needs { Kernel, darwin.Apple } {
+    let raw: Raw = Raw { now_ns: darwin.now_ns() }
+    let ticks: [u32; 256] = [0u32; 256]
+    let cpus: u64 = std.num.min(darwin.cpu_ticks(st.host, mut ticks), MAX_CPUS)
+    for t in ticks[0..cpus * 4] { raw.ticks.push(t) }
+    let load: [f64; 3] = [0.0; 3]
+    if Kernel.load(mut load, 3) == 3 {
+        for i in 0..3u64 { raw.load[i] = load[i].to_f32() }
     }
-    st.net_down = net.down
-    st.net_up = net.up
-    st.disk_read = read
-    st.disk_write = written
+
+    let times: Vec<u64> = Vec.with_capacity((st.cpus.to_u64() + 1) * STATES)
+    for _ in 0..(st.cpus.to_u64() + 1) * STATES { times.push(0) }
+    if darwin.report(mut st.handles, st.kinds[0..64], st.cpus.to_u64(), mut times, mut raw.energy) { raw.states = times }
+
+    for key in st.cpu_sensors[0..st.cpu_sensor_count.to_u64()] { raw.cpu_temps.push(smc_number(st.handles.smc, key)) }
+    for key in st.gpu_sensors[0..st.gpu_sensor_count.to_u64()] { raw.gpu_temps.push(smc_number(st.handles.smc, key)) }
+    raw.system_watts = smc_number(st.handles.smc, smc_code("PSTR"))
+    // "F0Ac": fan 0's actual speed.
+    for i in 0..st.fan_count { raw.fan_rpm.push(smc_number(st.handles.smc, smc_code("F0Ac") + (i << 16))) }
+
+    let vm: std.bytes.Bytes = std.bytes.Bytes.zeroed(VM_WORDS * 4)
+    let words: u32 = VM_WORDS.to_u32()
+    let slice: [u8] = vm.slice_mut(0, VM_WORDS * 4)
+    if Kernel.vm(st.host, HOST_VM_INFO64, mut slice, mut words) == 0 {
+        let page: std.bytes.Bytes = sysctl_bytes(c"hw.pagesize", 8)
+        raw.memory = .Some(memory_of(vm.view_of(), le_u64(page.view_of(), 0)))
+    }
+    raw.memory_total = le_u64(sysctl_bytes(c"hw.memsize", 8).view_of(), 0)
+    let swap: std.bytes.Bytes = sysctl_bytes(c"vm.swapusage", 32)
+    raw.swap_total = le_u64(swap.view_of(), 0)
+    raw.swap_used = le_u64(swap.view_of(), 16)
+    raw.pressure = le_u32(sysctl_bytes(c"kern.memorystatus_vm_pressure_level", 4).view_of(), 0)
+
+    raw.traffic = read_traffic()
+    let disk: [i64; 2] = [0; 2]
+    let _ = darwin.disk(mut disk)
+    raw.disk_read = disk[0].to_u64()
+    raw.disk_written = disk[1].to_u64()
     let fs: std.bytes.Bytes = std.bytes.Bytes.zeroed(STATFS_SIZE)
-    let slice: [u8] = fs.slice_mut(0, STATFS_SIZE)
-    if Kernel.statfs(c"/", mut slice) == 0 {
+    let fs_slice: [u8] = fs.slice_mut(0, STATFS_SIZE)
+    if Kernel.statfs(c"/", mut fs_slice) == 0 {
         let block: u64 = le_u32(fs.view_of(), 0).to_u64()
-        out.disk_total = le_u64(fs.view_of(), 8) * block
-        out.disk_free = le_u64(fs.view_of(), 24) * block
+        raw.space = .Some(Space { total: le_u64(fs.view_of(), 8) * block, free: le_u64(fs.view_of(), 24) * block })
+    }
+
+    let gpu: [i64; 2] = [0; 2]
+    if darwin.gpu(mut gpu) > 0 {
+        raw.gpu_busy = .Some(gpu[0].to_f32())
+        raw.gpu_memory = std.num.max(gpu[1], 0).to_u64()
+    }
+    let battery: [i64; 11] = [0; 11]
+    if darwin.battery(mut battery) { raw.battery = .Some(battery) }
+
+    if with_tasks {
+        let pids: Vec<i32> = Vec.with_capacity(MAX_TASKS)
+        for _ in 0..MAX_TASKS { pids.push(0) }
+        let answered: i32 = Kernel.pids(mut pids, (MAX_TASKS * 4).to_i32())
+        let n: u64 = if answered > 0 { std.num.min(answered.to_u64(), MAX_TASKS) } else { 0 }
+        raw.task_total = n
+        let use: std.bytes.Bytes = std.bytes.Bytes.zeroed(RUSAGE_SIZE)
+        for pid in pids.view_of()[0..n] {
+            let use_slice: [u8] = use.slice_mut(0, RUSAGE_SIZE)
+            if pid <= 0 || Kernel.usage(pid, 0, mut use_slice) != 0 { continue }
+            let r: [u8] = use.view_of()
+            raw.tasks.push(RawTask { pid, start: le_u64(r, 80), ticks: le_u64(r, 16) + le_u64(r, 24), memory: le_u64(r, 72) })
+        }
+    }
+    raw
+}
+
+/// Keeps what the first sample found.
+priv fn learn(mut st: State, hw: Hardware) {
+    st.cpus = std.num.min(hw.kinds.len(), MAX_CPUS).to_u32()
+    for i in 0..st.cpus.to_u64() { st.kinds[i] = hw.kinds[i] }
+    st.host = hw.host
+    st.clocks = hw.clocks
+    st.timebase_numer = hw.timebase[0]
+    st.timebase_denom = if hw.timebase[1] == 0 { 1 } else { hw.timebase[1] }
+    st.fan_count = std.num.min(hw.fans, MAX_FANS.to_u32())
+    for key in hw.cpu_sensors {
+        if st.cpu_sensor_count.to_u64() < MAX_SENSORS {
+            st.cpu_sensors[st.cpu_sensor_count.to_u64()] = key
+            st.cpu_sensor_count += 1
+        }
+    }
+    for key in hw.gpu_sensors {
+        if st.gpu_sensor_count.to_u64() < MAX_SENSORS {
+            st.gpu_sensors[st.gpu_sensor_count.to_u64()] = key
+            st.gpu_sensor_count += 1
+        }
+    }
+    st.ready = 1
+}
+
+priv fn take_cpu(mut st: State, mut out: Snapshot, raw: Raw, first: bool) {
+    let cpus: u64 = std.num.min(raw.ticks.len() / 4, MAX_CPUS)
+    out.core_count = cpus.to_u32()
+    let all: Load = Load { user: 0, system: 0, idle: 0 }
+    for c in 0..cpus {
+        out.cores[c].kind = st.kinds[c].to_u32()
+        if first { continue }
+        let l: Load = load_between(raw.ticks.view_of()[c * 4..c * 4 + 4], st.ticks[c * 4..c * 4 + 4])
+        out.cores[c].usage = percent(l.user + l.system, l.total())
+        all.user += l.user
+        all.system += l.system
+        all.idle += l.idle
+    }
+    if !first {
+        out.cpu_user = percent(all.user, all.total())
+        out.cpu_system = percent(all.system, all.total())
+        out.cpu_usage = out.cpu_user + out.cpu_system
+    }
+    for i in 0..cpus * 4 { st.ticks[i] = raw.ticks[i] }
+    out.load = raw.load
+}
+
+/// Clocks and energy, which IOReport answers as time and joules since the previous read.
+priv fn take_report(st: State, mut out: Snapshot, raw: Raw, first: bool, span_ns: u64) {
+    let times: [u64] = raw.states.view_of()
+    if first || times.len() < (st.cpus.to_u64() + 1) * STATES { return }
+    for c in 0..st.cpus.to_u64() {
+        let table: u64 = if st.kinds[c] == 'E' { 0 } else { STATES }
+        out.cores[c].mhz = average_mhz(times[c * STATES..(c + 1) * STATES], st.clocks[table..table + STATES])
+    }
+    let gpu: u64 = st.cpus.to_u64() * STATES
+    let active: u64 = 0
+    for k in 1..STATES { active += times[gpu + k] }
+    if active + times[gpu] > 0 { out.gpu_usage = percent(active, active + times[gpu]) }
+    out.gpu_mhz = average_mhz(times[gpu..gpu + STATES], st.clocks[2 * STATES..3 * STATES])
+    // Nanojoules per second, then watts.
+    if raw.energy[0] >= 0 { out.cpu_watts = per_second(raw.energy[0].to_u64(), span_ns) / 1000000000.0 }
+    if raw.energy[1] >= 0 { out.gpu_watts = per_second(raw.energy[1].to_u64(), span_ns) / 1000000000.0 }
+}
+
+priv fn take_flows(mut st: State, mut out: Snapshot, raw: Raw, first: bool, span_ns: u64) {
+    if !first {
+        out.net_down = per_second(advance(raw.traffic.down, st.net_down), span_ns)
+        out.net_up = per_second(advance(raw.traffic.up, st.net_up), span_ns)
+        out.disk_read = per_second(advance(raw.disk_read, st.disk_read), span_ns)
+        out.disk_write = per_second(advance(raw.disk_written, st.disk_write), span_ns)
+    }
+    st.net_down = raw.traffic.down
+    st.net_up = raw.traffic.up
+    st.disk_read = raw.disk_read
+    st.disk_write = raw.disk_written
+    if raw.space is .Some(s) {
+        out.disk_total = s.total
+        out.disk_free = s.free
     }
 }
 
-priv fn read_devices(mut out: Snapshot) needs { Kernel } {
-    let gpu: [i64; 2] = [0; 2]
-    if Kernel.gpu(mut gpu) > 0 {
-        // The driver's utilization counts only the time the GPU was powered, so an idle desktop can
-        // read 60%. It stands in when IOReport has no residency.
-        if std.f32.is_nan(out.gpu_usage) { out.gpu_usage = gpu[0].to_f32() }
-        out.gpu_memory = std.num.max(gpu[1], 0).to_u64()
+priv fn take_sensors(st: State, mut out: Snapshot, raw: Raw) {
+    let cpu: Mean = Mean {}
+    for c in raw.cpu_temps { cpu.add_celsius(c) }
+    let gpu: Mean = Mean {}
+    for c in raw.gpu_temps { gpu.add_celsius(c) }
+    out.cpu_temp = cpu.value()
+    out.gpu_temp = gpu.value()
+    out.system_watts = raw.system_watts
+    out.fan_count = std.num.min(st.fan_count.to_u64(), raw.fan_rpm.len()).to_u32()
+    for i in 0..out.fan_count.to_u64() { out.fan_rpm[i] = raw.fan_rpm[i] }
+}
+
+priv fn take_memory(mut out: Snapshot, raw: Raw) {
+    if raw.memory is .Some(m) {
+        out.memory_used = m.used
+        out.memory_app = m.app
+        out.memory_wired = m.wired
+        out.memory_compressed = m.compressed
+        out.memory_cached = m.cached
     }
-    let battery: [i64; 11] = [0; 11]
-    if Kernel.battery(mut battery) != 0 { decode_battery(mut out, battery[0..11]) }
+    out.memory_total = raw.memory_total
+    out.swap_total = raw.swap_total
+    out.swap_used = raw.swap_used
+    out.memory_pressure = raw.pressure
+}
+
+priv fn take_devices(mut out: Snapshot, raw: Raw) {
+    // The driver's utilization counts only the time the GPU was powered, so an idle desktop can
+    // read 60%. It stands in when IOReport has no residency.
+    if raw.gpu_busy is .Some(busy) && std.f32.is_nan(out.gpu_usage) { out.gpu_usage = busy }
+    out.gpu_memory = raw.gpu_memory
+    if raw.battery is .Some(b) { decode_battery(mut out, b[0..11]) }
 }
 
 /// Ranks processes by CPU and by memory footprint. macOS refuses the details of other users'
 /// processes, so those are counted in `task_total` and not ranked.
-priv fn read_tasks(mut st: State, mut out: Snapshot, now: u64) needs { Kernel } {
+priv fn take_tasks(mut st: State, mut out: Snapshot, raw: Raw) {
     // Tasks may be sampled less often than everything else, so they keep their own clock.
     let first: bool = st.tasks_ns == 0
-    let span_ns: u64 = advance(now, st.tasks_ns)
-    st.tasks_ns = now
-    let pids: Vec<i32> = Vec.with_capacity(MAX_TASKS)
-    for _ in 0..MAX_TASKS { pids.push(0) }
-    let answered: i32 = Kernel.pids(mut pids, (MAX_TASKS * 4).to_i32())
-    let n: u64 = if answered > 0 { std.num.min(answered.to_u64(), MAX_TASKS) } else { 0 }
-    out.task_total = n
+    let span_ns: u64 = advance(raw.now_ns, st.tasks_ns)
+    st.tasks_ns = raw.now_ns
+    out.task_total = raw.task_total
     let before: Map<i32, TaskMark> = Map.new()
     for m in st.marks[0..st.mark_count] { before.insert(m.pid, m) }
-    let raw: std.bytes.Bytes = std.bytes.Bytes.zeroed(RUSAGE_SIZE)
     st.mark_count = 0
-    for pid in pids.view_of()[0..n] {
-        let slice: [u8] = raw.slice_mut(0, RUSAGE_SIZE)
-        if pid <= 0 || Kernel.usage(pid, 0, mut slice) != 0 { continue }
-        let r: [u8] = raw.view_of()
-        let mark: TaskMark = TaskMark { pid, pad: 0, start: le_u64(r, 80), ticks: le_u64(r, 16) + le_u64(r, 24) }
+    for p in raw.tasks {
+        if st.mark_count >= MAX_TASKS { break }
+        let mark: TaskMark = TaskMark { pid: p.pid, pad: 0, start: p.start, ticks: p.ticks }
         let cpu: f32 = 0.0
-        if !first && before.get_view(pid) is .Some(old) && old.start == mark.start {
+        if !first && span_ns > 0 && before.get_view(p.pid) is .Some(old) && old.start == mark.start {
             let ns: f64 = advance(mark.ticks, old.ticks).to_f64() * st.timebase_numer.to_f64() / st.timebase_denom.to_f64()
             cpu = (ns * 100.0 / span_ns.to_f64()).to_f32()
         }
         st.marks[st.mark_count] = mark
         st.mark_count += 1
-        let t: Task = Task { pid, cpu, memory: le_u64(r, 72), name: [0u8; 40] }
+        let t: Task = Task { pid: p.pid, cpu, memory: p.memory, name: [0u8; 40] }
         keep_top(mut out.top_cpu, mut out.top_cpu_count, t, |t: Task| -> f64 { t.cpu.to_f64() })
         keep_top(mut out.top_memory, mut out.top_memory_count, t, |t: Task| -> f64 { t.memory.to_f64() })
     }
-    for i in 0..out.top_cpu_count.to_u64() {
-        let _ = Kernel.name(out.top_cpu[i].pid, mut out.top_cpu[i].name, NAME_BYTES.to_u32())
-    }
-    for i in 0..out.top_memory_count.to_u64() {
-        let _ = Kernel.name(out.top_memory[i].pid, mut out.top_memory[i].name, NAME_BYTES.to_u32())
-    }
 }
 
-priv fn sample_mac(mut st: State, mut out: Snapshot, with_tasks: bool) needs { Kernel } {
+priv fn sample_mac(mut st: State, mut out: Snapshot, with_tasks: bool) needs { Counters } {
     out = empty_snapshot()
     let first: bool = st.ready == 0
-    if first { discover(mut st) }
-    let now: u64 = Kernel.now()
-    // The raw monotonic clock starts at boot and keeps running through sleep.
-    out.uptime_secs = now / 1000000000
-    let span: u64 = advance(now, st.taken_ns)
-    read_cpu(mut st, mut out, first)
-    read_report(st, mut out, first, span)
-    read_flows(mut st, mut out, first, span)
-    read_sensors(st, mut out)
-    read_memory(st, mut out)
-    read_devices(mut out)
-    if with_tasks { read_tasks(mut st, mut out, now) }
-    st.taken_ns = now
+    if first { learn(mut st, Counters.discover(mut st.handles)) }
+    let raw: Raw = Counters.read(mut st, with_tasks)
+    out.uptime_secs = raw.now_ns / 1000000000
+    let span: u64 = advance(raw.now_ns, st.taken_ns)
+    take_cpu(mut st, mut out, raw, first)
+    take_report(st, mut out, raw, first, span)
+    take_flows(mut st, mut out, raw, first, span)
+    take_sensors(st, mut out, raw)
+    take_memory(mut out, raw)
+    take_devices(mut out, raw)
+    if with_tasks {
+        take_tasks(mut st, mut out, raw)
+        for i in 0..out.top_cpu_count.to_u64() { Counters.name(out.top_cpu[i].pid, mut out.top_cpu[i].name) }
+        for i in 0..out.top_memory_count.to_u64() { Counters.name(out.top_memory[i].pid, mut out.top_memory[i].name) }
+    }
+    st.taken_ns = raw.now_ns
 }

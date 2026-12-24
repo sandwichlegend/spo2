@@ -1,54 +1,20 @@
-/// macOS: processes through `shim/proc.c`, and starting at login through launchd.
+/// macOS: the `Machine` layer, and starting at login through launchd. `darwin_*.blood` talks to the system.
 namespace engine
 
 priv const LOGIN_LABEL: str = "dev.spo2.server"
 
-pub shareable extern service Proc {
-    priv fn find(pid: i32, @ptr mut out: [Process]) -> bool = "spo2_process";
-    priv fn list(mut out: [Process]) -> u64 = "spo2_processes";
-    priv fn forward_signals(pid: i32) = "spo2_forward_signals";
-    priv fn signalled() -> i32 = "spo2_signalled";
-    priv fn watch_exit(pid: i32) -> i32 = "spo2_watch_exit";
-    priv fn poll_exit(kq: i32, pid: i32, timeout_ns: u64) -> bool = "spo2_poll_exit";
-    priv fn unwatch_exit(kq: i32) = "spo2_unwatch_exit";
-    priv fn reap(pid: i32, mut cpu_ns: u64, mut largest: u64) -> i32 = "spo2_reap";
-}
-
-pub layer MacOs: Machine needs { Kernel, Proc, std.sys.Fs, std.sys.Stdio } {
+pub layer MacOs: Machine needs { Counters, darwin.Apple, darwin.Proc, std.sys.Fs, std.sys.Stdio, std.sys.Clock } {
     fn sample(mut st: State, mut out: Snapshot, with_tasks: bool) { sample_mac(mut st, mut out, with_tasks) }
 
-    fn process(pid: i32) -> Option<Process> {
-        let out: [Process; 1] = [empty_process()]
-        if Proc.find(pid, mut out) { .Some(out[0].clone()) } else { .None }
-    }
+    fn process(pid: i32) -> Option<Process> { darwin.find_process(pid) }
 
-    fn processes() -> Vec<Process> {
-        let all: Vec<Process> = Vec.with_capacity(8192)
-        for _ in 0..8192u64 { all.push(empty_process()) }
-        let count: u64 = Proc.list(mut all)
-        all.slice(0, std.num.min(count, all.len()))
-    }
+    fn processes() -> Vec<Process> { darwin.list_processes() }
 
-    fn watch(pid: i32) -> Running {
-        Proc.forward_signals(pid)
-        Running { pid, exit_fd: Proc.watch_exit(pid) }
-    }
+    fn watch(pid: i32) -> Running { darwin.watch_mac(pid) }
 
-    fn exited(mut w: Running, timeout_ns: u64) -> bool {
-        let done = Proc.poll_exit(w.exit_fd, w.pid, timeout_ns)
-        w.received = Proc.signalled()
-        done
-    }
+    fn exited(mut w: Running, timeout_ns: u64) -> bool { darwin.exited_mac(mut w, timeout_ns) }
 
-    fn reap(mut w: Running) -> Ended {
-        Proc.unwatch_exit(w.exit_fd)
-        w.exit_fd = -1
-        let cpu_ns: u64 = 0
-        let largest: u64 = 0
-        let status = Proc.reap(w.pid, mut cpu_ns, mut largest)
-        w.received = Proc.signalled()
-        Ended { status, cpu_ns, largest }
-    }
+    fn reap(mut w: Running) -> Ended { darwin.reap_mac(mut w) }
 
     fn short_time(unix_secs: u64) -> str { short_time_mac(unix_secs) }
 
@@ -97,18 +63,14 @@ priv fn sync_login_agent(home: str, exe: str, on: bool) needs { std.sys.Fs, std.
 }
 
 /// The time of day at `unix_secs` in the user's locale, with a relative date for other days.
-priv fn short_time_mac(unix_secs: u64) -> str needs { Kernel } {
-    let buf: [u8; 64] = [0u8; 64]
-    Kernel.short_time(unix_secs.to_f64(), mut buf)
-    let end: u64 = 0
-    while end < 64 && buf[end] != 0 { end += 1 }
-    let raw = std.text.from_utf8_lossy(buf[0..end])
+priv fn short_time_mac(unix_secs: u64) -> str needs { darwin.Apple } {
+    let raw = darwin.short_time(unix_secs.to_f64())
     // macOS puts a narrow no-break space (U+202F) before "PM".
     raw.replace(std.text.from_utf8_lossy([226u8, 128u8, 175u8]), " ")
 }
 
 test "mac: short time formats unix timestamps without U+202F" {
-    provide { Kernel } {
+    provide { darwin.Apple } {
         let s = short_time_mac(1700000000)
         assert s.len() > 0
         assert !s.contains(std.text.from_utf8_lossy([226u8, 128u8, 175u8]))

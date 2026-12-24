@@ -2,7 +2,7 @@
 
 use rune::{Color, El, Shape, Tx, col, el, row, text};
 
-use super::Ui;
+use super::{Ui, aqua};
 use super::platinum::{button_edges, default_ring, group_box, trough};
 use super::skin::{Skin, hex};
 use crate::config::Theme;
@@ -17,17 +17,27 @@ pub fn section(skin: &Skin, key: &'static str, title: &str, value: impl Into<Str
         let said = said.map(|said| row().key("said").w_full().justify_end().child(said));
         return group_box(skin, Some(name), block.children(said).children(body));
     }
+    if skin.aqua_look() {
+        let name = name.font(skin.font(13.0, 400.0)).color(hex(0x262626));
+        return aqua::group_box(key, name, said, block.children(body));
+    }
     let head = row().key("head").w_full().center_y().gap(12.0).child(name).child(el().key("space").grow(1.0)).children(said);
-    card(skin, block.px(16.0).pt(12.0).pb(14.0)).children((!title.is_empty()).then_some(head)).children(body)
+    card(skin, block.px(if skin.plastic.is_some() { 0.0 } else { 16.0 }).pt(12.0).pb(14.0)).children((!title.is_empty()).then_some(head)).children(body)
 }
 
-/// The macOS theme's surface.
+/// The macOS theme's surface. On plastic a line over the block is enough.
 pub fn card(skin: &Skin, block: El) -> El {
+    if skin.plastic.is_some() {
+        return block.border_sides([0.5, 0.0, 0.0, 0.0], skin.hairline);
+    }
     block.radius(skin.corner()).continuous_corners().fill(skin.card).border(0.5, skin.hairline)
 }
 
 /// A small square in a data colour, beside the name of what it stands for.
 pub fn swatch(skin: &Skin, color: Color) -> El {
+    if skin.aqua_look() {
+        return aqua::swatch(color);
+    }
     let dot = el().key("swatch").size(8.0, 8.0).fill(color);
     if skin.classic_look() { dot.border(1.0, Color::BLACK) } else { dot.radius(2.5) }
 }
@@ -54,7 +64,7 @@ pub fn note(skin: &Skin, key: &'static str, words: impl Into<String>) -> El {
 }
 
 /// The reading a page is about, large. A unit is smaller than its number, and what the reading is
-/// made of stands beside it: on one line, or on two in Classic.
+/// made of stands beside it: on one line, or on two in the old themes.
 pub fn figure(skin: &Skin, size: f32, value: &str, about: [String; 2]) -> El {
     // "1.2 MB/s" has a unit; "22%" and "53°" are read as one.
     let (number, unit) = value.split_once(' ').unwrap_or((value, ""));
@@ -64,8 +74,8 @@ pub fn figure(skin: &Skin, size: f32, value: &str, about: [String; 2]) -> El {
         .w_full()
         .items_baseline()
         .child(text(number.to_owned()).key("number").font(skin.display(size, 600.0)).color(skin.text))
-        .children((!unit.is_empty()).then(|| text(format!(" {unit}")).key("unit").pl(3.0).font(skin.display(if skin.classic_look() { 12.0 } else { size * 0.54 }, 600.0)).color(skin.text)));
-    if skin.classic_look() {
+        .children((!unit.is_empty()).then(|| text(format!(" {unit}")).key("unit").pl(3.0).font(skin.display(if skin.framed() { 12.0 } else { size * 0.54 }, 600.0)).color(skin.text)));
+    if skin.framed() {
         let [a, b] = about;
         return line.center_y().child(col().key("about").pl(10.0).grow(1.0).flex_basis(0.0).min_w(0.0).child(small("a", a)).child(small("b", b)));
     }
@@ -121,11 +131,15 @@ fn control(skin: &Skin, key: String, words: &str, weight: Weight, grouped: bool)
             })
             .child(label(skin.display(12.0, 400.0), skin.text));
     }
+    if skin.aqua_look() {
+        // Its joined buttons are `aqua::segments`.
+        return base.h(22.0).px(12.0).radius(4.0).press(Color::BLACK.alpha(0.18)).shape_with(|size, _| aqua::push(Shape::new(), size)).child(label(skin.font(12.0, 400.0), skin.text));
+    }
     let base = base.h(if grouped { 20.0 } else { 24.0 }).px(11.0).radius(if grouped { 5.0 } else { 7.0 });
     let style = skin.font(12.0, if weight == Weight::Plain { 400.0 } else { 500.0 });
     match weight {
         Weight::Main => base.fill(skin.accent).hover(Color::WHITE.alpha(0.12)).press(Color::BLACK.alpha(0.12)).child(label(style, skin.on_accent)),
-        Weight::Chosen => base.fill(skin.raised).shadow(1.0, 2.5, Color::BLACK.alpha(0.16)).child(label(style, skin.text)),
+        Weight::Chosen => base.fill(skin.raised).shadow(1.0, 2.5, Color::BLACK.alpha(0.16)).child(label(style, if skin.plastic.is_some() { skin.on_accent } else { skin.text })),
         Weight::Plain if grouped => base.hover(skin.hover).child(label(style, skin.text)),
         Weight::Plain => base.fill(skin.track).hover(skin.hover).press(skin.track).child(label(style, skin.text)),
     }
@@ -142,7 +156,7 @@ pub fn main_button(skin: &Skin, key: impl Into<String>, words: &str, act: impl F
 
 /// A pill in the macOS window's header.
 pub fn pill(skin: &Skin, key: &'static str, sign: El, words: String) -> El {
-    let face = if skin.dark { Color::WHITE.alpha(0.09) } else { Color::WHITE };
+    let face = if skin.plastic.is_some() { skin.track } else if skin.dark { Color::WHITE.alpha(0.09) } else { Color::WHITE };
     row()
         .key(key)
         .h(28.0)
@@ -157,10 +171,14 @@ pub fn pill(skin: &Skin, key: &'static str, sign: El, words: String) -> El {
         .child(text(words).key("words").font(skin.font(12.0, 500.0)).color(skin.text).a11y_hidden())
 }
 
-/// Holds [`choice`]s: one track in the macOS theme, a row of buttons in Classic.
+/// Holds [`choice`]s: one track in the macOS theme, `aqua::segments` in Aqua, a row of buttons in Classic.
 pub fn choices(skin: &Skin, key: &'static str, label: &str) -> El {
     let group = row().key(key).role("radiogroup").label(label).center_y();
-    if skin.classic_look() { group.gap(4.0) } else { group.padding(2.0).radius(7.0).fill(skin.track) }
+    match skin.theme {
+        Theme::Classic => group.gap(4.0),
+        Theme::Aqua => group,
+        Theme::Native | Theme::Bondi => group.padding(2.0).radius(7.0).fill(skin.track),
+    }
 }
 
 /// One of a group, of which one is chosen.
@@ -169,15 +187,16 @@ pub fn choice(skin: &Skin, key: impl Into<String>, words: &str, on: bool, act: i
     control(skin, key.into(), words, weight, true).role("radio").label(words).checked(on).on_press(act)
 }
 
-/// On or off: a switch in the macOS theme, a checkbox in Classic.
+/// On or off: a switch in the macOS theme, a checkbox in the old ones.
 pub fn toggle(skin: &Skin, key: impl Into<String>, label: &str, on: bool, act: impl Fn(&mut Ui, &mut Tx) + 'static) -> El {
     let base = row().key(key.into()).role("switch").label(label).checked(on).focusable(true).on_press(act);
     match skin.theme {
-        Theme::Native => {
-            let knob = el().key("knob").size(14.0, 14.0).radius(7.0).fill(Color::WHITE).shadow(1.0, 2.0, Color::BLACK.alpha(0.25));
+        Theme::Native | Theme::Bondi => {
+            let knob = el().key("knob").size(14.0, 14.0).radius(7.0).fill(if on { skin.on_accent } else { Color::WHITE }).shadow(1.0, 2.0, Color::BLACK.alpha(0.25));
             let base = base.size(30.0, 18.0).padding(2.0).radius(9.0).fill(if on { skin.accent } else { skin.dim.alpha(0.35) });
             (if on { base.justify_end() } else { base.justify_start() }).child(knob)
         }
+        Theme::Aqua => base.size(14.0, 14.0).radius(3.0).press(Color::BLACK.alpha(0.18)).shape_with(move |size, _| aqua::checkbox(Shape::new(), size, on)),
         Theme::Classic => base.size(12.0, 12.0).fill(hex(0xdddddd)).press_fill(hex(0x888888)).border(1.0, Color::BLACK).shape_with(move |[w, h], _| {
             let shape = Shape::new()
                 .rect([1.0, 1.0, w - 2.0, 1.0], Color::WHITE)
@@ -191,10 +210,12 @@ pub fn toggle(skin: &Skin, key: impl Into<String>, label: &str, on: bool, act: i
 
 /// Parts of a whole along a bar.
 pub fn meter(skin: &Skin, key: &'static str, parts: Vec<(f32, Color)>) -> El {
-    let (track, classic) = (skin.track, skin.classic_look());
-    let place = el().key(key).w_full().h(if classic { 14.0 } else { 10.0 }).a11y_hidden();
-    if classic {
-        return place.shape_with(move |size, _| trough(Shape::new(), size, &parts));
+    let track = skin.track;
+    let place = el().key(key).w_full().h(if skin.framed() { 14.0 } else { 10.0 }).a11y_hidden();
+    match skin.theme {
+        Theme::Aqua => return place.shape_with(move |size, _| aqua::progress(Shape::new(), size, &parts)),
+        Theme::Classic => return place.shape_with(move |size, _| trough(Shape::new(), size, &parts)),
+        Theme::Native | Theme::Bondi => {}
     }
     place.radius(5.0).clip_rounded(5.0).fill(track).shape_with(move |[w, h], _| {
         let mut x = 0.0;

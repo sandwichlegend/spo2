@@ -1,5 +1,7 @@
 //! What the popover and the window share: their state, theme and building blocks.
 
+mod aqua;
+mod aqua_pages;
 mod charts;
 mod general;
 mod icons;
@@ -7,6 +9,7 @@ mod menu_bar;
 pub mod panel;
 mod pages;
 mod parts;
+mod plastic;
 mod platinum;
 mod recorder;
 mod skin;
@@ -14,6 +17,7 @@ mod welcome;
 pub mod window;
 
 use std::cell::Cell;
+use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::mpsc::Sender;
 
@@ -123,6 +127,11 @@ pub struct Ui {
     /// Each menu bar component in its look, and every look of the picked one.
     items: Vec<Preview>,
     looks: Vec<(Look, Preview)>,
+    /// How far each of Aqua's scroll bars is down, how far it can go, and how much is in view.
+    scrolls: HashMap<&'static str, [f32; 3]>,
+    /// The tab in front on Aqua's overview, and whether the window's toolbar is put away.
+    tab: Page,
+    side_hidden: bool,
     pub open_window: fn(Page),
 }
 
@@ -135,11 +144,13 @@ impl Preview {
 }
 
 impl Theme {
-    /// Classic is always light, so the window's own frame should be too.
+    /// How macOS should draw what it draws in the window. The old themes are always light, and white text
+    /// needs dark glass behind it.
     pub fn scheme(self) -> ColorScheme {
         match self {
             Theme::Native => ColorScheme::System,
-            Theme::Classic => ColorScheme::Light,
+            Theme::Bondi => ColorScheme::Dark,
+            Theme::Aqua | Theme::Classic => ColorScheme::Light,
         }
     }
 }
@@ -164,6 +175,9 @@ impl Ui {
             compared: Vec::new(),
             items: Vec::new(),
             looks: Vec::new(),
+            scrolls: HashMap::new(),
+            tab: Page::Cpu,
+            side_hidden: false,
             open_window,
         }
     }
@@ -173,10 +187,16 @@ impl Ui {
         self.refresh_previews();
     }
 
-    fn skin(&self, cx: &Cx<Ui>) -> Skin { Skin::new(self.config.theme, cx.system_dark(), cx.accent()) }
+    fn skin(&self, cx: &Cx<Ui>) -> Skin { Skin::new(self.config.theme, &self.config, cx.system_dark(), cx.accent()) }
 
     /// The sample on show: the latest, or the one the pointer has gone back to.
     fn shown(&self) -> Option<&Snapshot> { Some(self.frame.as_ref()?.back(self.back.unwrap_or(0))) }
+
+    /// The CPU's load now, from 0 to 1.
+    fn load(&self) -> f32 {
+        let load = self.frame.as_ref().map_or(0.0, |f| f.now().cpu_usage / 100.0);
+        if load.is_finite() { load.clamp(0.0, 1.0) } else { 0.0 }
+    }
 
     /// Goes back `back` samples, as pointing at a graph does. `None` returns to now.
     pub fn rewind(&mut self, back: Option<usize>) {
@@ -223,6 +243,9 @@ impl Ui {
         self.refresh_previews();
     }
 
+    /// Brings one of the tabs on Aqua's overview to the front.
+    pub fn show_tab(&mut self, page: Page) { self.tab = page; }
+
     pub fn go(&mut self, page: Page) {
         self.page = page;
         self.back = None;
@@ -265,7 +288,7 @@ impl Ui {
     fn set_theme(&mut self, theme: Theme, tx: &mut Tx) {
         self.edit(|config| config.theme = theme);
         tx.set_color_scheme(theme.scheme());
-        mac::square_window(theme == Theme::Classic);
+        mac::square_window(theme.framed());
     }
 
     /// Draws what the settings page shows with the real menu bar renderer.
