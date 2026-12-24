@@ -115,25 +115,25 @@ The app keeps one `ssh` connection per server that has menu bar items and shares
 
 ## Running over SSH
 
-`spo2 run --on NAME` starts `spo2 run --stop-on-disconnect --report-tag TAG [...] -- COMMAND` on the server. Both flags are only for this. The command's stdout and stderr go straight to ssh's.
+`spo2 run --on NAME` starts `spo2 run --stdio-v1 --report-tag TAG [...] -- COMMAND` on the server. The private `--stdio-v1` flag lets older servers reject an incompatible client before starting the command.
 
-ssh's input carries these from the client, one after another:
+The client sends three kinds of frames over SSH stdin.
 
 | Bytes | Meaning |
 | --- | --- |
-| `.` | The client is still there. Sent at once, then every 5 seconds. |
-| `+`, a length in two bytes with the high one first, then that many bytes | The command's input. All of its runs share it. At most 32 of these may be unanswered. |
-| `-` | The command's input has ended. The connection has not. |
+| `.` | Heartbeat, sent immediately and every 5 seconds |
+| `+`, a two-byte big-endian length, then the payload | Input shared by all runs of the command |
+| `-` | End of command input. Heartbeats continue. |
 
-The server ends the command, all it started, and any runs still to come when that input ends, when its stdout or stderr closes, or when nothing arrives for 30 seconds. That is longer than the client's ssh takes to give up.
+After writing a payload to the command's input pipe, the server acknowledges it with `TAG+` and a newline on stderr. The client allows up to 32 unacknowledged payloads, about 2 MB. At that limit it pauses input but keeps sending heartbeats. This lets the server detect a lost connection even when the command stops reading.
 
-A command may leave its input unread for hours, and the beats behind that input must still arrive. So the server never stops reading, and keeps in memory what the command hasn't taken. After passing each `+` on to the command, it answers with the line `TAG+` on stderr. With 32 unanswered, the client sends no more input until the next answer, but goes on sending `.`. So the server holds 2 MB at most. If a client sends more anyway, the server stops reading until the command catches up, and can't notice silence meanwhile.
+The server writes each acknowledgment in one operation. It can follow a partial line of command output. The client strips only the acknowledgment and its newline.
 
-The command writes to the same stderr, so the server writes that line and its newline in one go, which a pipe never splits. It can still come after half a line of the command's. The client takes out exactly `TAG+` and the newline, and shows the rest unchanged.
+If the SSH connection closes or no frame arrives for 30 seconds, the server stops the command and its children and cancels any remaining runs.
 
-After the last run the server writes one line to stderr: `TAG:` and the report as JSON. The client keeps that line to itself. ssh exits with 255 both when it fails and when the command does, and only a command that ended has a report.
+After the last run, the server writes `TAG:` followed by the JSON report to stderr. The client uses the report to distinguish a command that exited with status 255 from an SSH failure.
 
-sshd holds the connection open while anything has its stdout or stderr open. A process that the command started and left holding either gets 2 seconds after that line to end, then SIGTERM, and 2 seconds later SIGKILL. One that sends its output elsewhere is left running.
+Background processes that keep SSH output open get 2 seconds to finish. The server then sends SIGTERM and, after another 2 seconds, SIGKILL. Processes that redirected both output streams can continue.
 
 ## What Linux reads differently
 

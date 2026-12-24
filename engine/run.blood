@@ -109,7 +109,7 @@ priv fn parse_run_options(list: Vec<str>) -> RunOptions fails { Failure } {
             report = .Some(args.value(flag)?)
         } else if flag == "--report-tag" {
             report_tag = .Some(args.value(flag)?)
-        } else if flag == "--stop-on-disconnect" {
+        } else if flag == "--stdio-v1" {
             stop_on_disconnect = true
         } else if flag == "--" {
             cmd = args.rest()
@@ -231,7 +231,7 @@ priv fn RemoteErrors.take(mut e: RemoteErrors, whole: [u8]) needs { std.sys.Stdi
 priv fn run_on(target: str, options: RunOptions) -> u8 needs { std.sys.Host, std.os.Libc, Machine, Posix } fails { Failure } {
     let home: str = home_dir()
     find_server(home, target)?
-    let args: Vec<str> = ["run", "--stop-on-disconnect", "--runs", "${options.runs}", "--warmup", "${options.warmup}"]
+    let args: Vec<str> = ["run", "--stdio-v1", "--runs", "${options.runs}", "--warmup", "${options.warmup}"]
     if options.timeout is .Some((_, words)) {
         args.push("--timeout")
         args.push(words.clone())
@@ -285,8 +285,8 @@ priv fn run_on(target: str, options: RunOptions) -> u8 needs { std.sys.Host, std
 
     let code: u8 = if status is .Code { code: ended } { ended } else { 255 }
     if code == 127 && errors.text.contains(NO_SPO2) { fail not_installed(target) }
-    if code == 125 && (errors.text.contains("\"--report-tag\"") || errors.text.contains("\"--stop-on-disconnect\"")) {
-        fail Failure.nothing("$target has an older spo2 that doesn't support remote runs. Update spo2 on $target.")
+    if code == 125 && errors.report is .None && (errors.text.contains("\"--report-tag\"") || errors.text.contains("\"--stdio-v1\"")) {
+        fail Failure.nothing("$target has an older spo2 that doesn't support this remote run protocol. Update spo2 on $target.")
     }
     // The server's spo2 reports once the command has ended, so without that it was ssh that failed.
     if code == 255 && errors.report is .None { fail ssh_failure(target, errors.text) }
