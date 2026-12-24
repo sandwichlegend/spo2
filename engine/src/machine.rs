@@ -14,8 +14,90 @@ pub use crate::linux::system::*;
 #[cfg(target_os = "macos")]
 pub use crate::mac::*;
 
+use std::collections::BTreeMap;
+use std::ffi::CStr;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+use std::ptr::{null_mut, read_unaligned};
+
 /// Whether the system says how much energy each process used.
 pub const KNOWS_PROCESS_ENERGY: bool = cfg!(target_os = "macos");
+
+/// Every up, non-loopback network interface that has an IP address, sorted by name. Link-local
+/// addresses are left out and IPv4 comes first.
+pub fn active_interfaces() -> Vec<(String, Vec<String>)> {
+    let mut head: *mut libc::ifaddrs = null_mut();
+    // SAFETY: `getifaddrs` writes a list we free with `freeifaddrs` before returning.
+    if unsafe { libc::getifaddrs(&mut head) } != 0 || head.is_null() {
+        return Vec::new();
+    }
+    let mut entries = Vec::new();
+    let mut cur = head;
+    while !cur.is_null() {
+        // SAFETY: `cur` points to a node owned by `head`.
+        let ifa = unsafe { &*cur };
+        if !ifa.ifa_name.is_null() && !ifa.ifa_addr.is_null() {
+            // SAFETY: `ifa_name` is a NUL-terminated string and `ifa_addr` is a valid `sockaddr`.
+            let name = unsafe { CStr::from_ptr(ifa.ifa_name) }.to_string_lossy().into_owned();
+            let ip = unsafe { sockaddr_ip(ifa.ifa_addr) };
+            if ip.is_some() {
+                entries.push((name, ifa.ifa_flags, ip));
+            }
+        }
+        cur = ifa.ifa_next;
+    }
+    // SAFETY: `head` came from `getifaddrs` above.
+    unsafe { libc::freeifaddrs(head) };
+    group_addresses(entries)
+}
+
+/// SAFETY: `addr` must point to a valid `sockaddr` of the family indicated by `sa_family`.
+unsafe fn sockaddr_ip(addr: *const libc::sockaddr) -> Option<IpAddr> {
+    let family = unsafe { i32::from((*addr).sa_family) };
+    if family == libc::AF_INET {
+        let sin = unsafe { read_unaligned(addr.cast::<libc::sockaddr_in>()) };
+        Some(IpAddr::V4(Ipv4Addr::from(u32::from_be(sin.sin_addr.s_addr))))
+    } else if family == libc::AF_INET6 {
+        let sin6 = unsafe { read_unaligned(addr.cast::<libc::sockaddr_in6>()) };
+        Some(IpAddr::V6(Ipv6Addr::from(sin6.sin6_addr.s6_addr)))
+    } else {
+        None
+    }
+}
+
+fn is_link_local(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => v4.is_link_local(),
+        IpAddr::V6(v6) => (v6.segments()[0] & 0xffc0) == 0xfe80,
+    }
+}
+
+fn group_addresses(entries: impl IntoIterator<Item = (String, u32, Option<IpAddr>)>) -> Vec<(String, Vec<String>)> {
+    let up = libc::IFF_UP as u32;
+    let loopback = libc::IFF_LOOPBACK as u32;
+    let mut by_name: BTreeMap<String, (Vec<String>, Vec<String>)> = BTreeMap::new();
+    for (name, flags, ip) in entries {
+        let Some(ip) = ip else { continue };
+        if flags & up == 0 || flags & loopback != 0 {
+            continue;
+        }
+        let (v4, v6) = by_name.entry(name).or_default();
+        if is_link_local(ip) {
+            continue;
+        }
+        let target = if ip.is_ipv4() { v4 } else { v6 };
+        let text = ip.to_string();
+        if !target.contains(&text) {
+            target.push(text);
+        }
+    }
+    by_name
+        .into_iter()
+        .map(|(name, (mut v4, v6))| {
+            v4.extend(v6);
+            (name, v4)
+        })
+        .collect()
+}
 
 /// How a followed command ended.
 pub struct Ended {
@@ -44,5 +126,35 @@ impl Ended {
             cpu_ns: ns(used.ru_utime) + ns(used.ru_stime),
             largest: used.ru_maxrss as u64 * unit,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn interfaces_keep_up_non_loopback_order_v4_first_and_drop_link_local() {
+        let up = libc::IFF_UP as u32;
+        let lo = up | libc::IFF_LOOPBACK as u32;
+        let ip = |s: &str| Some(s.parse::<IpAddr>().unwrap());
+        let entries = vec![
+            ("lo0".into(), lo, ip("127.0.0.1")),
+            ("down0".into(), 0, ip("10.0.0.1")),
+            ("bare0".into(), up, None),
+            ("utun0".into(), up, ip("fe80::1")),
+            ("en0".into(), up, ip("2001:db8::1")),
+            ("en0".into(), up, ip("fe80::25")),
+            ("en0".into(), up, ip("169.254.1.2")),
+            ("en0".into(), up, ip("192.168.1.5")),
+            ("en0".into(), up, ip("192.168.1.5")),
+        ];
+        assert_eq!(
+            group_addresses(entries),
+            vec![
+                ("en0".into(), vec!["192.168.1.5".into(), "2001:db8::1".into()]),
+                ("utun0".into(), vec![]),
+            ]
+        );
     }
 }

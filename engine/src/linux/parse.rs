@@ -1,6 +1,6 @@
 //! What the files under `/proc` and `/sys` say.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -123,18 +123,28 @@ pub fn memory_pressure(text: &str) -> u32 {
     }
 }
 
-/// `/proc/net/dev`, over the network cards. Without any, over everything but the loopback.
-pub fn traffic(text: &str, cards: &HashSet<String>) -> Traffic {
-    let mut sum = Traffic::default();
+/// `/proc/net/dev`, by interface name.
+pub fn interface_traffic(text: &str) -> HashMap<String, Traffic> {
+    let mut by_name = HashMap::new();
     // A name may hold a colon, and a large counter touches the one after the name.
     for (name, counts) in text.lines().filter_map(|l| l.rsplit_once(':')) {
-        let name = name.trim();
+        let mut counts = counts.split_whitespace();
+        let down = number(counts.next());
+        let up = number(counts.nth(7));
+        by_name.insert(name.trim().to_owned(), Traffic { down, up });
+    }
+    by_name
+}
+
+/// Totals the network cards from `/proc/net/dev`. Without any, totals everything but the loopback.
+pub fn total_traffic(by_name: &HashMap<String, Traffic>, cards: &HashSet<String>) -> Traffic {
+    let mut sum = Traffic::default();
+    for (name, link) in by_name {
         if if cards.is_empty() { name == "lo" } else { !cards.contains(name) } {
             continue;
         }
-        let mut counts = counts.split_whitespace();
-        sum.down += number(counts.next());
-        sum.up += number(counts.nth(7));
+        sum.down += link.down;
+        sum.up += link.up;
     }
     sum
 }
@@ -244,8 +254,10 @@ mod tests {
     #[test]
     fn interface_names_hold_colons_and_counters_touch_them() {
         let text = "Inter-|   Receive | Transmit\n face |bytes packets\n    lo: 999 1 0 0 0 0 0 0 888 1 0 0 0 0 0 0\neth0:0:12345 1 0 0 0 0 0 0 67890 1 0 0 0 0 0 0\ndocker0: 500 1 0 0 0 0 0 0 600 1 0 0 0 0 0 0\n";
-        assert_eq!(traffic(text, &set(&["eth0:0"])), Traffic { down: 12345, up: 67890 });
-        assert_eq!(traffic(text, &set(&[])), Traffic { down: 12845, up: 68490 });
+        let all = interface_traffic(text);
+        assert_eq!(total_traffic(&all, &set(&["eth0:0"])), Traffic { down: 12345, up: 67890 });
+        assert_eq!(total_traffic(&all, &set(&[])), Traffic { down: 12845, up: 68490 });
+        assert_eq!(all.get("docker0"), Some(&Traffic { down: 500, up: 600 }));
     }
 
     #[test]

@@ -9,7 +9,8 @@ use super::apple::Entry;
 use super::process;
 use super::report::{Clocks, Report, Reporter};
 use super::smc::{self, Sensor, Smc, code, sensor_of};
-use crate::decode::{Disk, Load, Traffic, advance, per_second, percent};
+use crate::decode::{Disk, Load, Traffic, advance, interface_rates, per_second, percent};
+use crate::machine::active_interfaces;
 use crate::snapshot::{Core, Snapshot, Task, Temp};
 
 /// What this Mac has.
@@ -67,6 +68,8 @@ struct Raw {
     swap: [u64; 2],
     pressure: u32,
     traffic: Traffic,
+    interface_traffic: HashMap<String, Traffic>,
+    active_interfaces: Vec<(String, Vec<String>)>,
     disk: Disk,
     /// Total and free.
     space: [u64; 2],
@@ -142,6 +145,7 @@ impl Reader {
         };
         // SAFETY: the struct is only numbers.
         let swap = sysctl(c"vm.swapusage", unsafe { std::mem::zeroed::<libc::xsw_usage>() });
+        let (traffic, interface_traffic) = traffic(&interfaces());
         Raw {
             // SAFETY: takes and returns a number.
             now_ns: unsafe { clock_gettime_nsec_np(libc::CLOCK_MONOTONIC_RAW) },
@@ -156,7 +160,9 @@ impl Reader {
             memory_total: sysctl(c"hw.memsize", 0),
             swap: [swap.xsu_total, swap.xsu_used],
             pressure: sysctl(c"kern.memorystatus_vm_pressure_level", 0),
-            traffic: traffic(&interfaces()),
+            traffic,
+            interface_traffic,
+            active_interfaces: active_interfaces(),
             disk: disk(),
             space: space(),
             gpu: gpu(),
@@ -244,9 +250,9 @@ fn interfaces() -> Vec<u8> {
     Vec::new()
 }
 
-/// Totals the physical (`en`) and cellular (`pdp_ip`) interfaces. Tunnels, bridges and AirDrop's
-/// links carry bytes those already counted.
-fn traffic(dump: &[u8]) -> Traffic {
+/// Totals the physical (`en`) and cellular (`pdp_ip`) interfaces, and records every interface's
+/// counters. Tunnels, bridges and AirDrop's links carry bytes those already counted.
+fn traffic(dump: &[u8]) -> (Traffic, HashMap<String, Traffic>) {
     // Offsets into `struct if_msghdr2`, and into the `struct sockaddr_dl` that follows it.
     const BYTES_IN: usize = 96;
     const BYTES_OUT: usize = 104;
@@ -254,21 +260,24 @@ fn traffic(dump: &[u8]) -> Traffic {
     const NAME_LEN: usize = ADDRESS + 5;
     const NAME: usize = ADDRESS + 8;
     let mut sum = Traffic::default();
+    let mut by_name = HashMap::new();
     let mut rest = dump;
     while let [a, b, _, kind, ..] = *rest {
         let size = u16::from_le_bytes([a, b]).into();
         let Some(message) = rest.get(..size).filter(|m| m.len() >= 4) else { break };
         let word = |at: usize| u64::from_le_bytes(message[at..at + 8].try_into().expect("eight bytes"));
         let name = message.get(NAME..).filter(|_| i32::from(kind) == libc::RTM_IFINFO2);
-        if let Some(name) = name.and_then(|n| n.get(..message[NAME_LEN].into()))
-            && (name.starts_with(b"en") || name.starts_with(b"pd"))
-        {
-            sum.down += word(BYTES_IN);
-            sum.up += word(BYTES_OUT);
+        if let Some(name) = name.and_then(|n| n.get(..message[NAME_LEN].into())) {
+            let link = Traffic { down: word(BYTES_IN), up: word(BYTES_OUT) };
+            if name.starts_with(b"en") || name.starts_with(b"pd") {
+                sum.down += link.down;
+                sum.up += link.up;
+            }
+            by_name.insert(String::from_utf8_lossy(name).into_owned(), link);
         }
         rest = &rest[size..];
     }
-    sum
+    (sum, by_name)
 }
 
 /// Sums two statistics over every service of a class. `None` when no service has them.
@@ -341,6 +350,7 @@ struct Before {
     now_ns: u64,
     ticks: Vec<[u32; 4]>,
     traffic: Traffic,
+    interface_traffic: HashMap<String, Traffic>,
     disk: Disk,
 }
 
@@ -390,6 +400,11 @@ impl Ledger {
         };
         let kinds = self.hardware.kinds.iter().copied().chain(std::iter::repeat(b'P'));
         s.cores = raw.ticks.iter().zip(kinds).map(|(_, kind)| Core { kind: kind.into(), usage: f32::NAN, mhz: f32::NAN }).collect();
+        s.interfaces = interface_rates(
+            &raw.active_interfaces,
+            &raw.interface_traffic,
+            self.before.as_ref().map(|b| (&b.interface_traffic, advance(raw.now_ns, b.now_ns))),
+        );
         if let Some(before) = &self.before {
             before.rates(&raw, &self.hardware.clocks, &mut s);
         }
@@ -412,7 +427,13 @@ impl Ledger {
         if let Some(tasks) = raw.tasks {
             self.rank(raw.now_ns, tasks, &mut s);
         }
-        self.before = Some(Before { now_ns: raw.now_ns, ticks: raw.ticks, traffic: raw.traffic, disk: raw.disk });
+        self.before = Some(Before {
+            now_ns: raw.now_ns,
+            ticks: raw.ticks,
+            traffic: raw.traffic,
+            interface_traffic: raw.interface_traffic,
+            disk: raw.disk,
+        });
         s
     }
 
@@ -515,6 +536,8 @@ mod tests {
             swap: [0; 2],
             pressure: 0,
             traffic: Traffic::default(),
+            interface_traffic: HashMap::new(),
+            active_interfaces: Vec::new(),
             disk: Disk::default(),
             space: [0; 2],
             gpu: None,
@@ -537,6 +560,8 @@ mod tests {
         let first = mac.take(Raw {
             ticks: vec![[100, 100, 800, 0], [500, 0, 500, 0]],
             traffic: Traffic { down: 1000, up: 500 },
+            interface_traffic: HashMap::from([("en0".into(), Traffic { down: 1000, up: 500 })]),
+            active_interfaces: vec![("en0".into(), vec!["192.168.1.5".into()])],
             disk: Disk { read: 4096, written: 0 },
             // Joules since the subscription opened moments ago, but the span would run from boot.
             report: Some(Report { cpu_energy: Some(3_000_000), ..Report::default() }),
@@ -545,16 +570,21 @@ mod tests {
         assert_eq!(first.cores.iter().map(|c| c.kind).collect::<String>(), "EP");
         assert!(first.cpu_usage.is_nan() && first.cores[1].usage.is_nan() && first.cpu_watts.is_nan());
         assert!(first.net_down.is_nan() && first.disk_read.is_nan());
+        assert_eq!((first.interfaces.len(), first.interfaces[0].name.as_str()), (1, "en0"));
+        assert!(first.interfaces[0].down.is_nan() && first.interfaces[0].up.is_nan());
         let second = mac.take(Raw {
             // E core: 10 user, 10 system, 80 idle. P core: 50 user, 50 idle.
             ticks: vec![[110, 110, 880, 0], [550, 0, 550, 0]],
             traffic: Traffic { down: 5000, up: 500 },
+            interface_traffic: HashMap::from([("en0".into(), Traffic { down: 5000, up: 500 })]),
+            active_interfaces: vec![("en0".into(), vec!["192.168.1.5".into()])],
             disk: Disk { read: 8192, written: 0 },
             ..raw(12)
         });
         assert_eq!((second.cores[0].usage, second.cores[1].usage), (20.0, 50.0));
         assert_eq!((second.cpu_user, second.cpu_system, second.cpu_usage), (30.0, 5.0, 35.0));
         assert_eq!((second.net_down, second.net_up, second.disk_read, second.uptime_secs), (2000.0, 0.0, 2048.0, 12));
+        assert_eq!((second.interfaces[0].down, second.interfaces[0].up), (2000.0, 0.0));
     }
 
     #[test]
@@ -645,9 +675,12 @@ mod tests {
             m
         };
         let dump = [("lo0", 9, 9), ("en0", 100, 20), ("utun3", 90, 15), ("en7", 5, 1)].map(|(n, d, u)| interface(n, d, u)).concat();
-        assert_eq!(traffic(&dump), Traffic { down: 105, up: 21 });
+        let (total, by_name) = traffic(&dump);
+        assert_eq!(total, Traffic { down: 105, up: 21 });
+        assert_eq!(by_name.get("utun3"), Some(&Traffic { down: 90, up: 15 }));
+        assert_eq!(by_name.get("en0"), Some(&Traffic { down: 100, up: 20 }));
         // A record cut short ends the walk instead of reading past it.
-        assert_eq!(traffic(&dump[..400]), Traffic { down: 100, up: 20 });
+        assert_eq!(traffic(&dump[..400]).0, Traffic { down: 100, up: 20 });
     }
 
     #[test]

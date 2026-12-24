@@ -8,7 +8,8 @@ use std::time::{Duration, Instant};
 
 use super::parse::{self, is_numbered};
 use super::system::processes;
-use crate::decode::{Disk, Load, Traffic, advance, per_second, percent};
+use crate::decode::{Disk, Load, Traffic, advance, interface_rates, per_second, percent};
+use crate::machine::active_interfaces;
 use crate::snapshot::{Core, Snapshot, Task, Temp};
 
 /// Hardware is looked for again this often. A server that starts with the computer can be up before
@@ -125,6 +126,7 @@ struct Before {
     total: Option<Load>,
     cores: HashMap<u32, Load>,
     traffic: Traffic,
+    interface_traffic: HashMap<String, Traffic>,
     disk: Disk,
     energy: HashMap<PathBuf, u64>,
 }
@@ -160,11 +162,15 @@ impl Sampler {
         let hw = &self.hardware;
         let at = Instant::now();
         let (total, cores) = parse::cpu_loads(&text("/proc/stat"));
+        let by_iface = parse::interface_traffic(&text("/proc/net/dev"));
+        let traffic = parse::total_traffic(&by_iface, &hw.cards);
+        let active = active_interfaces();
         let now = Before {
             at,
             total,
             cores: cores.iter().copied().collect(),
-            traffic: parse::traffic(&text("/proc/net/dev"), &hw.cards),
+            traffic,
+            interface_traffic: by_iface,
             disk: parse::disk(&text("/proc/diskstats"), &hw.disks),
             energy: hw.read_energy(),
         };
@@ -200,6 +206,11 @@ impl Sampler {
             s.gpu_usage = value(gpu.join("gpu_busy_percent")).unwrap_or(f32::NAN);
             s.gpu_memory = value(gpu.join("mem_info_vram_used")).unwrap_or(0);
         }
+        s.interfaces = interface_rates(
+            &active,
+            &now.interface_traffic,
+            self.before.as_ref().map(|b| (&b.interface_traffic, (now.at - b.at).as_nanos() as u64)),
+        );
         if let Some(before) = &self.before {
             now.rates(before, hw, &cores, &mut s);
         }
