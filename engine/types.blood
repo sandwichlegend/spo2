@@ -101,7 +101,6 @@ pub struct TaskMark {
 }
 
 /// What one sample leaves for the next. The caller owns it, zeroed before the first call.
-@repr(C)
 pub struct State {
     ready: u32
     host: u32
@@ -124,6 +123,7 @@ pub struct State {
     cpu_sensors: [u32; 128]
     gpu_sensors: [u32; 128]
     marks: [TaskMark; 4096]
+    linux: LinuxState
 }
 
 /// What the first sample starts from.
@@ -133,6 +133,7 @@ pub fn new_state() -> State {
         taken_ns: 0, tasks_ns: 0, net_down: 0, net_up: 0, disk_read: 0, disk_write: 0, mark_count: 0,
         kinds: [0u8; 64], ticks: [0u32; 256], clocks: [0u32; 96], cpu_sensors: [0u32; 128], gpu_sensors: [0u32; 128],
         marks: [TaskMark { pid: 0, pad: 0, start: 0, ticks: 0 }; 4096],
+        linux: new_linux_state(),
     }
 }
 
