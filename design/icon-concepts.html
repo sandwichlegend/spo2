@@ -1,0 +1,455 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>SpO2 icon concepts</title>
+<style>
+  :root {
+    --page-card: var(--card, #fff); --ink: var(--foreground, #1d1d1f); --dim: var(--muted-foreground, #6e6e73);
+    --line: var(--border, rgba(0,0,0,.12)); --font: var(--font-sans, -apple-system, BlinkMacSystemFont, "Helvetica Neue", sans-serif);
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; color: var(--ink); font: 14px/1.45 var(--font); }
+  #root { max-width: 980px; margin: 0 auto; }
+  .lede { color: var(--dim); max-width: 68ch; margin: 0 0 18px; }
+  .bar { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; margin-bottom: 18px; }
+  .bar span { color: var(--dim); }
+  .seg { display: inline-flex; border: 1px solid var(--line); border-radius: 8px; overflow: hidden; background: var(--page-card); }
+  .seg button { font: inherit; color: var(--ink); background: none; border: 0; padding: 5px 14px; cursor: pointer; }
+  .seg button + button { border-left: 1px solid var(--line); }
+  .seg button[aria-pressed=true] { background: #257de0; color: #fff; }
+
+  .concept { background: var(--page-card); border: 1px solid var(--line); border-radius: var(--radius, 14px); padding: 16px; margin-bottom: 16px; }
+  .concept header { display: flex; align-items: baseline; gap: 10px; flex-wrap: wrap; margin-bottom: 12px; }
+  .concept h2 { font-size: 18px; margin: 0; }
+  .concept .n { color: var(--dim); font-variant-numeric: tabular-nums; }
+  .concept header p { margin: 0; color: var(--dim); flex: 1 1 320px; }
+  .eras { display: grid; grid-template-columns: repeat(3, 1fr); gap: 12px; }
+  .stage { margin: 0; border-radius: 10px; padding: 18px 10px 10px; display: grid; justify-items: center; gap: 12px; color: #333; }
+  .stage.classic { background: #dddddd; box-shadow: inset 1px 1px 0 #fff, inset -1px -1px 0 #888; border-radius: 0; }
+  .stage.aqua { background: repeating-linear-gradient(0deg, #f6f8fb 0 2px, #e8edf3 2px 4px); }
+  .stage.today { background: linear-gradient(135deg, #dbe6f7, #f3e4ee); }
+  [data-mode=dark] .stage.today { background: linear-gradient(135deg, #1c2233, #2d1f2b); color: #ddd; }
+  .ico { width: 128px; height: 128px; display: block; }
+  .stage.classic .ico { image-rendering: pixelated; }
+  .stage.today .ico { filter: drop-shadow(0 6px 10px rgba(0,0,0,.25)); }
+  .foot { display: flex; align-items: center; justify-content: space-between; width: 100%; font-size: 12px; }
+  .foot .ico { width: 32px; height: 32px; filter: none; }
+  .foot b { font-weight: 600; }
+  .notes { display: grid; grid-template-columns: repeat(2, 1fr); gap: 4px 24px; margin: 14px 0 0; padding: 0; }
+  .notes div { display: flex; gap: 8px; }
+  .notes dt { color: var(--dim); flex: 0 0 62px; }
+  .notes dd { margin: 0; }
+  @media (max-width: 640px) {
+    .eras { grid-template-columns: 1fr; }
+    .notes { grid-template-columns: 1fr; }
+  }
+
+  /* Today: each layer takes its colour from the concept, so one drawing serves all three appearances. */
+  .today .bg { fill: var(--bg); }
+  .today .a { fill: var(--a); }
+  .today .b { fill: var(--b); }
+  .today .c { fill: var(--c); }
+  .today .as { stroke: var(--a); fill: none; stroke-linecap: round; stroke-linejoin: round; }
+  .today text { font-family: ui-rounded, "SF Pro Rounded", var(--font); }
+  .c1 { --bg: #101612; --a: #8fd694; --b: rgba(143,214,148,.38); }
+  .c2 { --bg: #e8243c; --a: #fff; --b: rgba(255,255,255,.32); }
+  .c3 { --bg: #f2f3f6; --a: rgba(232,36,60,.8); }
+  .c4 { --bg: #f4f5f7; --a: #15171b; --c: #e8243c; }
+  .c5 { --bg: #12b3c2; --a: #fff; --b: rgba(255,255,255,.34); }
+  [data-mode=dark] .c1 { --bg: #060907; }
+  [data-mode=dark] .c2 { --bg: #3b0b14; --a: #ff6673; --b: rgba(255,102,115,.3); }
+  [data-mode=dark] .c3 { --bg: #17191e; --a: rgba(255,92,108,.78); }
+  [data-mode=dark] .c4 { --bg: #101216; --a: #5fe0ff; --c: #ff6673; }
+  [data-mode=dark] .c5 { --bg: #083f4a; --a: #9af1f5; --b: rgba(154,241,245,.2); }
+  [data-mode=mono] .today { --bg: #70757d; --a: #fff; --b: rgba(255,255,255,.4); --c: rgba(255,255,255,.7); }
+  [data-mode=mono] .today.c3 { --a: rgba(255,255,255,.6); }
+</style>
+</head>
+<body>
+
+<svg width="0" height="0" style="position:absolute" aria-hidden="true">
+  <defs>
+    <!-- Shared by the Today drawings, 1024 units like Icon Composer's canvas -->
+    <clipPath id="sq"><rect width="1024" height="1024" rx="230"/></clipPath>
+    <linearGradient id="sheen" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#fff" stop-opacity=".2"/>
+      <stop offset=".6" stop-color="#fff" stop-opacity="0"/>
+      <stop offset="1" stop-color="#000" stop-opacity=".18"/>
+    </linearGradient>
+    <!-- Stands in for Liquid Glass: a soft shadow below and a lit rim on top -->
+    <filter id="glass" filterUnits="userSpaceOnUse" x="0" y="0" width="1024" height="1024" color-interpolation-filters="sRGB">
+      <feGaussianBlur in="SourceAlpha" stdDeviation="16"/>
+      <feOffset dy="14"/>
+      <feComponentTransfer result="shadow"><feFuncA type="linear" slope=".3"/></feComponentTransfer>
+      <feOffset in="SourceAlpha" dy="8" result="down"/>
+      <feComposite in="SourceAlpha" in2="down" operator="out" result="rim"/>
+      <feFlood flood-color="#fff" flood-opacity=".7"/>
+      <feComposite in2="rim" operator="in" result="light"/>
+      <feMerge><feMergeNode in="shadow"/><feMergeNode in="SourceGraphic"/><feMergeNode in="light"/></feMerge>
+    </filter>
+    <linearGradient id="fadeG" gradientUnits="userSpaceOnUse" x1="0" y1="330" x2="0" y2="760">
+      <stop offset="0" stop-color="#fff"/><stop offset="1" stop-color="#000"/>
+    </linearGradient>
+    <mask id="fade" maskUnits="userSpaceOnUse" x="0" y="0" width="1024" height="1024"><rect width="1024" height="1024" fill="url(#fadeG)"/></mask>
+    <path id="pleth" d="M112 640C160 640 180 330 232 330C280 330 290 520 340 520C365 520 375 492 400 492C450 492 470 640 512 640C560 640 580 330 632 330C680 330 690 520 740 520C765 520 775 492 800 492C850 492 870 640 912 640"/>
+    <path id="plethArea" d="M112 640C160 640 180 330 232 330C280 330 290 520 340 520C365 520 375 492 400 492C450 492 470 640 512 640C560 640 580 330 632 330C680 330 690 520 740 520C765 520 775 492 800 492C850 492 870 640 912 640V760H112Z"/>
+    <path id="drop" d="M512 170C512 170 760 450 760 620A248 248 0 0 1 264 620C264 450 512 170 512 170Z"/>
+
+    <!-- Shared by the Aqua drawings, 512 units -->
+    <filter id="soft" x="-50%" y="-200%" width="200%" height="500%"><feGaussianBlur stdDeviation="9"/></filter>
+    <filter id="glow" x="-20%" y="-50%" width="140%" height="200%"><feGaussianBlur stdDeviation="7"/></filter>
+    <linearGradient id="gloss" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#fff" stop-opacity=".9"/><stop offset="1" stop-color="#fff" stop-opacity=".05"/>
+    </linearGradient>
+    <radialGradient id="gel" cx=".4" cy=".68" r=".75">
+      <stop offset="0" stop-color="#ff7d6e"/><stop offset=".45" stop-color="#e3182a"/><stop offset="1" stop-color="#7d000f"/>
+    </radialGradient>
+    <g id="orb">
+      <circle r="122" fill="url(#gel)"/>
+      <ellipse cy="74" rx="70" ry="30" fill="#ffb3a6" opacity=".55" filter="url(#glow)"/>
+      <ellipse cy="-58" rx="78" ry="50" fill="url(#gloss)"/>
+    </g>
+    <linearGradient id="chrome" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#fdfdfe"/><stop offset=".5" stop-color="#9aa3ad"/><stop offset="1" stop-color="#eef1f4"/>
+    </linearGradient>
+    <radialGradient id="tube" cx=".5" cy=".45" r=".6">
+      <stop offset="0" stop-color="#16381f"/><stop offset="1" stop-color="#040906"/>
+    </radialGradient>
+    <clipPath id="lens"><circle cx="256" cy="244" r="166"/></clipPath>
+    <linearGradient id="ibook" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#ffffff"/><stop offset="1" stop-color="#d3d8df"/>
+    </linearGradient>
+    <linearGradient id="lcd" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#0a1626"/><stop offset="1" stop-color="#16345a"/>
+    </linearGradient>
+    <linearGradient id="pill" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#1e5fd0"/><stop offset=".5" stop-color="#4a92e8"/><stop offset="1" stop-color="#b8e2ff"/>
+    </linearGradient>
+    <linearGradient id="bondi" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#56d0d8"/><stop offset="1" stop-color="#08849c"/>
+    </linearGradient>
+    <radialGradient id="crt" cx=".5" cy=".4" r=".8">
+      <stop offset="0" stop-color="#2f4652"/><stop offset="1" stop-color="#0c151a"/>
+    </radialGradient>
+    <path id="imac" d="M96 112Q256 70 416 112Q442 250 420 384Q256 424 92 384Q70 250 96 112Z"/>
+    <clipPath id="imacClip"><use href="#imac"/></clipPath>
+  </defs>
+</svg>
+
+<div id="root" data-mode="default">
+  <p class="lede">Five ideas, each drawn the way its era drew icons: a 32-pixel Classic icon, a glossy Aqua object, and a flat layered tile for Icon Composer. The glass on the third column is faked here. Icon Composer adds the real thing.</p>
+  <div class="bar">
+    <span>Today's appearance</span>
+    <div class="seg" role="group" aria-label="Appearance">
+      <button aria-pressed="true" data-set="default">Default</button><button aria-pressed="false" data-set="dark">Dark</button><button aria-pressed="false" data-set="mono">Mono</button>
+    </div>
+  </div>
+
+  <!-- 1 -->
+  <section class="concept">
+    <header><span class="n">1</span><h2>Pleth</h2><p>The waveform a pulse oximeter draws: a steep rise, a notch, a slow fall. It grows from the pulse on the current icon.</p></header>
+    <div class="eras">
+      <figure class="stage classic"><svg class="ico" data-px="scope" viewBox="0 0 32 32"></svg></figure>
+      <figure class="stage aqua">
+        <svg class="ico" viewBox="0 0 512 512">
+          <ellipse cx="256" cy="462" rx="150" ry="18" fill="#000" opacity=".35" filter="url(#soft)"/>
+          <circle cx="256" cy="244" r="204" fill="url(#chrome)" stroke="#6d7680" stroke-width="3"/>
+          <circle cx="256" cy="244" r="176" fill="#4c555e"/>
+          <circle cx="256" cy="244" r="166" fill="url(#tube)"/>
+          <g clip-path="url(#lens)">
+            <path d="M90 164H422M90 244H422M90 324H422M176 78V410M256 78V410M336 78V410" stroke="#3ddc61" stroke-opacity=".18" stroke-width="2"/>
+            <g transform="translate(51 50) scale(.4)" fill="none" stroke-linecap="round" stroke-linejoin="round">
+              <use href="#pleth" stroke="#3dff6a" stroke-width="56" opacity=".5" filter="url(#glow)"/>
+              <use href="#pleth" stroke="#b6ffc2" stroke-width="26"/>
+            </g>
+            <ellipse cx="256" cy="140" rx="150" ry="86" fill="url(#gloss)" opacity=".5"/>
+          </g>
+        </svg>
+      </figure>
+      <figure class="stage today">
+        <svg class="ico today c1" viewBox="0 0 1024 1024">
+          <g clip-path="url(#sq)">
+            <rect class="bg" width="1024" height="1024"/><rect width="1024" height="1024" fill="url(#sheen)"/>
+            <use href="#plethArea" class="b" mask="url(#fade)"/>
+            <g filter="url(#glass)"><use href="#pleth" class="as" stroke-width="46"/></g>
+          </g>
+        </svg>
+      </figure>
+    </div>
+    <dl class="notes">
+      <div><dt>Layers</dt><dd>Dark fill, the faded area under the wave, the wave.</dd></div>
+      <div><dt>Watch for</dt><dd>Every monitor app has a pulse line. The notch is what makes this one ours.</dd></div>
+    </dl>
+  </section>
+
+  <!-- 2 -->
+  <section class="concept">
+    <header><span class="n">2</span><h2>Droplet</h2><p>A drop of blood, filled to the saturation level. The fill is a gauge you can read at any size.</p></header>
+    <div class="eras">
+      <figure class="stage classic"><svg class="ico" data-px="drop" viewBox="0 0 32 32"></svg></figure>
+      <figure class="stage aqua">
+        <svg class="ico" viewBox="0 0 512 512">
+          <ellipse cx="256" cy="462" rx="120" ry="16" fill="#000" opacity=".35" filter="url(#soft)"/>
+          <g transform="scale(.5)"><use href="#drop" fill="url(#gel)" stroke="#6b000c" stroke-width="4"/></g>
+          <ellipse cx="256" cy="378" rx="78" ry="34" fill="#ffb3a6" opacity=".6" filter="url(#glow)"/>
+          <ellipse cx="214" cy="250" rx="30" ry="84" fill="url(#gloss)" transform="rotate(24 214 250)"/>
+        </svg>
+      </figure>
+      <figure class="stage today">
+        <svg class="ico today c2" viewBox="0 0 1024 1024">
+          <defs><clipPath id="dropClip"><use href="#drop"/></clipPath></defs>
+          <g clip-path="url(#sq)">
+            <rect class="bg" width="1024" height="1024"/><rect width="1024" height="1024" fill="url(#sheen)"/>
+            <g filter="url(#glass)"><use href="#drop" class="b"/></g>
+            <g filter="url(#glass)"><path class="a" clip-path="url(#dropClip)" d="M200 500Q356 440 512 500T824 500V900H200Z"/></g>
+          </g>
+        </svg>
+      </figure>
+    </div>
+    <dl class="notes">
+      <div><dt>Layers</dt><dd>Red fill, the glass drop, the liquid inside it.</dd></div>
+      <div><dt>Watch for</dt><dd>It can read as a health or period-tracking app before it reads as a system monitor.</dd></div>
+    </dl>
+  </section>
+
+  <!-- 3 -->
+  <section class="concept">
+    <header><span class="n">3</span><h2>O₂</h2><p>The oxygen molecule: two atoms, bonded. Red is the color chemists give oxygen, and it is the color of the blood.</p></header>
+    <div class="eras">
+      <figure class="stage classic"><svg class="ico" data-px="balls" viewBox="0 0 32 32"></svg></figure>
+      <figure class="stage aqua">
+        <svg class="ico" viewBox="0 0 512 512">
+          <ellipse cx="270" cy="462" rx="150" ry="16" fill="#000" opacity=".35" filter="url(#soft)"/>
+          <use href="#orb" transform="translate(196 190)"/>
+          <use href="#orb" transform="translate(316 306)"/>
+        </svg>
+      </figure>
+      <figure class="stage today">
+        <svg class="ico today c3" viewBox="0 0 1024 1024">
+          <g clip-path="url(#sq)">
+            <rect class="bg" width="1024" height="1024"/><rect width="1024" height="1024" fill="url(#sheen)"/>
+            <g filter="url(#glass)"><circle class="a" cx="404" cy="414" r="252"/></g>
+            <g filter="url(#glass)"><circle class="a" cx="620" cy="610" r="252"/></g>
+          </g>
+        </svg>
+      </figure>
+    </div>
+    <dl class="notes">
+      <div><dt>Layers</dt><dd>Pale fill and one circle per group. The overlap is where the glass shows.</dd></div>
+      <div><dt>Watch for</dt><dd>Two overlapping circles sit close to a card network's mark. The tilt and single color keep it apart.</dd></div>
+    </dl>
+  </section>
+
+  <!-- 4 -->
+  <section class="concept">
+    <header><span class="n">4</span><h2>Readout</h2><p>The number on the clip: 98. It says what SpO2 measures and the icon doubles as the wordmark.</p></header>
+    <div class="eras">
+      <figure class="stage classic"><svg class="ico" data-px="readout" viewBox="0 0 32 32"></svg></figure>
+      <figure class="stage aqua">
+        <svg class="ico" viewBox="0 0 512 512">
+          <ellipse cx="256" cy="446" rx="160" ry="16" fill="#000" opacity=".35" filter="url(#soft)"/>
+          <rect x="84" y="96" width="344" height="320" rx="64" fill="url(#ibook)" stroke="#9aa3ad" stroke-width="3"/>
+          <rect x="100" y="106" width="312" height="110" rx="54" fill="url(#gloss)" opacity=".8"/>
+          <rect x="122" y="140" width="268" height="170" rx="18" fill="url(#lcd)" stroke="#6d7680" stroke-width="3"/>
+          <g transform="translate(160 172) skewX(-6)" fill="none" stroke-linecap="round" stroke-width="16">
+            <g stroke="#6cd0ff" opacity=".6" filter="url(#glow)">
+              <path d="M12 0H58M70 12V43M70 67V98M12 110H58M0 12V43M12 55H58"/>
+              <path d="M12 0H58M70 12V43M70 67V98M12 110H58M0 12V43M0 67V98M12 55H58" transform="translate(108 0)"/>
+            </g>
+            <g stroke="#c9efff">
+              <path d="M12 0H58M70 12V43M70 67V98M12 110H58M0 12V43M12 55H58"/>
+              <path d="M12 0H58M70 12V43M70 67V98M12 110H58M0 12V43M0 67V98M12 55H58" transform="translate(108 0)"/>
+            </g>
+          </g>
+          <text x="352" y="286" font-family="Lucida Grande, Helvetica, sans-serif" font-weight="700" font-size="32" fill="#6cd0ff" text-anchor="middle">%</text>
+          <rect x="122" y="140" width="268" height="70" rx="18" fill="url(#gloss)" opacity=".18"/>
+          <rect x="196" y="338" width="120" height="44" rx="22" fill="url(#pill)" stroke="#1a4fb0" stroke-width="2"/>
+          <rect x="206" y="341" width="100" height="18" rx="9" fill="url(#gloss)" opacity=".8"/>
+        </svg>
+      </figure>
+      <figure class="stage today">
+        <svg class="ico today c4" viewBox="0 0 1024 1024">
+          <g clip-path="url(#sq)">
+            <rect class="bg" width="1024" height="1024"/><rect width="1024" height="1024" fill="url(#sheen)"/>
+            <g filter="url(#glass)"><text class="a" x="512" y="628" text-anchor="middle" font-size="520" font-weight="800" letter-spacing="-18">98</text></g>
+            <text class="c" x="512" y="812" text-anchor="middle" font-size="118" font-weight="700">%SpO₂</text>
+          </g>
+        </svg>
+      </figure>
+    </div>
+    <dl class="notes">
+      <div><dt>Layers</dt><dd>Fill, the numerals as outlines, the label.</dd></div>
+      <div><dt>Watch for</dt><dd>Apple advises against text in icons. The label is lost below 64 pixels and would be dropped there.</dd></div>
+    </dl>
+  </section>
+
+  <!-- 5 -->
+  <section class="concept">
+    <header><span class="n">5</span><h2>Bedside Mac</h2><p>The Mac as the patient, its pulse on its own screen. The machine changes with the era: compact Mac, iMac G3, flat display.</p></header>
+    <div class="eras">
+      <figure class="stage classic"><svg class="ico" data-px="mac" viewBox="0 0 32 32"></svg></figure>
+      <figure class="stage aqua">
+        <svg class="ico" viewBox="0 0 512 512">
+          <ellipse cx="256" cy="446" rx="170" ry="16" fill="#000" opacity=".35" filter="url(#soft)"/>
+          <path d="M150 396H362L378 432H134Z" fill="#0a7d93"/>
+          <use href="#imac" fill="url(#bondi)" stroke="#06667a" stroke-width="3"/>
+          <g clip-path="url(#imacClip)">
+            <rect x="60" y="322" width="392" height="120" fill="#eaf6f7" opacity=".82"/>
+            <ellipse cx="256" cy="96" rx="170" ry="60" fill="url(#gloss)" opacity=".55"/>
+          </g>
+          <rect x="124" y="118" width="264" height="198" rx="40" fill="#e3f3f4" opacity=".7"/>
+          <rect x="142" y="134" width="228" height="166" rx="26" fill="url(#crt)" stroke="#06343e" stroke-width="3"/>
+          <g transform="translate(153 81) scale(.2)" fill="none" stroke-linecap="round" stroke-linejoin="round">
+            <use href="#pleth" stroke="#fff" stroke-width="50"/>
+          </g>
+          <rect x="150" y="140" width="212" height="60" rx="22" fill="url(#gloss)" opacity=".22"/>
+          <rect x="214" y="350" width="84" height="9" rx="4.5" fill="#0a7d93"/>
+        </svg>
+      </figure>
+      <figure class="stage today">
+        <svg class="ico today c5" viewBox="0 0 1024 1024">
+          <g clip-path="url(#sq)">
+            <rect class="bg" width="1024" height="1024"/><rect width="1024" height="1024" fill="url(#sheen)"/>
+            <g filter="url(#glass)">
+              <path class="b" d="M448 660H576L596 770H428Z"/>
+              <rect class="b" x="366" y="762" width="292" height="40" rx="20"/>
+              <rect class="b" x="196" y="236" width="632" height="428" rx="60"/>
+            </g>
+            <g filter="url(#glass)" transform="translate(205 159) scale(.6)"><use href="#pleth" class="as" stroke-width="64"/></g>
+          </g>
+        </svg>
+      </figure>
+    </div>
+    <dl class="notes">
+      <div><dt>Layers</dt><dd>Teal fill, the glass display and stand, the wave.</dd></div>
+      <div><dt>Watch for</dt><dd>It leans on Apple's hardware shapes, and the wave gets thin at 16 pixels.</dd></div>
+    </dl>
+  </section>
+</div>
+
+<script>
+// Classic icons are drawn pixel by pixel on a 32-pixel grid.
+const K = '#000', W = '#fff', G = '#ccc', M = '#888';
+const blank = () => Array.from({ length: 32 }, () => Array(32).fill(null));
+const px = (g, x, y, c) => { if (x >= 0 && x < 32 && y >= 0 && y < 32) g[y][x] = c; };
+const rect = (g, x, y, w, h, c) => { for (let j = y; j < y + h; j++) for (let i = x; i < x + w; i++) px(g, i, j, c); };
+function line(g, x0, y0, x1, y1, c) {
+  const dx = Math.abs(x1 - x0), dy = -Math.abs(y1 - y0), sx = x0 < x1 ? 1 : -1, sy = y0 < y1 ? 1 : -1;
+  for (let e = dx + dy; ;) {
+    px(g, x0, y0, c);
+    if (x0 === x1 && y0 === y1) return;
+    const e2 = 2 * e;
+    if (e2 >= dy) { e += dy; x0 += sx; }
+    if (e2 <= dx) { e += dx; y0 += sy; }
+  }
+}
+const poly = (g, pts, c) => pts.slice(1).forEach((p, i) => line(g, ...pts[i], ...p, c));
+function outline(g) {
+  const edge = [];
+  g.forEach((row, y) => row.forEach((c, x) => {
+    if (c && [[1, 0], [-1, 0], [0, 1], [0, -1]].some(([a, b]) => !(g[y + b] && g[y + b][x + a]))) edge.push([x, y]);
+  }));
+  edge.forEach(([x, y]) => { g[y][x] = K; });
+}
+const blit = (to, from) => from.forEach((row, y) => row.forEach((c, x) => { if (c) to[y][x] = c; }));
+// A raised Platinum box: black edge, lit top and left, shaded bottom and right.
+function bevel(g, x, y, w, h) {
+  rect(g, x, y, w, h, K); rect(g, x + 1, y + 1, w - 2, h - 2, G);
+  rect(g, x + 1, y + 1, w - 2, 1, W); rect(g, x + 1, y + 1, 1, h - 2, W);
+  rect(g, x + 1, y + h - 2, w - 2, 1, M); rect(g, x + w - 2, y + 1, 1, h - 2, M);
+}
+// A sunken field: black edge with a lit lip below and to the right.
+function well(g, x, y, w, h, c) {
+  rect(g, x + 1, y + 1, w, h, W); rect(g, x, y, w, h, K); rect(g, x + 1, y + 1, w - 2, h - 2, c);
+}
+function ball(cx, cy, r) {
+  const g = blank();
+  for (let y = 0; y < 32; y++) for (let x = 0; x < 32; x++) {
+    if (Math.hypot(x + .5 - cx, y + .5 - cy) > r) continue;
+    const lit = Math.hypot(x + .5 - (cx - 2.5), y + .5 - (cy - 2.5));
+    g[y][x] = lit < 1.6 ? W : lit < 4.2 ? '#ff6666' : lit > r + .6 ? '#990000' : '#dd0000';
+  }
+  outline(g);
+  return g;
+}
+function glyph(g, x, y, rows, c) {
+  rows.forEach((row, j) => [...row].forEach((ch, i) => { if (ch === '#') px(g, x + i, y + j, c); }));
+}
+const WAVE = [[0, 7], [3, 7], [5, 0], [7, 5], [8, 4], [10, 7], [13, 7], [15, 0], [17, 5], [18, 4], [19, 7]];
+
+const PIXELS = {
+  scope(g) {
+    bevel(g, 2, 4, 28, 24);
+    well(g, 5, 7, 22, 14, '#002a10');
+    poly(g, WAVE.map(([x, y]) => [x + 6, y + 10]), '#33ff66');
+    rect(g, 6, 22, 6, 4, K); rect(g, 7, 23, 4, 2, '#eee');
+    rect(g, 13, 22, 6, 4, K); rect(g, 14, 23, 4, 2, '#eee');
+    rect(g, 23, 22, 4, 4, K); rect(g, 24, 23, 2, 2, '#dd0000');
+  },
+  drop(g) {
+    const half = y => y <= 19 ? Math.max(1, Math.round((y - 3) * 9 / 16)) : Math.round(Math.sqrt(90.25 - (y - 19) ** 2));
+    for (let y = 3; y <= 28; y++) rect(g, 16 - half(y), y, 2 * half(y), 1, '#dd0000');
+    for (let y = 12; y <= 27; y++) px(g, 14 + half(y), y, '#990000');
+    rect(g, 12, 27, 8, 1, '#990000');
+    outline(g);
+    for (let y = 15; y <= 22; y++) px(g, 18 - half(y), y, W);
+    for (let y = 17; y <= 20; y++) px(g, 19 - half(y), y, '#ff6666');
+  },
+  balls(g) {
+    blit(g, ball(12, 12, 8));
+    blit(g, ball(20, 20, 8));
+  },
+  readout(g) {
+    bevel(g, 2, 6, 28, 20);
+    well(g, 5, 9, 22, 14, W);
+    glyph(g, 7, 11, ['.####.', '##..##', '##..##', '##..##', '.#####', '....##', '....##', '....##', '...##.', '.###..'], K);
+    glyph(g, 14, 11, ['.####.', '##..##', '##..##', '##..##', '.####.', '##..##', '##..##', '##..##', '##..##', '.####.'], K);
+    glyph(g, 21, 15, ['#...#', '...#.', '..#..', '.#...', '#...#'], '#dd0000');
+  },
+  mac(g) {
+    rect(g, 8, 26, 16, 3, K); rect(g, 9, 26, 14, 2, '#999');
+    bevel(g, 6, 2, 20, 25);
+    well(g, 9, 5, 14, 11, '#6666cc');
+    poly(g, [[10, 12], [12, 12], [13, 9], [14, 12], [15, 11], [16, 12], [18, 12], [19, 9], [20, 12], [21, 12]], W);
+    rect(g, 7, 18, 18, 1, M);
+    rect(g, 16, 21, 7, 1, K); rect(g, 16, 22, 7, 1, W);
+    px(g, 9, 21, '#dd0000'); px(g, 10, 21, '#33aa33');
+  },
+};
+
+document.querySelectorAll('svg[data-px]').forEach(svg => {
+  const g = blank();
+  PIXELS[svg.dataset.px](g);
+  let out = '';
+  g.forEach((row, y) => {
+    for (let x = 0; x < 32;) {
+      let end = x + 1;
+      while (end < 32 && row[end] === row[x]) end++;
+      if (row[x]) out += `<rect x="${x}" y="${y}" width="${end - x}" height="1" fill="${row[x]}"/>`;
+      x = end;
+    }
+  });
+  svg.setAttribute('shape-rendering', 'crispEdges');
+  svg.innerHTML = out;
+});
+
+// Under each drawing, the same icon at 32 points, where it has to survive in a Dock or a list.
+const ERA = { classic: 'Classic', aqua: 'Aqua', today: 'Today' };
+document.querySelectorAll('.stage').forEach(stage => {
+  const foot = document.createElement('figcaption');
+  foot.className = 'foot';
+  foot.innerHTML = `<b>${ERA[stage.classList[1]]}</b>`;
+  foot.append(stage.querySelector('.ico').cloneNode(true));
+  stage.append(foot);
+});
+
+const root = document.getElementById('root');
+document.querySelectorAll('.seg button').forEach(button => button.addEventListener('click', () => {
+  root.dataset.mode = button.dataset.set;
+  document.querySelectorAll('.seg button').forEach(b => b.setAttribute('aria-pressed', b === button));
+}));
+</script>
+</body>
+</html>

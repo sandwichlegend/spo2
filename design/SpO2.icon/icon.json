@@ -1,0 +1,80 @@
+{
+  "fill": {
+    "linear-gradient": [
+      "srgb:0.06667,0.13333,0.17255,1.00000",
+      "srgb:0.01569,0.03922,0.05490,1.00000"
+    ],
+    "orientation": {
+      "start": {
+        "x": 0.5,
+        "y": 0
+      },
+      "stop": {
+        "x": 0.5,
+        "y": 1
+      }
+    }
+  },
+  "groups": [
+    {
+      "name": "Point",
+      "layers": [
+        {
+          "image-name": "point.svg",
+          "name": "Point",
+          "glass": true
+        }
+      ],
+      "shadow": {
+        "kind": "neutral",
+        "opacity": 0.5
+      },
+      "translucency": {
+        "enabled": false,
+        "value": 0
+      },
+      "specular": true
+    },
+    {
+      "name": "Trace",
+      "layers": [
+        {
+          "image-name": "trace.svg",
+          "name": "Trace",
+          "glass": true
+        }
+      ],
+      "shadow": {
+        "kind": "neutral",
+        "opacity": 0.5
+      },
+      "translucency": {
+        "enabled": false,
+        "value": 0
+      },
+      "specular": true
+    },
+    {
+      "name": "Halo",
+      "layers": [
+        {
+          "image-name": "halo.svg",
+          "name": "Halo",
+          "glass": false
+        }
+      ],
+      "shadow": {
+        "kind": "none",
+        "opacity": 0.5
+      },
+      "translucency": {
+        "enabled": false,
+        "value": 0
+      },
+      "specular": false
+    }
+  ],
+  "supported-platforms": {
+    "squares": "shared"
+  }
+}

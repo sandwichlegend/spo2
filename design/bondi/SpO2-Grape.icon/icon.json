@@ -1,0 +1,114 @@
+{
+  "fill": {
+    "linear-gradient": [
+      "srgb:0.61580,0.48796,0.79736,1.00000",
+      "srgb:0.33930,0.19266,0.54756,1.00000"
+    ],
+    "orientation": {
+      "start": {
+        "x": 0.5,
+        "y": 0
+      },
+      "stop": {
+        "x": 0.5,
+        "y": 1
+      }
+    }
+  },
+  "groups": [
+    {
+      "name": "Trace",
+      "layers": [
+        {
+          "image-name": "point.svg",
+          "name": "point",
+          "glass": true
+        },
+        {
+          "image-name": "trace.svg",
+          "name": "trace",
+          "glass": true
+        }
+      ],
+      "shadow": {
+        "kind": "neutral",
+        "opacity": 0.5
+      },
+      "translucency": {
+        "enabled": false,
+        "value": 0
+      },
+      "specular": true
+    },
+    {
+      "name": "Screen",
+      "layers": [
+        {
+          "image-name": "halo.svg",
+          "name": "halo",
+          "glass": false
+        },
+        {
+          "image-name": "glass.svg",
+          "name": "glass",
+          "glass": false
+        },
+        {
+          "image-name": "tube.svg",
+          "name": "tube",
+          "glass": false
+        }
+      ],
+      "shadow": {
+        "kind": "none",
+        "opacity": 0.5
+      },
+      "translucency": {
+        "enabled": false,
+        "value": 0
+      },
+      "specular": false
+    },
+    {
+      "name": "Bezel",
+      "layers": [
+        {
+          "image-name": "bezel.svg",
+          "name": "bezel",
+          "glass": true
+        }
+      ],
+      "shadow": {
+        "kind": "neutral",
+        "opacity": 0.5
+      },
+      "translucency": {
+        "enabled": true,
+        "value": 0.3
+      },
+      "specular": true
+    },
+    {
+      "name": "Plastic",
+      "layers": [
+        {
+          "image-name": "ribs.svg",
+          "name": "ribs",
+          "glass": false
+        }
+      ],
+      "shadow": {
+        "kind": "none",
+        "opacity": 0.5
+      },
+      "translucency": {
+        "enabled": false,
+        "value": 0
+      },
+      "specular": false
+    }
+  ],
+  "supported-platforms": {
+    "squares": "shared"
+  }
+}

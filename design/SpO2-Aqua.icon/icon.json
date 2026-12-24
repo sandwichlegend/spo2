@@ -1,0 +1,109 @@
+{
+  "fill": {
+    "linear-gradient": [
+      "srgb:0.07059,0.20000,0.25098,1.00000",
+      "srgb:0.01176,0.03529,0.05098,1.00000"
+    ],
+    "orientation": {
+      "start": {
+        "x": 0.5,
+        "y": 0
+      },
+      "stop": {
+        "x": 0.5,
+        "y": 1
+      }
+    }
+  },
+  "groups": [
+    {
+      "name": "Glass",
+      "layers": [
+        {
+          "image-name": "rim.svg",
+          "name": "rim",
+          "glass": false
+        },
+        {
+          "image-name": "gloss.svg",
+          "name": "gloss",
+          "glass": false
+        }
+      ],
+      "shadow": {
+        "kind": "none",
+        "opacity": 0.5
+      },
+      "translucency": {
+        "enabled": false,
+        "value": 0
+      },
+      "specular": false
+    },
+    {
+      "name": "Point",
+      "layers": [
+        {
+          "image-name": "point.svg",
+          "name": "point",
+          "glass": false
+        }
+      ],
+      "shadow": {
+        "kind": "none",
+        "opacity": 0.5
+      },
+      "translucency": {
+        "enabled": false,
+        "value": 0
+      },
+      "specular": false
+    },
+    {
+      "name": "Trace",
+      "layers": [
+        {
+          "image-name": "trace.svg",
+          "name": "trace",
+          "glass": false
+        },
+        {
+          "image-name": "glow.svg",
+          "name": "glow",
+          "glass": false
+        }
+      ],
+      "shadow": {
+        "kind": "none",
+        "opacity": 0.5
+      },
+      "translucency": {
+        "enabled": false,
+        "value": 0
+      },
+      "specular": false
+    },
+    {
+      "name": "Grid",
+      "layers": [
+        {
+          "image-name": "grid.svg",
+          "name": "grid",
+          "glass": false
+        }
+      ],
+      "shadow": {
+        "kind": "none",
+        "opacity": 0.5
+      },
+      "translucency": {
+        "enabled": false,
+        "value": 0
+      },
+      "specular": false
+    }
+  ],
+  "supported-platforms": {
+    "squares": "shared"
+  }
+}

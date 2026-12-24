@@ -1,0 +1,337 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>SpO2 icon tiles</title>
+<style>
+  :root {
+    --page-card: var(--card, #fff); --ink: var(--foreground, #1d1d1f); --dim: var(--muted-foreground, #6e6e73);
+    --line: var(--border, rgba(0,0,0,.12)); --font: var(--font-sans, -apple-system, BlinkMacSystemFont, "Helvetica Neue", sans-serif);
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; color: var(--ink); font: 14px/1.45 var(--font); }
+  #root { max-width: 980px; margin: 0 auto; }
+  .lede { color: var(--dim); max-width: 68ch; margin: 0 0 14px; }
+  .bar { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; margin-bottom: 14px; }
+  .bar span { color: var(--dim); }
+  .seg { display: inline-flex; border: 1px solid var(--line); border-radius: 8px; overflow: hidden; background: var(--page-card); }
+  .seg button { font: inherit; color: var(--ink); background: none; border: 0; padding: 5px 14px; cursor: pointer; }
+  .seg button + button { border-left: 1px solid var(--line); }
+  .seg button[aria-pressed=true] { background: #257de0; color: #fff; }
+
+  .ico { display: block; width: 120px; height: 120px; filter: drop-shadow(0 3px 5px rgba(0,0,0,.28)); }
+
+  .desk { border-radius: var(--radius, 14px); padding: 16px; margin-bottom: 16px; display: grid; grid-template-columns: repeat(3, 1fr); gap: 12px;
+    background: linear-gradient(135deg, #3f6fd8, #9a5bd0 55%, #e58a6a); }
+  .dock { display: grid; justify-items: center; gap: 8px; color: #fff; font-size: 12px; font-weight: 600; text-shadow: 0 1px 2px rgba(0,0,0,.4); }
+  .shelf { display: flex; gap: 8px; padding: 8px; border-radius: 20px; background: rgba(255,255,255,.28); border: 1px solid rgba(255,255,255,.45);
+    box-shadow: 0 8px 20px rgba(0,0,0,.25); backdrop-filter: blur(12px); }
+  .shelf .ico { width: 52px; height: 52px; }
+
+  .concept { background: var(--page-card); border: 1px solid var(--line); border-radius: var(--radius, 14px); padding: 16px; margin-bottom: 16px; }
+  .concept header { display: flex; align-items: baseline; gap: 10px; flex-wrap: wrap; margin-bottom: 12px; }
+  .concept h2 { font-size: 18px; margin: 0; }
+  .concept header p { margin: 0; color: var(--dim); flex: 1 1 320px; }
+  .eras { display: grid; grid-template-columns: repeat(3, 1fr); gap: 12px; }
+  .stage { margin: 0; border-radius: 10px; padding: 18px 10px 10px; display: grid; justify-items: center; gap: 14px; color: #333;
+    background: linear-gradient(135deg, #dbe6f7, #f3e4ee); }
+  [data-mode=dark] .stage { background: linear-gradient(135deg, #1c2233, #2d1f2b); color: #ddd; }
+  .foot { display: flex; align-items: flex-end; gap: 10px; width: 100%; font-size: 12px; }
+  .foot b { font-weight: 600; margin-right: auto; }
+  .foot .ico { filter: none; }
+  .s64 { width: 64px; height: 64px; } .s32 { width: 32px; height: 32px; } .s16 { width: 16px; height: 16px; }
+  @media (max-width: 640px) { .eras, .desk { grid-template-columns: 1fr; } }
+
+  /* Today: each layer takes its colour from the concept, so one drawing serves all three appearances. */
+  .today .bg { fill: var(--bg); }
+  .today .a { fill: var(--a); }
+  .today .b { fill: var(--b); }
+  .today .as { stroke: var(--a); fill: none; stroke-linecap: round; stroke-linejoin: round; }
+  .c1 { --bg: #101612; --a: #8fd694; --b: rgba(143,214,148,.38); }
+  .c2 { --bg: #e8243c; --a: #fff; --b: rgba(255,255,255,.32); }
+  .c3 { --bg: #f2f3f6; --a: rgba(232,36,60,.8); }
+  [data-mode=dark] .c1 { --bg: #060907; }
+  [data-mode=dark] .c2 { --bg: #3b0b14; --a: #ff6673; --b: rgba(255,102,115,.3); }
+  [data-mode=dark] .c3 { --bg: #17191e; --a: rgba(255,92,108,.78); }
+  [data-mode=mono] .today { --bg: #70757d; --a: #fff; --b: rgba(255,255,255,.4); }
+  [data-mode=mono] .today.c3 { --a: rgba(255,255,255,.6); }
+</style>
+</head>
+<body>
+
+<svg width="0" height="0" style="position:absolute" aria-hidden="true">
+  <defs>
+    <!-- Every drawing is 1024 units, Icon Composer's canvas, cut to the shape macOS enforces -->
+    <clipPath id="sq"><rect width="1024" height="1024" rx="230"/></clipPath>
+    <linearGradient id="sheen" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#fff" stop-opacity=".2"/>
+      <stop offset=".6" stop-color="#fff" stop-opacity="0"/>
+      <stop offset="1" stop-color="#000" stop-opacity=".18"/>
+    </linearGradient>
+    <!-- Stands in for Liquid Glass: a soft shadow below and a lit rim on top -->
+    <filter id="glass" filterUnits="userSpaceOnUse" x="0" y="0" width="1024" height="1024" color-interpolation-filters="sRGB">
+      <feGaussianBlur in="SourceAlpha" stdDeviation="16"/>
+      <feOffset dy="14"/>
+      <feComponentTransfer result="shadow"><feFuncA type="linear" slope=".3"/></feComponentTransfer>
+      <feOffset in="SourceAlpha" dy="8" result="down"/>
+      <feComposite in="SourceAlpha" in2="down" operator="out" result="rim"/>
+      <feFlood flood-color="#fff" flood-opacity=".7"/>
+      <feComposite in2="rim" operator="in" result="light"/>
+      <feMerge><feMergeNode in="shadow"/><feMergeNode in="SourceGraphic"/><feMergeNode in="light"/></feMerge>
+    </filter>
+    <linearGradient id="fadeG" gradientUnits="userSpaceOnUse" x1="0" y1="330" x2="0" y2="760">
+      <stop offset="0" stop-color="#fff"/><stop offset="1" stop-color="#000"/>
+    </linearGradient>
+    <mask id="fade" maskUnits="userSpaceOnUse" x="0" y="0" width="1024" height="1024"><rect width="1024" height="1024" fill="url(#fadeG)"/></mask>
+    <path id="pleth" d="M112 640C160 640 180 330 232 330C280 330 290 520 340 520C365 520 375 492 400 492C450 492 470 640 512 640C560 640 580 330 632 330C680 330 690 520 740 520C765 520 775 492 800 492C850 492 870 640 912 640"/>
+    <path id="plethArea" d="M112 640C160 640 180 330 232 330C280 330 290 520 340 520C365 520 375 492 400 492C450 492 470 640 512 640C560 640 580 330 632 330C680 330 690 520 740 520C765 520 775 492 800 492C850 492 870 640 912 640V760H112Z"/>
+    <path id="drop" d="M512 170C512 170 760 450 760 620A248 248 0 0 1 264 620C264 450 512 170 512 170Z"/>
+    <clipPath id="dropClip"><use href="#drop"/></clipPath>
+
+    <!-- Aqua -->
+    <filter id="soft" x="-50%" y="-200%" width="200%" height="500%"><feGaussianBlur stdDeviation="9"/></filter>
+    <filter id="glow" x="-20%" y="-50%" width="140%" height="200%"><feGaussianBlur stdDeviation="7"/></filter>
+    <filter id="glowBig" filterUnits="userSpaceOnUse" x="0" y="0" width="1024" height="1024"><feGaussianBlur stdDeviation="20"/></filter>
+    <linearGradient id="gloss" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#fff" stop-opacity=".9"/><stop offset="1" stop-color="#fff" stop-opacity=".05"/>
+    </linearGradient>
+    <radialGradient id="gel" cx=".4" cy=".68" r=".75">
+      <stop offset="0" stop-color="#ff7d6e"/><stop offset=".45" stop-color="#e3182a"/><stop offset="1" stop-color="#7d000f"/>
+    </radialGradient>
+    <g id="orb">
+      <circle r="122" fill="url(#gel)"/>
+      <ellipse cy="74" rx="70" ry="30" fill="#ffb3a6" opacity=".55" filter="url(#glow)"/>
+      <ellipse cy="-58" rx="78" ry="50" fill="url(#gloss)"/>
+    </g>
+    <linearGradient id="chrome" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#fdfdfe"/><stop offset=".5" stop-color="#9aa3ad"/><stop offset="1" stop-color="#eef1f4"/>
+    </linearGradient>
+    <radialGradient id="tube" cx=".5" cy=".45" r=".7">
+      <stop offset="0" stop-color="#16381f"/><stop offset="1" stop-color="#040906"/>
+    </radialGradient>
+    <pattern id="pin" width="1024" height="28" patternUnits="userSpaceOnUse">
+      <rect width="1024" height="28" fill="#f8fafc"/><rect width="1024" height="14" fill="#e6ebf2"/>
+    </pattern>
+    <linearGradient id="aquaTint" x1="0" y1="0" x2="0" y2="1">
+      <stop offset=".35" stop-color="#7db8f2" stop-opacity="0"/><stop offset="1" stop-color="#7db8f2" stop-opacity=".6"/>
+    </linearGradient>
+    <!-- The white pinstripe tile the two Aqua objects sit on -->
+    <g id="aquaTile">
+      <rect width="1024" height="1024" fill="url(#pin)"/>
+      <rect width="1024" height="1024" fill="url(#aquaTint)"/>
+      <rect x="10" y="10" width="1004" height="1004" rx="220" fill="none" stroke="url(#chrome)" stroke-width="20"/>
+    </g>
+    <!-- The raised Platinum tile: lit top and left, shaded bottom and right -->
+    <g id="platinum">
+      <rect width="1024" height="1024" fill="#fff"/>
+      <rect x="28" y="28" width="1024" height="1024" rx="230" fill="#888"/>
+      <rect x="28" y="28" width="968" height="968" rx="202" fill="#ddd"/>
+    </g>
+  </defs>
+</svg>
+
+<div id="root" data-mode="default">
+  <p class="lede">The same three ideas, redrawn to fill the tile. Nothing sits outside the rounded square now, so the Classic and Aqua versions keep their era in the surface and the drawing style instead of the silhouette.</p>
+  <div class="bar">
+    <span>Today's appearance</span>
+    <div class="seg" role="group" aria-label="Appearance">
+      <button aria-pressed="true" data-set="default">Default</button><button aria-pressed="false" data-set="dark">Dark</button><button aria-pressed="false" data-set="mono">Mono</button>
+    </div>
+  </div>
+
+  <div class="desk">
+    <div class="dock"><div class="shelf" data-dock="classic"></div>Classic set</div>
+    <div class="dock"><div class="shelf" data-dock="aqua"></div>Aqua set</div>
+    <div class="dock"><div class="shelf" data-dock="today"></div>Today set</div>
+  </div>
+
+  <section class="concept">
+    <header><h2>Pleth</h2><p>The tile becomes the screen. Classic keeps a Platinum frame around it, Aqua turns it into a glass tube with a chrome rim.</p></header>
+    <div class="eras">
+      <figure class="stage" data-era="classic">
+        <svg class="ico" viewBox="0 0 1024 1024"><g clip-path="url(#sq)">
+          <use href="#platinum"/>
+          <g data-px="screen" transform="translate(96 96) scale(26)" shape-rendering="crispEdges"></g>
+        </g></svg>
+      </figure>
+      <figure class="stage" data-era="aqua">
+        <svg class="ico" viewBox="0 0 1024 1024"><g clip-path="url(#sq)">
+          <rect width="1024" height="1024" fill="url(#tube)"/>
+          <path d="M0 256H1024M0 512H1024M0 768H1024M256 0V1024M512 0V1024M768 0V1024" stroke="#3ddc61" stroke-opacity=".16" stroke-width="5"/>
+          <g fill="none" stroke-linecap="round" stroke-linejoin="round">
+            <use href="#pleth" stroke="#3dff6a" stroke-width="110" opacity=".5" filter="url(#glowBig)"/>
+            <use href="#pleth" stroke="#b6ffc2" stroke-width="46"/>
+          </g>
+          <ellipse cx="512" cy="60" rx="720" ry="400" fill="url(#gloss)" opacity=".32"/>
+          <rect x="16" y="16" width="992" height="992" rx="214" fill="none" stroke="url(#chrome)" stroke-width="32"/>
+        </g></svg>
+      </figure>
+      <figure class="stage" data-era="today">
+        <svg class="ico today c1" viewBox="0 0 1024 1024"><g clip-path="url(#sq)">
+          <rect class="bg" width="1024" height="1024"/><rect width="1024" height="1024" fill="url(#sheen)"/>
+          <use href="#plethArea" class="b" mask="url(#fade)"/>
+          <g filter="url(#glass)"><use href="#pleth" class="as" stroke-width="46"/></g>
+        </g></svg>
+      </figure>
+    </div>
+  </section>
+
+  <section class="concept">
+    <header><h2>Droplet</h2><p>The drop keeps its shape in all three. Classic puts the pixel drop on Platinum, Aqua puts the gel drop on pinstripes.</p></header>
+    <div class="eras">
+      <figure class="stage" data-era="classic">
+        <svg class="ico" viewBox="0 0 1024 1024"><g clip-path="url(#sq)">
+          <use href="#platinum"/>
+          <g data-px="drop" transform="translate(96 96) scale(26)" shape-rendering="crispEdges"></g>
+        </g></svg>
+      </figure>
+      <figure class="stage" data-era="aqua">
+        <svg class="ico" viewBox="0 0 1024 1024"><g clip-path="url(#sq)">
+          <use href="#aquaTile"/>
+          <g transform="translate(64 50) scale(1.75)">
+            <ellipse cx="256" cy="462" rx="120" ry="16" fill="#000" opacity=".35" filter="url(#soft)"/>
+            <g transform="scale(.5)"><use href="#drop" fill="url(#gel)" stroke="#6b000c" stroke-width="4"/></g>
+            <ellipse cx="256" cy="378" rx="78" ry="34" fill="#ffb3a6" opacity=".6" filter="url(#glow)"/>
+            <ellipse cx="214" cy="250" rx="30" ry="84" fill="url(#gloss)" transform="rotate(24 214 250)"/>
+          </g>
+        </g></svg>
+      </figure>
+      <figure class="stage" data-era="today">
+        <svg class="ico today c2" viewBox="0 0 1024 1024"><g clip-path="url(#sq)">
+          <rect class="bg" width="1024" height="1024"/><rect width="1024" height="1024" fill="url(#sheen)"/>
+          <g filter="url(#glass)"><use href="#drop" class="b"/></g>
+          <g filter="url(#glass)"><path class="a" clip-path="url(#dropClip)" d="M200 500Q356 440 512 500T824 500V900H200Z"/></g>
+        </g></svg>
+      </figure>
+    </div>
+  </section>
+
+  <section class="concept">
+    <header><h2>O₂</h2><p>Two atoms on the diagonal, corner to corner. The pair fills a square tile better than either of the other two.</p></header>
+    <div class="eras">
+      <figure class="stage" data-era="classic">
+        <svg class="ico" viewBox="0 0 1024 1024"><g clip-path="url(#sq)">
+          <use href="#platinum"/>
+          <g data-px="balls" transform="translate(96 96) scale(26)" shape-rendering="crispEdges"></g>
+        </g></svg>
+      </figure>
+      <figure class="stage" data-era="aqua">
+        <svg class="ico" viewBox="0 0 1024 1024"><g clip-path="url(#sq)">
+          <use href="#aquaTile"/>
+          <g transform="translate(64 60) scale(1.75)">
+            <ellipse cx="270" cy="462" rx="150" ry="16" fill="#000" opacity=".35" filter="url(#soft)"/>
+            <use href="#orb" transform="translate(196 190)"/>
+            <use href="#orb" transform="translate(316 306)"/>
+          </g>
+        </g></svg>
+      </figure>
+      <figure class="stage" data-era="today">
+        <svg class="ico today c3" viewBox="0 0 1024 1024"><g clip-path="url(#sq)">
+          <rect class="bg" width="1024" height="1024"/><rect width="1024" height="1024" fill="url(#sheen)"/>
+          <g filter="url(#glass)"><circle class="a" cx="404" cy="414" r="252"/></g>
+          <g filter="url(#glass)"><circle class="a" cx="620" cy="610" r="252"/></g>
+        </g></svg>
+      </figure>
+    </div>
+  </section>
+</div>
+
+<script>
+// Classic drawings are placed pixel by pixel on a 32-pixel grid.
+const K = '#000', W = '#fff';
+const blank = () => Array.from({ length: 32 }, () => Array(32).fill(null));
+const px = (g, x, y, c) => { if (x >= 0 && x < 32 && y >= 0 && y < 32) g[y][x] = c; };
+const rect = (g, x, y, w, h, c) => { for (let j = y; j < y + h; j++) for (let i = x; i < x + w; i++) px(g, i, j, c); };
+function line(g, x0, y0, x1, y1, c) {
+  const dx = Math.abs(x1 - x0), dy = -Math.abs(y1 - y0), sx = x0 < x1 ? 1 : -1, sy = y0 < y1 ? 1 : -1;
+  for (let e = dx + dy; ;) {
+    px(g, x0, y0, c);
+    if (x0 === x1 && y0 === y1) return;
+    const e2 = 2 * e;
+    if (e2 >= dy) { e += dy; x0 += sx; }
+    if (e2 <= dx) { e += dx; y0 += sy; }
+  }
+}
+const poly = (g, pts, c) => pts.slice(1).forEach((p, i) => line(g, ...pts[i], ...p, c));
+function outline(g) {
+  const edge = [];
+  g.forEach((row, y) => row.forEach((c, x) => {
+    if (c && [[1, 0], [-1, 0], [0, 1], [0, -1]].some(([a, b]) => !(g[y + b] && g[y + b][x + a]))) edge.push([x, y]);
+  }));
+  edge.forEach(([x, y]) => { g[y][x] = K; });
+}
+const blit = (to, from) => from.forEach((row, y) => row.forEach((c, x) => { if (c) to[y][x] = c; }));
+function ball(cx, cy, r) {
+  const g = blank();
+  for (let y = 0; y < 32; y++) for (let x = 0; x < 32; x++) {
+    if (Math.hypot(x + .5 - cx, y + .5 - cy) > r) continue;
+    const lit = Math.hypot(x + .5 - (cx - 2.5), y + .5 - (cy - 2.5));
+    g[y][x] = lit < 1.6 ? W : lit < 4.2 ? '#ff6666' : lit > r + .6 ? '#990000' : '#dd0000';
+  }
+  outline(g);
+  return g;
+}
+const WAVE = [[0, 9], [3, 9], [6, 0], [9, 6], [10, 5], [12, 9], [15, 9], [18, 0], [21, 6], [22, 5], [23, 9]];
+
+const PIXELS = {
+  // A sunken screen: black edge, a lit lip below and to the right, a wave two pixels thick.
+  screen(g) {
+    rect(g, 3, 5, 27, 23, W); rect(g, 2, 4, 27, 23, K); rect(g, 3, 5, 25, 21, '#002a10');
+    for (let y = 9; y < 26; y += 4) for (let x = 7; x < 28; x += 4) px(g, x, y, '#0a6a30');
+    [0, 1].forEach(d => poly(g, WAVE.map(([x, y]) => [x + 4, y + 10 + d]), '#33ff66'));
+  },
+  drop(g) {
+    const half = y => y <= 19 ? Math.max(1, Math.round((y - 3) * 9 / 16)) : Math.round(Math.sqrt(90.25 - (y - 19) ** 2));
+    for (let y = 3; y <= 28; y++) rect(g, 16 - half(y), y, 2 * half(y), 1, '#dd0000');
+    for (let y = 12; y <= 27; y++) px(g, 14 + half(y), y, '#990000');
+    rect(g, 12, 27, 8, 1, '#990000');
+    outline(g);
+    for (let y = 15; y <= 22; y++) px(g, 18 - half(y), y, W);
+    for (let y = 17; y <= 20; y++) px(g, 19 - half(y), y, '#ff6666');
+  },
+  balls(g) {
+    blit(g, ball(12, 12, 8));
+    blit(g, ball(20, 20, 8));
+  },
+};
+
+document.querySelectorAll('[data-px]').forEach(group => {
+  const g = blank();
+  PIXELS[group.dataset.px](g);
+  let out = '';
+  g.forEach((row, y) => {
+    for (let x = 0; x < 32;) {
+      let end = x + 1;
+      while (end < 32 && row[end] === row[x]) end++;
+      if (row[x]) out += `<rect x="${x}" y="${y}" width="${end - x}" height="1" fill="${row[x]}"/>`;
+      x = end;
+    }
+  });
+  group.innerHTML = out;
+});
+
+// Under each tile, the same drawing at 64, 32 and 16 points. Each one also goes into its era's Dock.
+const ERA = { classic: 'Classic', aqua: 'Aqua', today: 'Today' };
+document.querySelectorAll('.stage').forEach(stage => {
+  const icon = stage.querySelector('.ico');
+  const foot = document.createElement('figcaption');
+  foot.className = 'foot';
+  foot.innerHTML = `<b>${ERA[stage.dataset.era]}</b>`;
+  ['s64', 's32', 's16'].forEach(size => {
+    const small = icon.cloneNode(true);
+    small.classList.add(size);
+    foot.append(small);
+  });
+  stage.append(foot);
+  document.querySelector(`[data-dock=${stage.dataset.era}]`).append(icon.cloneNode(true));
+});
+
+const root = document.getElementById('root');
+document.querySelectorAll('.seg button').forEach(button => button.addEventListener('click', () => {
+  root.dataset.mode = button.dataset.set;
+  document.querySelectorAll('.seg button').forEach(b => b.setAttribute('aria-pressed', b === button));
+}));
+</script>
+</body>
+</html>
