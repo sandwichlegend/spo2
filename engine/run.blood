@@ -46,7 +46,7 @@ pub struct Left {
     pub name: str
 }
 
-/// The whole Mac meanwhile.
+/// The whole computer meanwhile, whichever system it runs.
 @derive(std.Json)
 pub struct Mac {
     pub cores: u64
@@ -319,7 +319,7 @@ priv fn measure(options: RunOptions, mut st: State) -> Cost needs { std.sys.Host
         .None
     }
     let peak_memory: Option<u64> = if tree.peak > 0 { .Some(std.num.max(tree.peak, largest)) } else { .None }
-    let cpu_joules: Option<f64> = if seen_raw is .Some(s) && s >= 0.5 { round_opt(tree.joules(), 2) } else { .None }
+    let cpu_joules: Option<f64> = if knows_process_energy() && seen_raw is .Some(s) && s >= 0.5 { round_opt(tree.joules(), 2) } else { .None }
     let seen_rounded: Option<f64> = if seen_raw is .Some(s) { round_opt(s, 2) } else { .None }
     let mac_joules: Option<f64> = if measured && wall >= STEADY_SECS { round_opt(mac.joules / mac.secs * wall, 1) } else { .None }
     let other_cores: Option<f64> = if measured {
@@ -412,7 +412,9 @@ priv fn tell(title: str, cost: Cost) needs { std.sys.Stdio } {
     } else {
         std.sys.Stdio.eprintln("spo2: memory  largest process $largest · too short to add them up")
     }
-    if cost.cpu_joules is .Some(v) {
+    if !knows_process_energy() {
+        // Linux has no such figure, so there is nothing to say.
+    } else if cost.cpu_joules is .Some(v) {
         if cost.seen is .Some(s) && s < 0.95 {
             std.sys.Stdio.eprintln("spo2: energy  at least ${format_joules(v)} of CPU energy, from the ${engine.words.fixed(s * 100.0, 0)}% of its CPU time that was sampled")
         } else {
@@ -433,15 +435,15 @@ priv fn tell(title: str, cost: Cost) needs { std.sys.Stdio } {
             whole.push("CPU at ${engine.words.degrees(a.to_f32())}, ${engine.words.degrees(b.to_f32())} at most")
         }
         if !whole.is_empty() {
-            std.sys.Stdio.eprintln("spo2: mac     ${std.text.join(whole, " · ")}")
+            std.sys.Stdio.eprintln("spo2: ${if std.os.target() is .MacOs { "mac     " } else { "machine " }}${std.text.join(whole, " · ")}")
         }
         let who: str = if mac.other_top is .Some(top) { " (most: $top)" } else { "" }
         std.sys.Stdio.eprintln("spo2: others  ${engine.words.fixed(others, 1)} cores busy with other work$who")
     }
     if mac.memory_was_short {
-        std.sys.Stdio.eprintln("spo2: warning: the Mac ran short of memory, so times aren't typical")
+        std.sys.Stdio.eprintln("spo2: warning: the ${computer()} ran short of memory, so times aren't typical")
     } else if cost.noisy() {
-        std.sys.Stdio.eprintln("spo2: warning: other work took over 15% of the Mac, so times aren't typical")
+        std.sys.Stdio.eprintln("spo2: warning: other work took over 15% of the ${computer()}, so times aren't typical")
     }
     if !cost.still_running.is_empty() {
         let names: Vec<str> = []

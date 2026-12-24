@@ -115,7 +115,10 @@ priv fn build_busiest(shown: [Minute]) -> Vec<BusiestCount> {
     out
 }
 
-pub fn history_cmd(args: Vec<str>) -> u8 needs { std.sys.Host, Machine } fails { Failure } {
+pub fn history_cmd(args: Vec<str>) -> u8 needs { std.sys.Host, std.os.Libc, Machine } fails { Failure } {
+    if args.len() > 0 && (args[0] == "on" || args[0] == "off") {
+        return history_switch(args[0] == "on", args.slice(1, args.len()))?
+    }
     let since_ns: u64 = 3_600_000_000_000
     let show_minutes = false
     let as_json = false
@@ -135,7 +138,8 @@ pub fn history_cmd(args: Vec<str>) -> u8 needs { std.sys.Host, Machine } fails {
     let home = home_dir()
     let settings = load_settings(config_path(home))
     if !settings.save_history {
-        fail Failure.nothing("SpO2 isn't saving history. Ask the user to switch it on in SpO2, under General.")
+        let how: str = if std.os.target() is .MacOs { "in SpO2, under General" } else { "with: spo2 history on" }
+        fail Failure.nothing("SpO2 isn't saving history. Ask the user to switch it on $how.")
     }
 
     let now_ns = std.sys.Clock.wall().ns
@@ -156,7 +160,7 @@ pub fn history_cmd(args: Vec<str>) -> u8 needs { std.sys.Host, Machine } fails {
         } else {
             ""
         }
-        fail Failure.nothing("nothing was saved in that time.${end} Is the SpO2 app running?")
+        fail Failure.nothing("nothing was saved in that time.${end} ${if std.os.target() is .MacOs { "Is the SpO2 app running?" } else { "Check it with: systemctl --user status spo2" }}")
     }
 
     let last_at = shown[shown.len() - 1].at
@@ -202,7 +206,7 @@ pub fn history_cmd(args: Vec<str>) -> u8 needs { std.sys.Host, Machine } fails {
 
     println("last ${engine.words.duration(since_secs)} · ${shown.len()} of $asked minutes saved")
     if stale {
-        println("note: nothing since ${Machine.short_time(last_at)}. The app isn't running, or the Mac was asleep.")
+        println("note: nothing since ${Machine.short_time(last_at)}. ${if std.os.target() is .MacOs { "The app" } else { "The server" }} isn't running, or the ${computer()} was asleep.")
     }
     for row in rows {
         let who = if row.kind == 0 && row.busiest_then is .Some(b) { " ($b)" } else { "" }
@@ -210,7 +214,7 @@ pub fn history_cmd(args: Vec<str>) -> u8 needs { std.sys.Host, Machine } fails {
     }
     let parts: Vec<str> = []
     for b in busiest { parts.push("${b.name} in ${b.minutes}") }
-    println("busiest ${std.text.join(parts, ", ")} minutes")
+    if !parts.is_empty() { println("busiest ${std.text.join(parts, ", ")} minutes") }
     if incidents.is_empty() {
         println("no incidents (CPU over 80%, chip over 90° or memory short, for ten seconds)")
     }

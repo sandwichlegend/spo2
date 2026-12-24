@@ -1,4 +1,4 @@
-/// `spo2 now`: the Mac over the next second, or one process and its children.
+/// `spo2 now`: the computer over the next second, or one process and its children.
 namespace engine
 
 @derive(std.Json)
@@ -105,8 +105,8 @@ priv fn whole(span_ns: u64, as_json: bool) -> u8 needs { std.sys.Host, std.os.Li
     }
     let state: Vec<str> = [
         "${engine.words.fixed(busy, 1)} of $count cores",
-        "GPU ${engine.words.percent(s.gpu_usage)}",
     ]
+    if std.f32.is_finite(s.gpu_usage) { state.push("GPU ${engine.words.percent(s.gpu_usage)}") }
     if std.f32.is_finite(s.cpu_temp) { state.push(engine.words.degrees(s.cpu_temp)) }
     if std.f32.is_finite(s.system_watts) { state.push(engine.words.watts(s.system_watts)) }
     println("busy    ${std.text.join(state, " · ")}")
@@ -167,7 +167,7 @@ priv fn one(pid: i32, span_ns: u64, as_json: bool) -> u8 needs { std.sys.Host, s
             exited: ended,
             processes: parts.len(),
             cores: round_opt(cores, 2),
-            cpu_watts: round_opt(draw, 2),
+            cpu_watts: if knows_process_energy() { round_opt(draw, 2) } else { .None },
             memory_start_bytes: first,
             memory_end_bytes: tree.memory(),
             memory_peak_bytes: tree.peak,
@@ -180,7 +180,8 @@ priv fn one(pid: i32, span_ns: u64, as_json: bool) -> u8 needs { std.sys.Host, s
     } else {
         println("$name ($pid) and ${advance(parts.len(), 1)} more, over ${engine.words.duration(secs)}")
     }
-    println("cpu     ${engine.words.fixed(cores, 2)} cores · ${engine.words.watts(draw.to_f32())} of CPU power")
+    let power: str = if knows_process_energy() { " · ${engine.words.watts(draw.to_f32())} of CPU power" } else { "" }
+    println("cpu     ${engine.words.fixed(cores, 2)} cores$power")
     println("memory  ${engine.words.memory(first)} at first · ${engine.words.memory(tree.memory())} at the end · ${engine.words.memory(tree.peak)} at most")
     if parts.len() > 1 {
         let words: Vec<str> = []

@@ -9,7 +9,7 @@ Package {
             "spo2_*", "sysctl", "sysctlbyname", "host_statistics64", "statfs", "getloadavg",
             "proc_listallpids", "proc_pid_rusage", "proc_name", "mach_timebase_info",
             "chmod", "kill", "signal",
-            "syscall", "sigprocmask", "signalfd", "waitid", "wait4", "localtime_r",
+            "syscall", "sigprocmask", "signalfd", "waitid", "wait4", "getpgid", "localtime_r",
         ],
         macos: Link {
             c_sources: ["shim/apple.c", "shim/proc.c"],

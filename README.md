@@ -10,7 +10,7 @@ You build your own menu bar item. Choose components, drag them into order and pi
 
 These are drawn by the app from sample data.
 
-SpO2 needs an Apple Silicon Mac. It is tested on one machine, an M6 desktop with macOS 27.3.
+The app needs an Apple Silicon Mac. It is tested on one machine, an M6 desktop with macOS 27.3. The [command line](#on-linux) also runs on Linux.
 
 ## Build
 
@@ -61,6 +61,25 @@ spo2 skill install                            # teaches coding agents when to us
 
 `spo2 run` passes the command's output and exit code through, and reports on stderr. CPU time is exact for every process the command waited for. Memory and energy are sampled, so very short processes can be missed, and the report says when they were. `spo2 skill` prints the [skill](skill/spo2/SKILL.md), and `spo2 skill install --project` puts it in the current project instead of your home folder.
 
+### On Linux
+
+The same commands run on x86-64 Linux, without the app. Build the program on a Mac:
+
+```sh
+blood run bundle/linux.blood   # makes dist/spo2-linux-x86_64
+```
+
+It is one file that needs nothing else. Copy it to the Linux computer as `spo2`, then:
+
+```sh
+./spo2 install                 # links ~/.local/bin/spo2
+spo2 history on --keep 7d      # keeps history, 24 hours unless you say otherwise
+```
+
+`history on` starts the server as a systemd service under your own account. It keeps recording after you log out and starts with the computer. `spo2 history off` stops it and deletes the saved history. Everything is kept in `~/.local/share/spo2`.
+
+Temperature and fans show where the hardware reports them, and GPU use on AMD only. Power is the processor's, not the whole computer's. Outside AMD chips with built-in graphics only root may read it, so `history on` prints a one-time `sudo` step. A command's own energy isn't available on Linux. [docs/server.md](docs/server.md#what-linux-reads-differently) has the details.
+
 ## What the numbers mean
 
 - **Clocks are requested clocks.** macOS reports the speed a core was asked to run at while awake. With every core busy, an M6 really runs about 7% slower than that. An idle core can show a high clock.
@@ -74,6 +93,7 @@ spo2 skill install                            # teaches coding agents when to us
 | Part | Language | Job |
 | --- | --- | --- |
 | `engine/` | [Blood](https://github.com/anomalyco/blood) | The `spo2` program. Samples the Mac, keeps history and the recorder, serves the app and runs every command |
+| `engine/linux/` | Blood | The same for Linux, from `/proc`, `/sys` and system calls |
 | `engine/shim/` | C | Fetches raw counters from Apple's frameworks and follows processes |
 | `app/` | Rust with [Rune](https://github.com/anomalyco/rune) | Client of the server. Draws the menu bar, popover and window, and writes `config.json` |
 | `app/native/mac.m` | Objective-C | Draws menu bar text and icons, and finds the menu bar item |

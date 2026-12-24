@@ -17,6 +17,7 @@ pub shareable extern service LinuxCalls {
     priv fn signalfd(fd: i32, @ptr signals: [u64], flags: i32) -> i32 = "signalfd";
     priv fn waitid(kind: i32, pid: i32, @ptr mut info: [u32], options: i32) -> i32 = "waitid";
     priv fn wait4(pid: i32, mut status: i32, options: i32, @ptr mut use: [i64]) -> i32 fails { std.os.Errno } = "wait4";
+    priv fn getpgid(pid: i32) -> i32 = "getpgid";
     priv fn localtime(mut secs: i64, @ptr mut out: [i32]) -> u64 = "localtime_r";
     priv fn statfs(path: std.ffi.CStr, @ptr mut out: [u64]) -> i32 = "statfs";
 }
@@ -70,13 +71,15 @@ priv fn exited_linux(mut w: Running, timeout_ns: u64) -> bool needs { LinuxCalls
 }
 
 /// Takes a waiting signal, and says whether the command should get it too. A Ctrl-C reached it
-/// already, and twice makes many tools quit hard.
-priv fn take_signal(mut w: Running) -> bool needs { std.os.Libc } {
+/// already, unless it left for a process group of its own as `timeout` does. Twice makes many tools
+/// quit hard.
+priv fn take_signal(mut w: Running) -> bool needs { LinuxCalls, std.os.Libc } {
     let info: [u8; 128] = [0; 128]
     let n = std.os.Libc.read(w.signal_fd, mut info) catch { std.os.Errno { .. } => 0 }
     if n < 128 { return false }
     w.received = le_u32(info, 0).to_i32()
-    !(le_u32(info, 8) == SI_KERNEL && (w.received == 2 || w.received == 3))
+    let typed = le_u32(info, 8) == SI_KERNEL && (w.received == 2 || w.received == 3)
+    !typed || LinuxCalls.getpgid(w.pid) != LinuxCalls.getpgid(0)
 }
 
 priv fn reap_linux(mut w: Running) -> Ended needs { LinuxCalls, std.os.Libc } {

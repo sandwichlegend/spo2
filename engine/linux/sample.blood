@@ -1,6 +1,10 @@
 /// Linux: takes one sample from the text files under `/proc` and `/sys`.
 namespace engine
 
+/// Hardware is looked for again this often. A server that starts with the computer can be up before
+/// a driver is, and a network card can come later.
+priv const LOOK_AGAIN_NS: u64 = 300 * 1_000_000_000
+
 priv struct RaplDomain {
     path: str
     max_range: u64
@@ -9,6 +13,7 @@ priv struct RaplDomain {
 }
 
 pub struct LinuxState {
+    looked_ns: u64
     has_cpu_total: bool
     cpu_total: Load
     cpu_cores: Map<u32, Load>
@@ -26,6 +31,7 @@ pub struct LinuxState {
 
 pub fn new_linux_state() -> LinuxState {
     LinuxState {
+        looked_ns: 0,
         has_cpu_total: false,
         cpu_total: Load { user: 0, system: 0, idle: 0 },
         cpu_cores: Map.new(),
@@ -406,6 +412,10 @@ priv fn discover_rapl(mut l: LinuxState) needs { std.sys.Fs } {
 }
 
 priv fn discover_linux(mut st: State) needs { std.sys.Fs } {
+    let old = std.mem.replace(mut st.linux, new_linux_state())
+    st.linux.has_cpu_total = old.has_cpu_total
+    st.linux.cpu_total = old.cpu_total
+    st.linux.cpu_cores = old.cpu_cores
     st.linux.e_cores = parse_cpu_list(text_of("/sys/devices/cpu_atom/cpus"))
     for name in sorted_names("/sys/class/net") {
         if path_exists("/sys/class/net/$name/device") { st.linux.net_devs.insert(name.clone()) }
@@ -416,6 +426,14 @@ priv fn discover_linux(mut st: State) needs { std.sys.Fs } {
     discover_hwmon(mut st.linux)
     discover_gpu(mut st.linux)
     discover_rapl(mut st.linux)
+    for r in mut st.linux.rapl {
+        for o in old.rapl {
+            if o.path == r.path {
+                r.prev_uj = o.prev_uj
+                r.has_prev = o.has_prev
+            }
+        }
+    }
     st.ready = 1
 }
 
@@ -585,8 +603,11 @@ priv fn read_tasks_linux(mut st: State, mut out: Snapshot, now: u64) needs { std
 priv fn sample_linux(mut st: State, mut out: Snapshot, with_tasks: bool) needs { LinuxCalls, std.sys.Fs, std.sys.Clock } {
     out = empty_snapshot()
     let first = st.ready == 0
-    if first { discover_linux(mut st) }
     let now = std.sys.Clock.now()
+    if first || now >= st.linux.looked_ns + LOOK_AGAIN_NS {
+        discover_linux(mut st)
+        st.linux.looked_ns = now
+    }
     let span = advance(now, st.taken_ns)
     read_cpu_linux(mut st, mut out, first)
     read_memory_linux(mut out)

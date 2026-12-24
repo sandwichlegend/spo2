@@ -1,6 +1,6 @@
 ---
 name: spo2
-description: Measures CPU, memory, energy and heat on this Mac with the spo2 command. Use before starting heavy parallel work, when checking whether a change made a command faster or lighter, when a build, test or server is unexpectedly slow or growing, or when asked what the Mac was doing earlier.
+description: Measures CPU, memory, energy and heat on this computer with the spo2 command. Use before starting heavy parallel work, when checking whether a change made a command faster or lighter, when a build, test or server is unexpectedly slow or growing, or when asked what the computer was doing earlier.
 ---
 
 # spo2
@@ -39,6 +39,6 @@ spo2 compare before.json after.json
 
 - `run` keeps the command's output and exit code. Its report is on stderr, each line starting with `spo2:`. For JSON use `--report FILE`. The other commands take `--json`.
 - CPU is in cores. Peak memory is sampled, so a brief spike can be missed.
-- `energy` is the command's own CPU energy. `mac` is the whole machine, including other work. Don't credit the `mac` line to the command.
+- `energy` is the command's own CPU energy, on a Mac. `mac`, or `machine` on Linux, is the whole computer, including other work. Don't credit that line to the command.
 - `run` waits for the command to end. For a server use `now --pid`, or `run --timeout 30s`.
-- `history` works only if the user has switched it on in the SpO2 app. If it's off, tell them and don't change it yourself.
+- `history` works only if the user has switched it on, in the SpO2 app or with `spo2 history on` on Linux. If it's off, tell them and don't change it yourself.
