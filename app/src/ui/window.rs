@@ -4,7 +4,7 @@ use rune::{Color, Cx, El, Key, KeyEvent, ScrollSpec, SystemMaterial, Titlebar, T
 
 use super::parts::{Mark, mark, pill};
 use super::skin::{Skin, hex};
-use super::{Page, Ui, aqua, aqua_pages, general, icons, menu_bar, pages, platinum, recorder, welcome};
+use super::{Page, Ui, aqua, aqua_pages, general, icons, menu_bar, pages, platinum, recorder, servers, welcome};
 use crate::frame::duration;
 
 pub const SIZE: (f32, f32) = (920.0, 660.0);
@@ -38,6 +38,7 @@ pub fn view(ui: &Ui, cx: &mut Cx<Ui>) -> El {
             (page, s) => {
                 let made = match (page, &ui.frame, s) {
                     (Page::General, ..) => aqua_pages::general(ui, &skin),
+                    (Page::Servers, ..) => servers::page(ui, &skin),
                     (Page::MenuBar, ..) => menu_bar::page(ui, &skin),
                     (Page::Recorder, Some(frame), _) => recorder::page(ui, &skin, frame),
                     (page, Some(frame), Some(s)) => pages::metric(ui, &skin, page, frame, s),
@@ -51,6 +52,7 @@ pub fn view(ui: &Ui, cx: &mut Cx<Ui>) -> El {
     }
     let page = match (ui.page, &ui.frame, ui.shown()) {
         (Page::General, ..) => general::page(ui, &skin, cx.system_dark(), cx.accent()),
+        (Page::Servers, ..) => servers::page(ui, &skin),
         (Page::MenuBar, ..) => menu_bar::page(ui, &skin),
         (_, Some(frame), Some(s)) => match ui.page {
             Page::Recorder => recorder::page(ui, &skin, frame),
@@ -101,7 +103,7 @@ fn groups(ui: &Ui) -> [(&'static str, Vec<Page>); 4] {
     [
         ("", vec![Page::Overview]),
         ("Monitors", Page::METRICS.into_iter().filter(present).collect()),
-        ("Tools", vec![Page::Recorder]),
+        ("Tools", vec![Page::Recorder, Page::Servers]),
         ("Settings", vec![Page::MenuBar, Page::General]),
     ]
 }
@@ -216,7 +218,7 @@ fn header(ui: &Ui, skin: &Skin) -> El {
     let color = if trouble && ui.page == Page::Overview && skin.plastic.is_none() { skin.bad } else { skin.dim };
     bar = bar.child(words.child(text(about).key("about").truncate().font(skin.font(11.0, 400.0).lh(14.0)).color(color)));
     // Pages with no readings of the moment have no moment to show.
-    let timeless = matches!(ui.page, Page::Recorder | Page::MenuBar | Page::General);
+    let timeless = matches!(ui.page, Page::Recorder | Page::Servers | Page::MenuBar | Page::General);
     let moment = (!timeless).then(|| moment(ui, skin));
     if let Some(run) = &frame.record.run {
         let stop = pill(skin, "measure", mark(Mark::Dot, skin.bad), format!("Stop · {}", duration(run.secs)));
@@ -438,5 +440,137 @@ mod tests {
 
         click(&mut rt, "apps/head/period/1–2 hours");
         assert!(matches!(inbox.try_recv(), Ok(Command::Connections(Some(Period::Hour)))));
+    }
+
+    #[test]
+    fn servers_page_adds_configures_trusts_installs_and_removes_servers() {
+        use std::collections::BTreeMap;
+        use std::path::PathBuf;
+        use std::sync::Arc;
+
+        use crate::config::{MarkerColor, MarkerIcon};
+        use crate::fleet::{FleetSnapshot, ServerSnapshot, ServerState};
+
+        let (commands, inbox) = channel();
+        let mut ui = Ui::new(Config { save_history: Some(true), ..Config::default() }, commands, |_| {});
+        ui.receive(crate::sample_frame());
+        ui.receive_fleet(Arc::new(FleetSnapshot {
+            servers: BTreeMap::new(),
+            suggestions: vec!["prod".into()],
+        }));
+        ui.go(Page::Servers);
+        // Opening Servers page requests a suggestions refresh.
+        assert!(matches!(inbox.try_recv(), Ok(Command::RefreshSuggestions)));
+
+        let mut rt = Runtime::new(ui, view, (920.0, 960.0), Env::new(true, 2.0));
+        settle(&mut rt);
+
+        // Clicking an SSH config suggestion adds it and triggers a TestServer command.
+        click(&mut rt, "add-server-section/suggestions-list/suggest-prod");
+        let mut saw_cfg = false;
+        let mut saw_test = false;
+        for cmd in inbox.try_iter() {
+            match cmd {
+                Command::Configure(c) => {
+                    assert_eq!(c.servers.len(), 1);
+                    assert_eq!(c.servers[0].name, "prod");
+                    assert_eq!(c.servers[0].marker.label, "prod");
+                    saw_cfg = true;
+                }
+                Command::TestServer(n) if n == "prod" => saw_test = true,
+                _ => {}
+            }
+        }
+        assert!(saw_cfg && saw_test);
+
+        // Marker icon, color, and hide_when_offline controls save to config.
+        click(&mut rt, "server-prod/marker-editor/icon-row/icons/Cloud");
+        click(&mut rt, "server-prod/marker-editor/color-row/colors/Orange");
+        click(&mut rt, "server-prod/hide-offline-row/hide-when-offline");
+        let Some(Command::Configure(cfg)) = inbox.try_iter().last() else { panic!("expected configure") };
+        assert_eq!(cfg.servers[0].marker.icon, MarkerIcon::Cloud);
+        assert_eq!(cfg.servers[0].marker.color, Some(MarkerColor::Orange));
+        assert!(cfg.servers[0].hide_when_offline);
+
+        // First-contact Untrusted state renders Trust button and dispatches TrustServer.
+        rt.update(|ui, _| {
+            ui.receive_fleet(Arc::new(FleetSnapshot {
+                servers: BTreeMap::from([(
+                    "prod".into(),
+                    ServerSnapshot {
+                        state: ServerState::Untrusted {
+                            fingerprint: "256 SHA256:abc123 [10.0.0.5]:22 (ED25519)".into(),
+                            key_lines: vec!["10.0.0.5 ssh-ed25519 AAAA".into()],
+                            known_hosts: PathBuf::from("/tmp/kh"),
+                        },
+                        frame: None,
+                        power_step: None,
+                        note: None,
+                    },
+                )]),
+                suggestions: Vec::new(),
+            }));
+        });
+        settle(&mut rt);
+        click(&mut rt, "server-prod/trust-prompt/trust-actions/trust-button");
+        assert!(matches!(inbox.try_recv(), Ok(Command::TrustServer(n)) if n == "prod"));
+
+        // MissingSpo2 on Linux offers history toggle + Install button and dispatches InstallServer.
+        rt.update(|ui, _| {
+            ui.receive_fleet(Arc::new(FleetSnapshot {
+                servers: BTreeMap::from([(
+                    "prod".into(),
+                    ServerSnapshot {
+                        state: ServerState::MissingSpo2 { os: "Linux".into(), arch: "x86_64".into() },
+                        frame: None,
+                        power_step: None,
+                        note: None,
+                    },
+                )]),
+                suggestions: Vec::new(),
+            }));
+        });
+        settle(&mut rt);
+        click(&mut rt, "server-prod/install-prompt/linux-history-row/linux-history");
+        click(&mut rt, "server-prod/install-prompt/install-actions/install-button");
+        assert!(matches!(
+            inbox.try_recv(),
+            Ok(Command::InstallServer { name, enable_history: true }) if name == "prod"
+        ));
+
+        // Remove button removes the server.
+        click(&mut rt, "server-prod/top/actions/remove");
+        let Some(Command::Configure(cfg)) = inbox.try_iter().last() else { panic!("expected configure") };
+        assert!(cfg.servers.is_empty());
+    }
+
+    #[test]
+    fn menu_bar_adds_remote_item_and_toggles_marker_parts() {
+        use crate::config::{MarkerColor, ServerConfig};
+
+        let (commands, inbox) = channel();
+        let mut prod = ServerConfig::new("prod");
+        prod.marker.color = Some(MarkerColor::Blue);
+        let config = Config { save_history: Some(false), servers: vec![prod], ..Config::default() };
+        let mut ui = Ui::new(config, commands, |_| {});
+        ui.receive(crate::sample_frame());
+        ui.go(Page::MenuBar);
+        let mut rt = Runtime::new(ui, view, (920.0, 820.0), Env::new(true, 2.0));
+        settle(&mut rt);
+
+        // Pick `prod` as target server and add CPU component.
+        click(&mut rt, "adding/add-server-target/target-prod");
+        click(&mut rt, "adding/add/CPU");
+        let Some(Command::Configure(cfg)) = inbox.try_iter().last() else { panic!("expected configure") };
+        let added = cfg.items.last().unwrap();
+        assert_eq!(added.server.as_deref(), Some("prod"));
+        assert!(added.marker.icon && added.marker.label && added.marker.color);
+
+        // Toggle Label and Color off on the picked remote item.
+        click(&mut rt, "inspector/marker-parts/marker-label/marker-label-sw");
+        click(&mut rt, "inspector/marker-parts/marker-color/marker-color-sw");
+        let Some(Command::Configure(cfg)) = inbox.try_iter().last() else { panic!("expected configure") };
+        let updated = cfg.items.last().unwrap();
+        assert!(updated.marker.icon && !updated.marker.label && !updated.marker.color);
     }
 }

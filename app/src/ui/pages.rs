@@ -88,7 +88,7 @@ pub fn glance(page: Page, s: &Snapshot) -> (String, [String; 2]) {
             match s.battery_charging { 0 => "On battery", 1 => "Charging", _ => "Plugged in" }.into(),
             if s.battery_minutes > 0 { format!("{} {}", uptime(u64::from(s.battery_minutes) * 60), if s.battery_charging == 0 { "left" } else { "to full" }) } else { String::new() },
         ]),
-        Page::Overview | Page::Recorder | Page::MenuBar | Page::General => Default::default(),
+        Page::Overview | Page::Recorder | Page::Servers | Page::MenuBar | Page::General => Default::default(),
     }
 }
 
@@ -108,6 +108,11 @@ pub fn about(ui: &Ui, page: Page, frame: &Frame) -> Vec<String> {
         Page::Gpu => vec![chip()],
         Page::Memory => vec![format!("{} installed", memory(s.memory_total)), format!("{} processes", s.task_total)],
         Page::Disk => vec![format!("{} available of {}", storage(s.disk_free), storage(s.disk_total))],
+        Page::Servers => vec![match ui.config.servers.len() {
+            0 => "No servers added".into(),
+            1 => "1 server".into(),
+            n => format!("{n} servers"),
+        }],
         Page::MenuBar => vec![match ui.config.items.len() { 1 => "1 component".into(), n => format!("{n} components") }],
         Page::General => vec![concat!("SpO2 ", env!("CARGO_PKG_VERSION")).into()],
         _ => {

@@ -1,5 +1,9 @@
-//! What the user chose: the menu bar's components, the theme and the pace.
+//! What the user chose: the menu bar's components, the theme, the pace, and added servers.
 
+use std::collections::HashSet;
+use std::fs::OpenOptions;
+use std::io::Write;
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::{fs, io};
 
@@ -104,13 +108,197 @@ impl Flavor {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MarkerIcon {
+    #[default]
+    Server,
+    Desktop,
+    Laptop,
+    Terminal,
+    Cpu,
+    Cloud,
+    Globe,
+    Drive,
+}
+
+impl MarkerIcon {
+    pub const ALL: [Self; 8] = [
+        Self::Server, Self::Desktop, Self::Laptop, Self::Terminal, Self::Cpu, Self::Cloud, Self::Globe, Self::Drive,
+    ];
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Server => "Server",
+            Self::Desktop => "Desktop",
+            Self::Laptop => "Laptop",
+            Self::Terminal => "Terminal",
+            Self::Cpu => "Chip",
+            Self::Cloud => "Cloud",
+            Self::Globe => "Globe",
+            Self::Drive => "Drive",
+        }
+    }
+
+    pub fn symbol(self) -> &'static str {
+        match self {
+            Self::Server => "server.rack",
+            Self::Desktop => "desktopcomputer",
+            Self::Laptop => "laptopcomputer",
+            Self::Terminal => "terminal",
+            Self::Cpu => "cpu",
+            Self::Cloud => "cloud",
+            Self::Globe => "globe",
+            Self::Drive => "externaldrive",
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MarkerColor {
+    Blue,
+    Green,
+    Orange,
+    Red,
+    Purple,
+    Teal,
+    Yellow,
+    Pink,
+}
+
+impl MarkerColor {
+    pub const ALL: [Self; 8] = [
+        Self::Blue, Self::Green, Self::Orange, Self::Red, Self::Purple, Self::Teal, Self::Yellow, Self::Pink,
+    ];
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Blue => "Blue",
+            Self::Green => "Green",
+            Self::Orange => "Orange",
+            Self::Red => "Red",
+            Self::Purple => "Purple",
+            Self::Teal => "Teal",
+            Self::Yellow => "Yellow",
+            Self::Pink => "Pink",
+        }
+    }
+
+    pub fn hex(self) -> u32 {
+        match self {
+            Self::Blue => 0x2e86ff,
+            Self::Green => 0x28b84a,
+            Self::Orange => 0xf08524,
+            Self::Red => 0xe84545,
+            Self::Purple => 0x9b5de5,
+            Self::Teal => 0x18a8a8,
+            Self::Yellow => 0xdca510,
+            Self::Pink => 0xe84d8a,
+        }
+    }
+
+    pub fn rgb(self) -> [u8; 3] {
+        let h = self.hex();
+        [((h >> 16) & 0xff) as u8, ((h >> 8) & 0xff) as u8, (h & 0xff) as u8]
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Marker {
+    pub label: String,
+    pub icon: MarkerIcon,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub color: Option<MarkerColor>,
+}
+
+impl Default for Marker {
+    fn default() -> Self { Self { label: String::new(), icon: MarkerIcon::Server, color: None } }
+}
+
+impl Marker {
+    pub fn default_for(name: &str) -> Self {
+        Self { label: default_server_label(name), icon: MarkerIcon::Server, color: None }
+    }
+
+    pub fn local(laptop: bool) -> Self {
+        Self {
+            label: "Mac".to_owned(),
+            icon: if laptop { MarkerIcon::Laptop } else { MarkerIcon::Desktop },
+            color: None,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct ServerConfig {
+    pub name: String,
+    #[serde(default)]
+    pub marker: Marker,
+    /// When true, quiet menu bar items for this server stay hidden while it is offline.
+    #[serde(default)]
+    pub hide_when_offline: bool,
+}
+
+impl ServerConfig {
+    pub fn new(name: impl Into<String>) -> Self {
+        let name = name.into();
+        let marker = Marker::default_for(&name);
+        Self { name, marker, hide_when_offline: false }
+    }
+}
+
+pub fn default_server_label(name: &str) -> String {
+    let host = name.rsplit_once('@').map_or(name, |(_, h)| h);
+    let short = host.split('.').next().filter(|s| !s.is_empty()).unwrap_or(host);
+    let clipped: String = short.chars().take(10).collect();
+    if clipped.is_empty() { name.chars().take(10).collect() } else { clipped }
+}
+
+pub fn valid_server_name(name: &str) -> bool {
+    !name.is_empty() && !name.starts_with('-') && !name.chars().any(|c| c.is_whitespace() || c.is_control())
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(default)]
+pub struct MarkerShow {
+    pub icon: bool,
+    pub label: bool,
+    pub color: bool,
+}
+
+impl MarkerShow {
+    pub const fn none() -> Self { Self { icon: false, label: false, color: false } }
+    pub const fn remote_default() -> Self { Self { icon: true, label: true, color: true } }
+    pub fn is_none(&self) -> bool { !self.icon && !self.label && !self.color }
+    pub fn shows_any(&self, label: &str) -> bool { self.icon || (self.label && !label.trim().is_empty()) }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct Item {
     pub metric: Metric,
     pub look: Look,
     /// Hidden until the metric needs attention.
     #[serde(default)]
     pub quiet: bool,
+    /// `None` reads from this Mac; `Some(name)` reads from that added server.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub server: Option<String>,
+    /// Which parts of the server's marker to show.
+    #[serde(default, skip_serializing_if = "MarkerShow::is_none")]
+    pub marker: MarkerShow,
+}
+
+impl Item {
+    pub fn local(metric: Metric, look: Look) -> Self {
+        Self { metric, look, quiet: false, server: None, marker: MarkerShow::none() }
+    }
+
+    pub fn for_server(metric: Metric, look: Look, server: Option<String>) -> Self {
+        let marker = if server.is_some() { MarkerShow::remote_default() } else { MarkerShow::none() };
+        Self { metric, look, quiet: false, server, marker }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -131,6 +319,9 @@ pub struct Config {
     /// Whether to post a macOS notification when an incident begins.
     #[serde(default)]
     pub notify_trouble: bool,
+    /// Added SSH servers, shared with the `spo2` command line.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub servers: Vec<ServerConfig>,
 }
 
 fn a_day() -> u32 { 24 }
@@ -216,13 +407,12 @@ impl Look {
 
 impl Default for Config {
     fn default() -> Self {
-        let item = |metric, look| Item { metric, look, quiet: false };
         Self {
             items: vec![
-                item(Metric::Cpu, Look::GraphValue),
-                item(Metric::Memory, Look::Stacked),
-                item(Metric::Temperature, Look::Stacked),
-                item(Metric::Network, Look::Stacked),
+                Item::local(Metric::Cpu, Look::GraphValue),
+                Item::local(Metric::Memory, Look::Stacked),
+                Item::local(Metric::Temperature, Look::Stacked),
+                Item::local(Metric::Network, Look::Stacked),
             ],
             theme: Theme::Native,
             flavor: Flavor::default(),
@@ -231,6 +421,7 @@ impl Default for Config {
             save_history: None,
             history_hours: a_day(),
             notify_trouble: false,
+            servers: Vec::new(),
         }
     }
 }
@@ -260,12 +451,49 @@ impl Config {
             fs::create_dir_all(dir)?;
         }
         let part = path.with_extension("json.part");
-        fs::write(&part, serde_json::to_string_pretty(self)?)?;
+        let text = serde_json::to_string_pretty(self)? + "\n";
+        let mut file = OpenOptions::new().write(true).create(true).truncate(true).mode(0o600).open(&part)?;
+        file.set_permissions(fs::Permissions::from_mode(0o600))?;
+        file.write_all(text.as_bytes())?;
         fs::rename(part, path)
     }
 
-    /// A hand-edited file can pair a metric with a look it doesn't have.
+    pub fn server(&self, name: &str) -> Option<&ServerConfig> {
+        self.servers.iter().find(|s| s.name == name)
+    }
+
+    pub fn server_mut(&mut self, name: &str) -> Option<&mut ServerConfig> {
+        self.servers.iter_mut().find(|s| s.name == name)
+    }
+
+    /// Inserts an item at the end of its server's group, returning its new index.
+    pub fn insert_item(&mut self, item: Item) -> usize {
+        let at = self
+            .items
+            .iter()
+            .rposition(|existing| existing.server == item.server)
+            .map_or(self.items.len(), |pos| pos + 1);
+        self.items.insert(at, item);
+        at
+    }
+
+    /// Removes a server and any menu bar items reading from it.
+    pub fn remove_server(&mut self, name: &str) -> bool {
+        let before = self.servers.len();
+        self.servers.retain(|s| s.name != name);
+        self.items.retain(|i| i.server.as_deref() != Some(name));
+        self.servers.len() != before
+    }
+
+    /// A hand-edited file can pair a metric with a look it doesn't have, or name a removed server.
     fn repaired(mut self) -> Self {
+        let mut seen = HashSet::new();
+        self.servers.retain(|s| valid_server_name(&s.name) && seen.insert(s.name.clone()));
+        for server in &mut self.servers {
+            let trimmed = server.marker.label.trim().to_owned();
+            server.marker.label = if trimmed.is_empty() { default_server_label(&server.name) } else { trimmed };
+        }
+        self.items.retain(|i| i.server.as_deref().is_none_or(|name| seen.contains(name)));
         for item in &mut self.items {
             if !item.metric.looks().contains(&item.look) {
                 item.look = item.metric.looks()[0];
@@ -297,5 +525,27 @@ mod tests {
         assert!(!config.notify_trouble);
         let on: Config = serde_json::from_str(r#"{"notify_trouble":true}"#).unwrap();
         assert!(on.notify_trouble);
+    }
+
+    #[test]
+    fn servers_and_remote_items_round_trip_and_prune_orphans() {
+        let text = r#"{
+            "servers": [
+                {"name": "prod", "marker": {"label": "prod", "icon": "cloud", "color": "orange"}, "hide_when_offline": true},
+                {"name": "-bad"}
+            ],
+            "items": [
+                {"metric": "cpu", "look": "value"},
+                {"metric": "cpu", "look": "value", "server": "prod", "marker": {"icon": true, "label": true, "color": true}},
+                {"metric": "memory", "look": "stacked", "server": "gone"}
+            ]
+        }"#;
+        let config = serde_json::from_str::<Config>(text).unwrap().repaired();
+        assert_eq!(config.servers.len(), 1);
+        assert_eq!(config.servers[0].marker.icon, MarkerIcon::Cloud);
+        assert_eq!(config.servers[0].marker.color, Some(MarkerColor::Orange));
+        assert!(config.servers[0].hide_when_offline);
+        assert_eq!(config.items.len(), 2);
+        assert_eq!(config.items[1].server.as_deref(), Some("prod"));
     }
 }

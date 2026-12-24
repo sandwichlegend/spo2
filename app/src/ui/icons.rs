@@ -47,13 +47,64 @@ pub fn symbol(name: &'static str, size: f32, color: Color) -> El {
 
 /// A page's pixel icon, `side` points square: 16, or 32 with every pixel doubled.
 pub fn art(page: Page, side: f32) -> El {
-    let at = Page::ALL.iter().position(|&p| p == page).unwrap_or(0);
+    let slot = match page {
+        Page::Overview => Some(0u8),
+        Page::Cpu => Some(1),
+        Page::Gpu => Some(2),
+        Page::Memory => Some(3),
+        Page::Sensors => Some(4),
+        Page::Network => Some(5),
+        Page::Disk => Some(6),
+        Page::Battery => Some(7),
+        Page::Recorder => Some(8),
+        Page::MenuBar => Some(9),
+        Page::General => Some(10),
+        Page::Servers => None,
+    };
+    let cache_key = slot.unwrap_or(11);
     let pixels = DRAWN.with_borrow_mut(|drawn| {
         let bytes = ART_SIDE * ART_SIDE * 4;
-        let draw = || Pixels::from_rgba(ART_SIDE as u32, ART_SIDE as u32, PIXEL_ART[at * bytes..][..bytes].to_vec());
-        drawn.art.entry(at as u8).or_insert_with(draw).clone()
+        let draw = || match slot {
+            Some(at) => Pixels::from_rgba(ART_SIDE as u32, ART_SIDE as u32, PIXEL_ART[usize::from(at) * bytes..][..bytes].to_vec()),
+            None => Pixels::from_rgba(ART_SIDE as u32, ART_SIDE as u32, classic_servers_rgba()),
+        };
+        drawn.art.entry(cache_key).or_insert_with(draw).clone()
     });
     el().key("art").size(side, side).pixels(&pixels).image_filter(ImageFilter::Nearest).a11y_hidden()
+}
+
+/// 16x16 Classic Mac OS 8 server rack icon matching the pixel-art palette of `classic-icons.rgba`.
+fn classic_servers_rgba() -> Vec<u8> {
+    let mut px = vec![0u8; ART_SIDE * ART_SIDE * 4];
+    let mut put = |x: usize, y: usize, rgba: [u8; 4]| {
+        let i = (y * ART_SIDE + x) * 4;
+        px[i..i + 4].copy_from_slice(&rgba);
+    };
+    let black = [0, 0, 0, 255];
+    let light = [221, 221, 221, 255];
+    let mid = [170, 170, 170, 255];
+    let dark = [102, 102, 102, 255];
+    let green = [51, 170, 51, 255];
+    let blue = [51, 102, 204, 255];
+    for unit in [1usize, 6, 11] {
+        for x in 2..14 {
+            put(x, unit, black);
+            put(x, unit + 3, black);
+        }
+        for y in unit..=unit + 3 {
+            put(2, y, black);
+            put(13, y, black);
+        }
+        for x in 3..13 {
+            put(x, unit + 1, light);
+            put(x, unit + 2, mid);
+        }
+        put(4, unit + 1, if unit == 6 { blue } else { green });
+        for x in 7..12 {
+            put(x, unit + 2, dark);
+        }
+    }
+    px
 }
 
 /// One of the pictures macOS itself keeps, `side` points square.

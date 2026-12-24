@@ -434,6 +434,7 @@ pub fn icon(page: Page, side: f32) -> El {
         Page::Network => concat!(types!(), "GenericNetworkIcon.icns"),
         Page::Disk => "/System/Library/Extensions/IOStorageFamily.kext/Contents/Resources/Internal.icns",
         Page::Recorder => concat!(types!(), "Clock.icns"),
+        Page::Servers => "",
         Page::General => concat!(types!(), "General.icns"),
         Page::Memory | Page::Sensors | Page::Battery | Page::MenuBar => "",
     };
@@ -444,6 +445,7 @@ pub fn icon(page: Page, side: f32) -> El {
         Page::Memory => memory_art,
         Page::Sensors => heat_art,
         Page::Battery => battery_art,
+        Page::Servers => servers_art,
         Page::MenuBar => menu_bar_art,
         _ => return icons::symbol(page.symbol(), side * 0.75, hex(0x3d5a8c)),
     };
@@ -492,6 +494,23 @@ fn battery_art(k: f32) -> Shape {
         .rounded_rect(case, 2.5 * k, hex(0x5e666e))
         .rounded_rect_gradient(inset(case, k), 1.6 * k, down(case, &[(0.0, Color::WHITE), (0.5, hex(0xd4d9de)), (0.52, hex(0xbfc6cd)), (1.0, hex(0xeef2f5))]))
         .rounded_rect_gradient(full, k, gel(full, hex(0x46b52e)))
+}
+
+/// A brushed-metal Xserve rack for the Servers page.
+fn servers_art(k: f32) -> Shape {
+    let at = |[x, y, w, h]: [f32; 4]| [x * k, y * k, w * k, h * k];
+    let mut shape = Shape::new();
+    for (idx, y) in [4.0f32, 13.0, 22.0].into_iter().enumerate() {
+        let unit = at([3.0, y, 26.0, 7.0]);
+        let light = if idx == 1 { hex(0x3875d7) } else { hex(0x46b52e) };
+        shape = shape
+            .rounded_rect(at([3.0, y + 1.0, 26.0, 7.0]), 1.4 * k, Color::BLACK.alpha(0.25))
+            .rounded_rect(unit, 1.4 * k, hex(0x5c646d))
+            .rounded_rect_gradient(inset(unit, 0.8 * k), 0.9 * k, down(unit, &[(0.0, Color::WHITE), (0.5, hex(0xd4d9de)), (1.0, hex(0xb6bec6))]))
+            .rounded_rect(at([6.0, y + 2.3, 2.4, 2.4]), 1.2 * k, light)
+            .rect(at([11.0, y + 2.7, 15.0, 1.6]), hex(0x5a626a));
+    }
+    shape
 }
 
 /// A screen with a menu let down from its bar.

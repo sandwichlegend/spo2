@@ -18,6 +18,7 @@ use serde::{Deserialize, Deserializer};
 use crate::config::Config;
 use crate::connections::{Connection, Period};
 use crate::engine::Snapshot;
+use crate::fleet::{FleetEvent, FleetManager, FleetSnapshot, network_fingerprint};
 use crate::frame::{Frame, HISTORY};
 use crate::history::{Minute, minute_of};
 use crate::recorder::{self, Incident, Record};
@@ -28,6 +29,7 @@ const MAX_BACKOFF: Duration = Duration::from_secs(3);
 const START_POLL: Duration = Duration::from_millis(50);
 const START_WAIT: Duration = Duration::from_secs(2);
 const QUIT_WAIT: Duration = Duration::from_secs(2);
+const FLEET_TICK: Duration = Duration::from_secs(1);
 
 pub enum Command {
     Configure(Config),
@@ -37,6 +39,13 @@ pub enum Command {
     Measure(bool),
     /// The Network page is on screen for this period, or has left the screen.
     Connections(Option<Period>),
+    TestServer(String),
+    TrustServer(String),
+    InstallServer { name: String, enable_history: bool },
+    RefreshSuggestions,
+    SystemSleep,
+    SystemWake,
+    MenuBarAppearance,
 }
 
 /// Where frames go.
@@ -46,7 +55,9 @@ pub trait Surfaces: Send + 'static {
     /// Whether the main window is on screen.
     fn window_visible(&self) -> bool { self.watched() }
     fn show(&self, frame: &Arc<Frame>);
+    fn show_fleet(&self, _fleet: &Arc<FleetSnapshot>) {}
     fn configure(&self, config: &Config);
+    fn configure_all(&self, config: &Config) { self.configure(config); }
     fn set_strip(&self, strip: &Strip);
     fn notify(&self, _incident: &Incident) {}
 }
@@ -87,6 +98,7 @@ enum Event {
     Command(Command),
     Message(u64, Message),
     Closed(u64),
+    Fleet(FleetEvent),
     Quit,
 }
 
@@ -163,6 +175,24 @@ pub fn run(config: Config, path: PathBuf, commands: Receiver<Command>, surfaces:
     run_with(config, path, helper(), commands, surfaces);
 }
 
+fn home_for_config(path: &Path) -> PathBuf {
+    let suffix = Path::new("Library/Application Support/SpO2/config.json");
+    let mut cur = path;
+    if path.ends_with(suffix) {
+        for _ in 0..4 {
+            if let Some(p) = cur.parent() {
+                cur = p;
+            }
+        }
+        return cur.to_path_buf();
+    }
+    path.parent().map(Path::to_path_buf).unwrap_or_else(|| PathBuf::from(std::env::var_os("HOME").unwrap_or_default()))
+}
+
+fn file_mtime(path: &Path) -> Option<SystemTime> {
+    std::fs::metadata(path).and_then(|m| m.modified()).ok()
+}
+
 fn run_with(
     mut config: Config,
     path: PathBuf,
@@ -181,6 +211,15 @@ fn run_with(
         }
         let _ = forward.send(Event::Quit);
     });
+    let (fleet_tx, fleet_rx) = channel();
+    let forward_fleet = events.clone();
+    thread::spawn(move || {
+        for ev in fleet_rx {
+            if forward_fleet.send(Event::Fleet(ev)).is_err() {
+                return;
+            }
+        }
+    });
 
     let mut past: VecDeque<Arc<Snapshot>> = VecDeque::new();
     let mut minutes: Arc<Vec<Minute>> = Arc::default();
@@ -188,6 +227,17 @@ fn run_with(
     let mut record: Option<Record> = None;
     let mut frame: Option<Arc<Frame>> = None;
     let mut strip: Option<Strip> = None;
+    let mut force_strip = false;
+    let mut fleet = FleetManager::new(home_for_config(&path), helper.clone(), fleet_tx, &config);
+    let mut fleet_snapshot = fleet.snapshot();
+    surfaces.show_fleet(&fleet_snapshot);
+
+    let mut config_mtime = file_mtime(&path);
+    let mut last_net = network_fingerprint();
+    let mut last_net_check = Instant::now();
+    let mut last_fleet_tick = Instant::now();
+    let mut last_wall = SystemTime::now();
+    let mut last_mono = Instant::now();
 
     let mut next_id = 0u64;
     let mut checked_server = false;
@@ -216,6 +266,63 @@ fn run_with(
 
     loop {
         reap(&mut children);
+        let now_mono = Instant::now();
+        let now_wall = SystemTime::now();
+        let mono_step = now_mono.saturating_duration_since(last_mono);
+        let wall_step = now_wall.duration_since(last_wall).unwrap_or_default();
+        if wall_step > mono_step + Duration::from_secs(15) {
+            let mut changed = fleet.on_sleep();
+            changed |= fleet.on_wake();
+            if changed {
+                fleet_snapshot = fleet.snapshot();
+                surfaces.show_fleet(&fleet_snapshot);
+                if let Some(frame) = &frame {
+                    let new = strip::render_fleet(&config, frame, &fleet_snapshot);
+                    if strip.as_ref() != Some(&new) {
+                        surfaces.set_strip(&new);
+                        strip = Some(new);
+                    }
+                }
+            }
+        }
+        (last_mono, last_wall) = (now_mono, now_wall);
+
+        if last_fleet_tick.elapsed() >= FLEET_TICK {
+            last_fleet_tick = now_mono;
+            let mut fleet_changed = fleet.tick(now_mono);
+            let disk_mtime = file_mtime(&path);
+            if disk_mtime != config_mtime && disk_mtime.is_some() {
+                config_mtime = disk_mtime;
+                let disk = Config::load(&path);
+                if disk.servers != config.servers || disk.items != config.items {
+                    config = disk;
+                    surfaces.configure_all(&config);
+                    fleet_changed |= fleet.reconcile(&config);
+                    force_strip = true;
+                }
+            }
+            if fleet.has_watched_servers() && last_net_check.elapsed() >= Duration::from_secs(2) {
+                last_net_check = now_mono;
+                let cur_net = network_fingerprint();
+                if cur_net != last_net {
+                    last_net = cur_net;
+                    fleet_changed |= fleet.on_network_change(!last_net.is_empty());
+                }
+            }
+            if fleet_changed {
+                fleet_snapshot = fleet.snapshot();
+                surfaces.show_fleet(&fleet_snapshot);
+                if let Some(frame) = &frame {
+                    let new = strip::render_fleet(&config, frame, &fleet_snapshot);
+                    if force_strip || strip.as_ref() != Some(&new) {
+                        surfaces.set_strip(&new);
+                        strip = Some(new);
+                        force_strip = false;
+                    }
+                }
+            }
+        }
+
         if link.conn.is_none() && link.retry_at.is_some_and(|at| Instant::now() >= at) {
             match connect(&sock, &mut next_id, &events) {
                 Ok(c) => {
@@ -248,26 +355,28 @@ fn run_with(
             }
         }
 
-        let event = match link.retry_at {
-            Some(at) => match inbox.recv_timeout(at.saturating_duration_since(Instant::now())) {
-                Ok(event) => event,
-                Err(RecvTimeoutError::Timeout) => {
-                    // Timed out waiting for an old server to close after `quit`.
-                    if link.conn.as_ref().is_some_and(|c| c.replacing) {
-                        link.close();
-                        link.retry_now();
-                    }
-                    continue;
+        let next_tick = last_fleet_tick + FLEET_TICK;
+        let wait_until = match link.retry_at {
+            Some(at) => at.min(next_tick),
+            None => next_tick,
+        };
+        let event = match inbox.recv_timeout(wait_until.saturating_duration_since(Instant::now())) {
+            Ok(event) => event,
+            Err(RecvTimeoutError::Timeout) => {
+                // Timed out waiting for an old server to close after `quit`.
+                if link.conn.as_ref().is_some_and(|c| c.replacing)
+                    && link.retry_at.is_some_and(|at| Instant::now() >= at)
+                {
+                    link.close();
+                    link.retry_now();
                 }
-                Err(RecvTimeoutError::Disconnected) => break,
-            },
-            None => match inbox.recv() {
-                Ok(event) => event,
-                Err(_) => break,
-            },
+                continue;
+            }
+            Err(RecvTimeoutError::Disconnected) => break,
         };
 
         let mut redraw = false;
+        let mut fleet_changed = false;
         match event {
             Event::Quit => break,
             Event::Command(Command::Configure(new)) => {
@@ -288,6 +397,8 @@ fn run_with(
                 config = new;
                 if let Err(e) = config.save(&path) {
                     eprintln!("spo2: can't save {}: {e}", path.display());
+                } else {
+                    config_mtime = file_mtime(&path);
                 }
                 need_reload = !link.reload();
                 need_forget = need_forget && !link.forget();
@@ -297,6 +408,7 @@ fn run_with(
                 {
                     need_connections = !ask_connections(&mut link, period, config.history_hours, &mut asked_since);
                 }
+                fleet_changed |= fleet.reconcile(&config);
                 surfaces.configure(&config);
                 redraw = true;
             }
@@ -304,6 +416,7 @@ fn run_with(
                 if let Some(frame) = &frame {
                     surfaces.show(frame);
                 }
+                surfaces.show_fleet(&fleet_snapshot);
                 sent_watch = sent_watch || link.watch(true);
             }
             Event::Command(Command::Measure(on)) => {
@@ -322,6 +435,31 @@ fn run_with(
                         was_network_visible = false;
                     }
                 }
+            }
+            Event::Command(Command::TestServer(name)) => {
+                fleet_changed |= fleet.test_or_reconnect(&name);
+            }
+            Event::Command(Command::TrustServer(name)) => {
+                fleet_changed |= fleet.trust_and_connect(&name);
+            }
+            Event::Command(Command::InstallServer { name, enable_history }) => {
+                fleet_changed |= fleet.install_spo2(&name, enable_history);
+            }
+            Event::Command(Command::RefreshSuggestions) => {
+                fleet_changed |= fleet.refresh_suggestions(&config);
+            }
+            Event::Command(Command::SystemSleep) => {
+                fleet_changed |= fleet.on_sleep();
+            }
+            Event::Command(Command::SystemWake) => {
+                fleet_changed |= fleet.on_wake();
+            }
+            Event::Command(Command::MenuBarAppearance) => {
+                force_strip = true;
+                redraw = true;
+            }
+            Event::Fleet(ev) => {
+                fleet_changed |= fleet.handle(ev);
             }
             Event::Closed(id) => {
                 let Some(replacing) = link.conn.as_ref().filter(|c| c.id == id).map(|c| c.replacing) else { continue };
@@ -428,15 +566,22 @@ fn run_with(
             }
         }
 
+        if fleet_changed {
+            fleet_snapshot = fleet.snapshot();
+            surfaces.show_fleet(&fleet_snapshot);
+            redraw = true;
+        }
         if redraw && let Some(frame) = &frame {
-            let new = strip::render(&config, frame);
-            if strip.as_ref() != Some(&new) {
+            let new = strip::render_fleet(&config, frame, &fleet_snapshot);
+            if force_strip || strip.as_ref() != Some(&new) {
                 surfaces.set_strip(&new);
                 strip = Some(new);
+                force_strip = false;
             }
         }
     }
 
+    fleet.shutdown();
     link.close();
     reap(&mut children);
 }
@@ -546,6 +691,8 @@ mod tests {
     struct Spy {
         watched: Arc<AtomicBool>,
         frames: Sender<Arc<Frame>>,
+        fleets: Option<Sender<Arc<FleetSnapshot>>>,
+        configs: Option<Sender<Config>>,
         strips: Sender<usize>,
         notices: Option<Sender<Notice>>,
     }
@@ -556,12 +703,30 @@ mod tests {
             self.notices = Some(tx);
             (self, rx)
         }
+
+        fn with_fleet(mut self) -> (Self, Receiver<Arc<FleetSnapshot>>, Receiver<Config>) {
+            let (ftx, frx) = channel();
+            let (ctx, crx) = channel();
+            self.fleets = Some(ftx);
+            self.configs = Some(ctx);
+            (self, frx, crx)
+        }
     }
 
     impl Surfaces for Spy {
         fn watched(&self) -> bool { self.watched.load(Ordering::Relaxed) }
         fn show(&self, frame: &Arc<Frame>) { let _ = self.frames.send(frame.clone()); }
+        fn show_fleet(&self, fleet: &Arc<FleetSnapshot>) {
+            if let Some(fleets) = &self.fleets {
+                let _ = fleets.send(fleet.clone());
+            }
+        }
         fn configure(&self, _: &Config) {}
+        fn configure_all(&self, config: &Config) {
+            if let Some(configs) = &self.configs {
+                let _ = configs.send(config.clone());
+            }
+        }
         fn set_strip(&self, strip: &Strip) { let _ = self.strips.send(strip.width); }
         fn notify(&self, incident: &Incident) {
             if let Some(notices) = &self.notices {
@@ -574,7 +739,7 @@ mod tests {
         let flag = Arc::new(AtomicBool::new(watched));
         let (ftx, frx) = channel();
         let (stx, srx) = channel();
-        (Spy { watched: flag.clone(), frames: ftx, strips: stx, notices: None }, flag, frx, srx)
+        (Spy { watched: flag.clone(), frames: ftx, fleets: None, configs: None, strips: stx, notices: None }, flag, frx, srx)
     }
 
     fn read_line(reader: &mut BufReader<UnixStream>) -> String {
@@ -1054,5 +1219,221 @@ except FileNotFoundError:
         drop(commands);
         client.join().unwrap();
         server.join().unwrap();
+    }
+
+    #[test]
+    fn fleet_shares_one_ssh_stream_recovers_from_reboot_and_sleep_and_syncs_config() {
+        use std::net::TcpListener;
+        use std::process::Command as Proc;
+
+        use crate::config::{Item, Look, Metric, ServerConfig};
+        use crate::fleet::ServerState;
+
+        let sshd = Path::new("/usr/sbin/sshd");
+        if !sshd.is_file() {
+            return;
+        }
+        let dir = TempDir(PathBuf::from(format!("/tmp/s2f-{}", std::process::id())));
+        std::fs::create_dir_all(&dir.0).unwrap();
+        let client_home = dir.path("h");
+        let remote_home = dir.path("r");
+        let sshd_dir = dir.path("s");
+        let data_dir = client_home.join("Library/Application Support/SpO2");
+        std::fs::create_dir_all(client_home.join(".ssh")).unwrap();
+        std::fs::create_dir_all(remote_home.join(".local/bin")).unwrap();
+        std::fs::create_dir_all(&sshd_dir).unwrap();
+        std::fs::create_dir_all(&data_dir).unwrap();
+        std::fs::set_permissions(client_home.join(".ssh"), std::fs::Permissions::from_mode(0o700)).unwrap();
+
+        // Use real engine binary if built, else a faithful minimal stream fixture speaking protocol 1.
+        let remote_bin = remote_home.join(".local/bin/spo2");
+        let built_engine = Path::new(env!("CARGO_MANIFEST_DIR")).join("../engine/target/debug/spo2");
+        if built_engine.is_file() {
+            std::os::unix::fs::symlink(std::fs::canonicalize(built_engine).unwrap(), &remote_bin).unwrap();
+        } else {
+            let fake = "#!/usr/bin/env python3\nimport sys, time\nif '--version' in sys.argv: print('spo2 0.1.0'); sys.exit(0)\nprint('{\"type\":\"hello\",\"protocol\":1,\"version\":\"0.1.0\",\"os\":\"macos\",\"arch\":\"aarch64\"}', flush=True)\nonce = '--once' in sys.argv\nwhile True:\n    print('{\"type\":\"sample\",\"cpu_usage\":42.0,\"cpu_temp\":55.0,\"memory_total\":1000,\"memory_used\":500}', flush=True)\n    if once: break\n    time.sleep(1)\n";
+            std::fs::write(&remote_bin, fake).unwrap();
+            std::fs::set_permissions(&remote_bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+
+        let host_key = sshd_dir.join("host_key");
+        let client_key = client_home.join(".ssh/id_ed25519");
+        for k in [&host_key, &client_key] {
+            assert!(Proc::new("ssh-keygen").args(["-q", "-t", "ed25519", "-N", "", "-f"]).arg(k).status().unwrap().success());
+        }
+        let conn_log = sshd_dir.join("conns.log");
+        let pid_log = sshd_dir.join("pids.log");
+        let force_sh = sshd_dir.join("force.sh");
+        std::fs::write(
+            &force_sh,
+            format!(
+                "#!/bin/sh\necho CONNECT >> {}\necho $$ >> {}\nexport HOME={}\nexport SPO2_NO_APP_FALLBACK=1\nexport PATH=\"$HOME/.local/bin:/usr/bin:/bin\"\nexec /bin/sh -c \"$SSH_ORIGINAL_COMMAND\"\n",
+                conn_log.display(),
+                pid_log.display(),
+                remote_home.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&force_sh, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let pub_key = std::fs::read_to_string(client_key.with_extension("pub")).unwrap();
+        let auth_keys = sshd_dir.join("authorized_keys");
+        std::fs::write(&auth_keys, format!("command=\"{}\" {}\n", force_sh.display(), pub_key.trim())).unwrap();
+        std::fs::set_permissions(&auth_keys, std::fs::Permissions::from_mode(0o600)).unwrap();
+
+        let port = TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+        let sshd_cfg = sshd_dir.join("sshd_config");
+        std::fs::write(
+            &sshd_cfg,
+            format!(
+                "Port {port}\nListenAddress 127.0.0.1\nHostKey {}\nAuthorizedKeysFile {}\nPidFile {}\nMaxStartups 100\nPasswordAuthentication no\nKbdInteractiveAuthentication no\nUsePAM no\nStrictModes no\n",
+                host_key.display(),
+                auth_keys.display(),
+                sshd_dir.join("sshd.pid").display()
+            ),
+        )
+        .unwrap();
+
+        let start_sshd = || {
+            let mut cmd = Proc::new(sshd);
+            cmd.arg("-f")
+                .arg(&sshd_cfg)
+                .args(["-D", "-e"])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null());
+            // Put sshd and its session children in one process group so a simulated reboot stops all of them.
+            unsafe {
+                cmd.pre_exec(|| {
+                    libc::setpgid(0, 0);
+                    Ok(())
+                });
+            }
+            let child = cmd.spawn().unwrap();
+            let until = Instant::now() + Duration::from_secs(5);
+            while Instant::now() < until && std::net::TcpStream::connect(("127.0.0.1", port)).is_err() {
+                thread::sleep(Duration::from_millis(25));
+            }
+            child
+        };
+        let kill_sshd = |proc: &mut Child| {
+            unsafe { libc::kill(-(proc.id() as i32), libc::SIGKILL) };
+            if let Ok(text) = std::fs::read_to_string(&pid_log) {
+                for pid in text.lines().filter_map(|l| l.trim().parse::<i32>().ok()) {
+                    unsafe { libc::kill(pid, libc::SIGKILL) };
+                }
+            }
+            proc.wait().ok();
+        };
+        let mut sshd_proc = start_sshd();
+
+        let host_pub = std::fs::read_to_string(host_key.with_extension("pub")).unwrap();
+        let mut hp = host_pub.split_whitespace();
+        let (kt, kd) = (hp.next().unwrap(), hp.next().unwrap());
+        let kh = client_home.join(".ssh/known_hosts");
+        std::fs::write(&kh, format!("[127.0.0.1]:{port} {kt} {kd}\n")).unwrap();
+        std::fs::set_permissions(&kh, std::fs::Permissions::from_mode(0o600)).unwrap();
+        std::fs::write(
+            client_home.join(".ssh/config"),
+            format!(
+                "Host box\n  HostName 127.0.0.1\n  Port {port}\n  IdentityFile {}\n  IdentitiesOnly yes\nHost idle-box\n  HostName 127.0.0.1\n  Port {port}\n  IdentityFile {}\n  IdentitiesOnly yes\n",
+                client_key.display(),
+                client_key.display()
+            ),
+        )
+        .unwrap();
+
+        let sock = data_dir.join("server.sock");
+        let listener = UnixListener::bind(&sock).unwrap();
+        let local_srv = thread::spawn(move || {
+            if let Ok((mut stream, _)) = listener.accept() {
+                stream
+                    .write_all(concat!(
+                        "{\"type\":\"hello\",\"protocol\":1,\"exe\":\"/fake\",\"built\":1}\n",
+                        "{\"type\":\"minutes\",\"minutes\":[]}\n",
+                        "{\"type\":\"record\",\"incidents\":[],\"runs\":[],\"run\":null}\n",
+                        "{\"type\":\"sample\",\"cpu_usage\":15.0,\"memory_total\":100,\"memory_used\":50}\n",
+                    ).as_bytes())
+                    .ok();
+                let mut reader = BufReader::new(stream);
+                let mut line = String::new();
+                while reader.read_line(&mut line).unwrap_or(0) > 0 {
+                    line.clear();
+                }
+            }
+        });
+
+        let cfg_path = data_dir.join("config.json");
+        let config = Config {
+            interval_secs: 1,
+            servers: vec![ServerConfig::new("box"), ServerConfig::new("idle-box")],
+            items: vec![
+                Item::local(Metric::Cpu, Look::Value),
+                Item::for_server(Metric::Cpu, Look::Value, Some("box".into())),
+                Item::for_server(Metric::Memory, Look::Value, Some("box".into())),
+            ],
+            ..Config::default()
+        };
+        config.save(&cfg_path).unwrap();
+
+        let (commands, inbox) = channel();
+        let (spy, _, _, _) = spy(true);
+        let (spy, fleets, configs) = spy.with_fleet();
+        let path_clone = cfg_path.clone();
+        let client = thread::spawn(move || run_with(config, path_clone, None, inbox, spy));
+
+        let wait_for = |rx: &Receiver<Arc<FleetSnapshot>>, pred: &dyn Fn(&FleetSnapshot) -> bool| -> Arc<FleetSnapshot> {
+            let until = Instant::now() + Duration::from_secs(10);
+            loop {
+                let left = until.saturating_duration_since(Instant::now());
+                let snap = rx.recv_timeout(left).expect("fleet snapshot before timeout");
+                if pred(&snap) {
+                    return snap;
+                }
+            }
+        };
+
+        // `box` comes online with 1 shared connection across its 2 items; `idle-box` stays Idle!
+        let snap = wait_for(&fleets, &|f| f.online_frame("box").is_some());
+        assert_eq!(snap.server("idle-box").unwrap().state, ServerState::Idle);
+        let connects = std::fs::read_to_string(&conn_log).unwrap_or_default().lines().count();
+        assert_eq!(connects, 1, "expected 1 shared SSH connection for 2 items on box, got {connects}");
+
+        // Asking to test `idle-box` connects on demand and brings back a reading.
+        commands.send(Command::TestServer("idle-box".into())).unwrap();
+        let _ = wait_for(&fleets, &|f| f.online_frame("idle-box").is_some());
+
+        // Sleep immediately clears live readings; wake recovers automatically!
+        commands.send(Command::SystemSleep).unwrap();
+        let _ = wait_for(&fleets, &|f| f.online_frame("box").is_none());
+        commands.send(Command::SystemWake).unwrap();
+        let _ = wait_for(&fleets, &|f| f.online_frame("box").is_some());
+
+        // Rebooting sshd clears live readings and automatically recovers when sshd returns!
+        kill_sshd(&mut sshd_proc);
+        let _ = wait_for(&fleets, &|f| {
+            f.online_frame("box").is_none() && matches!(f.server("box").unwrap().state, ServerState::Offline { .. })
+        });
+        let mut sshd_proc = start_sshd();
+        let _ = wait_for(&fleets, &|f| f.online_frame("box").is_some());
+
+        // External CLI edit to config.json is picked up live by monitor.
+        let mut external = Config::load(&cfg_path);
+        external.servers.push(ServerConfig::new("cli-added"));
+        // Sleep slightly so filesystem mtime advances cleanly.
+        thread::sleep(Duration::from_millis(50));
+        external.save(&cfg_path).unwrap();
+        let synced = configs.recv_timeout(Duration::from_secs(5)).expect("external config sync");
+        assert!(synced.server("cli-added").is_some());
+
+        // Client wrote ZERO remote history/reading files to disk.
+        assert!(!data_dir.join("history.jsonl").exists());
+        assert!(!data_dir.join("events.json").exists());
+        assert!(!data_dir.join("connections.jsonl").exists());
+
+        drop(commands);
+        client.join().unwrap();
+        kill_sshd(&mut sshd_proc);
+        local_srv.join().unwrap();
     }
 }

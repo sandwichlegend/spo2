@@ -4,6 +4,7 @@
 mod config;
 mod connections;
 mod engine;
+mod fleet;
 mod frame;
 mod history;
 mod mac;
@@ -32,7 +33,7 @@ use ui::{Page, Ui, panel, window};
 
 /// Commands that older links to `SpO2` passed to the app directly.
 const COMMANDS: &[&str] = &[
-    "now", "run", "compare", "history", "skill", "install", "help", "--help", "-h", "--version", "-V",
+    "now", "run", "compare", "history", "servers", "stream", "skill", "install", "help", "--help", "-h", "--version", "-V",
 ];
 
 /// The live app, for callbacks that carry no state of their own.
@@ -117,6 +118,13 @@ impl Surfaces for Outputs {
         live.panel.update(move |ui, _| ui.receive(b));
     }
 
+    fn show_fleet(&self, fleet: &Arc<fleet::FleetSnapshot>) {
+        let Some(live) = LIVE.get() else { return };
+        let (a, b) = (fleet.clone(), fleet.clone());
+        live.app.update(move |ui, _| ui.receive_fleet(a));
+        live.panel.update(move |ui, _| ui.receive_fleet(b));
+    }
+
     fn configure(&self, config: &Config) {
         let Some(live) = LIVE.get() else { return };
         // The window made the change, so only the popover hasn't heard.
@@ -124,10 +132,21 @@ impl Surfaces for Outputs {
         live.panel.update(move |ui, _| ui.configure(config));
     }
 
+    fn configure_all(&self, config: &Config) {
+        let Some(live) = LIVE.get() else { return };
+        let (a, b) = (config.clone(), config.clone());
+        live.app.update(move |ui, _| ui.configure(a));
+        live.panel.update(move |ui, _| ui.configure(b));
+    }
+
     fn set_strip(&self, strip: &Strip) {
         let Some(live) = LIVE.get() else { return };
+        let dark = mac::menu_bar_dark();
+        if strip.has_color {
+            mac::refresh_menu_bar_dark(on_menu_bar_appearance);
+        }
         live.with_tray(|t| {
-            if let Err(e) = t.set_icon(icon(strip)) {
+            if let Err(e) = t.set_icon(icon(strip, dark)) {
                 eprintln!("spo2: can't update the menu bar: {e}");
             }
         });
@@ -140,9 +159,32 @@ impl Surfaces for Outputs {
     }
 }
 
-fn icon(strip: &Strip) -> TrayIcon {
+fn icon(strip: &Strip, dark_bar: bool) -> TrayIcon {
     let ((w, h), (wide, tall)) = (strip.pixels(), strip.points());
-    TrayIcon::rgba(w, h, strip.rgba([0; 3])).point_size(wide, tall).template(true)
+    if strip.has_color {
+        let ink = if dark_bar { [255, 255, 255] } else { [0, 0, 0] };
+        TrayIcon::rgba(w, h, strip.rgba(ink)).point_size(wide, tall).template(false)
+    } else {
+        TrayIcon::rgba(w, h, strip.rgba([0; 3])).point_size(wide, tall).template(true)
+    }
+}
+
+fn on_sleep() {
+    if let Some(live) = LIVE.get() {
+        live.commands.send(Command::SystemSleep).ok();
+    }
+}
+
+fn on_wake() {
+    if let Some(live) = LIVE.get() {
+        live.commands.send(Command::SystemWake).ok();
+    }
+}
+
+fn on_menu_bar_appearance(_dark: bool) {
+    if let Some(live) = LIVE.get() {
+        live.commands.send(Command::MenuBarAppearance).ok();
+    }
 }
 
 fn open_window(page: Page) {
@@ -241,6 +283,12 @@ fn record(ui: &mut Ui, change: impl FnOnce(&mut recorder::Record)) {
     change(&mut frame.record);
 }
 
+#[cfg(feature = "snapshots")]
+fn demo_fleet(ui: &mut Ui) { engine::demo::apply_fleet(ui); }
+
+#[cfg(not(feature = "snapshots"))]
+fn demo_fleet(_: &mut Ui) {}
+
 /// Every page in every theme, and the states that have a look of their own. The window draws the
 /// page; with `--panel` the same scene sets up the popover.
 const SCENES: &[Scene] = &[
@@ -252,11 +300,14 @@ const SCENES: &[Scene] = &[
     ("network", |ui| ui.go(Page::Network)),
     ("disk", |ui| ui.go(Page::Disk)),
     ("recorder", |ui| ui.go(Page::Recorder)),
+    ("servers", |ui| { demo_fleet(ui); ui.go(Page::Servers) }),
     ("menu-bar", |ui| ui.go(Page::MenuBar)),
+    ("menu-bar-fleet", |ui| { demo_fleet(ui); ui.go(Page::MenuBar) }),
     ("general", |ui| ui.go(Page::General)),
     ("bondi", |ui| theme(ui, Theme::Bondi)),
     ("bondi-cpu", |ui| { theme(ui, Theme::Bondi); ui.go(Page::Cpu) }),
     ("bondi-recorder", |ui| { theme(ui, Theme::Bondi); ui.go(Page::Recorder) }),
+    ("bondi-servers", |ui| { theme(ui, Theme::Bondi); demo_fleet(ui); ui.go(Page::Servers) }),
     ("bondi-menu-bar", |ui| { theme(ui, Theme::Bondi); ui.go(Page::MenuBar) }),
     ("bondi-memory", |ui| { theme(ui, Theme::Bondi); ui.go(Page::Memory) }),
     ("bondi-sensors", |ui| { theme(ui, Theme::Bondi); ui.go(Page::Sensors) }),
@@ -276,6 +327,7 @@ const SCENES: &[Scene] = &[
     ("aqua-memory", |ui| { theme(ui, Theme::Aqua); ui.go(Page::Memory) }),
     ("aqua-network", |ui| { theme(ui, Theme::Aqua); ui.go(Page::Network) }),
     ("aqua-recorder", |ui| { theme(ui, Theme::Aqua); ui.go(Page::Recorder) }),
+    ("aqua-servers", |ui| { theme(ui, Theme::Aqua); demo_fleet(ui); ui.go(Page::Servers) }),
     ("aqua-menu-bar", |ui| { theme(ui, Theme::Aqua); ui.go(Page::MenuBar) }),
     ("aqua-general", |ui| { theme(ui, Theme::Aqua); ui.go(Page::General) }),
     ("aqua-welcome", |ui| { theme(ui, Theme::Aqua); ui.config.save_history = None }),
@@ -288,6 +340,7 @@ const SCENES: &[Scene] = &[
     ("classic-network", |ui| { theme(ui, Theme::Classic); ui.go(Page::Network) }),
     ("classic-disk", |ui| { theme(ui, Theme::Classic); ui.go(Page::Disk) }),
     ("classic-recorder", |ui| { theme(ui, Theme::Classic); ui.go(Page::Recorder) }),
+    ("classic-servers", |ui| { theme(ui, Theme::Classic); demo_fleet(ui); ui.go(Page::Servers) }),
     ("classic-menu-bar", |ui| { theme(ui, Theme::Classic); ui.go(Page::MenuBar) }),
     ("classic-general", |ui| { theme(ui, Theme::Classic); ui.go(Page::General) }),
     ("welcome", |ui| ui.config.save_history = None),
@@ -440,6 +493,7 @@ fn main() {
         Err(e) => eprintln!("spo2: no menu bar item: {e}"),
     }
     mac::on_outside_click(clicked_outside);
+    mac::watch_system_events(on_sleep, on_wake, on_menu_bar_appearance);
     mac::square_window(config.theme.framed());
     mac::setup_notifications(open_recorder);
     refresh_notifications();
