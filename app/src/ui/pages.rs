@@ -425,24 +425,27 @@ fn day(ui: &Ui, skin: &Skin, page: Page, frame: &Frame) -> El {
         && let Some(m) = picked
         && !m.apps.is_empty()
     {
-        body.push(note(skin, "minute-apps", minute_apps_words(&m.apps)));
+        body.push(minute_apps_line(skin, &m.apps));
     }
     section(skin, "day", &title, words, body)
 }
 
-/// The apps active in one minute, with their rates.
-fn minute_apps_words(apps: &[AppRate]) -> String {
-    apps.iter()
-        .map(|app| {
-            let (down, up) = (app.down >= 500.0, app.up >= 500.0);
-            match (down, up) {
-                (true, false) => format!("{} ↓ {}", app.name, per_second(app.down)),
-                (false, true) => format!("{} ↑ {}", app.name, per_second(app.up)),
-                _ => format!("{} ↓ {} ↑ {}", app.name, per_second(app.down), per_second(app.up)),
-            }
-        })
-        .collect::<Vec<_>>()
-        .join(" · ")
+/// The apps active in one minute, with their rates, wrapping cleanly between apps.
+fn minute_apps_line(skin: &Skin, apps: &[AppRate]) -> El {
+    let mut line = row().key("minute-apps").w_full().flex_wrap().gap(4.0);
+    for (i, app) in apps.iter().enumerate() {
+        let (down, up) = (app.down >= 500.0, app.up >= 500.0);
+        let words = match (down, up) {
+            (true, false) => format!("{} ↓ {}", app.name, per_second(app.down)),
+            (false, true) => format!("{} ↑ {}", app.name, per_second(app.up)),
+            _ => format!("{} ↓ {} ↑ {}", app.name, per_second(app.down), per_second(app.up)),
+        };
+        if i > 0 {
+            line = line.child(text("·").key(format!("sep{i}")).font(skin.small()).color(skin.dim).a11y_hidden());
+        }
+        line = line.child(text(words).key(format!("app{i}")).font(skin.small()).color(skin.dim));
+    }
+    line
 }
 
 /// A small disclosure triangle pointing right when closed and down when open.
@@ -542,13 +545,14 @@ fn apps(ui: &Ui, skin: &Skin, frame: &Frame) -> Option<El> {
     let head = row()
         .key("head")
         .w_full()
+        .px(pad)
         .center_y()
         .gap(12.0)
         .child(text("Apps").key("title").font(skin.strong()).color(skin.text))
         .child(el().key("space").grow(1.0))
         .children(picker);
     let body = if list.is_empty() {
-        vec![note(skin, "empty", "No connections recorded in this period.")]
+        vec![note(skin, "empty", "No connections recorded in this period.").px(pad)]
     } else {
         let col_head = |key: &'static str, words: &'static str, wide: f32| {
             let cell = row().key(key).child(text(words).key("words").font(skin.small()).color(skin.dim));
@@ -612,7 +616,7 @@ fn apps(ui: &Ui, skin: &Skin, frame: &Frame) -> Option<El> {
         vec![col().key("list").role("table").label("Apps").w_full().children(items)]
     };
     let block = col().key("apps").role("group").label("Apps").w_full().gap(8.0);
-    Some(card(skin, block.px(if calm { 0.0 } else { 16.0 }).pt(12.0).pb(14.0)).child(head).children(body))
+    Some(card(skin, block.px(if calm { 0.0 } else { 10.0 }).pt(12.0).pb(14.0)).child(head).children(body))
 }
 
 fn native_servers(skin: &Skin, app: &AppSummary, pad: f32, bytes_w: f32, calm: bool) -> El {
@@ -644,7 +648,7 @@ fn native_servers(skin: &Skin, app: &AppSummary, pad: f32, bytes_w: f32, calm: b
         rows.push(server_row);
     }
     if app.servers.len() > MAX_SERVERS {
-        rows.push(note(skin, "more-servers", more_count(app.servers.len() - MAX_SERVERS, "server", "servers")).pt(2.0));
+        rows.push(note(skin, "more-servers", format!("and {} more", app.servers.len() - MAX_SERVERS)).pt(2.0));
     }
     let block = col()
         .key(format!("{}-servers", app_key(&app.name)))
@@ -762,7 +766,7 @@ fn classic_apps(ui: &Ui, skin: &Skin, list: &[AppSummary], picker: Option<El>) -
                             .pl(22.0)
                             .pr(PAD)
                             .py(3.0)
-                            .child(note(skin, "words", more_count(app.servers.len() - MAX_SERVERS, "server", "servers"))),
+                            .child(note(skin, "words", format!("and {} more", app.servers.len() - MAX_SERVERS))),
                     );
                 }
                 rows.push(

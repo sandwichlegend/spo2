@@ -923,8 +923,9 @@ except FileNotFoundError:
                 }
             }
 
-            // Leave Network page, send another minute + sample, then verify no further request arrives.
-            let _ = tick_rx.recv_timeout(WAIT).unwrap();
+            // Leave Network page, wait for the fence so Connections(None) has been handled,
+            // then send another minute + sample and verify no further connections request arrives.
+            assert_eq!(read_line(&mut reader).trim(), r#"{"type":"measure","on":false}"#);
             stream
                 .write_all(b"{\"type\":\"minute\",\"minute\":{\"at\":1800000180,\"net_down\":700.0}}\n{\"type\":\"sample\",\"cpu_usage\":22.0}\n")
                 .unwrap();
@@ -971,9 +972,9 @@ except FileNotFoundError:
         let f_tick = frames.recv_timeout(WAIT).expect("frame after minute beat");
         assert_eq!(f_tick.connections.as_ref().unwrap()[0].app, "App2");
 
-        // Leave Network page: another minute must not ask.
+        // Leave Network page: fence with Measure(false), then another minute must not ask.
         commands.send(Command::Connections(None)).unwrap();
-        tick_tx.send("after-leave-minute").unwrap();
+        commands.send(Command::Measure(false)).unwrap();
         let f_left = frames.recv_timeout(WAIT).expect("frame after leaving");
         assert_eq!(f_left.now().cpu_usage, 22.0);
 

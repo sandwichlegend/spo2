@@ -320,9 +320,9 @@ pub fn apps(ui: &Ui, skin: &Skin, list: &[AppSummary], picker: Option<El>, max_a
                         .child(disclosure(open, hex(0x4c4c4c)))
                         .child(text(app.name.clone()).key("words").grow(1.0).flex_basis(0.0).min_w(0.0).truncate().font(if open { skin.strong() } else { skin.body() }).color(Color::BLACK).a11y_hidden()),
                 )
-                .child(row().key("servers").w(SERVERS).px(8.0).justify_end().child(text(servers_text).key("words").font(skin.small()).color(skin.dim).a11y_hidden()))
-                .child(row().key("down").w(BYTES).px(8.0).justify_end().child(text(down).key("words").font(skin.body()).color(Color::BLACK).a11y_hidden()))
-                .child(row().key("up").w(BYTES).px(8.0).justify_end().child(text(up).key("words").font(skin.body()).color(Color::BLACK).a11y_hidden()));
+                .child(row().key("servers").w(SERVERS).h_full().px(8.0).center_y().justify_end().border_sides([0.0, 0.0, 0.0, 1.0], hex(0xd9d9d9)).child(text(servers_text).key("words").font(skin.small()).color(skin.dim).a11y_hidden()))
+                .child(row().key("down").w(BYTES).h_full().px(8.0).center_y().justify_end().border_sides([0.0, 0.0, 0.0, 1.0], hex(0xd9d9d9)).child(text(down).key("words").font(skin.body()).color(Color::BLACK).a11y_hidden()))
+                .child(row().key("up").w(BYTES).h_full().px(8.0).center_y().justify_end().border_sides([0.0, 0.0, 0.0, 1.0], hex(0xd9d9d9)).child(text(up).key("words").font(skin.body()).color(Color::BLACK).a11y_hidden()));
             rows.push(app_row);
             if open {
                 let mut sub = Vec::new();
@@ -362,7 +362,7 @@ pub fn apps(ui: &Ui, skin: &Skin, list: &[AppSummary], picker: Option<El>, max_a
                             .pl(24.0)
                             .pr(8.0)
                             .py(3.0)
-                            .child(note(skin, "words", more_count(app.servers.len() - max_servers, "server", "servers"))),
+                            .child(note(skin, "words", format!("and {} more", app.servers.len() - max_servers))),
                     );
                 }
                 rows.push(
