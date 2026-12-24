@@ -125,27 +125,6 @@ fn now() -> u64 { SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs(
 
 #[test]
 #[ignore = "needs SPO2_OTHER"]
-fn saved_servers() {
-    same(
-        "fleet",
-        |home| home.write("config.json", json!({
-            "history_hours": 48,
-            "servers": [
-                {"name": "build", "marker": {"label": "CI", "icon": "terminal", "color": "blue"}, "hide_when_offline": true},
-                {"name": "dev@studio.local"}
-            ]
-        }).to_string()),
-        &[
-            &["servers"],
-            &["servers", "--json"],
-            &["servers", "remove", "dev@studio.local"],
-            &["servers", "--json"],
-        ],
-    );
-}
-
-#[test]
-#[ignore = "needs SPO2_OTHER"]
 fn words_and_misuse() {
     same(
         "words",

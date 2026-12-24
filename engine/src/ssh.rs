@@ -516,7 +516,7 @@ pub fn spawn_remote_run(
 }
 
 /// Shows what the server writes to stderr, but for the lines with the tag. Those are the report, which
-/// this returns with the start of the rest, and word that the command took some input, which goes to `took`.
+/// this returns with the tail of the rest, and word that the command took some input, which goes to `took`.
 pub fn drain_tagged_stderr(stderr: impl io::Read, tag: &str, took: &Sender<()>) -> (Option<String>, String) {
     let mut reader = BufReader::new(stderr);
     let mut buf = Vec::new();
@@ -546,8 +546,10 @@ pub fn drain_tagged_stderr(stderr: impl io::Read, tag: &str, took: &Sender<()>) 
                     err_out.write_all(&buf).ok();
                     err_out.flush().ok();
                 }
-                if captured.len() < 8192 {
-                    captured.push_str(&text);
+                captured.push_str(&text);
+                if captured.len() > 16384 {
+                    let start = captured.ceil_char_boundary(captured.len() - 8192);
+                    captured.drain(..start);
                 }
             }
         }
