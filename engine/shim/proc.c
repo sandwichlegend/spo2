@@ -5,8 +5,11 @@
 #include <mach/mach_time.h>
 #include <signal.h>
 #include <string.h>
+#include <sys/event.h>
 #include <sys/resource.h>
 #include <sys/wait.h>
+#include <time.h>
+#include <unistd.h>
 
 static uint64_t nanoseconds(uint64_t ticks) {
     static mach_timebase_info_data_t base;
@@ -40,11 +43,23 @@ size_t spo2_processes(Spo2Process *out, size_t room) {
 
 static volatile sig_atomic_t child, received;
 
+// Whether a terminal sent this signal, for a Ctrl-C. It then went to the command as well, as both are
+// in the terminal's foreground group. macOS names the terminal app as the sender. Unlike whoever
+// types `kill`, that has no terminal of its own.
+static bool from_terminal(pid_t sender) {
+    pid_t group = getpgrp();
+    if (getpgid(child) != group || (tcgetpgrp(0) != group && tcgetpgrp(1) != group && tcgetpgrp(2) != group)) return false;
+    struct proc_bsdinfo info;
+    return proc_pidinfo(sender, PROC_PIDTBSDINFO, 0, &info, sizeof info) == sizeof info && (info.pbi_flags & PROC_FLAG_CTTY) == 0;
+}
+
 static void forward(int number, siginfo_t *info, void *context) {
     (void)context;
     received = number;
-    // A Ctrl-C at the terminal reaches the command by itself. Twice makes many tools quit hard.
-    if (info->si_pid != 0 && child > 0) kill(child, number);
+    if (child <= 0) return;
+    // Twice makes many tools quit hard.
+    if ((number == SIGINT || number == SIGQUIT) && (info->si_pid == 0 || from_terminal(info->si_pid))) return;
+    kill(child, number);
 }
 
 void spo2_forward_signals(int32_t pid) {
@@ -60,9 +75,54 @@ void spo2_forward_signals(int32_t pid) {
 
 int32_t spo2_signalled(void) { return received; }
 
-void spo2_await_exit(int32_t pid) {
+// Blocks until the child `pid` exits, and leaves it unreaped so it can still be measured.
+static void await_exit(int32_t pid) {
     siginfo_t info;
     while (waitid(P_PID, (id_t)pid, &info, WEXITED | WNOWAIT) != 0 && errno == EINTR) {}
+}
+
+static bool exited_now(int32_t pid) {
+    siginfo_t info;
+    memset(&info, 0, sizeof info);
+    return waitid(P_PID, (id_t)pid, &info, WEXITED | WNOWAIT | WNOHANG) == 0 && info.si_pid == pid;
+}
+
+int32_t spo2_watch_exit(int32_t pid) {
+    int kq = kqueue();
+    if (kq < 0) return -1;
+    struct kevent ev;
+    EV_SET(&ev, (uintptr_t)pid, EVFILT_PROC, EV_ADD | EV_ONESHOT, NOTE_EXIT, 0, NULL);
+    if (kevent(kq, &ev, 1, NULL, 0, NULL) < 0) {
+        close(kq);
+        return -1;
+    }
+    return kq;
+}
+
+bool spo2_poll_exit(int32_t kq, int32_t pid, uint64_t timeout_ns) {
+    if (exited_now(pid)) return true;
+    if (kq < 0) {
+        await_exit(pid);
+        return true;
+    }
+    uint64_t deadline = clock_gettime_nsec_np(CLOCK_MONOTONIC) + timeout_ns;
+    while (true) {
+        uint64_t now = clock_gettime_nsec_np(CLOCK_MONOTONIC);
+        uint64_t rem = deadline > now ? deadline - now : 0;
+        struct timespec ts = {(time_t)(rem / 1000000000), (long)(rem % 1000000000)};
+        struct kevent ev;
+        int n = kevent(kq, NULL, 0, &ev, 1, &ts);
+        if (n > 0) {
+            await_exit(pid);
+            return true;
+        }
+        if (exited_now(pid)) return true;
+        if (n == 0 || errno != EINTR) return false;
+    }
+}
+
+void spo2_unwatch_exit(int32_t kq) {
+    if (kq >= 0) close(kq);
 }
 
 int32_t spo2_reap(int32_t pid, uint64_t *cpu_ns, uint64_t *largest) {

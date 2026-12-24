@@ -1,0 +1,257 @@
+/// `spo2 compare`: two reports from `spo2 run --report`, side by side.
+namespace engine
+
+/// Fewer runs than this can't tell a change from luck.
+priv const ENOUGH: u64 = 3
+
+@derive(Copy)
+priv struct Side {
+    low: f64
+    median: f64
+    high: f64
+    count: u64
+}
+
+priv fn side_of(runs: [Cost], read: |Cost| -> Option<f64>) -> Option<Side> {
+    let all: Vec<f64> = []
+    for r in runs {
+        if read(r) is .Some(v) { all.push(v) }
+    }
+    // A reading only some runs have would compare different things.
+    if all.is_empty() || all.len() < runs.len() { return .None }
+    all.sort_by { a, b => compare_f64_asc(a, b) }
+    let middle: u64 = all.len() / 2
+    let median: f64 = if all.len() % 2 == 1 { all[middle] } else { (all[middle - 1] + all[middle]) / 2.0 }
+    .Some(Side { low: all[0], median, high: all[all.len() - 1], count: all.len() })
+}
+
+/// "less" or "more" only when every run on one side beats every run on the other.
+priv fn verdict(a: Side, b: Side) -> str {
+    if a.count < ENOUGH || b.count < ENOUGH { "too few runs" }
+    else if b.high < a.low { "less" }
+    else if b.low > a.high { "more" }
+    else { "no clear difference" }
+}
+
+@derive(Copy, std.Json)
+priv struct SideJson {
+    low: Option<f64>
+    median: Option<f64>
+    high: Option<f64>
+}
+
+@derive(std.Json)
+priv struct ReadingJson {
+    a: SideJson
+    b: SideJson
+    change_percent: Option<f64>
+    verdict: str
+}
+
+@derive(std.Json)
+priv struct CompareJson {
+    schema: u32
+    runs: Vec<u64>
+    readings: Map<str, ReadingJson>
+    notes: Vec<str>
+}
+
+priv fn side_json(s: Side) -> SideJson {
+    SideJson { low: round_opt(s.low, 3), median: round_opt(s.median, 3), high: round_opt(s.high, 3) }
+}
+
+priv struct Row {
+    name: str
+    key: str
+    a: Side
+    b: Side
+    kind: u8
+}
+
+priv fn format_row_value(kind: u8, v: f64) -> str {
+    if kind == 0 || kind == 1 { format_seconds(v) }
+    else if kind == 2 { engine.words.memory(v.to_u64()) }
+    else { "${engine.words.fixed(v, 1)} J" }
+}
+
+priv fn show_side(s: Side, kind: u8) -> str {
+    let med: str = format_row_value(kind, s.median)
+    if s.count > 1 { "$med (${format_row_value(kind, s.low)} to ${format_row_value(kind, s.high)})" } else { med }
+}
+
+priv fn pad_right(s: str, width: u64) -> str {
+    let out: str = s.clone()
+    while out.len() < width { out.push(" ") }
+    out
+}
+
+priv fn same_strings(a: [str], b: [str]) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() {
+        if a[i] != b[i] { return false }
+    }
+    true
+}
+
+priv fn good_runs(report: Report) -> Vec<Cost> {
+    let out: Vec<Cost> = []
+    for r in report.runs {
+        if r.exit_code == 0 { out.push(r.clone()) }
+    }
+    out
+}
+
+priv fn add_row(mut rows: Vec<Row>, name: str, key: str, kind: u8, a: Option<Side>, b: Option<Side>) {
+    if a is .Some(sa) && b is .Some(sb) {
+        rows.push(Row { name: name.clone(), key: key.clone(), a: sa, b: sb, kind })
+    }
+}
+
+pub fn compare_cmd(args: Vec<str>) -> u8 needs { std.sys.Host } fails { Failure } {
+    let as_json: bool = false
+    let files: Vec<str> = []
+    for a in args {
+        if a == "--json" { as_json = true } else { files.push(a.clone()) }
+    }
+    for f in files {
+        if f.starts_with("-") { fail unknown(f) }
+    }
+    if files.len() != 2 {
+        fail Failure.misuse("give two reports: spo2 compare before.json after.json")
+    }
+    let first: Report = load_report(files[0])?
+    let second: Report = load_report(files[1])?
+    let runs_a: Vec<Cost> = good_runs(first)
+    let runs_b: Vec<Cost> = good_runs(second)
+    if runs_a.is_empty() || runs_b.is_empty() {
+        fail Failure.nothing("one of the reports has no run that succeeded")
+    }
+    let notes: Vec<str> = []
+    if !same_strings(first.command, second.command) {
+        notes.push("the two reports ran different commands")
+    }
+    let failed: u64 = first.runs.len() + second.runs.len() - runs_a.len() - runs_b.len()
+    if failed > 0 {
+        notes.push("left out $failed that failed")
+    }
+    let noisy: u64 = 0
+    for r in runs_a { if r.noisy() { noisy += 1 } }
+    for r in runs_b { if r.noisy() { noisy += 1 } }
+    if noisy > 0 {
+        notes.push("$noisy of ${runs_a.len() + runs_b.len()} runs shared the Mac with other work, so repeat them on a quiet Mac to be sure")
+    }
+    if std.num.min(runs_a.len(), runs_b.len()) < ENOUGH {
+        notes.push("a verdict needs $ENOUGH runs on each side: spo2 run --warmup 1 --runs 5 --report FILE -- COMMAND")
+    }
+    let rows: Vec<Row> = []
+    add_row(mut rows, "time", "wall_seconds", 0,
+        side_of(runs_a, |c: Cost| -> Option<f64> { .Some(c.wall_seconds) }),
+        side_of(runs_b, |c: Cost| -> Option<f64> { .Some(c.wall_seconds) }))
+    add_row(mut rows, "cpu", "cpu_seconds", 1,
+        side_of(runs_a, |c: Cost| -> Option<f64> { .Some(c.cpu_seconds) }),
+        side_of(runs_b, |c: Cost| -> Option<f64> { .Some(c.cpu_seconds) }))
+    add_row(mut rows, "memory", "peak_memory_bytes", 2,
+        side_of(runs_a, |c: Cost| -> Option<f64> { if c.peak_memory_bytes is .Some(v) { .Some(v.to_f64()) } else { .None } }),
+        side_of(runs_b, |c: Cost| -> Option<f64> { if c.peak_memory_bytes is .Some(v) { .Some(v.to_f64()) } else { .None } }))
+    // Only when all of the work was seen, or a busier sampler would look like a hungrier command.
+    add_row(mut rows, "energy", "cpu_joules", 3,
+        side_of(runs_a, |c: Cost| -> Option<f64> { if c.seen is .Some(s) && s >= 0.9 { c.cpu_joules } else { .None } }),
+        side_of(runs_b, |c: Cost| -> Option<f64> { if c.seen is .Some(s) && s >= 0.9 { c.cpu_joules } else { .None } }))
+    if as_json {
+        let readings: Map<str, ReadingJson> = Map.new()
+        for row in rows {
+            let change: Option<f64> = if row.a.median > 0.0 {
+                round_opt((row.b.median / row.a.median - 1.0) * 100.0, 1)
+            } else {
+                .None
+            }
+            readings.insert(row.key.clone(), ReadingJson {
+                a: side_json(row.a),
+                b: side_json(row.b),
+                change_percent: change,
+                verdict: verdict(row.a, row.b),
+            })
+        }
+        print_json(CompareJson {
+            schema: 1,
+            runs: [runs_a.len(), runs_b.len()],
+            readings,
+            notes,
+        })
+        return 0
+    }
+    println("a  ${files[0]}, ${runs_a.len()} runs\nb  ${files[1]}, ${runs_b.len()} runs\nmedian, with the lowest and highest run")
+    for row in rows {
+        let change: str = if row.a.median > 0.0 {
+            "${engine.words.signed_fixed((row.b.median / row.a.median - 1.0) * 100.0, 1)}%"
+        } else {
+            "–"
+        }
+        println("${pad_right(row.name, 7)} a ${show_side(row.a, row.kind)}   b ${show_side(row.b, row.kind)}   $change, ${verdict(row.a, row.b)}")
+    }
+    for note in notes {
+        println("note: $note")
+    }
+    0
+}
+
+priv fn load_report(file: str) -> Report needs { std.sys.Fs } fails { Failure } {
+    let text: str = try {
+        std.sys.Fs.read_text(file)?
+    } catch {
+        std.sys.IoError { kind, .. } => fail Failure.nothing("can't read $file: ${std.sys.IoKind.message(kind)}"),
+        std.Malformed { .. } => fail Failure.nothing("can't read $file: invalid utf-8"),
+    }
+    try {
+        std.json.decode<Report>(text)?
+    } catch {
+        std.json.Bad { .. } => fail Failure.nothing("$file isn't a report from spo2 run"),
+    }
+}
+
+priv fn make_side(low: f64, high: f64, count: u64) -> Side {
+    Side { low, median: (low + high) / 2.0, high, count }
+}
+
+test "a verdict needs enough runs that do not overlap" {
+    assert verdict(make_side(10.0, 11.0, 1), make_side(5.0, 5.1, 5)) == "too few runs"
+    assert verdict(make_side(10.0, 11.0, 3), make_side(8.0, 9.9, 3)) == "less"
+    assert verdict(make_side(10.0, 11.0, 3), make_side(8.0, 10.1, 3)) == "no clear difference"
+    assert verdict(make_side(10.0, 11.0, 3), make_side(11.5, 12.0, 3)) == "more"
+}
+
+test "report decodes rust serde_json shape" {
+    let raw: str = r#"{
+  "schema": 1,
+  "command": ["true"],
+  "began": 1700000000,
+  "runs": [
+    {
+      "exit_code": 0,
+      "cut_short": null,
+      "wall_seconds": 0.012,
+      "cpu_seconds": 0.002,
+      "average_cores": 0.17,
+      "peak_memory_bytes": null,
+      "largest_process_bytes": 1048576,
+      "cpu_joules": null,
+      "seen": null,
+      "samples": 0,
+      "still_running": [],
+      "mac": {
+        "cores": 10,
+        "joules": null,
+        "start_celsius": 42.0,
+        "peak_celsius": null,
+        "memory_was_short": false,
+        "other_cores": null,
+        "other_top": null
+      }
+    }
+  ]
+}"#
+    let r: Report = std.json.decode<Report>(raw)?
+    assert r.schema == 1 && r.runs.len() == 1
+    assert r.runs[0].exit_code == 0 && r.runs[0].cut_short is .None
+    assert r.runs[0].mac.cores == 10 && r.runs[0].mac.start_celsius == .Some(42.0)
+}

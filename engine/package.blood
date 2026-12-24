@@ -1,7 +1,5 @@
-/// SpO2's metrics engine: samples an Apple Silicon Mac and decodes the readings into one flat
-/// snapshot, exported over a C ABI. `shim/apple.c` fetches raw counters from the Apple
-/// frameworks that only answer in CoreFoundation objects. The app's build script compiles the shim
-/// and links those frameworks, so `blood test` here needs neither.
+/// The `spo2` program. It samples a Mac, keeps its history, and answers the app and the command line.
+/// `shim/` holds the C that fetches raw counters from Apple's frameworks and follows processes.
 Package {
     name: "engine"
     src: "."
@@ -9,6 +7,13 @@ Package {
         symbols: [
             "spo2_*", "sysctl", "sysctlbyname", "host_statistics64", "statfs", "getloadavg",
             "proc_listallpids", "proc_pid_rusage", "proc_name", "mach_timebase_info",
-        ]
+            "chmod", "kill", "signal",
+        ],
+        macos: Link {
+            c_sources: ["shim/apple.c", "shim/proc.c"],
+            include_dirs: ["shim"],
+            frameworks: ["IOKit", "CoreFoundation"],
+            libs: ["IOReport"],
+        }
     }
 }

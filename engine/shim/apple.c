@@ -312,3 +312,35 @@ int32_t spo2_shim_battery(int64_t *out, size_t n) {
     if (d) CFRelease(d);
     return installed != 0;
 }
+
+// Formats a Unix timestamp in the user's locale as short time ("9:41 PM"), adding a relative
+// short date ("Yesterday, 9:41 PM") when it isn't today. Matches `app/native/mac.m`.
+void spo2_short_time(double unix_secs, uint8_t *out, size_t size) {
+    if (size == 0) return;
+    out[0] = 0;
+    CFAbsoluteTime at = unix_secs - kCFAbsoluteTimeIntervalSince1970;
+    bool today = false;
+    CFCalendarRef cal = CFCalendarCopyCurrent();
+    if (cal) {
+        int e1 = 0, y1 = 0, m1 = 0, d1 = 0;
+        int e2 = 0, y2 = 0, m2 = 0, d2 = 0;
+        if (CFCalendarDecomposeAbsoluteTime(cal, at, "GyMd", &e1, &y1, &m1, &d1) &&
+            CFCalendarDecomposeAbsoluteTime(cal, CFAbsoluteTimeGetCurrent(), "GyMd", &e2, &y2, &m2, &d2)) {
+            today = e1 == e2 && y1 == y2 && m1 == m2 && d1 == d2;
+        }
+        CFRelease(cal);
+    }
+    CFLocaleRef locale = CFLocaleCopyCurrent();
+    CFDateFormatterStyle date_style = today ? kCFDateFormatterNoStyle : kCFDateFormatterShortStyle;
+    CFDateFormatterRef fmt = CFDateFormatterCreate(kCFAllocatorDefault, locale, date_style, kCFDateFormatterShortStyle);
+    if (fmt) {
+        if (!today) CFDateFormatterSetProperty(fmt, kCFDateFormatterDoesRelativeDateFormattingKey, kCFBooleanTrue);
+        CFStringRef s = CFDateFormatterCreateStringWithAbsoluteTime(kCFAllocatorDefault, fmt, at);
+        if (s) {
+            if (!CFStringGetCString(s, (char *)out, (CFIndex)size, kCFStringEncodingUTF8)) out[0] = 0;
+            CFRelease(s);
+        }
+        CFRelease(fmt);
+    }
+    if (locale) CFRelease(locale);
+}

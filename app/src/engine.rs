@@ -1,65 +1,83 @@
-//! The Blood engine behind a safe interface. The structs mirror `engine/types.blood`.
+//! Readings received from the `spo2` server.
 
-use std::alloc::{Layout, alloc_zeroed, handle_alloc_error};
-use std::ptr::NonNull;
-use std::sync::{Mutex, PoisonError};
+use serde::{Deserialize, Deserializer};
 
 #[cfg(feature = "snapshots")]
 pub mod demo;
 
-pub const TOP_TASKS: usize = 12;
-
-#[repr(C)]
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, Deserialize)]
 pub struct Core {
-    kind: u32,
+    /// The cluster's letter in Apple's device tree: `E`, `P` or `M`.
+    #[serde(default = "default_kind", deserialize_with = "core_kind")]
+    pub(crate) kind: char,
+    #[serde(default = "nan", deserialize_with = "or_nan")]
     pub usage: f32,
+    #[serde(default = "nan", deserialize_with = "or_nan")]
     pub mhz: f32,
 }
 
-#[repr(C)]
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug, Deserialize)]
 pub struct Task {
+    #[serde(default)]
     pub pid: i32,
     /// Percent of one core.
+    #[serde(default = "nan", deserialize_with = "or_nan")]
     pub cpu: f32,
+    #[serde(default)]
     pub memory: u64,
-    name: [u8; 40],
+    #[serde(default)]
+    pub(crate) name: String,
 }
 
 /// One sample. An `f32` the Mac doesn't report is NaN; read it through [`known`].
-#[repr(C)]
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Deserialize)]
+#[serde(default)]
 pub struct Snapshot {
+    #[serde(deserialize_with = "or_nan")]
     pub cpu_usage: f32,
+    #[serde(deserialize_with = "or_nan")]
     pub cpu_user: f32,
+    #[serde(deserialize_with = "or_nan")]
     pub cpu_system: f32,
+    #[serde(deserialize_with = "or_nan_load")]
     pub load: [f32; 3],
-    core_count: u32,
-    cores: [Core; 64],
+    #[serde(deserialize_with = "or_default")]
+    pub(crate) cores: Vec<Core>,
+    #[serde(deserialize_with = "or_nan")]
     pub gpu_usage: f32,
+    #[serde(deserialize_with = "or_nan")]
     pub gpu_mhz: f32,
+    #[serde(deserialize_with = "or_nan")]
     pub cpu_temp: f32,
+    #[serde(deserialize_with = "or_nan")]
     pub gpu_temp: f32,
-    fan_count: u32,
-    fan_rpm: [f32; 8],
+    #[serde(deserialize_with = "or_nan_vec")]
+    pub(crate) fans: Vec<f32>,
+    #[serde(deserialize_with = "or_nan")]
     pub system_watts: f32,
+    #[serde(deserialize_with = "or_nan")]
     pub cpu_watts: f32,
+    #[serde(deserialize_with = "or_nan")]
     pub gpu_watts: f32,
+    #[serde(deserialize_with = "or_nan")]
     pub net_down: f32,
+    #[serde(deserialize_with = "or_nan")]
     pub net_up: f32,
+    #[serde(deserialize_with = "or_nan")]
     pub disk_read: f32,
+    #[serde(deserialize_with = "or_nan")]
     pub disk_write: f32,
     pub battery_present: u32,
+    #[serde(deserialize_with = "or_nan")]
     pub battery_percent: f32,
+    #[serde(deserialize_with = "or_nan")]
     pub battery_health: f32,
+    #[serde(deserialize_with = "or_nan")]
     pub battery_watts: f32,
     pub battery_cycles: u32,
     pub battery_charging: u32,
     pub battery_minutes: u32,
     pub memory_pressure: u32,
-    top_cpu_count: u32,
-    top_memory_count: u32,
     pub gpu_memory: u64,
     pub memory_total: u64,
     pub memory_used: u64,
@@ -73,14 +91,57 @@ pub struct Snapshot {
     pub disk_free: u64,
     pub uptime_secs: u64,
     pub task_total: u64,
-    top_cpu: [Task; TOP_TASKS],
-    top_memory: [Task; TOP_TASKS],
+    #[serde(deserialize_with = "or_default")]
+    pub(crate) top_cpu: Vec<Task>,
+    #[serde(deserialize_with = "or_default")]
+    pub(crate) top_memory: Vec<Task>,
 }
 
-unsafe extern "C" {
-    fn spo2_state_size() -> u64;
-    fn spo2_snapshot_size() -> u64;
-    fn spo2_sample(state: *mut u8, states: usize, out: *mut Snapshot, outs: usize, tasks: bool) -> i32;
+impl Default for Snapshot {
+    fn default() -> Self {
+        Self {
+            cpu_usage: f32::NAN,
+            cpu_user: f32::NAN,
+            cpu_system: f32::NAN,
+            load: [f32::NAN; 3],
+            cores: Vec::new(),
+            gpu_usage: f32::NAN,
+            gpu_mhz: f32::NAN,
+            cpu_temp: f32::NAN,
+            gpu_temp: f32::NAN,
+            fans: Vec::new(),
+            system_watts: f32::NAN,
+            cpu_watts: f32::NAN,
+            gpu_watts: f32::NAN,
+            net_down: f32::NAN,
+            net_up: f32::NAN,
+            disk_read: f32::NAN,
+            disk_write: f32::NAN,
+            battery_present: 0,
+            battery_percent: f32::NAN,
+            battery_health: f32::NAN,
+            battery_watts: f32::NAN,
+            battery_cycles: 0,
+            battery_charging: 0,
+            battery_minutes: 0,
+            memory_pressure: 0,
+            gpu_memory: 0,
+            memory_total: 0,
+            memory_used: 0,
+            memory_app: 0,
+            memory_wired: 0,
+            memory_compressed: 0,
+            memory_cached: 0,
+            swap_total: 0,
+            swap_used: 0,
+            disk_total: 0,
+            disk_free: 0,
+            uptime_secs: 0,
+            task_total: 0,
+            top_cpu: Vec::new(),
+            top_memory: Vec::new(),
+        }
+    }
 }
 
 /// A reading, if this Mac has it.
@@ -91,82 +152,69 @@ pub fn known(v: f32) -> Option<f32> {
 impl Core {
     /// The cluster's letter in Apple's device tree. The M6 calls its fastest cores `P` ("Super" in
     /// System Settings) and the ones between those and the efficiency cores `M`.
-    pub fn kind(&self) -> char {
-        char::from_u32(self.kind).filter(char::is_ascii_uppercase).unwrap_or('P')
-    }
+    pub fn kind(&self) -> char { self.kind }
 }
 
 impl Task {
     pub fn name(&self) -> String {
-        let end = self.name.iter().position(|&b| b == 0).unwrap_or(self.name.len());
-        if end == 0 { format!("pid {}", self.pid) } else { String::from_utf8_lossy(&self.name[..end]).into_owned() }
+        if self.name.is_empty() { format!("pid {}", self.pid) } else { self.name.clone() }
     }
 }
 
 impl Snapshot {
-    pub fn cores(&self) -> &[Core] { &self.cores[..(self.core_count as usize).min(64)] }
-    pub fn fans(&self) -> &[f32] { &self.fan_rpm[..(self.fan_count as usize).min(8)] }
-    pub fn top_cpu(&self) -> &[Task] { &self.top_cpu[..(self.top_cpu_count as usize).min(TOP_TASKS)] }
-    pub fn top_memory(&self) -> &[Task] { &self.top_memory[..(self.top_memory_count as usize).min(TOP_TASKS)] }
-
-    /// Takes the process lists of `older` when this sample didn't rank them.
-    pub fn keep_tasks(&mut self, older: &Snapshot) {
-        (self.top_cpu, self.top_cpu_count) = (older.top_cpu, older.top_cpu_count);
-        (self.top_memory, self.top_memory_count) = (older.top_memory, older.top_memory_count);
-    }
+    pub fn cores(&self) -> &[Core] { &self.cores }
+    pub fn fans(&self) -> &[f32] { &self.fans }
+    pub fn top_cpu(&self) -> &[Task] { &self.top_cpu }
+    pub fn top_memory(&self) -> &[Task] { &self.top_memory }
 
     /// The clock of the fastest awake core.
     pub fn cpu_mhz(&self) -> Option<f32> {
-        self.cores().iter().filter_map(|c| known(c.mhz)).reduce(f32::max)
+        self.cores.iter().filter_map(|c| known(c.mhz)).reduce(f32::max)
     }
 }
 
-/// The C shim keeps its handles in one place for the whole process.
-static SHIM: Mutex<()> = Mutex::new(());
+fn nan() -> f32 { f32::NAN }
+fn default_kind() -> char { 'P' }
 
-/// The engine and what it remembers between samples.
-pub struct Engine {
-    state: NonNull<u8>,
+fn or_nan<'de, D: Deserializer<'de>>(from: D) -> Result<f32, D::Error> {
+    Ok(Option::<f32>::deserialize(from)?.unwrap_or(f32::NAN))
 }
 
-// SAFETY: `state` is uniquely owned plain memory; `SHIM` guards the rest.
-unsafe impl Send for Engine {}
-
-impl Engine {
-    pub fn new() -> Self {
-        // SAFETY: both functions take nothing and return a constant.
-        let (state, snapshot) = unsafe { (spo2_state_size(), spo2_snapshot_size()) };
-        assert_eq!(snapshot as usize, size_of::<Snapshot>(), "engine.rs is out of step with engine/types.blood");
-        let layout = Self::layout(state);
-        // SAFETY: the layout's size is a non-zero constant.
-        let state = NonNull::new(unsafe { alloc_zeroed(layout) }).unwrap_or_else(|| handle_alloc_error(layout));
-        Self { state }
-    }
-
-    fn layout(size: u64) -> Layout {
-        Layout::from_size_align(size as usize, 16).expect("the state's size is a small constant")
-    }
-
-    /// Reads the machine. Rates cover the time since the previous call, so the first sample has
-    /// none. Ranking processes costs the most; `tasks` turns it off.
-    pub fn sample(&mut self, tasks: bool) -> Box<Snapshot> {
-        let _shim = SHIM.lock().unwrap_or_else(PoisonError::into_inner);
-        let mut out = Box::<Snapshot>::new_uninit();
-        // SAFETY: `state` is a zeroed-then-engine-owned block of the size the engine asked for,
-        // `&mut self` makes the call exclusive, and the engine fills all of `out`.
-        let code = unsafe {
-            out.as_mut_ptr().write_bytes(0, 1);
-            spo2_sample(self.state.as_ptr(), 1, out.as_mut_ptr(), 1, tasks)
-        };
-        assert_eq!(code, 0, "the engine refused its own records");
-        // SAFETY: zeroed above and every field is valid for any bit pattern.
-        unsafe { out.assume_init() }
-    }
+fn or_nan_load<'de, D: Deserializer<'de>>(from: D) -> Result<[f32; 3], D::Error> {
+    Ok(Option::<[Option<f32>; 3]>::deserialize(from)?.map_or([f32::NAN; 3], |v| v.map(|x| x.unwrap_or(f32::NAN))))
 }
 
-impl Drop for Engine {
-    fn drop(&mut self) {
-        // SAFETY: allocated in `new` with this layout.
-        unsafe { std::alloc::dealloc(self.state.as_ptr(), Self::layout(spo2_state_size())) }
+fn or_nan_vec<'de, D: Deserializer<'de>>(from: D) -> Result<Vec<f32>, D::Error> {
+    Ok(Option::<Vec<Option<f32>>>::deserialize(from)?.unwrap_or_default().into_iter().map(|v| v.unwrap_or(f32::NAN)).collect())
+}
+
+fn or_default<'de, T: Default + Deserialize<'de>, D: Deserializer<'de>>(from: D) -> Result<T, D::Error> {
+    Ok(Option::deserialize(from)?.unwrap_or_default())
+}
+
+fn core_kind<'de, D: Deserializer<'de>>(from: D) -> Result<char, D::Error> {
+    let text = Option::<String>::deserialize(from)?;
+    Ok(text.and_then(|s| s.chars().next()).filter(char::is_ascii_uppercase).unwrap_or('P'))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn null_or_missing_is_never_a_zero() {
+        let s: Snapshot = serde_json::from_str(
+            r#"{"cpu_usage":null,"cpu_temp":52.5,"load":[1.0,null,3.0],"cores":[{"kind":"E","usage":null,"mhz":2700}],"fans":[null,1320],"top_cpu":[{"pid":7,"cpu":null,"memory":1024,"name":""}]}"#,
+        )
+        .unwrap();
+        assert!(s.cpu_usage.is_nan());
+        assert!(s.system_watts.is_nan());
+        assert!(s.load[1].is_nan());
+        assert_eq!(s.cpu_temp, 52.5);
+        assert!(s.cores()[0].usage.is_nan());
+        assert_eq!((s.cores()[0].kind(), s.cores()[0].mhz), ('E', 2700.0));
+        assert!(s.fans()[0].is_nan() && s.fans()[1] == 1320.0);
+        assert!(s.top_cpu()[0].cpu.is_nan());
+        assert_eq!(s.top_cpu()[0].name(), "pid 7");
     }
 }
