@@ -19,7 +19,7 @@ use crate::config::Config;
 use crate::engine::Snapshot;
 use crate::frame::{Frame, HISTORY};
 use crate::history::{Minute, minute_of};
-use crate::recorder::Record;
+use crate::recorder::{self, Incident, Record};
 use crate::strip::{self, Strip};
 
 const INITIAL_BACKOFF: Duration = Duration::from_millis(200);
@@ -43,6 +43,7 @@ pub trait Surfaces: Send + 'static {
     fn show(&self, frame: &Arc<Frame>);
     fn configure(&self, config: &Config);
     fn set_strip(&self, strip: &Strip);
+    fn notify(&self, _incident: &Incident) {}
 }
 
 #[derive(Deserialize)]
@@ -164,7 +165,7 @@ fn run_with(
 
     let mut past: VecDeque<Arc<Snapshot>> = VecDeque::new();
     let mut minutes: Arc<Vec<Minute>> = Arc::default();
-    let mut record = Record::default();
+    let mut record: Option<Record> = None;
     let mut frame: Option<Arc<Frame>> = None;
     let mut strip: Option<Strip> = None;
 
@@ -296,14 +297,19 @@ fn run_with(
                         list.push(minute);
                     }
                     Message::Record(new) => {
-                        record = new;
+                        if config.notify_trouble {
+                            for incident in recorder::began(record.as_ref(), &new) {
+                                surfaces.notify(incident);
+                            }
+                        }
+                        record = Some(new);
                     }
                     Message::Sample(now) => {
                         if past.len() == HISTORY {
                             past.pop_front();
                         }
                         past.push_back(Arc::from(now));
-                        let new = Arc::new(Frame::new(past.clone(), record.clone(), minutes.clone()));
+                        let new = Arc::new(Frame::new(past.clone(), record.clone().unwrap_or_default(), minutes.clone()));
                         let watched = surfaces.watched();
                         if watched {
                             surfaces.show(&new);
@@ -432,10 +438,21 @@ mod tests {
         fn drop(&mut self) { let _ = std::fs::remove_dir_all(&self.0); }
     }
 
+    type Notice = (recorder::Trouble, Option<String>);
+
     struct Spy {
         watched: Arc<AtomicBool>,
         frames: Sender<Arc<Frame>>,
         strips: Sender<usize>,
+        notices: Option<Sender<Notice>>,
+    }
+
+    impl Spy {
+        fn with_notices(mut self) -> (Self, Receiver<Notice>) {
+            let (tx, rx) = channel();
+            self.notices = Some(tx);
+            (self, rx)
+        }
     }
 
     impl Surfaces for Spy {
@@ -443,13 +460,18 @@ mod tests {
         fn show(&self, frame: &Arc<Frame>) { let _ = self.frames.send(frame.clone()); }
         fn configure(&self, _: &Config) {}
         fn set_strip(&self, strip: &Strip) { let _ = self.strips.send(strip.width); }
+        fn notify(&self, incident: &Incident) {
+            if let Some(notices) = &self.notices {
+                let _ = notices.send((incident.trouble, incident.culprit.clone()));
+            }
+        }
     }
 
     fn spy(watched: bool) -> (Spy, Arc<AtomicBool>, Receiver<Arc<Frame>>, Receiver<usize>) {
         let flag = Arc::new(AtomicBool::new(watched));
         let (ftx, frx) = channel();
         let (stx, srx) = channel();
-        (Spy { watched: flag.clone(), frames: ftx, strips: stx }, flag, frx, srx)
+        (Spy { watched: flag.clone(), frames: ftx, strips: stx, notices: None }, flag, frx, srx)
     }
 
     fn read_line(reader: &mut BufReader<UnixStream>) -> String {
@@ -708,5 +730,47 @@ except FileNotFoundError:
         drop(commands);
         client.join().unwrap();
         assert_eq!(std::fs::read_to_string(&log).unwrap(), "serve\n");
+    }
+
+    #[test]
+    fn notifications_fire_only_for_incidents_that_begin_after_launch() {
+        let dir = TempDir::new();
+        let listener = UnixListener::bind(dir.path("server.sock")).unwrap();
+        let server = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            stream
+                .write_all(concat!(
+                    "{\"type\":\"hello\",\"protocol\":1,\"exe\":\"/fake\",\"built\":1}\n",
+                    "{\"type\":\"minutes\",\"minutes\":[]}\n",
+                    // Already ongoing at launch: must not notify.
+                    "{\"type\":\"record\",\"incidents\":[{\"trouble\":\"cpu\",\"began\":1800000000,\"secs\":14.0,\"peak\":92.0,\"culprit\":\"clang\",\"ongoing\":true}],\"runs\":[],\"run\":null}\n",
+                    // Same incident continues, and a new heat incident begins: notify only for heat.
+                    "{\"type\":\"record\",\"incidents\":[{\"trouble\":\"cpu\",\"began\":1800000000,\"secs\":20.0,\"peak\":95.0,\"culprit\":\"clang\",\"ongoing\":true},{\"trouble\":\"heat\",\"began\":1800000010,\"secs\":10.0,\"peak\":94.0,\"culprit\":\"ffmpeg\",\"ongoing\":true}],\"runs\":[],\"run\":null}\n",
+                    // Both end: must not notify.
+                    "{\"type\":\"record\",\"incidents\":[{\"trouble\":\"cpu\",\"began\":1800000000,\"secs\":24.0,\"peak\":95.0,\"culprit\":\"clang\",\"ongoing\":false},{\"trouble\":\"heat\",\"began\":1800000010,\"secs\":14.0,\"peak\":94.0,\"culprit\":\"ffmpeg\",\"ongoing\":false}],\"runs\":[],\"run\":null}\n",
+                    "{\"type\":\"sample\",\"cpu_usage\":20.0}\n",
+                ).as_bytes())
+                .unwrap();
+            let mut reader = BufReader::new(stream);
+            let mut discard = String::new();
+            while reader.read_line(&mut discard).unwrap_or(0) > 0 {
+                discard.clear();
+            }
+        });
+
+        let (commands, inbox) = channel();
+        let (spy, _, frames, _) = spy(true);
+        let (spy, notices) = spy.with_notices();
+        let config = Config { notify_trouble: true, ..Config::default() };
+        let path = dir.path("config.json");
+        let client = thread::spawn(move || run_with(config, path, None, inbox, spy));
+
+        let _ = frames.recv_timeout(WAIT).expect("final frame");
+        assert_eq!(notices.recv_timeout(WAIT).expect("heat notice"), (recorder::Trouble::Heat, Some("ffmpeg".into())));
+        assert!(notices.try_recv().is_err());
+
+        drop(commands);
+        client.join().unwrap();
+        server.join().unwrap();
     }
 }

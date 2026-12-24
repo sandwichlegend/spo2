@@ -128,6 +128,9 @@ pub struct Config {
     /// How far back the history goes.
     #[serde(default = "a_day")]
     pub history_hours: u32,
+    /// Whether to post a macOS notification when an incident begins.
+    #[serde(default)]
+    pub notify_trouble: bool,
 }
 
 fn a_day() -> u32 { 24 }
@@ -227,6 +230,7 @@ impl Default for Config {
             interval_secs: 2,
             save_history: None,
             history_hours: a_day(),
+            notify_trouble: false,
         }
     }
 }
@@ -285,5 +289,13 @@ mod tests {
             let config: Config = serde_json::from_str(&text).unwrap();
             assert_eq!((config.theme, config.interval_secs, config.items[0].metric), (Theme::Native, 5, Metric::Disk));
         }
+    }
+
+    #[test]
+    fn missing_notify_trouble_defaults_to_off() {
+        let config: Config = serde_json::from_str("{}").unwrap();
+        assert!(!config.notify_trouble);
+        let on: Config = serde_json::from_str(r#"{"notify_trouble":true}"#).unwrap();
+        assert!(on.notify_trouble);
     }
 }
