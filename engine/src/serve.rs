@@ -23,7 +23,7 @@ use crate::snapshot::Snapshot;
 /// With nothing on screen, processes are ranked once in this many samples.
 const IDLE_TASK_SAMPLES: u64 = 5;
 /// Clients that stop reading are dropped once this many bytes wait for them.
-const MOST_WAITING: usize = 16 << 20;
+const MOST_WAITING: usize = 64 << 20;
 const LONGEST_MESSAGE: usize = 1 << 20;
 const IDLE_EXIT: Duration = Duration::from_secs(10);
 /// Rates need two samples, so the first one only starts the clocks.
@@ -169,6 +169,12 @@ impl Server {
                 self.due = Instant::now();
             }
             ClientMessage::Reload => self.reload(),
+            ClientMessage::Connections { since } => {
+                self.sync_connections(true);
+                self.connections.keep(self.settings.history_hours, wall_secs());
+                let rows = self.connections.since(since);
+                self.clients[client].send(&ServerMessage::Connections { since, connections: &rows }.line());
+            }
             // Only a client knows that its user asked for that: `config.json` also says off when it was
             // damaged, or when a second copy of the app saved older settings.
             ClientMessage::Forget if !self.settings.save_history => report("delete the saved history", self.store.delete()),

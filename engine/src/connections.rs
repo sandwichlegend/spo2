@@ -174,6 +174,12 @@ impl Connections {
 
     pub fn finish_load(&mut self) { self.enforce_cap(); }
 
+    /// Rows from the hour `since` falls in up to now, sorted as specified in `docs/server.md`.
+    pub fn since(&self, since: u64) -> Vec<ConnectionRow> {
+        let start = RowKey::hour_start(hour_of(since));
+        self.rows.range(start..).map(|(k, &c)| to_row(k, c)).collect()
+    }
+
     pub fn all(&self) -> Vec<ConnectionRow> { self.rows.iter().map(|(k, &c)| to_row(k, c)).collect() }
 
     pub fn pending(&self) -> Vec<ConnectionRow> { self.pending.iter().map(|(k, &c)| to_row(k, c)).collect() }
@@ -393,6 +399,27 @@ mod tests {
         let all = c.all();
         assert_eq!(all.len(), 20_001);
         assert!(all.iter().all(|r| r.at == HOUR + 3600));
+    }
+
+    #[test]
+    fn since_rounds_down_to_the_hour_and_preserves_sort_order() {
+        let mut c = Connections::new(24);
+        c.record("b", "2.2.2.2", 80, Protocol::Udp, 1, 10, 0, HOUR + 5);
+        c.record("a", "1.1.1.1", 443, Protocol::Tcp, 1, 10, 0, HOUR + 3605);
+        c.record("a", "1.1.1.1", 80, Protocol::Udp, 1, 10, 0, HOUR + 3605);
+        c.record("a", "1.1.1.1", 80, Protocol::Tcp, 1, 10, 0, HOUR + 3605);
+
+        // Asking mid-way through hour 1 includes all of hour 1, not hour 0.
+        let rows = c.since(HOUR + 4500);
+        let keys: Vec<_> = rows.iter().map(|r| (r.at, r.app.as_str(), r.remote.as_str(), r.port, r.protocol)).collect();
+        assert_eq!(
+            keys,
+            [
+                (HOUR + 3600, "a", "1.1.1.1", 80, Protocol::Tcp),
+                (HOUR + 3600, "a", "1.1.1.1", 80, Protocol::Udp),
+                (HOUR + 3600, "a", "1.1.1.1", 443, Protocol::Tcp),
+            ]
+        );
     }
 
     fn update(id: u64, app: &str, remote: &str, port: u16, down: u64, up: u64, now: u64) -> Event {
