@@ -1,14 +1,12 @@
 //! macOS: processes through libproc, and following a command through kqueue.
 
-use std::collections::HashMap;
 use std::io;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
-use std::process::{Command, Stdio};
 use std::ptr::{null, null_mut};
 use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
-use crate::decode::{Disk, Traffic};
+use crate::decode::Disk;
 use crate::machine::Ended;
 use crate::processes::{Process, name_or_pid};
 
@@ -55,39 +53,6 @@ pub fn counted(pid: i32) -> Option<Counted> {
     })
 }
 
-/// One-shot per-process socket totals from `/usr/bin/nettop`. `None` when missing or failing.
-pub fn nettop() -> Option<HashMap<i32, Traffic>> {
-    let out = Command::new("/usr/bin/nettop")
-        .args(["-P", "-L", "1", "-n", "-x", "-J", "bytes_in,bytes_out"])
-        .stdin(Stdio::null())
-        .stderr(Stdio::null())
-        .output()
-        .ok()?;
-    out.status.success().then(|| parse_nettop(&String::from_utf8_lossy(&out.stdout)))
-}
-
-/// Parses `nettop -P -L 1 -n -x -J bytes_in,bytes_out` output by pid.
-pub fn parse_nettop(text: &str) -> HashMap<i32, Traffic> {
-    let mut by_pid: HashMap<i32, Traffic> = HashMap::new();
-    for line in text.lines() {
-        let line = line.trim_end();
-        let line = line.strip_suffix(',').unwrap_or(line);
-        let mut fields = line.rsplitn(3, ',');
-        let (Some(up), Some(down), Some(who)) = (fields.next(), fields.next(), fields.next()) else { continue };
-        let Some((_, pid)) = who.rsplit_once('.') else { continue };
-        let (Ok(pid), Ok(down), Ok(up)) = (pid.parse::<i32>(), down.parse::<u64>(), up.parse::<u64>()) else {
-            continue;
-        };
-        if pid <= 0 {
-            continue;
-        }
-        let entry = by_pid.entry(pid).or_default();
-        entry.down += down;
-        entry.up += up;
-    }
-    by_pid
-}
-
 /// Mach absolute time in nanoseconds: 125/3 ns a tick on Apple Silicon.
 fn nanoseconds(ticks: u64) -> u64 {
     static BASE: OnceLock<(u64, u64)> = OnceLock::new();
@@ -100,12 +65,16 @@ fn nanoseconds(ticks: u64) -> u64 {
     ticks / denom * numer + ticks % denom * numer / denom
 }
 
-pub fn name(pid: i32) -> String {
+/// A live process's name from `proc_name`, or `None` when it has exited or has none.
+pub fn live_name(pid: i32) -> Option<String> {
     let mut out = [0u8; 64];
     // SAFETY: at most `out.len()` bytes are written.
     let len = unsafe { libc::proc_name(pid, out.as_mut_ptr().cast(), out.len() as u32) };
-    name_or_pid(&out[..usize::try_from(len).unwrap_or(0).min(out.len())], pid)
+    let len = usize::try_from(len).unwrap_or(0).min(out.len());
+    (len > 0).then(|| String::from_utf8_lossy(&out[..len]).into_owned())
 }
+
+pub fn name(pid: i32) -> String { live_name(pid).unwrap_or_else(|| name_or_pid(&[], pid)) }
 
 /// Every process, including those that can't be inspected.
 pub fn pids() -> Vec<i32> {
@@ -265,30 +234,5 @@ impl Watch {
                 }
             }
         }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn nettop_matches_by_pid_with_dots_spaces_and_commas_in_names() {
-        let out = "\
-,bytes_in,bytes_out,
-launchd.1,0,0,
-Browser Helper .2702,64465843,541458,
-io.tailscale.ip.42384,4865365,83962276,
-a,b.900,12,34,
-badline,10,20,
-zero.0,5,6,
-cut.77,10,
-";
-        let got = parse_nettop(out);
-        assert_eq!(got.get(&1), Some(&Traffic { down: 0, up: 0 }));
-        assert_eq!(got.get(&2702), Some(&Traffic { down: 64_465_843, up: 541_458 }));
-        assert_eq!(got.get(&42384), Some(&Traffic { down: 4_865_365, up: 83_962_276 }));
-        assert_eq!(got.get(&900), Some(&Traffic { down: 12, up: 34 }));
-        assert_eq!(got.len(), 4);
     }
 }
