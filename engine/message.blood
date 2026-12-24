@@ -7,6 +7,7 @@ pub enum ClientCmd {
     Watch { on: bool }
     Measure { on: bool }
     Reload
+    Connections { since: u64 }
     Forget
     Quit
 }
@@ -88,6 +89,7 @@ priv enum ServerMsg {
     Hello { protocol: u32, exe: str, built: u64 }
     Minutes { minutes: Vec<Minute> }
     Minute { minute: Minute }
+    Connections { since: u64, connections: Vec<ConnectionRow> }
     Record { incidents: Vec<WireIncident>, runs: Vec<Run>, run: Option<Run> }
     Sample { @std.Json(flatten) snap: SampleJson }
 }
@@ -104,6 +106,10 @@ pub fn encode_minutes_msg(minutes: Vec<Minute>) -> str {
 
 pub fn encode_minute_msg(minute: Minute) -> str {
     encode_msg(ServerMsg.Minute { minute: minute.clone() })
+}
+
+pub fn encode_connections_msg(since: u64, move connections: Vec<ConnectionRow>) -> str {
+    encode_msg(ServerMsg.Connections { since, connections })
 }
 
 pub fn encode_record_msg(rec: Record) -> str {
@@ -211,5 +217,12 @@ test "derived json matches wire and disk contract" {
     assert snap_line.contains("\"top_disk\":[{\"pid\":7,\"cpu\":1.5,\"memory\":1024,\"disk_read\":4096")
     assert snap_line.contains("\"disk_write\":0") && snap_line.contains("\"net_down\":null,\"net_up\":null,\"name\":\"tar\"}]")
     assert decode_client_cmd("{\"type\":\"watch\",\"on\":true,\"extra\":1}") == .Some(.Watch { on: true })
+    assert decode_client_cmd("{\"type\":\"connections\",\"since\":1800000000}") == .Some(.Connections { since: 1_800_000_000 })
     assert decode_client_cmd("{\"type\":\"future\"}") is .None
+
+    let conn_line = encode_connections_msg(1_800_001_234, [ConnectionRow {
+        at: 1_800_000_000, app: "Dropbox", remote: "162.125.6.1", port: 443, protocol: .Tcp,
+        count: 3, down: 18_230, up: 4_200, first: 1_800_000_012, last: 1_800_003_011,
+    }])
+    assert conn_line == "{\"type\":\"connections\",\"since\":1800001234,\"connections\":[{\"at\":1800000000,\"app\":\"Dropbox\",\"remote\":\"162.125.6.1\",\"port\":443,\"protocol\":\"tcp\",\"count\":3,\"down\":18230,\"up\":4200,\"first\":1800000012,\"last\":1800003011}]}\n"
 }

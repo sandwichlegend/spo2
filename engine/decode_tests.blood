@@ -144,16 +144,6 @@ test "process rates require a matching previous sample" {
     assert std.f32.is_nan(r2.net_down) && std.f32.is_nan(r2.net_up)
 }
 
-test "nettop matches by pid with dots, spaces and commas in names" {
-    let out = ",bytes_in,bytes_out,\nlaunchd.1,0,0,\nBrowser Helper .2702,64465843,541458,\nio.tailscale.ip.42384,4865365,83962276,\na,b.900,12,34,\na,b.900,8,6,\nbadline,10,20,\nzero.0,5,6,\ncut.77,10,\n"
-    let got = parse_nettop(out)
-    assert got.lookup(1) == .Some(Traffic { down: 0, up: 0 })
-    assert got.lookup(2702) == .Some(Traffic { down: 64_465_843, up: 541_458 })
-    assert got.lookup(42384) == .Some(Traffic { down: 4_865_365, up: 83_962_276 })
-    assert got.lookup(900) == .Some(Traffic { down: 20, up: 40 })
-    assert got.len() == 4
-}
-
 test "a discharging laptop battery" {
     let out: Snapshot = empty_snapshot()
     let v: [i64; 11] = [80, 100, 6000, 5400, 5300, 212, 12000, -1500, 0, 0, 245]

@@ -3,8 +3,31 @@ namespace engine
 
 priv const LOGIN_LABEL: str = "dev.spo2.server"
 
-pub layer MacOs: Machine needs { Counters, darwin.Apple, darwin.Proc, std.sys.Fs, std.sys.Stdio, std.sys.Clock } {
-    fn sample(mut st: State, mut out: Snapshot, with_tasks: bool) { sample_mac(mut st, mut out, with_tasks) }
+pub layer MacOs: Machine needs { Counters, Resolver, darwin.Apple, darwin.Proc, darwin.Net, std.os.Libc, std.sys.Fs, std.sys.Stdio, std.sys.Clock } {
+    fn sample(mut st: State, mut out: Snapshot, with_tasks: bool) {
+        let empty: Map<i32, Traffic> = Map.new()
+        sample_mac(mut st, mut out, with_tasks, false, empty)
+    }
+
+    fn sample_with_net(mut st: State, mut out: Snapshot, with_tasks: bool, has_net: bool, net: Map<i32, Traffic>) {
+        sample_mac(mut st, mut out, with_tasks, has_net, net)
+    }
+
+    fn follower_open() -> Option<Follower> { darwin.follower_open_mac() }
+
+    fn follower_poll(mut f: Follower, mut tracker: Tracker, mut connections: Connections) -> bool {
+        darwin.follower_poll_mac(mut f, mut tracker, mut connections)
+    }
+
+    fn follower_reset(mut f: Follower, mut tracker: Tracker, mut connections: Connections) {
+        darwin.follower_reset_mac(mut f, mut tracker, mut connections)
+    }
+
+    fn follower_restart(mut f: Follower, mut tracker: Tracker) -> bool {
+        darwin.follower_restart_mac(mut f, mut tracker)
+    }
+
+    fn follower_stop(mut f: Follower) { darwin.follower_stop_mac(mut f) }
 
     fn process(pid: i32) -> Option<Process> { darwin.find_process(pid) }
 

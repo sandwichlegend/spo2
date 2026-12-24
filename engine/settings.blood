@@ -21,7 +21,7 @@ priv fn config_path(home: str) -> str needs { Machine } { std.path.join(Machine.
 
 priv fn home_dir() -> str needs { std.sys.Env } { std.sys.Env.var("HOME") ?? "" }
 
-priv fn ns_to_secs(ns: i64) -> u64 {
+pub fn ns_to_secs(ns: i64) -> u64 {
     if ns > 0 { (ns / 1_000_000_000).to_u64() } else { 0 }
 }
 

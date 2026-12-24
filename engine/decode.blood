@@ -304,37 +304,6 @@ pub fn process_rates(now: ProcessCounters, before: Option<ProcessCounters>, span
     ProcessRates { cpu, disk_read, disk_write, net_down, net_up }
 }
 
-priv fn rfind_byte(s: str, target: u8, before: u64) -> Option<u64> {
-    let i: u64 = before
-    while i > 0 {
-        i -= 1
-        if s.byte(i) == target { return .Some(i) }
-    }
-    .None
-}
-
-/// Parses `nettop -P -L 1 -n -x -J bytes_in,bytes_out` output by pid.
-pub fn parse_nettop(text: str) -> Map<i32, Traffic> {
-    let by_pid: Map<i32, Traffic> = Map.new()
-    for line in text.lines() {
-        let end: u64 = line.len()
-        while end > 0 && (line.byte(end - 1) == ' ' || line.byte(end - 1) == '\t' || line.byte(end - 1) == '\r') {
-            end -= 1
-        }
-        if end > 0 && line.byte(end - 1) == ',' { end -= 1 }
-        let .Some(c2) = rfind_byte(line, ',', end) else { continue }
-        let .Some(c1) = rfind_byte(line, ',', c2) else { continue }
-        let .Some(dot) = rfind_byte(line, '.', c1) else { continue }
-        let pid: i32 = std.num.parse_i32(line[dot + 1..c1]) catch { std.Malformed { .. } | std.Overflow { .. } => continue }
-        let down: u64 = std.num.parse_u64(line[c1 + 1..c2]) catch { std.Malformed { .. } | std.Overflow { .. } => continue }
-        let up: u64 = std.num.parse_u64(line[c2 + 1..end]) catch { std.Malformed { .. } | std.Overflow { .. } => continue }
-        if pid <= 0 { continue }
-        let cur: Traffic = by_pid.lookup(pid) ?? Traffic { down: 0, up: 0 }
-        by_pid.insert(pid, Traffic { down: cur.down + down, up: cur.up + up })
-    }
-    by_pid
-}
-
 /// Keeps `list` as the `limit` largest tasks seen by `rank`, largest first.
 pub fn keep_top(mut list: Vec<Task>, limit: u64, t: Task, rank: |Task| -> f64) {
     let value: f64 = rank(t)

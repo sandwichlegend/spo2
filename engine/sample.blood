@@ -30,7 +30,7 @@ pub service Counters {
     /// What doesn't change while the program runs. Opens the handles later reads use.
     fn discover(mut handles: darwin.Handles) -> Hardware;
     /// Every counter, now.
-    fn read(mut st: State, with_tasks: bool) -> Raw;
+    fn read(mut st: State, with_tasks: bool, has_net: bool, net: Map<i32, Traffic>) -> Raw;
     /// A process's name, asked only for the few ranked at the top.
     fn name(pid: i32, mut out: [u8]);
 }
@@ -102,9 +102,9 @@ pub struct Raw {
     task_total: u64 = 0
 }
 
-pub layer Counters.Live: Counters needs { Kernel, darwin.Apple, Posix, std.sys.Process } {
+pub layer Counters.Live: Counters needs { Kernel, darwin.Apple, Posix } {
     fn discover(mut handles: darwin.Handles) -> Hardware { discover_live(mut handles) }
-    fn read(mut st: State, with_tasks: bool) -> Raw { read_live(mut st, with_tasks) }
+    fn read(mut st: State, with_tasks: bool, has_net: bool, net: Map<i32, Traffic>) -> Raw { read_live(mut st, with_tasks, has_net, net) }
     fn name(pid: i32, mut out: [u8]) { let _ = Kernel.name(pid, mut out, out.len().to_u32()) }
 }
 
@@ -154,21 +154,7 @@ priv fn read_traffic() -> (Traffic, Map<str, Traffic>) needs { Kernel } {
     (Traffic { down: 0, up: 0 }, Map.new())
 }
 
-/// One-shot per-process socket totals from `/usr/bin/nettop`. None when missing or failing.
-priv fn read_nettop() -> Option<Map<i32, Traffic>> needs { std.sys.Process } {
-    let cmd = std.sys.Command {
-        program: "/usr/bin/nettop",
-        args: ["-P", "-L", "1", "-n", "-x", "-J", "bytes_in,bytes_out"],
-        cwd: "",
-        stdout: .Capture,
-        stderr: .Null,
-        timeout_ns: 0,
-    }
-    let done = std.sys.Process.run_status(cmd) catch { std.sys.IoError { .. } => return .None }
-    if done.status is .Code(0) { .Some(parse_nettop(done.stdout)) } else { .None }
-}
-
-priv fn read_live(mut st: State, with_tasks: bool) -> Raw needs { Kernel, darwin.Apple, Posix, std.sys.Process } {
+priv fn read_live(mut st: State, with_tasks: bool, has_net: bool, net: Map<i32, Traffic>) -> Raw needs { Kernel, darwin.Apple, Posix } {
     let raw: Raw = Raw { now_ns: darwin.now_ns() }
     let ticks: [u32; 256] = [0u32; 256]
     let cpus: u64 = std.num.min(darwin.cpu_ticks(st.host, mut ticks), MAX_CPUS)
@@ -231,14 +217,13 @@ priv fn read_live(mut st: State, with_tasks: bool) -> Raw needs { Kernel, darwin
         let answered: i32 = Kernel.pids(mut pids, (MAX_TASKS * 4).to_i32())
         let n: u64 = if answered > 0 { std.num.min(answered.to_u64(), MAX_TASKS) } else { 0 }
         raw.task_total = n
-        let net: Option<Map<i32, Traffic>> = read_nettop()
         let use: std.bytes.Bytes = std.bytes.Bytes.zeroed(RUSAGE_V6_SIZE)
         for pid in pids.view_of()[0..n] {
             let use_slice: [u8] = use.slice_mut(0, RUSAGE_V6_SIZE)
             if pid <= 0 || Kernel.usage(pid, RUSAGE_INFO_V6, mut use_slice) != 0 { continue }
             let r: [u8] = use.view_of()
-            let proc_net: Option<Traffic> = if net is .Some(by_pid) {
-                .Some(by_pid.lookup(pid) ?? Traffic { down: 0, up: 0 })
+            let proc_net: Option<Traffic> = if has_net {
+                .Some(net.lookup(pid) ?? Traffic { down: 0, up: 0 })
             } else {
                 .None
             }
@@ -405,11 +390,11 @@ priv fn take_tasks(mut st: State, mut out: Snapshot, raw: Raw) {
     st.marks = next_marks
 }
 
-priv fn sample_mac(mut st: State, mut out: Snapshot, with_tasks: bool) needs { Counters } {
+priv fn sample_mac(mut st: State, mut out: Snapshot, with_tasks: bool, has_net: bool, net: Map<i32, Traffic>) needs { Counters } {
     out = empty_snapshot()
     let first: bool = st.ready == 0
     if first { learn(mut st, Counters.discover(mut st.handles)) }
-    let raw: Raw = Counters.read(mut st, with_tasks)
+    let raw: Raw = Counters.read(mut st, with_tasks, has_net, net)
     out.uptime_secs = raw.now_ns / 1000000000
     let span: u64 = advance(raw.now_ns, st.taken_ns)
     take_cpu(mut st, mut out, raw, first)

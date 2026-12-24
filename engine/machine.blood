@@ -5,6 +5,18 @@ namespace engine
 pub service Machine {
     /// Takes one sample, comparing it with the previous one in `st`. Ranks processes if asked.
     fn sample(mut st: State, mut out: Snapshot, with_tasks: bool);
+    /// Takes one sample using externally supplied cumulative per-pid network totals when `has_net`.
+    fn sample_with_net(mut st: State, mut out: Snapshot, with_tasks: bool, has_net: bool, net: Map<i32, Traffic>);
+    /// Starts the long-lived connection follower, or returns `.None` where unsupported or unavailable.
+    fn follower_open() -> Option<Follower>;
+    /// Drains follower output. Returns `true` when the follower exited and needs deregister + reset.
+    fn follower_poll(mut f: Follower, mut tracker: Tracker, mut connections: Connections) -> bool;
+    /// Tears down an exited follower and schedules its restart.
+    fn follower_reset(mut f: Follower, mut tracker: Tracker, mut connections: Connections);
+    /// Restarts an exited follower once its delay elapses. Returns `true` when a new fd opened.
+    fn follower_restart(mut f: Follower, mut tracker: Tracker) -> bool;
+    /// Stops the follower and reaps its child on server shutdown.
+    fn follower_stop(mut f: Follower);
     fn process(pid: i32) -> Option<Process>;
     /// Every process this user may inspect.
     fn processes() -> Vec<Process>;
@@ -27,6 +39,7 @@ pub service Machine {
 pub shareable extern service Posix {
     fn chmod(path: std.ffi.CStr, mode: u32) -> i32 fails { std.os.Errno } = "chmod";
     fn kill(pid: i32, sig: i32) -> i32 = "kill";
+    fn kill_check(pid: i32, sig: i32) -> i32 fails { std.os.Errno } = "kill";
     fn signal(sig: i32, handler: u64) -> u64 = "signal";
     fn getifaddrs(mut head: u64) -> i32 = "getifaddrs";
     fn freeifaddrs(head: u64) = "freeifaddrs";

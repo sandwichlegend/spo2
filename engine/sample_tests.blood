@@ -3,7 +3,7 @@ namespace engine
 /// A Mac that reports what the test says. Every process is named after its pid.
 layer Counters.Fake(hw: Hardware, raw: Raw): Counters {
     fn discover(mut handles: darwin.Handles) -> Hardware { hw.clone() }
-    fn read(mut st: State, with_tasks: bool) -> Raw { raw.clone() }
+    fn read(mut st: State, with_tasks: bool, _has_net: bool, _net: Map<i32, Traffic>) -> Raw { raw.clone() }
     fn name(pid: i32, mut out: [u8]) {
         let name = "p$pid"
         for i in 0..std.num.min(name.len(), out.len()) { out[i] = name.byte(i) }
@@ -12,7 +12,8 @@ layer Counters.Fake(hw: Hardware, raw: Raw): Counters {
 
 priv fn sample_with(mut st: State, hw: Hardware, raw: Raw) -> Snapshot {
     let out: Snapshot = empty_snapshot()
-    provide { Counters.Fake(hw, raw) } { sample_mac(mut st, mut out, true) }
+    let empty: Map<i32, Traffic> = Map.new()
+    provide { Counters.Fake(hw, raw) } { sample_mac(mut st, mut out, true, false, empty) }
     out
 }
 

@@ -24,6 +24,12 @@ pub shareable extern service LinuxCalls {
 
 pub layer Linux: Machine needs { LinuxCalls, Posix, std.os.Libc, std.sys.Fs, std.sys.Clock } {
     fn sample(mut st: State, mut out: Snapshot, with_tasks: bool) { sample_linux(mut st, mut out, with_tasks) }
+    fn sample_with_net(mut st: State, mut out: Snapshot, with_tasks: bool, _has_net: bool, _net: Map<i32, Traffic>) { sample_linux(mut st, mut out, with_tasks) }
+    fn follower_open() -> Option<Follower> { .None }
+    fn follower_poll(mut _f: Follower, mut _tracker: Tracker, mut _connections: Connections) -> bool { false }
+    fn follower_reset(mut _f: Follower, mut _tracker: Tracker, mut _connections: Connections) {}
+    fn follower_restart(mut _f: Follower, mut _tracker: Tracker) -> bool { false }
+    fn follower_stop(mut _f: Follower) {}
     fn process(pid: i32) -> Option<Process> { process_linux(pid) }
     fn processes() -> Vec<Process> { processes_linux() }
     fn watch(pid: i32) -> Running { watch_linux(pid) }

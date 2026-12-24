@@ -1,0 +1,843 @@
+/// Hourly connection rows and per-minute app traffic. See `docs/server.md`.
+namespace engine
+
+/// Most distinct rows one app keeps in one hour before new destinations overflow to `("", 0)`.
+pub const MAX_ROWS_PER_APP_HOUR: u64 = 200
+/// Most rows kept in memory and on disk, dropping whole hours from the oldest.
+pub const MAX_ROWS: u64 = 50_000
+/// Most apps named in one minute's `apps` list.
+priv const TOP_MINUTE_APPS: u64 = 5
+/// An app that moved less than this in a minute is left out of `Minute.apps`.
+priv const MIN_APP_BYTES: u64 = 1024
+
+/// Transport protocol of a connection, ordered to match JSON string sorting (`""`, `quic`, `tcp`, `udp`).
+@derive(Copy, Eq, std.Ord)
+pub enum Protocol {
+    Unknown,
+    Quic,
+    Tcp,
+    Udp,
+}
+
+pub fn Protocol.as_str(p: Protocol) -> str {
+    match p {
+        .Unknown => "",
+        .Quic => "quic",
+        .Tcp => "tcp",
+        .Udp => "udp",
+    }
+}
+
+impl std.Json for Protocol {
+    fn to_json(x: Protocol, mut out: [u8], mut at: u64) {
+        std.Json.to_json(x.as_str(), mut out, mut at)
+    }
+
+    fn from_json(bytes: [u8], mut at: u64) -> Protocol fails { std.json.Bad } {
+        std.Json.from_json_at(bytes, mut at, 0)?
+    }
+
+    fn from_json_at(bytes: [u8], mut at: u64, _depth: u64) -> Protocol fails { std.json.Bad } {
+        let start = at
+        let s = std.json.get_str(bytes, mut at)?
+        if s == "" { .Unknown }
+        else if s == "quic" { .Quic }
+        else if s == "tcp" { .Tcp }
+        else if s == "udp" { .Udp }
+        else { fail std.json.Bad { at: start, expected: "protocol", found: .Str } }
+    }
+
+    fn absent() -> Protocol fails { std.json.Bad } {
+        fail std.json.Bad { at: 0, expected: "protocol", found: .Missing }
+    }
+}
+
+/// One app's network rates over a minute, as stored in `Minute.apps`.
+@derive(Eq, std.Json)
+pub struct AppTraffic {
+    pub name: str
+    pub down: f32
+    pub up: f32
+}
+
+/// One row of the `connections` message and `connections.jsonl`.
+@derive(Eq, std.Json)
+pub struct ConnectionRow {
+    pub at: u64
+    pub app: str
+    pub remote: str
+    pub port: u16
+    pub protocol: Protocol
+    pub count: u64
+    pub down: u64
+    pub up: u64
+    pub first: u64
+    pub last: u64
+}
+
+/// Field order matches the sort order in `docs/server.md`: `at`, `app`, `remote`, `port`, `protocol`.
+@derive(Eq, std.Ord)
+priv struct RowKey {
+    at: u64
+    app: str
+    remote: str
+    port: u16
+    protocol: Protocol
+}
+
+priv fn RowKey.hour_start(at: u64) -> RowKey {
+    RowKey { at, app: "", remote: "", port: 0, protocol: .Unknown }
+}
+
+priv fn RowKey.app_start(at: u64, app: str) -> RowKey {
+    RowKey { at, app: app.clone(), remote: "", port: 0, protocol: .Unknown }
+}
+
+@derive(Copy, Eq)
+priv struct RowCounts {
+    count: u64
+    down: u64
+    up: u64
+    first: u64
+    last: u64
+}
+
+priv fn RowCounts.merge(mut c: RowCounts, other: RowCounts) {
+    c.count += other.count
+    c.down += other.down
+    c.up += other.up
+    c.first = std.num.min(c.first, other.first)
+    c.last = std.num.max(c.last, other.last)
+}
+
+priv fn to_row(key: RowKey, c: RowCounts) -> ConnectionRow {
+    ConnectionRow {
+        at: key.at,
+        app: key.app.clone(),
+        remote: key.remote.clone(),
+        port: key.port,
+        protocol: key.protocol,
+        count: c.count,
+        down: c.down,
+        up: c.up,
+        first: c.first,
+        last: c.last,
+    }
+}
+
+pub fn hour_of(unix_secs: u64) -> u64 { unix_secs / 3600 * 3600 }
+
+priv fn saturating_add(a: u64, b: u64) -> u64 {
+    if a > std.u64.MAX - b { std.u64.MAX } else { a + b }
+}
+
+@derive(Copy)
+priv struct StopRange {}
+
+priv fn count_app_rows(rows: std.BTreeMap<RowKey, RowCounts>, at: u64, app: str) -> u64 {
+    let count: u64 = 0
+    try {
+        rows.for_each_range(.Included { value: RowKey.app_start(at, app) }, .Unbounded, |k, _| {
+            if k.at != at || k.app != app { fail StopRange {} }
+            if !k.remote.is_empty() { count += 1 }
+        })
+        count
+    } catch {
+        StopRange {} => count,
+    }
+}
+
+/// Hourly connection rows kept in memory, together with the deltas gained since the last append.
+pub struct Connections {
+    rows: std.BTreeMap<RowKey, RowCounts>
+    pending: std.BTreeMap<RowKey, RowCounts>
+    secs: u64
+}
+
+pub fn Connections.new(hours: u32) -> Connections {
+    Connections {
+        rows: std.BTreeMap.new(),
+        pending: std.BTreeMap.new(),
+        secs: hours.to_u64() * 3600,
+    }
+}
+
+pub fn Connections.is_empty(c: Connections) -> bool { c.rows.is_empty() }
+
+pub fn Connections.has_pending(c: Connections) -> bool { !c.pending.is_empty() }
+
+priv fn drop_old_hours(mut m: std.BTreeMap<RowKey, RowCounts>, secs: u64, last: u64) {
+    while m.first_key_value_cloned() is .Some((k, _)) {
+        if saturating_add(k.at, secs) > last { break }
+        let _ = m.pop_first()
+    }
+}
+
+/// Changes how far back it goes, and forgets what is older.
+pub fn Connections.keep(mut c: Connections, hours: u32, now: u64) {
+    c.secs = hours.to_u64() * 3600
+    let last = hour_of(now)
+    drop_old_hours(mut c.rows, c.secs, last)
+    drop_old_hours(mut c.pending, c.secs, last)
+}
+
+priv fn merge_entry(mut m: std.BTreeMap<RowKey, RowCounts>, move key: RowKey, delta: RowCounts) {
+    if m.get_cloned(key) is .Some(prev) {
+        prev.merge(delta)
+        m.insert(move key, prev)
+    } else {
+        m.insert(move key, delta)
+    }
+}
+
+priv fn Connections.enforce_cap(mut c: Connections) {
+    while c.rows.len() > MAX_ROWS {
+        let .Some((first_k, _)) = c.rows.first_key_value_cloned() else { break }
+        let oldest = first_k.at
+        while c.rows.first_key_value_cloned() is .Some((k, _)) {
+            if k.at != oldest { break }
+            let _ = c.rows.pop_first()
+        }
+        while c.pending.first_key_value_cloned() is .Some((k, _)) {
+            if k.at > oldest { break }
+            let _ = c.pending.pop_first()
+        }
+    }
+}
+
+/// Adds one connection update into the hour `now` falls in.
+pub fn Connections.record(
+    mut c: Connections,
+    app: str,
+    remote: str,
+    port: u16,
+    protocol: Protocol,
+    count: u64,
+    down: u64,
+    up: u64,
+    now: u64,
+) {
+    if count == 0 && down == 0 && up == 0 { return }
+    let at = hour_of(now)
+    let eff_port: u16 = if remote.is_empty() { 0 } else { port }
+    if remote.is_empty() && down == 0 && up == 0 { return }
+    let key = RowKey { at, app: app.clone(), remote: remote.clone(), port: eff_port, protocol }
+    if !key.remote.is_empty() && !c.rows.contains(key) {
+        if count_app_rows(c.rows, at, app) >= MAX_ROWS_PER_APP_HOUR {
+            key.remote = ""
+            key.port = 0
+        }
+    }
+    let delta = RowCounts { count, down, up, first: now, last: now }
+    merge_entry(mut c.rows, key.clone(), delta)
+    merge_entry(mut c.pending, move key, delta)
+    c.enforce_cap()
+}
+
+/// Merges one row read from `connections.jsonl`. Caller invokes `finish_load` once done.
+pub fn Connections.load_row(mut c: Connections, row: ConnectionRow, now: u64) {
+    let last = hour_of(now)
+    if row.at > last || saturating_add(row.at, c.secs) <= last { return }
+    if row.remote.is_empty() && row.down == 0 && row.up == 0 && row.count == 0 { return }
+    let eff_port: u16 = if row.remote.is_empty() { 0 } else { row.port }
+    let key = RowKey { at: row.at, app: row.app.clone(), remote: row.remote.clone(), port: eff_port, protocol: row.protocol }
+    let counts = RowCounts { count: row.count, down: row.down, up: row.up, first: row.first, last: row.last }
+    merge_entry(mut c.rows, move key, counts)
+}
+
+pub fn Connections.finish_load(mut c: Connections) { c.enforce_cap() }
+
+/// Rows from the hour `since` falls in up to now, sorted as specified in `docs/server.md`.
+pub fn Connections.since(c: Connections, since: u64) -> Vec<ConnectionRow> {
+    let out: Vec<ConnectionRow> = []
+    c.rows.for_each_range(.Included { value: RowKey.hour_start(hour_of(since)) }, .Unbounded, |k, v| {
+        out.push(to_row(k, v))
+    })
+    out
+}
+
+pub fn Connections.all(c: Connections) -> Vec<ConnectionRow> {
+    let out: Vec<ConnectionRow> = []
+    c.rows.for_each { k, v => out.push(to_row(k, v)) }
+    out
+}
+
+pub fn Connections.pending(c: Connections) -> Vec<ConnectionRow> {
+    let out: Vec<ConnectionRow> = []
+    c.pending.for_each { k, v => out.push(to_row(k, v)) }
+    out
+}
+
+pub fn Connections.clear_pending(mut c: Connections) { c.pending.clear() }
+
+/// Resolved app name and optional process start timestamp (for same-tick pid reuse detection).
+@derive(Eq)
+pub struct ProcessIdentity {
+    pub app: str
+    pub start: Option<u64>
+}
+
+/// One open socket reported under a process by `nettop`.
+@derive(Eq)
+pub struct SocketReport {
+    pub protocol: Protocol
+    /// Raw socket description (protocol + endpoints) to match the same socket across reports.
+    pub key: str
+    /// Remote IP as text, or `""` when there is no single other end (such as unconnected UDP).
+    pub remote: str
+    pub port: u16
+    pub down: u64
+    pub up: u64
+    pub loopback: bool
+}
+
+/// One process block from a `nettop` report: process cumulative totals and its open sockets.
+@derive(Eq)
+pub struct ProcessReport {
+    pub pid: i32
+    pub fallback_name: str
+    pub down: u64
+    pub up: u64
+    pub sockets: Vec<SocketReport>
+}
+
+priv fn socket_occ_key(key: str, occ: u64) -> str { "$key#$occ" }
+
+priv struct ProcState {
+    app: str
+    fallback_name: str
+    start: Option<u64>
+    /// High-water mark of `nettop`'s cumulative process total in the current run.
+    proc_total: Traffic = Traffic { down: 0, up: 0 }
+    /// Cumulative non-loopback process growth counted since the run's baseline.
+    proc_moved: Traffic = Traffic { down: 0, up: 0 }
+    /// Cumulative bytes already recorded across all rows (sockets + unexplained) for this process.
+    emitted: Traffic = Traffic { down: 0, up: 0 }
+    /// High-water marks of currently open non-loopback sockets, keyed by `(key, occurrence)`.
+    sockets: Map<str, Traffic> = Map.new()
+    /// High-water marks of currently open loopback sockets, subtracted from process totals.
+    loopback_sockets: Map<str, Traffic> = Map.new()
+}
+
+/// Turns periodic `nettop` reports into per-process cumulative totals, per-minute app rankings,
+/// and hourly connection rows.
+pub struct Tracker {
+    need_baseline: bool = true
+    in_report: bool = false
+    seen_in_report: Set<i32> = Set.new()
+    run: Map<i32, ProcState> = Map.new()
+    pub by_pid: Map<i32, Traffic> = Map.new()
+    by_minute: std.BTreeMap<u64, Map<str, Traffic>> = std.BTreeMap.new()
+}
+
+pub fn Tracker.new() -> Tracker { Tracker {} }
+
+/// Clears current-run baselines so the next `nettop` report establishes fresh baselines without
+/// losing accumulated `by_pid`, `by_minute`, or hourly connection data.
+pub fn Tracker.reset_baseline(mut t: Tracker) {
+    t.need_baseline = true
+    t.in_report = false
+    t.seen_in_report.clear()
+    t.run.clear()
+}
+
+/// Marks the start of a new `nettop` report, finalizing the previous one.
+pub fn Tracker.begin_report(mut t: Tracker) {
+    if t.in_report {
+        if t.need_baseline {
+            t.need_baseline = false
+        } else {
+            let drop_pids: Vec<i32> = []
+            for pid in t.run.keys_view() {
+                if !t.seen_in_report.contains(pid) { drop_pids.push(pid) }
+            }
+            for pid in drop_pids { let _ = t.run.remove(pid) }
+        }
+    }
+    t.seen_in_report.clear()
+    t.in_report = true
+}
+
+/// Resolves a pid and `nettop` fallback name to an app name and process start timestamp.
+pub service Resolver {
+    fn resolve(pid: i32, fallback: str) -> ProcessIdentity;
+}
+
+/// Applies one complete process block from the current report.
+pub fn Tracker.apply_process(
+    mut t: Tracker,
+    proc: ProcessReport,
+    now: u64,
+    mut connections: Connections,
+) needs { Resolver } {
+    let _ = t.seen_in_report.insert(proc.pid)
+
+    if t.need_baseline {
+        let id = Resolver.resolve(proc.pid, proc.fallback_name)
+        let sockets: Map<str, Traffic> = Map.new()
+        let loopback_sockets: Map<str, Traffic> = Map.new()
+        let occ: Map<str, u64> = Map.new()
+        for s in proc.sockets {
+            let n = occ.lookup(s.key) ?? 0
+            occ.insert(s.key.clone(), n + 1)
+            let k = socket_occ_key(s.key, n)
+            let tr = Traffic { down: s.down, up: s.up }
+            if s.loopback { loopback_sockets.insert(move k, tr) }
+            else { sockets.insert(move k, tr) }
+        }
+        t.run.insert(proc.pid, ProcState {
+            app: id.app,
+            fallback_name: proc.fallback_name.clone(),
+            start: id.start,
+            proc_total: Traffic { down: proc.down, up: proc.up },
+            sockets,
+            loopback_sockets,
+        })
+        return
+    }
+
+    let resolved: Option<ProcessIdentity> = .None
+    if t.run.get_view(proc.pid) is .Some(prev) {
+        if prev.fallback_name != proc.fallback_name {
+            let _ = t.run.remove(proc.pid)
+        } else if proc.down < prev.proc_total.down || proc.up < prev.proc_total.up {
+            let id = Resolver.resolve(proc.pid, proc.fallback_name)
+            if id.start is .Some(s1) && prev.start is .Some(s2) && s1 != s2 {
+                let _ = t.run.remove(proc.pid)
+                resolved = .Some(move id)
+            }
+        }
+    }
+
+    let state: ProcState = match t.run.remove(proc.pid) {
+        .Some(existing) => existing,
+        .None => {
+            let id = match move resolved {
+                .Some(r) => r,
+                .None => Resolver.resolve(proc.pid, proc.fallback_name),
+            }
+            ProcState {
+                app: id.app,
+                fallback_name: proc.fallback_name.clone(),
+                start: id.start,
+            }
+        },
+    }
+
+    let occ: Map<str, u64> = Map.new()
+    let keys: Vec<str> = Vec.with_capacity(proc.sockets.len())
+    for s in proc.sockets {
+        let n = occ.lookup(s.key) ?? 0
+        occ.insert(s.key.clone(), n + 1)
+        keys.push(socket_occ_key(s.key, n))
+    }
+
+    let d_lo_down: u64 = 0
+    let d_lo_up: u64 = 0
+    let next_loopback: Map<str, Traffic> = Map.new()
+    for i in 0..proc.sockets.len() {
+        let s = proc.sockets[i]
+        if !s.loopback { continue }
+        let k = keys[i]
+        let prev = state.loopback_sockets.lookup(k) ?? Traffic { down: 0, up: 0 }
+        d_lo_down += advance(s.down, prev.down)
+        d_lo_up += advance(s.up, prev.up)
+        next_loopback.insert(k.clone(), Traffic { down: std.num.max(prev.down, s.down), up: std.num.max(prev.up, s.up) })
+    }
+    state.loopback_sockets = next_loopback
+
+    let d_down = advance(advance(proc.down, state.proc_total.down), d_lo_down)
+    let d_up = advance(advance(proc.up, state.proc_total.up), d_lo_up)
+    state.proc_total.down = std.num.max(state.proc_total.down, proc.down)
+    state.proc_total.up = std.num.max(state.proc_total.up, proc.up)
+    state.proc_moved.down += d_down
+    state.proc_moved.up += d_up
+
+    if d_down > 0 || d_up > 0 {
+        let cur = t.by_pid.lookup(proc.pid) ?? Traffic { down: 0, up: 0 }
+        t.by_pid.insert(proc.pid, Traffic { down: cur.down + d_down, up: cur.up + d_up })
+        let min_at = minute_of(now)
+        let by_app = t.by_minute.remove(min_at) ?? Map.new()
+        let app_cur = by_app.lookup(state.app) ?? Traffic { down: 0, up: 0 }
+        by_app.insert(state.app.clone(), Traffic { down: app_cur.down + d_down, up: app_cur.up + d_up })
+        t.by_minute.insert(min_at, move by_app)
+    }
+
+    let next_sockets: Map<str, Traffic> = Map.new()
+    for i in 0..proc.sockets.len() {
+        let s = proc.sockets[i]
+        if s.loopback { continue }
+        let k = keys[i]
+        let existed = state.sockets.lookup(k)
+        let prev = existed ?? Traffic { down: 0, up: 0 }
+        let raw_down = advance(s.down, prev.down)
+        let raw_up = advance(s.up, prev.up)
+        next_sockets.insert(k.clone(), Traffic { down: std.num.max(prev.down, s.down), up: std.num.max(prev.up, s.up) })
+
+        let sd = std.num.min(raw_down, advance(state.proc_moved.down, state.emitted.down))
+        let su = std.num.min(raw_up, advance(state.proc_moved.up, state.emitted.up))
+        state.emitted.down += sd
+        state.emitted.up += su
+
+        let count: u64 = if existed is .None && !s.remote.is_empty() { 1 } else { 0 }
+        if count > 0 || sd > 0 || su > 0 {
+            connections.record(state.app, s.remote, s.port, s.protocol, count, sd, su, now)
+        }
+    }
+    state.sockets = next_sockets
+
+    let un_down = advance(state.proc_moved.down, state.emitted.down)
+    let un_up = advance(state.proc_moved.up, state.emitted.up)
+    if un_down > 0 || un_up > 0 {
+        state.emitted.down += un_down
+        state.emitted.up += un_up
+        connections.record(state.app, "", 0, .Unknown, 0, un_down, un_up, now)
+    }
+
+    t.run.insert(proc.pid, move state)
+}
+
+/// Pids in `by_pid` that are no longer in the current nettop run (candidates to check for exit).
+pub fn Tracker.stale_pids(t: Tracker) -> Vec<i32> {
+    let out: Vec<i32> = []
+    for pid in t.by_pid.keys_view() {
+        if !t.run.contains(pid) { out.push(pid) }
+    }
+    out
+}
+
+/// Drops cumulative totals for pids that have exited.
+pub fn Tracker.drop_pids(mut t: Tracker, pids: [i32]) {
+    for pid in pids { let _ = t.by_pid.remove(pid) }
+}
+
+priv struct RankedApp {
+    name: str
+    traffic: Traffic
+}
+
+/// The five apps that moved the most in `minute_at`, dropping anything older.
+pub fn Tracker.take_minute_apps(mut t: Tracker, minute_at: u64) -> Vec<AppTraffic> {
+    let ended: Option<Map<str, Traffic>> = .None
+    while t.by_minute.first_key_value_cloned() is .Some((k, _)) {
+        if k > minute_at { break }
+        if t.by_minute.pop_first() is .Some((at, by_app)) {
+            if at == minute_at { ended = .Some(move by_app) }
+        }
+    }
+    let .Some(by_app) = ended else { return [] }
+    let ranked: Vec<RankedApp> = []
+    by_app.for_each { name, tr =>
+        if tr.down + tr.up >= MIN_APP_BYTES {
+            ranked.push(RankedApp { name: name.clone(), traffic: tr })
+        }
+    }
+    ranked.sort_by { a, b =>
+        let ta = a.traffic.down + a.traffic.up
+        let tb = b.traffic.down + b.traffic.up
+        if tb < ta { .Less }
+        else if tb > ta { .Greater }
+        else { std.Ord.cmp(a.name, b.name) }
+    }
+    if ranked.len() > TOP_MINUTE_APPS { ranked.truncate(TOP_MINUTE_APPS) }
+    let out: Vec<AppTraffic> = Vec.with_capacity(ranked.len())
+    for item in ranked {
+        out.push(AppTraffic {
+            name: item.name.clone(),
+            down: tenth((item.traffic.down.to_f64() / 60.0).to_f32()),
+            up: tenth((item.traffic.up.to_f64() / 60.0).to_f32()),
+        })
+    }
+    out
+}
+
+priv const TEST_HOUR: u64 = 1_800_000_000
+
+priv fn test_sock(protocol: Protocol, key: str, remote: str, port: u16, down: u64, up: u64) -> SocketReport {
+    SocketReport { protocol, key: key.clone(), remote: remote.clone(), port, down, up, loopback: false }
+}
+
+priv layer Resolver.Plain(start: u64): Resolver {
+    fn resolve(_pid: i32, fallback: str) -> ProcessIdentity {
+        ProcessIdentity { app: fallback.clone(), start: .Some(start) }
+    }
+}
+
+priv layer Resolver.Fixed(app: str, start: u64): Resolver {
+    fn resolve(_pid: i32, _fallback: str) -> ProcessIdentity {
+        ProcessIdentity { app: app.clone(), start: .Some(start) }
+    }
+}
+
+priv fn apply_all(mut t: Tracker, mut c: Connections, now: u64, procs: [ProcessReport]) needs { Resolver } {
+    t.begin_report()
+    for p in procs {
+        t.apply_process(p, now, mut c)
+    }
+}
+
+test "rows past 200 per app per hour overflow by protocol" {
+    let c = Connections.new(24)
+    for i in 0..205u64 {
+        let ip = "10.0.${i / 256}.${i % 256}"
+        c.record("Chrome", ip, 443, .Tcp, 1, 100, 10, TEST_HOUR + i)
+    }
+    // Existing destination still goes to its own row.
+    c.record("Chrome", "10.0.0.5", 443, .Tcp, 1, 50, 5, TEST_HOUR + 300)
+    // New UDP destination overflows into its own protocol row.
+    c.record("Chrome", "8.8.8.8", 53, .Udp, 1, 200, 30, TEST_HOUR + 301)
+    // Another app in the same hour has its own 200-row budget.
+    c.record("Safari", "1.1.1.1", 443, .Tcp, 1, 500, 50, TEST_HOUR + 302)
+
+    let all = c.all()
+    let chrome_count: u64 = 0
+    let found_tcp_over = false
+    let found_udp_over = false
+    let found_kept = false
+    let found_safari = false
+    for r in all {
+        if r.app == "Chrome" {
+            chrome_count += 1
+            if r.remote == "" && r.protocol == .Tcp {
+                assert r.port == 0 && r.count == 5 && r.down == 500 && r.up == 50
+                assert r.first == TEST_HOUR + 200 && r.last == TEST_HOUR + 204
+                found_tcp_over = true
+            }
+            if r.remote == "" && r.protocol == .Udp {
+                assert r.port == 0 && r.count == 1 && r.down == 200 && r.up == 30
+                found_udp_over = true
+            }
+            if r.remote == "10.0.0.5" {
+                assert r.count == 2 && r.down == 150 && r.up == 15
+                found_kept = true
+            }
+        }
+        if r.app == "Safari" && r.remote == "1.1.1.1" { found_safari = true }
+    }
+    assert chrome_count == 202
+    assert found_tcp_over && found_udp_over && found_kept && found_safari
+}
+
+test "exceeding 50000 rows drops whole oldest hours" {
+    let c = Connections.new(24)
+    for h in 0..2u64 {
+        let need: u64 = if h == 0 { 30_000 } else { 20_001 }
+        let at = TEST_HOUR + h * 3600
+        for i in 0..need {
+            let app = "app${i / 200}"
+            c.load_row(ConnectionRow {
+                at,
+                app,
+                remote: "10.0.0.${i % 200}",
+                port: 443,
+                protocol: .Tcp,
+                count: 1,
+                down: 10,
+                up: 0,
+                first: at,
+                last: at,
+            }, at)
+        }
+    }
+    c.finish_load()
+    let all = c.all()
+    assert all.len() == 20_001
+    for r in all { assert r.at == TEST_HOUR + 3600 }
+}
+
+test "since rounds down to the hour and preserves sort order" {
+    let c = Connections.new(24)
+    c.record("b", "2.2.2.2", 80, .Udp, 1, 10, 0, TEST_HOUR + 5)
+    c.record("a", "1.1.1.1", 443, .Tcp, 1, 10, 0, TEST_HOUR + 3605)
+    c.record("a", "1.1.1.1", 80, .Udp, 1, 10, 0, TEST_HOUR + 3605)
+    c.record("a", "1.1.1.1", 80, .Tcp, 1, 10, 0, TEST_HOUR + 3605)
+    c.record("a", "1.1.1.1", 80, .Quic, 1, 10, 0, TEST_HOUR + 3605)
+    c.record("a", "", 0, .Unknown, 0, 10, 0, TEST_HOUR + 3605)
+
+    let rows = c.since(TEST_HOUR + 4500)
+    assert rows.len() == 5
+    assert rows[0].at == TEST_HOUR + 3600 && rows[0].app == "a" && rows[0].remote == "" && rows[0].port == 0 && rows[0].protocol == .Unknown
+    assert rows[1].remote == "1.1.1.1" && rows[1].port == 80 && rows[1].protocol == .Quic
+    assert rows[2].remote == "1.1.1.1" && rows[2].port == 80 && rows[2].protocol == .Tcp
+    assert rows[3].remote == "1.1.1.1" && rows[3].port == 80 && rows[3].protocol == .Udp
+    assert rows[4].remote == "1.1.1.1" && rows[4].port == 443 && rows[4].protocol == .Tcp
+}
+
+test "first report and restart set baselines without counting old traffic" {
+    provide { Resolver = Resolver.Plain(100) } {
+        let t = Tracker.new()
+        let c = Connections.new(24)
+        let base: Vec<ProcessReport> = [ProcessReport {
+            pid: 10, fallback_name: "Safari", down: 50_000, up: 10_000,
+            sockets: [test_sock(.Tcp, "tcp4 192.168.1.5:50000<->93.184.216.34:443", "93.184.216.34", 443, 50_000, 10_000)],
+        }]
+        apply_all(mut t, mut c, TEST_HOUR + 1, base.view_of())
+        assert c.is_empty() && t.by_pid.is_empty()
+
+        let next: Vec<ProcessReport> = [ProcessReport {
+            pid: 10, fallback_name: "Safari", down: 56_000, up: 11_200,
+            sockets: [test_sock(.Tcp, "tcp4 192.168.1.5:50000<->93.184.216.34:443", "93.184.216.34", 443, 56_000, 11_200)],
+        }]
+        apply_all(mut t, mut c, TEST_HOUR + 20, next.view_of())
+        assert t.by_pid.lookup(10) == .Some(Traffic { down: 6_000, up: 1_200 })
+        let rows = c.all()
+        assert rows.len() == 1
+        assert rows[0] == ConnectionRow {
+            at: TEST_HOUR, app: "Safari", remote: "93.184.216.34", port: 443, protocol: .Tcp,
+            count: 0, down: 6_000, up: 1_200, first: TEST_HOUR + 20, last: TEST_HOUR + 20,
+        }
+
+        t.reset_baseline()
+        let after1: Vec<ProcessReport> = [ProcessReport {
+            pid: 10, fallback_name: "Safari", down: 70_000, up: 15_000,
+            sockets: [test_sock(.Tcp, "tcp4 192.168.1.5:50000<->93.184.216.34:443", "93.184.216.34", 443, 70_000, 15_000)],
+        }]
+        apply_all(mut t, mut c, TEST_HOUR + 30, after1.view_of())
+        assert t.by_pid.lookup(10) == .Some(Traffic { down: 6_000, up: 1_200 })
+
+        let after2: Vec<ProcessReport> = [ProcessReport {
+            pid: 10, fallback_name: "Safari", down: 72_000, up: 15_500,
+            sockets: [test_sock(.Tcp, "tcp4 192.168.1.5:50000<->93.184.216.34:443", "93.184.216.34", 443, 72_000, 15_500)],
+        }]
+        apply_all(mut t, mut c, TEST_HOUR + 32, after2.view_of())
+        assert t.by_pid.lookup(10) == .Some(Traffic { down: 8_000, up: 1_700 })
+        assert c.all()[0].down == 8_000
+    }
+}
+
+test "unexplained bytes capture closed sockets and stay monotonic under jitter" {
+    provide { Resolver = Resolver.Plain(100) } {
+        let t = Tracker.new()
+        let c = Connections.new(24)
+        let empty_procs: Vec<ProcessReport> = []
+        apply_all(mut t, mut c, TEST_HOUR, empty_procs.view_of())
+
+        let r1: Vec<ProcessReport> = [ProcessReport {
+            pid: 20333, fallback_name: "dlslow", down: 6_036_647, up: 65_443,
+            sockets: [test_sock(.Tcp, "tcp6 2606::1.52720<->2606:4700:7::da.443", "2606:4700:7::da", 443, 6_015_611, 48_131)],
+        }]
+        apply_all(mut t, mut c, TEST_HOUR + 2, r1.view_of())
+
+        let r2: Vec<ProcessReport> = [ProcessReport {
+            pid: 20333, fallback_name: "dlslow", down: 6_036_647, up: 65_443, sockets: [],
+        }]
+        apply_all(mut t, mut c, TEST_HOUR + 4, r2.view_of())
+
+        let rows = c.all()
+        assert rows.len() == 2
+        assert rows[0].remote == "" && rows[0].protocol == .Unknown && rows[0].count == 0 && rows[0].down == 21_036 && rows[0].up == 17_312
+        assert rows[1].remote == "2606:4700:7::da" && rows[1].protocol == .Tcp && rows[1].count == 1 && rows[1].down == 6_015_611 && rows[1].up == 48_131
+        assert rows[0].down + rows[1].down == 6_036_647
+        assert rows[0].up + rows[1].up == 65_443
+
+        // Jitter: process leads socket by 200 in one report, then socket catches up in the next.
+        let j1: Vec<ProcessReport> = [ProcessReport {
+            pid: 99, fallback_name: "app", down: 500, up: 0,
+            sockets: [test_sock(.Tcp, "tcp4 a:1<->1.1.1.1:443", "1.1.1.1", 443, 300, 0)],
+        }]
+        let j2: Vec<ProcessReport> = [ProcessReport {
+            pid: 99, fallback_name: "app", down: 500, up: 0,
+            sockets: [test_sock(.Tcp, "tcp4 a:1<->1.1.1.1:443", "1.1.1.1", 443, 500, 0)],
+        }]
+        apply_all(mut t, mut c, TEST_HOUR + 6, j1.view_of())
+        apply_all(mut t, mut c, TEST_HOUR + 8, j2.view_of())
+        let app_down: u64 = 0
+        for r in c.all() { if r.app == "app" { app_down += r.down } }
+        assert app_down == 500
+        assert t.by_pid.lookup(99) == .Some(Traffic { down: 500, up: 0 })
+    }
+}
+
+test "backwards counters and reused pids are distinguished" {
+    let t = Tracker.new()
+    let c = Connections.new(24)
+    provide { Resolver = Resolver.Plain(100) } {
+        let empty_procs: Vec<ProcessReport> = []
+        apply_all(mut t, mut c, TEST_HOUR, empty_procs.view_of())
+
+        let s1: Vec<ProcessReport> = [ProcessReport {
+            pid: 42, fallback_name: "curl", down: 5_000, up: 500,
+            sockets: [test_sock(.Tcp, "tcp4 a:1<->1.1.1.1:443", "1.1.1.1", 443, 5_000, 500)],
+        }]
+        let s2: Vec<ProcessReport> = [ProcessReport {
+            pid: 42, fallback_name: "curl", down: 3_000, up: 600,
+            sockets: [test_sock(.Tcp, "tcp4 a:1<->1.1.1.1:443", "1.1.1.1", 443, 3_000, 600)],
+        }]
+        let s3: Vec<ProcessReport> = [ProcessReport {
+            pid: 42, fallback_name: "curl", down: 5_500, up: 600,
+            sockets: [test_sock(.Tcp, "tcp4 a:1<->1.1.1.1:443", "1.1.1.1", 443, 5_500, 600)],
+        }]
+        apply_all(mut t, mut c, TEST_HOUR + 1, s1.view_of())
+        apply_all(mut t, mut c, TEST_HOUR + 2, s2.view_of())
+        apply_all(mut t, mut c, TEST_HOUR + 3, s3.view_of())
+        assert t.by_pid.lookup(42) == .Some(Traffic { down: 5_500, up: 600 })
+    }
+
+    provide { Resolver = Resolver.Plain(200) } {
+        let reused: Vec<ProcessReport> = [ProcessReport {
+            pid: 42, fallback_name: "curl", down: 2_000, up: 100,
+            sockets: [test_sock(.Tcp, "tcp4 a:2<->1.1.1.1:443", "1.1.1.1", 443, 2_000, 100)],
+        }]
+        apply_all(mut t, mut c, TEST_HOUR + 4, reused.view_of())
+    }
+    assert t.by_pid.lookup(42) == .Some(Traffic { down: 7_500, up: 700 })
+    let found = false
+    for r in c.all() {
+        if r.remote == "1.1.1.1" {
+            assert r.count == 2 && r.down == 7_500 && r.up == 700
+            found = true
+        }
+    }
+    assert found
+}
+
+test "duplicate udp sockets and unconnected zero-byte sockets" {
+    provide { Resolver = Resolver.Fixed("Dia", 1) } {
+        let t = Tracker.new()
+        let c = Connections.new(24)
+        let r0: Vec<ProcessReport> = [ProcessReport {
+            pid: 2702, fallback_name: "Browser Helper ", down: 20_000, up: 0,
+            sockets: [
+                test_sock(.Udp, "udp4 *:5353<->*:*", "", 0, 10_000, 0),
+                test_sock(.Udp, "udp4 *:5353<->*:*", "", 0, 10_000, 0),
+            ],
+        }]
+        let r1: Vec<ProcessReport> = [ProcessReport {
+            pid: 2702, fallback_name: "Browser Helper ", down: 23_152, up: 0,
+            sockets: [
+                test_sock(.Udp, "udp4 *:5353<->*:*", "", 0, 11_576, 0),
+                test_sock(.Udp, "udp4 *:5353<->*:*", "", 0, 11_576, 0),
+            ],
+        }]
+        apply_all(mut t, mut c, TEST_HOUR + 1, r0.view_of())
+        apply_all(mut t, mut c, TEST_HOUR + 3, r1.view_of())
+        let rows = c.all()
+        assert rows.len() == 1
+        assert rows[0] == ConnectionRow {
+            at: TEST_HOUR, app: "Dia", remote: "", port: 0, protocol: .Udp,
+            count: 0, down: 3_152, up: 0, first: TEST_HOUR + 3, last: TEST_HOUR + 3,
+        }
+    }
+}
+
+test "minute apps keeps top five over one kb" {
+    provide { Resolver = Resolver.Plain(1) } {
+        let t = Tracker.new()
+        let c = Connections.new(24)
+        let empty_procs: Vec<ProcessReport> = []
+        apply_all(mut t, mut c, TEST_HOUR, empty_procs.view_of())
+
+        let procs: Vec<ProcessReport> = [ProcessReport { pid: 1, fallback_name: "tiny", down: 1023, up: 0, sockets: [] }]
+        for i in 1..7u64 {
+            procs.push(ProcessReport { pid: (10 + i).to_i32(), fallback_name: "app$i", down: i * 6_000, up: 0, sockets: [] })
+        }
+        apply_all(mut t, mut c, TEST_HOUR + 1, procs.view_of())
+        let apps = t.take_minute_apps(TEST_HOUR)
+        assert apps.len() == 5
+        assert apps[0].name == "app6" && apps[0].down == 600.0
+        assert apps[1].name == "app5" && apps[1].down == 500.0
+        assert apps[2].name == "app4" && apps[2].down == 400.0
+        assert apps[3].name == "app3" && apps[3].down == 300.0
+        assert apps[4].name == "app2" && apps[4].down == 200.0
+    }
+}
