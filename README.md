@@ -17,11 +17,11 @@ SpO2 needs an Apple Silicon Mac. It is tested on one machine, an M6 desktop with
 You need Xcode's command line tools, [Rust](https://rustup.rs) and [Blood](https://github.com/anomalyco/blood) 0.0.19.
 
 ```sh
-bundle/build.sh
+blood run bundle/mac.blood
 open dist/SpO2.app
 ```
 
-`bundle/build.sh` builds the Rust app and the Blood `spo2` program, puts `spo2` at `Contents/Helpers/spo2` inside the bundle, and signs both. The default build is signed for your own Mac only. To share the app, sign it with a Developer ID certificate through `SIGN_IDENTITY` and notarize it.
+`bundle/mac.blood` builds the Rust app and the Blood `spo2` program, draws the icon, puts `spo2` at `Contents/Helpers/spo2` inside the bundle, and signs both. The default build is signed for your own Mac only. To share the app, sign it with a Developer ID certificate through `SIGN_IDENTITY` and notarize it.
 
 ## Use
 
