@@ -90,7 +90,7 @@ A row of `connections` adds up what one app exchanged with one server in one hou
 {"at":1800000000,"app":"Dropbox","remote":"162.125.6.1","port":443,"protocol":"tcp","count":3,"down":18230,"up":4200,"first":1800000012,"last":1800003011}
 ```
 
-- `at` is when the hour began, a multiple of 3600. `first` and `last` are when the app was first and last seen connected to it in that hour. All are seconds since 1970.
+- `at` is when the hour began, a multiple of 3600. `first` and `last` are when the app was first and last seen to connect to it or exchange bytes with it in that hour. A connection that stays open and quiet does not move `last`. All are seconds since 1970.
 - `count` is how many connections were first seen in that hour. One still open from the hour before adds bytes but no count, so `count` may be 0. It is always 0 for bytes that no open connection explains.
 - `down` and `up` are bytes, whole numbers.
 - `protocol` is `tcp`, `udp`, `quic`, or `""` where it is not known.
