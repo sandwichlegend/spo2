@@ -1,6 +1,6 @@
 # The server
 
-`spo2` is one Rust program, built from `engine/`. It holds everything but the window and the menu bar: reading the machine, keeping its history, the recorder, and every command. `spo2 serve` is the **server**. The app is a **client** of it. It runs on macOS and on x86-64 Linux; `engine/src/machine.rs` lists what each system answers for itself. The words are defined in the [glossary](../GLOSSARY.md).
+`spo2` is one Blood program, built from `engine/`. It holds everything but the window and the menu bar: reading the machine, keeping its history, the recorder, and every command. `spo2 serve` is the **server**. The app is a **client** of it. It runs on macOS and on x86-64 Linux; `engine/machine.blood` lists what each system answers for itself. The words are defined in the [glossary](../GLOSSARY.md).
 
 ## Who writes what
 
@@ -49,10 +49,10 @@ The server sends `hello`, `minutes` and `record` when a client connects, then th
 | `record` | `incidents`, `runs` as in `events.json`, newest first, each incident with `ongoing`; `run`: the one under way, or null. Sent when any of it changed. |
 | `sample` | See below. |
 
-A `sample` has the fields of `Snapshot` in `engine/src/snapshot.rs`, by the same names. Among them:
+A `sample` has the fields of `Snapshot` in `engine/types.blood`, by the same names except where noted. Among them:
 
-- `cores` is a list of `{"kind":"P","usage":12.5,"mhz":3200}`.
-- `fans` is a list of rpm.
+- `cores` is a list of `{"kind":"P","usage":12.5,"mhz":3200}`, and replaces `core_count`.
+- `fans` is a list of rpm, and replaces `fan_count` and `fan_rpm`.
 - `temps` is a list of `{"name":"P cores","celsius":44.2}`, one for each kind of temperature the computer reports, in the order below. A kind with several sensors gives their mean, as `cpu_temp` does. A kind with no working sensor is left out.
 - `interfaces` is a list of `{"name":"en0","addresses":["192.168.1.5"],"down":1200.0,"up":80.0}`, sorted by name: every interface that is up and has an address that isn't link-local, but not the loopback. `addresses` leaves out the link-local ones, and IPv4 comes first. `down` and `up` are bytes per second, and `null` in the first sample.
 - `top_cpu`, `top_memory`, `top_disk` and `top_network` are lists of `{"pid","cpu","memory","disk_read","disk_write","net_down","net_up","name"}`, twelve at most. The four rates are bytes per second, and `null` for a process first seen in this sample or one the system doesn't count. `top_disk` ranks by `disk_read` plus `disk_write`, and `top_network` by `net_down` plus `net_up`. A process without a name is called `pid N`. A sample that didn't rank processes repeats the last ranking.
