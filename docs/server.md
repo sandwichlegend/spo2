@@ -91,7 +91,7 @@ A row of `connections` adds up what one app exchanged with one server in one hou
 ```
 
 - `at` is when the hour began, a multiple of 3600. `first` and `last` are when the app was first and last seen connected to it in that hour. All are seconds since 1970.
-- `count` is how many connections were first seen in that hour. One still open from the hour before adds bytes but no count, so `count` may be 0, as it is where `remote` is `""`.
+- `count` is how many connections were first seen in that hour. One still open from the hour before adds bytes but no count, so `count` may be 0. It is always 0 for bytes that no open connection explains.
 - `down` and `up` are bytes, whole numbers.
 - `protocol` is `tcp`, `udp`, `quic`, or `""` where it is not known.
 - `remote` is an IP address, never a name: the server looks nothing up. It is `""`, with port 0, for traffic that has no single other end, such as an unconnected UDP socket, or whose other end was not seen. Those rows are left out while they have moved no bytes.
