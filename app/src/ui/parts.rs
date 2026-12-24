@@ -173,8 +173,8 @@ pub fn choice(skin: &Skin, key: impl Into<String>, words: &str, on: bool, act: i
 pub fn toggle(skin: &Skin, key: impl Into<String>, label: &str, on: bool, act: impl Fn(&mut Ui, &mut Tx) + 'static) -> El {
     let base = row().key(key.into()).role("switch").label(label).checked(on).focusable(true).on_press(act);
     match skin.theme {
-        Theme::Native => {
-            let knob = el().key("knob").size(14.0, 14.0).radius(7.0).fill(Color::WHITE).shadow(1.0, 2.0, Color::BLACK.alpha(0.25));
+        Theme::Native | Theme::Bondi => {
+            let knob = el().key("knob").size(14.0, 14.0).radius(7.0).fill(if on { skin.on_accent } else { Color::WHITE }).shadow(1.0, 2.0, Color::BLACK.alpha(0.25));
             let base = base.size(30.0, 18.0).padding(2.0).radius(9.0).fill(if on { skin.accent } else { skin.dim.alpha(0.35) });
             (if on { base.justify_end() } else { base.justify_start() }).child(knob)
         }

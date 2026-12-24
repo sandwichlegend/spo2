@@ -31,6 +31,9 @@ pub fn view(ui: &Ui, cx: &mut Cx<Ui>) -> El {
     if skin.classic_look() {
         return windoid(&skin, body);
     }
+    if let Some(plastic) = skin.plastic {
+        return plastic.behind(body.clip_rounded(16.0), 16.0, ui.load(), cx.system_reduced_transparency());
+    }
     body.radius(16.0).clip_rounded(16.0).fill(if skin.dark { Color::srgb(0x2a2a2d) } else { Color::srgb(0xf6f6f8) }).system_material(SystemMaterial::Popover)
 }
 

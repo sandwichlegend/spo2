@@ -7,6 +7,7 @@ mod menu_bar;
 pub mod panel;
 mod pages;
 mod parts;
+mod plastic;
 mod platinum;
 mod recorder;
 mod skin;
@@ -138,7 +139,7 @@ impl Theme {
     /// Classic is always light, so the window's own frame should be too.
     pub fn scheme(self) -> ColorScheme {
         match self {
-            Theme::Native => ColorScheme::System,
+            Theme::Native | Theme::Bondi => ColorScheme::System,
             Theme::Classic => ColorScheme::Light,
         }
     }
@@ -177,6 +178,12 @@ impl Ui {
 
     /// The sample on show: the latest, or the one the pointer has gone back to.
     fn shown(&self) -> Option<&Snapshot> { Some(self.frame.as_ref()?.back(self.back.unwrap_or(0))) }
+
+    /// The CPU's load now, from 0 to 1.
+    fn load(&self) -> f32 {
+        let load = self.frame.as_ref().map_or(0.0, |f| f.now().cpu_usage / 100.0);
+        if load.is_finite() { load.clamp(0.0, 1.0) } else { 0.0 }
+    }
 
     /// Goes back `back` samples, as pointing at a graph does. `None` returns to now.
     pub fn rewind(&mut self, back: Option<usize>) {

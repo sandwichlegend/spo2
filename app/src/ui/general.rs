@@ -15,6 +15,7 @@ impl Theme {
     fn about(self) -> &'static str {
         match self {
             Theme::Native => "Follows light and dark",
+            Theme::Bondi => "Translucent, like the 1998 iMac",
             Theme::Classic => "Mac OS 8, always light",
         }
     }
@@ -158,8 +159,11 @@ const LINE: [f32; 12] = [0.2, 0.26, 0.22, 0.4, 0.78, 0.66, 0.34, 0.3, 0.26, 0.46
 /// The macOS window in miniature: a sidebar, and cards with a reading and a graph.
 fn thumbnail(of: &Skin) -> Shape {
     let (w, h) = THUMB;
-    let side = if of.dark { hex(0x2a2a2d) } else { hex(0xe4e7ec) };
-    let mut shape = Shape::new().rect([0.0, 0.0, w, h], of.window).rect([0.0, 0.0, 44.0, h], side);
+    let (window, side) = match of.plastic {
+        Some(plastic) => (plastic.tint()[1], Color::BLACK.alpha(0.1)),
+        None => (of.window, if of.dark { hex(0x2a2a2d) } else { hex(0xe4e7ec) }),
+    };
+    let mut shape = Shape::new().rect([0.0, 0.0, w, h], window).rect([0.0, 0.0, 44.0, h], side);
     for (i, light) in [0xff5f57, 0xfebc2e, 0x28c840].into_iter().enumerate() {
         shape = shape.rounded_rect([6.0 + 7.0 * i as f32, 6.0, 5.0, 5.0], 2.5, hex(light));
     }

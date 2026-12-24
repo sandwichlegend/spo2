@@ -7,7 +7,7 @@ description = "A menu bar and desktop system monitor for Apple Silicon Macs"
 
 [dependencies]
 # Defaults are off to keep media and web code out. Without `metal-backend` it builds but draws nothing.
-rune = { git = "https://github.com/anomalyco/rune", rev = "080b6271e3f0d3e15b2d7c0a718265217a6a8084", default-features = false, features = ["aat", "accessibility", "desktop-shell", "embedded-sans", "layer-effects", "macos-standard-menus", "metal-backend", "partial-damage", "png", "retained-paint"] }
+rune = { git = "https://github.com/anomalyco/rune", rev = "080b6271e3f0d3e15b2d7c0a718265217a6a8084", default-features = false, features = ["aat", "accessibility", "desktop-shell", "embedded-sans", "layer-effects", "macos-backdrop", "macos-standard-menus", "metal-backend", "partial-damage", "png", "retained-paint"] }
 rune-kit = { git = "https://github.com/anomalyco/rune", rev = "080b6271e3f0d3e15b2d7c0a718265217a6a8084", default-features = false, features = ["sortable"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"

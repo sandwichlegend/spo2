@@ -26,7 +26,7 @@ pub fn view(ui: &Ui, cx: &mut Cx<Ui>) -> El {
         return if classic {
             platinum::window(ui, &skin, "SpO2", col().key("welcome-page").child(page.pt(28.0)))
         } else {
-            col().key("window").w_full().h_full().fill(skin.window).child(el().key("bar").w_full().h(BAR).window_drag()).child(page)
+            made_of(ui, &skin, cx, col().key("window").child(el().key("bar").w_full().h(BAR).window_drag()).child(page))
         };
     }
     let page = match (ui.page, &ui.frame, ui.shown()) {
@@ -58,7 +58,16 @@ pub fn view(ui: &Ui, cx: &mut Cx<Ui>) -> El {
         .fill(skin.window)
         .child(header(ui, &skin))
         .child(scroller(ui.page.name(), 20.0).pt(4.0).child(page));
-    row().key("window").w_full().h_full().child(sidebar(ui, &skin)).child(main)
+    made_of(ui, &skin, cx, row().key("window").child(sidebar(ui, &skin)).child(main))
+}
+
+/// The whole window, on what the theme makes it of.
+fn made_of(ui: &Ui, skin: &Skin, cx: &Cx<Ui>, inside: El) -> El {
+    let inside = inside.w_full().h_full();
+    match skin.plastic {
+        Some(plastic) => plastic.behind(inside, 0.0, ui.load(), cx.system_reduced_transparency()),
+        None => inside.fill(skin.window),
+    }
 }
 
 /// Where a page goes. Each keeps its own scroll position.
@@ -133,14 +142,14 @@ fn sidebar(ui: &Ui, skin: &Skin) -> El {
             );
         }
     }
-    col()
-        .key("sidebar")
-        .w(SIDEBAR)
-        .h_full()
-        
-        // What stands in for the material where there is no desktop behind, as in a snapshot.
-        .fill(if skin.dark { hex(0x2a2a2d) } else { hex(0xeceef2) })
-        .system_material(SystemMaterial::Sidebar)
+    let side = col().key("sidebar").w(SIDEBAR).h_full();
+    let side = if skin.plastic.is_some() {
+        side.fill(Color::BLACK.alpha(0.07))
+    } else {
+        // The fill stands in for the material where there is no desktop behind, as in a snapshot.
+        side.fill(if skin.dark { hex(0x2a2a2d) } else { hex(0xeceef2) }).system_material(SystemMaterial::Sidebar)
+    };
+    side
         .border_sides([0.0, 0.5, 0.0, 0.0], skin.hairline)
         .child(el().key("drag").w_full().h(BAR).window_drag())
         .child(all.scroll(ScrollSpec::default()).grow(1.0).min_h(0.0).pb(10.0))

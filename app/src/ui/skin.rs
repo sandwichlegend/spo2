@@ -4,6 +4,7 @@
 use rune::tok::Family;
 use rune::{Color, TextStyle};
 
+use super::plastic::Plastic;
 use crate::config::Theme;
 
 /// San Francisco, by the name inside its font file. It falls back to Rune's own sans.
@@ -15,7 +16,10 @@ const CHICAGO: Family = Family::Named("ChicagoFLF");
 #[derive(Clone, Copy)]
 pub struct Skin {
     pub theme: Theme,
+    /// Whether the text is light.
     pub dark: bool,
+    /// What the window is made of, when that isn't a plain colour.
+    pub plastic: Option<Plastic>,
     /// Whether the window is the one in use. Both themes go quiet when it isn't.
     pub active: bool,
     /// Behind everything.
@@ -47,6 +51,7 @@ impl Skin {
         match theme {
             Theme::Native if dark => Self::native_dark(accent),
             Theme::Native => Self::native_light(accent),
+            Theme::Bondi => Self::bondi(if dark { Plastic::Lit } else { Plastic::Solid }),
             Theme::Classic => Self::classic(),
         }
     }
@@ -60,6 +65,7 @@ impl Skin {
         Self {
             theme: Theme::Native,
             dark: false,
+            plastic: None,
             active: true,
             window: hex(0xf5f5f7),
             card: Color::WHITE,
@@ -82,6 +88,7 @@ impl Skin {
         Self {
             theme: Theme::Native,
             dark: true,
+            plastic: None,
             active: true,
             window: hex(0x1e1e1e),
             card: Color::WHITE.alpha(0.055),
@@ -100,11 +107,35 @@ impl Skin {
         }
     }
 
+    fn bondi(plastic: Plastic) -> Self {
+        Self {
+            theme: Theme::Bondi,
+            dark: true,
+            plastic: Some(plastic),
+            active: true,
+            window: Color::TRANSPARENT,
+            card: Color::TRANSPARENT,
+            hairline: Color::WHITE.alpha(0.2),
+            text: Color::WHITE,
+            dim: Color::WHITE.alpha(0.88),
+            track: Color::WHITE.alpha(0.16),
+            hover: Color::WHITE.alpha(0.1),
+            raised: Color::WHITE.alpha(0.26),
+            series: [Color::WHITE, hex(0xffc78f), hex(0xa8f0c0)],
+            accent: Color::WHITE,
+            on_accent: plastic.tint()[1],
+            good: hex(0x7ff0a2),
+            warn: hex(0xffd479),
+            bad: hex(0xffb199),
+        }
+    }
+
     /// Platinum, the look of Mac OS 8 and 9: grey, bevelled, with lavender for what is selected.
     fn classic() -> Self {
         Self {
             theme: Theme::Classic,
             dark: false,
+            plastic: None,
             active: true,
             window: hex(0xdddddd),
             card: Color::TRANSPARENT,
@@ -129,7 +160,7 @@ impl Skin {
         match self.theme {
             // Geneva has one weight, and a made-up bold would smear it.
             Theme::Classic => TextStyle::new(size, 400.0).family(GENEVA),
-            Theme::Native => TextStyle::new(size, weight).family(SYSTEM).features("'tnum' 1"),
+            Theme::Native | Theme::Bondi => TextStyle::new(size, weight).family(SYSTEM).features("'tnum' 1"),
         }
     }
 
@@ -137,7 +168,7 @@ impl Skin {
     pub fn display(&self, size: f32, weight: f32) -> TextStyle {
         match self.theme {
             Theme::Classic => TextStyle::new(size, 400.0).family(CHICAGO),
-            Theme::Native => self.font(size, weight).tracking(if size > 20.0 { -0.3 } else { 0.0 }),
+            Theme::Native | Theme::Bondi => self.font(size, weight).tracking(if size > 20.0 { -0.3 } else { 0.0 }),
         }
     }
 
@@ -157,6 +188,7 @@ impl Skin {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ui::plastic;
 
     /// One colour over another in encoded sRGB, which is how the screen blends them.
     fn over(top: Color, under: [f32; 3]) -> [f32; 3] {
@@ -186,6 +218,23 @@ mod tests {
                     for (name, ink) in [("text", skin.text), ("dim", skin.dim)] {
                         let ratio = contrast(over(ink, surface), surface);
                         assert!(ratio >= 4.5, "{theme:?} dark={dark} floating={floating} {name}: {ratio:.2}");
+                    }
+                }
+            }
+        }
+    }
+
+    /// Bondi has the desktop behind it, which may be a white page or a black one.
+    #[test]
+    fn plastic_keeps_text_readable_over_anything() {
+        for dark in [false, true] {
+            let skin = Skin::new(Theme::Bondi, dark, Color::WHITE);
+            for tint in skin.plastic.expect("Bondi is made of plastic").tint() {
+                for behind in [0.0, plastic::DIMMING] {
+                    let surface = over(tint.alpha(plastic::DENSITY), [behind; 3]);
+                    for (name, ink) in [("text", skin.text), ("dim", skin.dim)] {
+                        let ratio = contrast(over(ink, surface), surface);
+                        assert!(ratio >= 4.5, "dark={dark} behind={behind} {name}: {ratio:.2}");
                     }
                 }
             }

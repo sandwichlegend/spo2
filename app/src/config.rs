@@ -51,15 +51,17 @@ pub enum Theme {
     // Two themes that are gone. A file that names one keeps the rest of its settings.
     #[serde(alias = "glass", alias = "mono")]
     Native,
+    Bondi,
     Classic,
 }
 
 impl Theme {
-    pub const ALL: [Theme; 2] = [Theme::Native, Theme::Classic];
+    pub const ALL: [Theme; 3] = [Theme::Native, Theme::Bondi, Theme::Classic];
 
     pub fn name(self) -> &'static str {
         match self {
             Theme::Native => "macOS",
+            Theme::Bondi => "Bondi",
             Theme::Classic => "Classic",
         }
     }
