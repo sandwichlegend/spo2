@@ -62,7 +62,17 @@ Click the menu bar item to open the popover. Right-click for the menu. You can o
 
 SpO2 tracks CPU use per core, GPU use, memory, clock speeds, temperatures, power, fan speeds, network and disk activity, and battery status.
 
-In **Menu bar**, drag components into order and preview each style. You can hide a component until its reading crosses a threshold.
+In **Menu bar**, drag components into order and preview each style. Any component can read from this Mac or an added server. A server's components sit together behind its marker, and each component chooses which parts of the marker to show. Only the marker carries color while readings keep following the menu bar's light or dark ink. You can make any component quiet so it stays hidden until its reading crosses a threshold. When a server cannot be reached, its items dim and show a dash, including quiet items unless **Hide quiet menu bar items when offline** is on for that server.
+
+### Monitor other servers
+
+Open **Servers** to add, test, and remove Macs and Linux servers over SSH. SpO2 suggests aliases from `~/.ssh/config` without adding any automatically, and shares the server list with the CLI in `config.json`.
+
+- Each server has a marker with a label, an icon, and an optional color.
+- SpO2 runs the system `ssh` with keys and agents only, never passwords. On first contact, it displays the server's host key fingerprint and asks whether to trust it.
+- If `spo2` is missing or out of date on a server, SpO2 offers to copy the binary over SSH into `~/.local/bin/spo2` and, on Linux, optionally turn on 24-hour history recording. Nothing is installed without your confirmation.
+- A server with menu bar items keeps one shared SSH connection and reconnects after sleep, a network change, or a server reboot without showing stale numbers. If login is declined or times out, reconnection pauses until you click **Reconnect**.
+- Client machines never write another server's readings or history to disk.
 
 ### Find out what slowed down your Mac
 
@@ -109,12 +119,18 @@ On Mac, run this command to link `spo2` into `~/.local/bin`. Make sure that dire
 
 | Command | What it shows |
 | --- | --- |
+| `spo2 servers` | Lists added servers (`--json` for agents) |
+| `spo2 servers add NAME`, `remove NAME` | Adds or removes an SSH alias or `user@address` in the shared server list |
 | `spo2 now` | Busy processes, free CPU cores, and available memory |
 | `spo2 now --pid 4218 --for 30s` | Activity for process 4218 and its children over 30 seconds |
+| `spo2 now --on NAME` | Live readings from an added server (also supports `--pid`) |
+| `spo2 now --all` | Live readings from this computer and every added server in parallel |
 | `spo2 run -- cargo build` | Elapsed time, CPU use, memory, and energy for a build |
+| `spo2 run --on NAME [--dir DIR] -- COMMAND` | Runs on an added server; `--report` writes on the client |
 | `spo2 history --since 30m` | The last 30 minutes of saved history, if enabled |
+| `spo2 history --on NAME --since 30m` | Saved history read from an added server without saving locally |
 
-`spo2 run` preserves the command's output and exit code and writes its report to stderr. CPU time is exact for processes the command waits for. Memory and energy samples can miss short-lived processes. The report flags missed samples.
+`spo2 run` preserves the command's output and exit code and writes its report to stderr. CPU time is exact for processes the command waits for. Memory and energy samples can miss short-lived processes. The report flags missed samples. A remote `run` starts in the server's home directory unless `--dir` is given, copies no files, and stops the command and its children on Ctrl-C or a lost connection.
 
 To compare a change, pick a command you can safely repeat. Run it before and after the change under the same conditions.
 
@@ -125,7 +141,9 @@ spo2 run --warmup 1 --runs 5 --report after.json -- make test
 spo2 compare before.json after.json
 ```
 
-`spo2 compare` needs at least three runs in each report to give a verdict.
+`spo2 compare` needs at least three runs in each report to give a verdict. Reports name their server, and `spo2 compare` notes when two reports ran on different servers.
+
+Only `spo2 servers add NAME` prompts, and only in a terminal. Non-interactive runs never ask questions and return an error on untrusted host keys or missing `spo2`.
 
 For coding agents, run `spo2 skill` to read the [skill](skill/spo2/SKILL.md). Use `spo2 skill install` to install it in your home directory or `spo2 skill install --project` for the current project.
 
