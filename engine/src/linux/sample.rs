@@ -223,6 +223,10 @@ impl Sampler {
                 pid: p.pid,
                 cpu: cpu(p.pid, p.start, p.cpu_ns).unwrap_or(0.0),
                 memory: p.memory,
+                disk_read: f32::NAN,
+                disk_write: f32::NAN,
+                net_down: f32::NAN,
+                net_up: f32::NAN,
                 name: p.name.clone(),
             })
             .collect();

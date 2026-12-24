@@ -15,12 +15,31 @@ pub struct Core {
     pub mhz: f32,
 }
 
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct Temp {
+    pub name: String,
+    pub celsius: f32,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct Interface {
+    pub name: String,
+    pub addresses: Vec<String>,
+    pub down: f32,
+    pub up: f32,
+}
+
 #[derive(Clone, Debug, Serialize)]
 pub struct Task {
     pub pid: i32,
     /// Percent of one core, so a busy two-threaded process reads 200.
     pub cpu: f32,
     pub memory: u64,
+    /// Bytes per second, like the three after it.
+    pub disk_read: f32,
+    pub disk_write: f32,
+    pub net_down: f32,
+    pub net_up: f32,
     pub name: String,
 }
 
@@ -35,12 +54,14 @@ pub struct Snapshot {
     pub gpu_mhz: f32,
     pub cpu_temp: f32,
     pub gpu_temp: f32,
+    pub temps: Vec<Temp>,
     pub fans: Vec<f32>,
     pub system_watts: f32,
     pub cpu_watts: f32,
     pub gpu_watts: f32,
     pub net_down: f32,
     pub net_up: f32,
+    pub interfaces: Vec<Interface>,
     pub disk_read: f32,
     pub disk_write: f32,
     pub battery_present: u32,
@@ -69,6 +90,8 @@ pub struct Snapshot {
     pub task_total: u64,
     pub top_cpu: Vec<Task>,
     pub top_memory: Vec<Task>,
+    pub top_disk: Vec<Task>,
+    pub top_network: Vec<Task>,
 }
 
 impl Default for Snapshot {
@@ -85,12 +108,14 @@ impl Default for Snapshot {
             gpu_mhz: NONE,
             cpu_temp: NONE,
             gpu_temp: NONE,
+            temps: Vec::new(),
             fans: Vec::new(),
             system_watts: NONE,
             cpu_watts: NONE,
             gpu_watts: NONE,
             net_down: NONE,
             net_up: NONE,
+            interfaces: Vec::new(),
             disk_read: NONE,
             disk_write: NONE,
             battery_present: 0,
@@ -116,6 +141,8 @@ impl Default for Snapshot {
             task_total: 0,
             top_cpu: Vec::new(),
             top_memory: Vec::new(),
+            top_disk: Vec::new(),
+            top_network: Vec::new(),
         }
     }
 }
@@ -125,10 +152,12 @@ impl Snapshot {
         if self.memory_total == 0 { f32::NAN } else { self.memory_used as f32 / self.memory_total as f32 * 100.0 }
     }
 
-    /// Ranks `tasks` by CPU and by memory. One that used nothing isn't ranked.
+    /// Ranks `tasks` by CPU, memory, disk and network. One that used nothing isn't ranked.
     pub fn rank(&mut self, tasks: &[Task]) {
         self.top_cpu = top(tasks, |t| f64::from(t.cpu));
         self.top_memory = top(tasks, |t| t.memory as f64);
+        self.top_disk = top(tasks, |t| f64::from(t.disk_read) + f64::from(t.disk_write));
+        self.top_network = top(tasks, |t| f64::from(t.net_down) + f64::from(t.net_up));
     }
 }
 
@@ -144,12 +173,26 @@ mod tests {
 
     #[test]
     fn the_top_list_is_sorted_and_keeps_the_largest() {
-        let tasks: Vec<Task> =
-            (0..20).map(|pid| Task { pid, cpu: ((pid * 7) % 20) as f32, memory: 0, name: String::new() }).collect();
+        let tasks: Vec<Task> = (0..20)
+            .map(|pid| Task {
+                pid,
+                cpu: ((pid * 7) % 20) as f32,
+                memory: 0,
+                disk_read: if pid % 2 == 0 { f32::NAN } else { pid as f32 * 10.0 },
+                disk_write: if pid % 2 == 0 { f32::NAN } else { 5.0 },
+                net_down: if pid == 3 { 100.0 } else { 0.0 },
+                net_up: if pid == 3 { 50.0 } else if pid == 5 { 200.0 } else { 0.0 },
+                name: String::new(),
+            })
+            .collect();
         let mut s = Snapshot::default();
         s.rank(&tasks);
         let cpu: Vec<f32> = s.top_cpu.iter().map(|t| t.cpu).collect();
         assert_eq!(cpu, (8..20).rev().map(|v| v as f32).collect::<Vec<_>>());
         assert!(s.top_memory.is_empty());
+        let disk_pids: Vec<i32> = s.top_disk.iter().map(|t| t.pid).collect();
+        assert_eq!(disk_pids, (1..20).step_by(2).rev().collect::<Vec<_>>());
+        let net_pids: Vec<i32> = s.top_network.iter().map(|t| t.pid).collect();
+        assert_eq!(net_pids, [5, 3]);
     }
 }

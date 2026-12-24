@@ -414,7 +414,16 @@ impl Ledger {
         };
         let ranked: Vec<Task> = tasks
             .iter()
-            .map(|t| Task { pid: t.pid, cpu: cpu(t).unwrap_or(0.0), memory: t.memory, name: String::new() })
+            .map(|t| Task {
+                pid: t.pid,
+                cpu: cpu(t).unwrap_or(0.0),
+                memory: t.memory,
+                disk_read: f32::NAN,
+                disk_write: f32::NAN,
+                net_down: f32::NAN,
+                net_up: f32::NAN,
+                name: String::new(),
+            })
             .collect();
         s.rank(&ranked);
         let seen = tasks.iter().map(|t| (t.pid, (t.start, t.cpu_ns))).collect();
