@@ -204,7 +204,7 @@ priv struct RemoteErrors {
     report: Option<str> = std.Option.None
     /// How many pieces of input the command took since this was last looked at.
     taken: u64 = 0
-    /// The start of it, enough to tell what went wrong.
+    /// SSH writes its reason after the command's own output.
     text: str = ""
 }
 
@@ -223,7 +223,11 @@ priv fn RemoteErrors.take(mut e: RemoteErrors, whole: [u8]) needs { std.sys.Stdi
         e.report = .Some(words[e.tag.len() + 1..].clone())
         return
     }
-    if e.text.len() < 8192 { e.text.push(words) }
+    e.text.push(words)
+    if e.text.len() > 16384 {
+        let bytes = std.bytes.of_str(e.text)
+        e.text = std.text.from_utf8_lossy(bytes[bytes.len() - 8192..bytes.len()])
+    }
     if words.trim() != NO_SPO2 { let _ = try { std.sys.Stdio.write_err_bytes(line)?; true } catch { std.sys.IoError { .. } => false } }
 }
 
