@@ -5,12 +5,13 @@ use rune::{Color, El, Shape, Tx, col, el, row, text};
 
 use super::aqua::{self, ROW};
 use super::charts::{Fit, graph};
-use super::pages::{by_cpu, glance, memory_parts, series, verdict};
+use super::pages::{app_key, by_cpu, disclosure, glance, memory_parts, more_count, series, server_meta, verdict};
 use super::parts::{button, note, swatch, toggle};
 use super::skin::{Skin, hex};
 use super::{Page, Ui, general, icons};
 use crate::config::{HISTORY_HOURS, INTERVALS, Theme};
-use crate::engine::{Snapshot, known};
+use crate::connections::{AppSummary, traffic};
+use crate::engine::{Snapshot, Task, known};
 use crate::frame::{Series, degrees, duration, ghz, hours, memory, percent, rate, rpm, storage, watts};
 
 /// Greens and reds that can be read on grey, for readings a graph shows in brighter ones.
@@ -219,10 +220,176 @@ pub fn grid(skin: &Skin, key: &'static str, label: &str, columns: &[(&str, f32, 
     aqua::list_box(col().key(key).role("table").label(label.to_owned()).w_full().child(row().key("head").w_full().children(heads)).child(body))
 }
 
+/// A process list with two right-aligned readings, in a striped pane under a heading.
+pub fn tasks(skin: &Skin, key: &'static str, cols: [&str; 2], list: &[Task], read: fn(&Task) -> [String; 2]) -> El {
+    const WIDE: f32 = 104.0;
+    let header = row()
+        .key("head")
+        .w_full()
+        .h(17.0)
+        .child(aqua::head(skin, "Process Name", false).grow(1.0).flex_basis(0.0).min_w(0.0))
+        .child(aqua::head(skin, cols[0], false).w(WIDE).justify_end())
+        .child(aqua::head(skin, cols[1], false).w(WIDE).justify_end());
+    let words = |key: &'static str, words: String| text(words).key(key).truncate().font(skin.body()).color(Color::BLACK);
+    let rows = list.iter().enumerate().map(|(i, task)| {
+        let [a, b] = read(task);
+        row()
+            .key(format!("task{i}"))
+            .role("row")
+            .label(format!("{}, {a}, {b}", task.name()))
+            .w_full()
+            .h(ROW)
+            .center_y()
+            .child(
+                row()
+                    .key("name")
+                    .grow(1.0)
+                    .flex_basis(0.0)
+                    .min_w(0.0)
+                    .px(8.0)
+                    .center_y()
+                    .gap(6.0)
+                    .child(icons::process(task, true))
+                    .child(words("words", task.name()).grow(1.0).flex_basis(0.0).min_w(0.0)),
+            )
+            .child(row().key("a").w(WIDE).px(8.0).justify_end().child(words("words", a)))
+            .child(row().key("b").w(WIDE).px(8.0).justify_end().child(words("words", b)))
+    });
+    let body = col().key("rows").w_full().children(rows).shape_with(|size, _| aqua::striped(Shape::new(), size, ROW, 0.0, &[WIDE, WIDE]));
+    titled(skin, key, "Busiest processes", vec![aqua::list_box(col().key("table").role("table").label("Busiest processes").w_full().child(header).child(body))])
+}
+
 /// A heading in plain type over something that has a frame of its own.
 pub fn titled(skin: &Skin, key: &'static str, title: &str, inside: Vec<El>) -> El {
     let title = text(title.to_owned()).key("title").font(skin.font(13.0, 400.0)).color(hex(0x262626));
     col().key(key).role("group").w_full().gap(6.0).child(title).children(inside)
+}
+
+/// Aqua's Apps section on the Network page: segmented period picker beside the heading, over a white pane.
+pub fn apps(ui: &Ui, skin: &Skin, list: &[AppSummary], picker: Option<El>, max_apps: usize, max_servers: usize) -> El {
+    const SERVERS: f32 = 84.0;
+    const BYTES: f32 = 84.0;
+    let head = row()
+        .key("head")
+        .w_full()
+        .center_y()
+        .gap(12.0)
+        .child(text("Apps").key("title").font(skin.font(13.0, 400.0)).color(hex(0x262626)))
+        .child(el().key("space").grow(1.0))
+        .children(picker);
+    let body = if list.is_empty() {
+        aqua::list_box(row().key("empty").w_full().px(10.0).py(8.0).child(note(skin, "words", "No connections recorded in this period.")))
+    } else {
+        let header = row()
+            .key("head")
+            .w_full()
+            .h(17.0)
+            .child(aqua::head(skin, "App", false).grow(1.0).flex_basis(0.0).min_w(0.0))
+            .child(aqua::head(skin, "Servers", false).w(SERVERS).justify_end())
+            .child(aqua::head(skin, "Down", false).w(BYTES).justify_end())
+            .child(aqua::head(skin, "Up", false).w(BYTES).justify_end());
+        let mut rows = Vec::new();
+        for (i, app) in list.iter().take(max_apps).enumerate() {
+            let open = ui.open_apps.contains(&app.name);
+            let name = app.name.clone();
+            let servers_text = app.server_words();
+            let (down, up) = (traffic(app.down), traffic(app.up));
+            let label = format!("{}, {servers_text}, {down} down, {up} up", app.name);
+            let stripe = if i % 2 == 1 { hex(0xedf3fe) } else { Color::WHITE };
+            let app_row = row()
+                .key(app_key(&app.name))
+                .role("button")
+                .label(label)
+                .checked(open)
+                .focusable(true)
+                .w_full()
+                .h(ROW)
+                .center_y()
+                .fill(stripe)
+                .press(Color::BLACK.alpha(0.08))
+                .on_press(move |ui: &mut Ui, _: &mut Tx| ui.toggle_app(name.clone()))
+                .child(
+                    row()
+                        .key("name")
+                        .grow(1.0)
+                        .flex_basis(0.0)
+                        .min_w(0.0)
+                        .px(8.0)
+                        .center_y()
+                        .gap(6.0)
+                        .child(disclosure(open, hex(0x4c4c4c)))
+                        .child(text(app.name.clone()).key("words").grow(1.0).flex_basis(0.0).min_w(0.0).truncate().font(if open { skin.strong() } else { skin.body() }).color(Color::BLACK).a11y_hidden()),
+                )
+                .child(row().key("servers").w(SERVERS).h_full().px(8.0).center_y().justify_end().border_sides([0.0, 0.0, 0.0, 1.0], hex(0xd9d9d9)).child(text(servers_text).key("words").font(skin.small()).color(skin.dim).a11y_hidden()))
+                .child(row().key("down").w(BYTES).h_full().px(8.0).center_y().justify_end().border_sides([0.0, 0.0, 0.0, 1.0], hex(0xd9d9d9)).child(text(down).key("words").font(skin.body()).color(Color::BLACK).a11y_hidden()))
+                .child(row().key("up").w(BYTES).h_full().px(8.0).center_y().justify_end().border_sides([0.0, 0.0, 0.0, 1.0], hex(0xd9d9d9)).child(text(up).key("words").font(skin.body()).color(Color::BLACK).a11y_hidden()));
+            rows.push(app_row);
+            if open {
+                let mut sub = Vec::new();
+                for (j, server) in app.servers.iter().take(max_servers).enumerate() {
+                    let addr = server.address();
+                    let meta = server_meta(server);
+                    let (s_down, s_up) = (traffic(server.down), traffic(server.up));
+                    let left = col()
+                        .key("server")
+                        .grow(1.0)
+                        .flex_basis(0.0)
+                        .min_w(0.0)
+                        .pl(24.0)
+                        .pr(8.0)
+                        .gap(1.0)
+                        .child(text(addr.clone()).key("addr").truncate().font(skin.body()).color(Color::BLACK))
+                        .children((!meta.is_empty()).then(|| text(meta.clone()).key("meta").truncate().font(skin.small()).color(skin.dim)));
+                    sub.push(
+                        row()
+                            .key(format!("srv{j}"))
+                            .role("row")
+                            .label(format!("{addr}, {meta}, {s_down} down, {s_up} up"))
+                            .w_full()
+                            .py(3.0)
+                            .items_start()
+                            .border_sides([if j > 0 { 1.0 } else { 0.0 }, 0.0, 0.0, 0.0], hex(0xe3e7ee))
+                            .child(left)
+                            .child(row().key("down").w(BYTES).px(8.0).justify_end().child(text(s_down).key("words").font(skin.body()).color(Color::BLACK)))
+                            .child(row().key("up").w(BYTES).px(8.0).justify_end().child(text(s_up).key("words").font(skin.body()).color(Color::BLACK))),
+                    );
+                }
+                if app.servers.len() > max_servers {
+                    sub.push(
+                        row()
+                            .key("more-servers")
+                            .w_full()
+                            .pl(24.0)
+                            .pr(8.0)
+                            .py(3.0)
+                            .child(note(skin, "words", format!("and {} more", app.servers.len() - max_servers))),
+                    );
+                }
+                rows.push(
+                    col()
+                        .key(format!("{}-servers", app_key(&app.name)))
+                        .w_full()
+                        .fill(hex(0xf5f7fa))
+                        .border_sides([1.0, 0.0, 1.0, 0.0], hex(0xd9d9d9))
+                        .children(sub),
+                );
+            }
+        }
+        if list.len() > max_apps {
+            rows.push(
+                row()
+                    .key("more-apps")
+                    .w_full()
+                    .px(8.0)
+                    .py(4.0)
+                    .fill(Color::WHITE)
+                    .border_sides([1.0, 0.0, 0.0, 0.0], hex(0xe0e0e0))
+                    .child(note(skin, "words", more_count(list.len() - max_apps, "app", "apps"))),
+            );
+        }
+        aqua::list_box(col().key("table").role("table").label("Apps").w_full().child(header).children(rows))
+    };
+    col().key("apps").role("group").label("Apps").w_full().gap(6.0).child(head).child(body)
 }
 
 /// What the run that is on has come to.
@@ -240,7 +407,7 @@ pub fn set_up(ui: &Ui, skin: &Skin) -> Vec<El> {
     let about = |key: &'static str, words: String| row().key(key).w_full().pl(21.0).child(note(skin, "words", words));
     let mut all = vec![
         check(skin, "save", "Save history on this Mac", on, move |ui, _| ui.save_choice = !on),
-        about("save-about", format!("Keeps the last {}, with the names of busy processes. Nothing leaves your Mac.", hours(ui.config.history_hours))),
+        about("save-about", format!("Keeps the last {}, with the names of busy processes and the servers each app connects to. Nothing leaves your Mac.", hours(ui.config.history_hours))),
         check(skin, "login", "Open SpO2 at login", login, move |ui, _| general::set_login(ui, !login)),
     ];
     all.extend(general::login_trouble(ui).map(|words| about("login-trouble", words.into())));
@@ -291,12 +458,13 @@ pub fn general(ui: &Ui, skin: &Skin) -> El {
     let names = paces.iter().map(|&secs| if secs == 1 { "1 second".into() } else { format!("{secs} seconds") }).collect();
     let pace = aqua::popup(skin, "pace", "Update every", names, pace, 170.0, move |ui, at, _| ui.edit(|c| c.interval_secs = paces[at]));
     let login = ui.login.is_enabled();
+    let notify = general::notify_on(ui);
     let mut form = vec![
         preference(skin, "theme-row", "Appearance", themes),
         line("line1"),
         preference(skin, "save-row", "History", check(skin, "save", "Save history on this Mac", on, move |ui, _| ui.edit(|c| c.save_history = Some(!on)))),
         small("save-about", format!(
-            "Includes the names of busy processes. Nothing leaves your Mac.{}",
+            "Includes the names of busy processes and the servers each app connects to. Nothing leaves your Mac.{}",
             if on { " Turning this off deletes what was saved." } else { "" },
         )),
         preference(skin, "keep-row", "Keep history for", keep),
@@ -306,6 +474,9 @@ pub fn general(ui: &Ui, skin: &Skin) -> El {
         preference(skin, "login-row", "Startup", check(skin, "login", "Open SpO2 at login", login, move |ui, _| general::set_login(ui, !login))),
     ];
     form.extend(general::login_trouble(ui).map(|words| small("login-trouble", words.into())));
+    form.push(preference(skin, "notify-row", "Notifications", check(skin, "notify", "Notify me of trouble", notify, move |ui, _| general::set_notify(ui, !notify))));
+    form.push(small("notify-about", general::NOTIFY_ABOUT.into()));
+    form.extend(general::notify_trouble(ui).map(|words| small("notify-trouble", words.into())));
     form.push(line("line3"));
     let version = concat!("SpO2 ", env!("CARGO_PKG_VERSION"));
     form.push(

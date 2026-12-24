@@ -215,10 +215,13 @@ fn write_history(home: &Home, end: u64) {
         let v = (i * 37 % 100) as f64;
         let busiest = ["cc", "ld", "node", "rustc", "Web Content"][(i * i % 5) as usize];
         let heat = if i % 7 == 0 { Value::Null } else { json!(40.0 + v / 4.0) };
-        let minute = json!({
+        let mut minute = json!({
             "at": end / 60 * 60 - (180 - i) * 60, "cpu": v * 0.83, "cpu_peak": v, "gpu": null, "memory": 61.3, "temperature": heat,
             "watts": v / 9.0, "net_down": 1234.5, "net_up": 0.0, "disk_read": 1.0, "disk_write": 2.0, "busiest": busiest,
         });
+        if i % 3 == 0 {
+            minute["apps"] = json!([{"name": "Dropbox", "down": 1200.0, "up": 80.0}, {"name": "git", "down": v, "up": 0.0}]);
+        }
         lines += &format!("{minute}\n");
     }
     home.write("history.jsonl", lines + "{\"at\":18000");
@@ -235,7 +238,25 @@ fn write_history(home: &Home, end: u64) {
         "runs": [run(4, end - 1000), run(2, end - 90_000)],
     });
     home.write("events.json", events.to_string());
+    // Two parts of one row, out of order, and a torn line.
+    let row = |app: &str, remote: &str, port: u16, protocol: &str, count: u64, first: u64| {
+        let at = connections_hour(end);
+        json!({"at": at, "app": app, "remote": remote, "port": port, "protocol": protocol, "count": count, "down": 9000 + first, "up": 70,
+               "first": at + first, "last": at + first + 5})
+    };
+    let rows = [
+        row("git", "", 0, "", 0, 40),
+        row("git", "140.82.112.3", 22, "tcp", 1, 40),
+        row("Dropbox", "162.125.6.1", 443, "tcp", 2, 900),
+        row("Dropbox", "162.125.6.1", 443, "quic", 1, 10),
+        row("Dropbox", "162.125.6.1", 443, "tcp", 1, 12),
+        row("Dropbox", "2620:149:a41::3", 53, "udp", 1, 12),
+    ];
+    home.write("connections.jsonl", rows.map(|r| format!("{r}\n")).concat() + "{\"at\":18000");
 }
+
+/// The hour of the made-up connections, before anything the server sees itself.
+fn connections_hour(end: u64) -> u64 { end / 3600 * 3600 - 2 * 3600 }
 
 #[test]
 #[ignore = "needs SPO2_OTHER"]
@@ -372,7 +393,13 @@ fn serving() {
         assert_eq!(messages[0]["exe"], program.to_str().unwrap());
         messages.push(numbers(s.next("minutes")));
         messages.push(numbers(s.next("record")));
-        let mut shapes = vec![shape(&s.next("sample"))];
+        let mut first = s.next("sample");
+        // Empty when nothing used the disk or network in that half second.
+        for list in ["top_disk", "top_network"] {
+            assert!(first[list].is_array());
+            first[list] = Value::Null;
+        }
+        let mut shapes = vec![shape(&first)];
         s.send(r#"{"type":"watch","on":true}"#);
         s.send("not json\n{\"type\":\"future\"}");
         s.send(r#"{"type":"measure","on":true}"#);
@@ -400,11 +427,19 @@ fn serving() {
         shapes.push(plain(saved));
         shapes[1] = plain(record);
 
+        let hour = connections_hour(at);
+        s.send(&format!(r#"{{"type":"connections","since":{}}}"#, hour + 5));
+        let mut reply = s.next("connections");
+        reply["connections"].as_array_mut().unwrap().retain(|r| r["at"] == hour);
+        assert_eq!(reply["connections"].as_array().unwrap().len(), 5);
+        messages.push(reply);
+
         // Keeping less forgets what is older.
         home.write("config.json", r#"{"save_history":true,"history_hours":1,"interval_secs":1}"#);
         s.send(r#"{"type":"reload"}"#);
         let kept = s.next("minutes")["minutes"].as_array().unwrap().len();
         assert_eq!(fs::read_to_string(home.data("history.jsonl")).unwrap().lines().count(), kept);
+        assert!(!fs::read_to_string(home.data("connections.jsonl")).unwrap().contains("140.82.112.3"));
         // Switching off keeps the files until the user asks.
         home.write("config.json", r#"{"save_history":false,"history_hours":1,"interval_secs":1}"#);
         s.send(r#"{"type":"reload"}"#);
@@ -412,7 +447,7 @@ fn serving() {
         assert!(home.data("history.jsonl").exists());
         s.send(r#"{"type":"forget"}"#);
         s.next("sample");
-        assert!(!home.data("history.jsonl").exists() && !home.data("events.json").exists());
+        assert!(!home.data("history.jsonl").exists() && !home.data("events.json").exists() && !home.data("connections.jsonl").exists());
         s.send(r#"{"type":"quit"}"#);
         assert_eq!(s.end(), Some(0));
         assert!(!home.data("server.sock").exists());

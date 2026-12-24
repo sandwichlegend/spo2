@@ -6,6 +6,7 @@ use std::ptr::{null, null_mut};
 use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
+use crate::decode::Disk;
 use crate::machine::Ended;
 use crate::processes::{Process, name_or_pid};
 
@@ -18,6 +19,8 @@ const USER: usize = 2;
 const SYSTEM: usize = 3;
 const FOOTPRINT: usize = 9;
 const START: usize = 10;
+const DISK_READ: usize = 18;
+const DISK_WRITTEN: usize = 19;
 const ENERGY_NJ: usize = 42;
 
 unsafe extern "C" {
@@ -30,6 +33,7 @@ pub struct Counted {
     pub start: u64,
     pub cpu_ns: u64,
     pub memory: u64,
+    pub disk: Disk,
     energy_nj: u64,
 }
 
@@ -40,7 +44,13 @@ pub fn counted(pid: i32) -> Option<Counted> {
     if pid <= 0 || unsafe { proc_pid_rusage(pid, RUSAGE_INFO_V6, &mut u) } != 0 {
         return None;
     }
-    Some(Counted { start: u[START], cpu_ns: nanoseconds(u[USER] + u[SYSTEM]), memory: u[FOOTPRINT], energy_nj: u[ENERGY_NJ] })
+    Some(Counted {
+        start: u[START],
+        cpu_ns: nanoseconds(u[USER] + u[SYSTEM]),
+        memory: u[FOOTPRINT],
+        disk: Disk { read: u[DISK_READ], written: u[DISK_WRITTEN] },
+        energy_nj: u[ENERGY_NJ],
+    })
 }
 
 /// Mach absolute time in nanoseconds: 125/3 ns a tick on Apple Silicon.
@@ -55,12 +65,25 @@ fn nanoseconds(ticks: u64) -> u64 {
     ticks / denom * numer + ticks % denom * numer / denom
 }
 
-pub fn name(pid: i32) -> String {
+/// A live process's name from `proc_name`, or `None` when it has exited or has none.
+pub fn live_name(pid: i32) -> Option<String> {
     let mut out = [0u8; 64];
     // SAFETY: at most `out.len()` bytes are written.
     let len = unsafe { libc::proc_name(pid, out.as_mut_ptr().cast(), out.len() as u32) };
-    name_or_pid(&out[..usize::try_from(len).unwrap_or(0).min(out.len())], pid)
+    let len = usize::try_from(len).unwrap_or(0).min(out.len());
+    (len > 0).then(|| String::from_utf8_lossy(&out[..len]).into_owned())
 }
+
+/// A live process's executable path from `proc_pidpath`, or `None` when it has exited.
+pub fn path(pid: i32) -> Option<String> {
+    let mut out = [0u8; 4096];
+    // SAFETY: at most `out.len()` bytes are written.
+    let len = unsafe { libc::proc_pidpath(pid, out.as_mut_ptr().cast(), out.len() as u32) };
+    let len = usize::try_from(len).unwrap_or(0).min(out.len());
+    (len > 0).then(|| String::from_utf8_lossy(&out[..len]).into_owned())
+}
+
+pub fn name(pid: i32) -> String { live_name(pid).unwrap_or_else(|| name_or_pid(&[], pid)) }
 
 /// Every process, including those that can't be inspected.
 pub fn pids() -> Vec<i32> {

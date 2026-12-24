@@ -2,6 +2,7 @@
 //! server, and Rune draws the results.
 
 mod config;
+mod connections;
 mod engine;
 mod frame;
 mod history;
@@ -15,7 +16,7 @@ use std::os::unix::process::CommandExt;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Sender, channel};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, UNIX_EPOCH};
 
 use rune::{
     App, AppHandle, AppSpec, Key, KeyEvent, KeyPolicy, MenuItem, OverlayHandle, OverlayInput, OverlayOptions, OverlayPlacement, OverlaySpec,
@@ -25,6 +26,7 @@ use rune::{
 use config::{Config, Theme};
 use frame::Frame;
 use monitor::{Command, Surfaces};
+use recorder::Incident;
 use strip::Strip;
 use ui::{Page, Ui, panel, window};
 
@@ -56,6 +58,7 @@ impl Live {
         self.app.set_dock_icon(true);
         self.app.open();
         self.commands.send(Command::Shown).ok();
+        refresh_notifications();
     }
 
     fn hide_panel(&self) {
@@ -103,6 +106,10 @@ impl Surfaces for Outputs {
         LIVE.get().is_some_and(|l| l.app.is_visible() || l.panel_open.load(Ordering::Relaxed))
     }
 
+    fn window_visible(&self) -> bool {
+        LIVE.get().is_some_and(|l| l.app.is_visible())
+    }
+
     fn show(&self, frame: &Arc<Frame>) {
         let Some(live) = LIVE.get() else { return };
         let (a, b) = (frame.clone(), frame.clone());
@@ -125,6 +132,12 @@ impl Surfaces for Outputs {
             }
         });
     }
+
+    fn notify(&self, incident: &Incident) {
+        let began = incident.began.duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs());
+        let id = format!("incident-{:?}-{began}", incident.trouble);
+        mac::post_notification(&id, incident.trouble.words()[0], incident.culprit.as_deref());
+    }
 }
 
 fn icon(strip: &Strip) -> TrayIcon {
@@ -136,6 +149,24 @@ fn open_window(page: Page) {
     if let Some(live) = LIVE.get() {
         live.open_window(page);
     }
+}
+
+fn open_recorder() { open_window(Page::Recorder); }
+
+fn refresh_notifications() {
+    mac::check_notifications(|permission| {
+        if let Some(live) = LIVE.get() {
+            live.app.update(move |ui, _| ui.sync_notify(permission));
+        }
+    });
+}
+
+fn request_notifications() {
+    mac::request_notifications(|permission| {
+        if let Some(live) = LIVE.get() {
+            live.app.update(move |ui, _| ui.finish_notify(permission));
+        }
+    });
 }
 
 fn clicked_outside() {
@@ -166,6 +197,7 @@ fn on_panel_key(_: &mut Ui, event: &KeyEvent, _: &mut Tx) -> bool {
 fn on_window_close(_: &mut Ui, _: &mut Tx) {
     if let Some(live) = LIVE.get() {
         live.app.set_dock_icon(false);
+        live.commands.send(Command::Connections(None)).ok();
     }
 }
 
@@ -180,7 +212,12 @@ fn on_reopen(_: &mut Ui, window_visible: bool, _: &mut Tx) -> bool {
 /// An empty frame for tests that don't build the snapshot scenes.
 #[cfg(not(feature = "snapshots"))]
 fn sample_frame() -> Arc<Frame> {
-    Arc::new(Frame::new(std::collections::VecDeque::from([Arc::new(engine::Snapshot::default())]), recorder::Record::default(), Arc::default()))
+    Arc::new(Frame::new(
+        std::collections::VecDeque::from([Arc::new(engine::Snapshot::default())]),
+        recorder::Record::default(),
+        Arc::default(),
+        None,
+    ))
 }
 
 /// Four made-up minutes, so pictures of the app show no one's processes.
@@ -222,6 +259,9 @@ const SCENES: &[Scene] = &[
     ("bondi-recorder", |ui| { theme(ui, Theme::Bondi); ui.go(Page::Recorder) }),
     ("bondi-menu-bar", |ui| { theme(ui, Theme::Bondi); ui.go(Page::MenuBar) }),
     ("bondi-memory", |ui| { theme(ui, Theme::Bondi); ui.go(Page::Memory) }),
+    ("bondi-sensors", |ui| { theme(ui, Theme::Bondi); ui.go(Page::Sensors) }),
+    ("bondi-network", |ui| { theme(ui, Theme::Bondi); ui.go(Page::Network) }),
+    ("bondi-disk", |ui| { theme(ui, Theme::Bondi); ui.go(Page::Disk) }),
     ("bondi-grape", |ui| { ui.config.flavor = config::Flavor::Grape; theme(ui, Theme::Bondi) }),
     ("bondi-tangerine", |ui| { ui.config.flavor = config::Flavor::Tangerine; theme(ui, Theme::Bondi) }),
     ("bondi-welcome", |ui| { theme(ui, Theme::Bondi); ui.config.save_history = None }),
@@ -254,9 +294,24 @@ const SCENES: &[Scene] = &[
     ("classic-welcome", |ui| { theme(ui, Theme::Classic); ui.config.save_history = None }),
     // The pointer on the saved history, six hours back.
     ("cpu-day", |ui| { ui.go(Page::Cpu); ui.rewind_day(Some(360)) }),
+    ("network-open", |ui| { ui.go(Page::Network); ui.toggle_app("Safari") }),
+    ("bondi-network-open", |ui| { theme(ui, Theme::Bondi); ui.go(Page::Network); ui.toggle_app("Safari") }),
+    ("aqua-network-open", |ui| { theme(ui, Theme::Aqua); ui.go(Page::Network); ui.toggle_app("Safari") }),
+    ("classic-network-open", |ui| { theme(ui, Theme::Classic); ui.go(Page::Network); ui.toggle_app("Safari") }),
+    ("network-day", |ui| { ui.go(Page::Network); ui.rewind_day(Some(420)) }),
+    ("bondi-network-day", |ui| { theme(ui, Theme::Bondi); ui.go(Page::Network); ui.rewind_day(Some(420)) }),
+    ("aqua-network-day", |ui| { theme(ui, Theme::Aqua); ui.go(Page::Network); ui.rewind_day(Some(420)) }),
+    ("classic-network-day", |ui| { theme(ui, Theme::Classic); ui.go(Page::Network); ui.rewind_day(Some(420)) }),
+    ("network-no-connections", |ui| {
+        ui.go(Page::Network);
+        if let Some(frame) = ui.frame.as_mut().and_then(Arc::get_mut) {
+            frame.connections = None;
+        }
+    }),
     ("week", |ui| { ui.config.history_hours = 7 * 24; ui.go(Page::Cpu) }),
     // The pointer on a graph, 42 seconds back.
     ("time-travel", |ui| ui.rewind(Some(21))),
+    ("network-time-travel", |ui| { ui.go(Page::Network); ui.rewind(Some(21)) }),
     ("classic-time-travel", |ui| { theme(ui, Theme::Classic); ui.rewind(Some(21)) }),
     ("trouble", |ui| record(ui, |r| r.incidents[0].ongoing = true)),
     ("idle", |ui| record(ui, |r| r.run = None)),
@@ -322,6 +377,7 @@ fn main() {
         .init(move || {
             let mut ui = Ui::new(state, sender, open_window);
             ui.login = rune::login_item_status();
+            ui.request_notifications = request_notifications;
             ui
         })
         .keep_running()
@@ -385,6 +441,8 @@ fn main() {
     }
     mac::on_outside_click(clicked_outside);
     mac::square_window(config.theme.framed());
+    mac::setup_notifications(open_recorder);
+    refresh_notifications();
     std::thread::Builder::new()
         .name("monitor".into())
         .spawn(move || monitor::run(config, path, inbox, Outputs))

@@ -3,6 +3,7 @@
 
 mod command;
 mod compare;
+mod connections;
 mod decode;
 mod history;
 mod history_command;

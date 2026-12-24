@@ -2,12 +2,24 @@
 
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use serde::Deserialize;
+use serde::{Deserialize, Deserializer};
 
 use crate::frame::Series;
 
 /// The most points a graph of the history has. Past that, each stands for several minutes.
 const POINTS: usize = 24 * 60;
+
+/// One app's average network traffic over a minute, in bytes per second.
+#[derive(Clone, Debug, Default, PartialEq, Deserialize)]
+#[serde(default)]
+pub struct AppRate {
+    #[serde(deserialize_with = "or_default")]
+    pub name: String,
+    #[serde(deserialize_with = "or_default")]
+    pub down: f32,
+    #[serde(deserialize_with = "or_default")]
+    pub up: f32,
+}
 
 /// Averages over one minute. A reading the Mac doesn't report is left out.
 #[derive(Clone, Debug, Default, PartialEq, Deserialize)]
@@ -28,6 +40,13 @@ pub struct Minute {
     pub disk_write: Option<f32>,
     /// The process that used the most CPU.
     pub busiest: Option<String>,
+    /// The apps that moved the most over the network, most first.
+    #[serde(deserialize_with = "or_default")]
+    pub apps: Vec<AppRate>,
+}
+
+fn or_default<'de, T: Default + Deserialize<'de>, D: Deserializer<'de>>(from: D) -> Result<T, D::Error> {
+    Ok(Option::deserialize(from)?.unwrap_or_default())
 }
 
 impl Minute {
@@ -88,5 +107,26 @@ mod tests {
         // Over a week a point stands for seven minutes, and shows the busier of the two in range.
         let shown: Vec<&Minute> = points(&minutes, end, 7 * 24, Series::Cpu).into_iter().flatten().collect();
         assert_eq!(shown, [&minutes[2]]);
+    }
+
+    #[test]
+    fn minute_apps_decode_and_default_when_missing_or_null() {
+        let older: Minute = serde_json::from_str(r#"{"at":1800000000,"net_down":1200.0,"unknown":true}"#).unwrap();
+        assert!(older.apps.is_empty());
+
+        let nulled: Minute = serde_json::from_str(r#"{"at":1800000000,"apps":null}"#).unwrap();
+        assert!(nulled.apps.is_empty());
+
+        let newer: Minute = serde_json::from_str(
+            r#"{"at":1800000000,"apps":[{"name":"Dropbox","down":1200.0,"up":80.0,"extra":1},{"name":"Safari","down":null}]}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            newer.apps,
+            [
+                AppRate { name: "Dropbox".into(), down: 1200.0, up: 80.0 },
+                AppRate { name: "Safari".into(), down: 0.0, up: 0.0 },
+            ]
+        );
     }
 }

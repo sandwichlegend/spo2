@@ -8,8 +8,9 @@ use std::time::{Duration, Instant};
 
 use super::parse::{self, is_numbered};
 use super::system::processes;
-use crate::decode::{Disk, Load, Traffic, advance, per_second, percent};
-use crate::snapshot::{Core, Snapshot, Task};
+use crate::decode::{Disk, Load, ProcessCounters, Traffic, advance, interface_rates, per_second, percent, process_rates};
+use crate::machine::active_interfaces;
+use crate::snapshot::{Core, Snapshot, Task, Temp};
 
 /// Hardware is looked for again this often. A server that starts with the computer can be up before
 /// a driver is, and a network card can come later.
@@ -39,6 +40,7 @@ struct Hardware {
     cards: HashSet<String>,
     disks: HashSet<String>,
     cpu_temps: Vec<PathBuf>,
+    temps: Vec<(String, PathBuf)>,
     fans: Vec<PathBuf>,
     /// The device folder of the graphics card with the most memory, if its driver tells how busy it is.
     gpu: Option<PathBuf>,
@@ -96,6 +98,7 @@ impl Hardware {
         }
         let fans = files.iter().filter(|f| is_numbered(f, "fan", "_input")).map(|f| folder.join(f));
         self.fans.extend(fans.filter(|path| value::<u64>(path).is_some()));
+        self.temps.extend(parse::hwmon_sensors(folder));
     }
 
     fn find_gpu(&mut self) {
@@ -123,6 +126,7 @@ struct Before {
     total: Option<Load>,
     cores: HashMap<u32, Load>,
     traffic: Traffic,
+    interface_traffic: HashMap<String, Traffic>,
     disk: Disk,
     energy: HashMap<PathBuf, u64>,
 }
@@ -134,10 +138,10 @@ pub struct Sampler {
     tasks: Option<TasksBefore>,
 }
 
-/// Each process's start and CPU time, and when they were read.
+/// Each process's counters, and when they were read.
 struct TasksBefore {
     at: Instant,
-    seen: HashMap<i32, (u64, u64)>,
+    seen: HashMap<i32, ProcessCounters>,
 }
 
 fn load_between(now: Load, before: Load) -> Load {
@@ -151,6 +155,11 @@ fn load_between(now: Load, before: Load) -> Load {
 impl Sampler {
     pub fn new() -> Self { Self { hardware: Hardware::find(), looked: Instant::now(), before: None, tasks: None } }
 
+    #[cfg(target_os = "linux")]
+    pub fn sample_with_net(&mut self, with_tasks: bool, _: Option<&HashMap<i32, Traffic>>) -> Snapshot {
+        self.sample(with_tasks)
+    }
+
     pub fn sample(&mut self, with_tasks: bool) -> Snapshot {
         if self.looked.elapsed() >= LOOK_AGAIN {
             (self.hardware, self.looked) = (Hardware::find(), Instant::now());
@@ -158,11 +167,15 @@ impl Sampler {
         let hw = &self.hardware;
         let at = Instant::now();
         let (total, cores) = parse::cpu_loads(&text("/proc/stat"));
+        let by_iface = parse::interface_traffic(&text("/proc/net/dev"));
+        let traffic = parse::total_traffic(&by_iface, &hw.cards);
+        let active = active_interfaces();
         let now = Before {
             at,
             total,
             cores: cores.iter().copied().collect(),
-            traffic: parse::traffic(&text("/proc/net/dev"), &hw.cards),
+            traffic,
+            interface_traffic: by_iface,
             disk: parse::disk(&text("/proc/diskstats"), &hw.disks),
             energy: hw.read_energy(),
         };
@@ -185,6 +198,11 @@ impl Sampler {
             disk_total,
             disk_free,
             cpu_temp: hw.cpu_temps.iter().filter_map(celsius).fold(f32::NAN, f32::max),
+            temps: hw
+                .temps
+                .iter()
+                .filter_map(|(name, path)| Some(Temp { name: name.clone(), celsius: celsius(path)? }))
+                .collect(),
             fans: hw.fans.iter().filter_map(value).collect(),
             gpu_temp: hw.gpu_temp.as_ref().and_then(celsius).unwrap_or(f32::NAN),
             ..Snapshot::default()
@@ -193,6 +211,11 @@ impl Sampler {
             s.gpu_usage = value(gpu.join("gpu_busy_percent")).unwrap_or(f32::NAN);
             s.gpu_memory = value(gpu.join("mem_info_vram_used")).unwrap_or(0);
         }
+        s.interfaces = interface_rates(
+            &active,
+            &now.interface_traffic,
+            self.before.as_ref().map(|b| (&b.interface_traffic, (now.at - b.at).as_nanos() as u64)),
+        );
         if let Some(before) = &self.before {
             now.rates(before, hw, &cores, &mut s);
         }
@@ -211,24 +234,30 @@ impl Sampler {
 
     fn rank(&mut self, now: Instant, s: &mut Snapshot) {
         let all = processes();
-        let cpu = |pid, start, spent| {
-            let tasks = self.tasks.as_ref()?;
-            let (_, before) = tasks.seen.get(&pid).filter(|(old, _)| *old == start)?;
-            let span = (now - tasks.at).as_nanos() as f64;
-            (span > 0.0).then(|| (advance(spent, *before) as f64 * 100.0 / span) as f32)
-        };
+        let span = self.tasks.as_ref().map_or(0, |b| (now - b.at).as_nanos() as u64);
+        let mut seen = HashMap::with_capacity(all.len());
         let tasks: Vec<Task> = all
             .iter()
-            .map(|p| Task {
-                pid: p.pid,
-                cpu: cpu(p.pid, p.start, p.cpu_ns).unwrap_or(0.0),
-                memory: p.memory,
-                name: p.name.clone(),
+            .map(|p| {
+                let disk = fs::read_to_string(format!("/proc/{}/io", p.pid)).ok().and_then(|t| parse::process_io(&t));
+                let counters = ProcessCounters { start: p.start, cpu_ns: p.cpu_ns, disk, net: None };
+                let before = self.tasks.as_ref().and_then(|b| b.seen.get(&p.pid).copied());
+                let r = process_rates(counters, before, span);
+                seen.insert(p.pid, counters);
+                Task {
+                    pid: p.pid,
+                    cpu: r.cpu,
+                    memory: p.memory,
+                    disk_read: r.disk_read,
+                    disk_write: r.disk_write,
+                    net_down: r.net_down,
+                    net_up: r.net_up,
+                    name: p.name.clone(),
+                }
             })
             .collect();
         s.task_total = all.len() as u64;
         s.rank(&tasks);
-        let seen = all.into_iter().map(|p| (p.pid, (p.start, p.cpu_ns))).collect();
         self.tasks = Some(TasksBefore { at: now, seen });
     }
 }

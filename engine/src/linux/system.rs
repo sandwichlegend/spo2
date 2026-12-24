@@ -3,15 +3,26 @@
 
 use std::fs;
 use std::io::{self, ErrorKind};
-use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use super::parse;
 pub use super::sample::Sampler;
+use crate::connections::{Connections, Tracker};
 use crate::machine::Ended;
 use crate::processes::Process;
 use crate::settings::wall_secs;
+
+/// Linux does not follow per-socket connections.
+pub struct Follower;
+
+impl Follower {
+    pub fn open() -> Option<Self> { None }
+    pub fn fd(&self) -> Option<RawFd> { None }
+    pub fn next_wake(&self) -> Option<Instant> { None }
+    pub fn poll(&mut self, _: &mut Tracker, _: &mut Connections) {}
+}
 
 pub fn data_dir(home: &Path) -> PathBuf { home.join(".local/share/spo2") }
 

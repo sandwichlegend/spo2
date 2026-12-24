@@ -17,6 +17,26 @@ pub struct Core {
 }
 
 #[derive(Clone, Debug, Deserialize)]
+pub struct Temp {
+    #[serde(default, deserialize_with = "or_default")]
+    pub name: String,
+    #[serde(default = "nan", deserialize_with = "or_nan")]
+    pub celsius: f32,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+pub struct Interface {
+    #[serde(default, deserialize_with = "or_default")]
+    pub name: String,
+    #[serde(default, deserialize_with = "or_default")]
+    pub addresses: Vec<String>,
+    #[serde(default = "nan", deserialize_with = "or_nan")]
+    pub down: f32,
+    #[serde(default = "nan", deserialize_with = "or_nan")]
+    pub up: f32,
+}
+
+#[derive(Clone, Debug, Deserialize)]
 pub struct Task {
     #[serde(default)]
     pub pid: i32,
@@ -25,6 +45,14 @@ pub struct Task {
     pub cpu: f32,
     #[serde(default)]
     pub memory: u64,
+    #[serde(default = "nan", deserialize_with = "or_nan")]
+    pub disk_read: f32,
+    #[serde(default = "nan", deserialize_with = "or_nan")]
+    pub disk_write: f32,
+    #[serde(default = "nan", deserialize_with = "or_nan")]
+    pub net_down: f32,
+    #[serde(default = "nan", deserialize_with = "or_nan")]
+    pub net_up: f32,
     #[serde(default)]
     pub(crate) name: String,
 }
@@ -51,6 +79,8 @@ pub struct Snapshot {
     pub cpu_temp: f32,
     #[serde(deserialize_with = "or_nan")]
     pub gpu_temp: f32,
+    #[serde(deserialize_with = "or_default")]
+    pub(crate) temps: Vec<Temp>,
     #[serde(deserialize_with = "or_nan_vec")]
     pub(crate) fans: Vec<f32>,
     #[serde(deserialize_with = "or_nan")]
@@ -63,6 +93,8 @@ pub struct Snapshot {
     pub net_down: f32,
     #[serde(deserialize_with = "or_nan")]
     pub net_up: f32,
+    #[serde(deserialize_with = "or_default")]
+    pub(crate) interfaces: Vec<Interface>,
     #[serde(deserialize_with = "or_nan")]
     pub disk_read: f32,
     #[serde(deserialize_with = "or_nan")]
@@ -95,6 +127,10 @@ pub struct Snapshot {
     pub(crate) top_cpu: Vec<Task>,
     #[serde(deserialize_with = "or_default")]
     pub(crate) top_memory: Vec<Task>,
+    #[serde(deserialize_with = "or_default")]
+    pub(crate) top_disk: Vec<Task>,
+    #[serde(deserialize_with = "or_default")]
+    pub(crate) top_network: Vec<Task>,
 }
 
 impl Default for Snapshot {
@@ -109,12 +145,14 @@ impl Default for Snapshot {
             gpu_mhz: f32::NAN,
             cpu_temp: f32::NAN,
             gpu_temp: f32::NAN,
+            temps: Vec::new(),
             fans: Vec::new(),
             system_watts: f32::NAN,
             cpu_watts: f32::NAN,
             gpu_watts: f32::NAN,
             net_down: f32::NAN,
             net_up: f32::NAN,
+            interfaces: Vec::new(),
             disk_read: f32::NAN,
             disk_write: f32::NAN,
             battery_present: 0,
@@ -140,6 +178,8 @@ impl Default for Snapshot {
             task_total: 0,
             top_cpu: Vec::new(),
             top_memory: Vec::new(),
+            top_disk: Vec::new(),
+            top_network: Vec::new(),
         }
     }
 }
@@ -163,9 +203,22 @@ impl Task {
 
 impl Snapshot {
     pub fn cores(&self) -> &[Core] { &self.cores }
+    pub fn temps(&self) -> &[Temp] { &self.temps }
     pub fn fans(&self) -> &[f32] { &self.fans }
+    pub fn interfaces(&self) -> &[Interface] { &self.interfaces }
     pub fn top_cpu(&self) -> &[Task] { &self.top_cpu }
     pub fn top_memory(&self) -> &[Task] { &self.top_memory }
+    pub fn top_disk(&self) -> &[Task] { &self.top_disk }
+    pub fn top_network(&self) -> &[Task] { &self.top_network }
+
+    /// Each temperature by name, falling back to CPU and GPU for an older server.
+    pub fn temperatures(&self) -> Vec<(&str, f32)> {
+        if self.temps.is_empty() {
+            vec![("CPU", self.cpu_temp), ("GPU", self.gpu_temp)]
+        } else {
+            self.temps.iter().map(|t| (t.name.as_str(), t.celsius)).collect()
+        }
+    }
 
     /// The clock of the fastest awake core.
     pub fn cpu_mhz(&self) -> Option<f32> {
@@ -216,5 +269,45 @@ mod tests {
         assert!(s.fans()[0].is_nan() && s.fans()[1] == 1320.0);
         assert!(s.top_cpu()[0].cpu.is_nan());
         assert_eq!(s.top_cpu()[0].name(), "pid 7");
+    }
+
+    #[test]
+    fn temps_interfaces_and_traffic_decode_and_default() {
+        let older: Snapshot = serde_json::from_str(
+            r#"{"cpu_temp":51.0,"gpu_temp":46.0,"top_cpu":[{"pid":4,"cpu":12.0,"memory":512,"name":"clang"}]}"#,
+        )
+        .unwrap();
+        assert!(older.temps().is_empty());
+        assert!(older.interfaces().is_empty());
+        assert!(older.top_disk().is_empty());
+        assert!(older.top_network().is_empty());
+        assert_eq!(older.temperatures(), vec![("CPU", 51.0), ("GPU", 46.0)]);
+        let t = &older.top_cpu()[0];
+        assert!(t.disk_read.is_nan() && t.disk_write.is_nan() && t.net_down.is_nan() && t.net_up.is_nan());
+
+        let newer: Snapshot = serde_json::from_str(
+            r#"{
+                "temps":[{"name":"P cores","celsius":54.5},{"name":"SSD","celsius":null}],
+                "interfaces":[
+                    {"name":"en0","addresses":["192.168.1.5","2001:db8::5"],"down":1200.0,"up":80.0},
+                    {"name":"en1","addresses":null,"down":null,"up":null}
+                ],
+                "top_disk":[{"pid":9,"cpu":1.0,"memory":0,"disk_read":4096.0,"disk_write":null,"name":"mds"}],
+                "top_network":[{"pid":11,"cpu":2.0,"memory":0,"net_down":8000.0,"net_up":500.0,"name":"Safari"}]
+            }"#,
+        )
+        .unwrap();
+        assert_eq!(newer.temps().len(), 2);
+        assert_eq!((newer.temps()[0].name.as_str(), newer.temps()[0].celsius), ("P cores", 54.5));
+        assert!(newer.temps()[1].celsius.is_nan());
+        assert_eq!(newer.interfaces().len(), 2);
+        assert_eq!(newer.interfaces()[0].name, "en0");
+        assert_eq!(newer.interfaces()[0].addresses, ["192.168.1.5", "2001:db8::5"]);
+        assert_eq!((newer.interfaces()[0].down, newer.interfaces()[0].up), (1200.0, 80.0));
+        assert!(newer.interfaces()[1].addresses.is_empty());
+        assert!(newer.interfaces()[1].down.is_nan() && newer.interfaces()[1].up.is_nan());
+        assert_eq!(newer.top_disk()[0].disk_read, 4096.0);
+        assert!(newer.top_disk()[0].disk_write.is_nan());
+        assert_eq!((newer.top_network()[0].net_down, newer.top_network()[0].net_up), (8000.0, 500.0));
     }
 }

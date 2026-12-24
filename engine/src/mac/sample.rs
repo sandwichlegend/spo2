@@ -9,8 +9,9 @@ use super::apple::Entry;
 use super::process;
 use super::report::{Clocks, Report, Reporter};
 use super::smc::{self, Sensor, Smc, code, sensor_of};
-use crate::decode::{Disk, Load, Traffic, advance, per_second, percent};
-use crate::snapshot::{Core, Snapshot, Task};
+use crate::decode::{Disk, Load, ProcessCounters, Traffic, advance, interface_rates, per_second, percent, process_rates};
+use crate::machine::active_interfaces;
+use crate::snapshot::{Core, Snapshot, Task, Temp};
 
 /// What this Mac has.
 #[derive(Clone, Default)]
@@ -22,10 +23,8 @@ struct Hardware {
 
 struct RawTask {
     pid: i32,
-    /// Tells a reused pid from the process that had it.
-    start: u64,
-    cpu_ns: u64,
     memory: u64,
+    counters: ProcessCounters,
 }
 
 /// Activity Monitor's breakdown.
@@ -57,9 +56,8 @@ struct Raw {
     ticks: Vec<[u32; 4]>,
     load: [f32; 3],
     report: Option<Report>,
-    /// Every sensor's reading, unpowered ones included.
-    cpu_temps: Vec<f32>,
-    gpu_temps: Vec<f32>,
+    /// Every sensor's reading by group, unpowered ones included.
+    temps: [Vec<f32>; 6],
     system_watts: f32,
     fans: Vec<f32>,
     memory: Option<Memory>,
@@ -68,6 +66,8 @@ struct Raw {
     swap: [u64; 2],
     pressure: u32,
     traffic: Traffic,
+    interface_traffic: HashMap<String, Traffic>,
+    active_interfaces: Vec<(String, Vec<String>)>,
     disk: Disk,
     /// Total and free.
     space: [u64; 2],
@@ -91,11 +91,13 @@ impl Sampler {
         Self { reader, ledger: Ledger { hardware, before: None, tasks: None } }
     }
 
-    pub fn sample(&mut self, with_tasks: bool) -> Snapshot {
-        let raw = self.reader.read(&self.ledger.hardware.kinds, with_tasks);
+    pub fn sample(&mut self, with_tasks: bool) -> Snapshot { self.sample_with_net(with_tasks, None) }
+
+    pub fn sample_with_net(&mut self, with_tasks: bool, net: Option<&HashMap<i32, Traffic>>) -> Snapshot {
+        let raw = self.reader.read(&self.ledger.hardware.kinds, with_tasks, net);
         let mut s = self.ledger.take(raw);
         // A name costs a call, so only the ranked have theirs looked up.
-        for t in s.top_cpu.iter_mut().chain(&mut s.top_memory) {
+        for t in s.top_cpu.iter_mut().chain(&mut s.top_memory).chain(&mut s.top_disk).chain(&mut s.top_network) {
             t.name = process::name(t.pid);
         }
         s
@@ -113,8 +115,7 @@ struct Reader {
     host: u32,
     reporter: Option<Reporter>,
     smc: Option<Smc>,
-    cpu_sensors: Vec<smc::Code>,
-    gpu_sensors: Vec<smc::Code>,
+    sensors: [Vec<smc::Code>; 6],
     fans: u32,
 }
 
@@ -123,36 +124,39 @@ impl Reader {
         // SAFETY: gives this process a right it keeps for good.
         let host = unsafe { mach_host_self() };
         let smc = Smc::open();
-        let (mut cpu_sensors, mut gpu_sensors) = (Vec::new(), Vec::new());
+        let mut sensors: [Vec<smc::Code>; 6] = std::array::from_fn(|_| Vec::new());
         for key in smc.iter().flat_map(Smc::keys) {
-            match sensor_of(key) {
-                Some(Sensor::Cpu) => cpu_sensors.push(key),
-                Some(Sensor::Gpu) => gpu_sensors.push(key),
-                None => {}
+            if let Some(kind) = sensor_of(key) {
+                sensors[kind as usize].push(key);
             }
         }
         // One digit names a fan.
         let fans = smc.as_ref().map_or(0.0, |s| s.read(code(b"FNum"))) as u32;
         let hardware = Hardware { kinds: core_kinds(cpu_ticks(host).len()), clocks: Clocks::read() };
-        (Self { host, reporter: Reporter::open(), smc, cpu_sensors, gpu_sensors, fans: fans.min(10) }, hardware)
+        (Self { host, reporter: Reporter::open(), smc, sensors, fans: fans.min(10) }, hardware)
     }
 
-    fn read(&mut self, kinds: &[u8], with_tasks: bool) -> Raw {
+    fn read(&mut self, kinds: &[u8], with_tasks: bool, net: Option<&HashMap<i32, Traffic>>) -> Raw {
         let smc = |key| self.smc.as_ref().map_or(f32::NAN, |s| s.read(key));
         let pids = if with_tasks { process::pids() } else { Vec::new() };
         let task = |pid| {
             let c = process::counted(pid)?;
-            Some(RawTask { pid, start: c.start, cpu_ns: c.cpu_ns, memory: c.memory })
+            let net = net.map(|by_pid| by_pid.get(&pid).copied().unwrap_or_default());
+            Some(RawTask {
+                pid,
+                memory: c.memory,
+                counters: ProcessCounters { start: c.start, cpu_ns: c.cpu_ns, disk: Some(c.disk), net },
+            })
         };
         // SAFETY: the struct is only numbers.
         let swap = sysctl(c"vm.swapusage", unsafe { std::mem::zeroed::<libc::xsw_usage>() });
+        let (traffic, interface_traffic) = traffic(&interfaces());
         Raw {
             // SAFETY: takes and returns a number.
             now_ns: unsafe { clock_gettime_nsec_np(libc::CLOCK_MONOTONIC_RAW) },
             ticks: cpu_ticks(self.host),
             load: load_average(),
-            cpu_temps: self.cpu_sensors.iter().copied().map(smc).collect(),
-            gpu_temps: self.gpu_sensors.iter().copied().map(smc).collect(),
+            temps: std::array::from_fn(|i| self.sensors[i].iter().copied().map(smc).collect()),
             system_watts: smc(code(b"PSTR")),
             // "F0Ac": fan 0's actual speed.
             fans: (0..self.fans).map(|i| smc(code(b"F0Ac") + (i << 16))).collect(),
@@ -161,7 +165,9 @@ impl Reader {
             memory_total: sysctl(c"hw.memsize", 0),
             swap: [swap.xsu_total, swap.xsu_used],
             pressure: sysctl(c"kern.memorystatus_vm_pressure_level", 0),
-            traffic: traffic(&interfaces()),
+            traffic,
+            interface_traffic,
+            active_interfaces: active_interfaces(),
             disk: disk(),
             space: space(),
             gpu: gpu(),
@@ -249,9 +255,9 @@ fn interfaces() -> Vec<u8> {
     Vec::new()
 }
 
-/// Totals the physical (`en`) and cellular (`pdp_ip`) interfaces. Tunnels, bridges and AirDrop's
-/// links carry bytes those already counted.
-fn traffic(dump: &[u8]) -> Traffic {
+/// Totals the physical (`en`) and cellular (`pdp_ip`) interfaces, and records every interface's
+/// counters. Tunnels, bridges and AirDrop's links carry bytes those already counted.
+fn traffic(dump: &[u8]) -> (Traffic, HashMap<String, Traffic>) {
     // Offsets into `struct if_msghdr2`, and into the `struct sockaddr_dl` that follows it.
     const BYTES_IN: usize = 96;
     const BYTES_OUT: usize = 104;
@@ -259,21 +265,24 @@ fn traffic(dump: &[u8]) -> Traffic {
     const NAME_LEN: usize = ADDRESS + 5;
     const NAME: usize = ADDRESS + 8;
     let mut sum = Traffic::default();
+    let mut by_name = HashMap::new();
     let mut rest = dump;
     while let [a, b, _, kind, ..] = *rest {
         let size = u16::from_le_bytes([a, b]).into();
         let Some(message) = rest.get(..size).filter(|m| m.len() >= 4) else { break };
         let word = |at: usize| u64::from_le_bytes(message[at..at + 8].try_into().expect("eight bytes"));
         let name = message.get(NAME..).filter(|_| i32::from(kind) == libc::RTM_IFINFO2);
-        if let Some(name) = name.and_then(|n| n.get(..message[NAME_LEN].into()))
-            && (name.starts_with(b"en") || name.starts_with(b"pd"))
-        {
-            sum.down += word(BYTES_IN);
-            sum.up += word(BYTES_OUT);
+        if let Some(name) = name.and_then(|n| n.get(..message[NAME_LEN].into())) {
+            let link = Traffic { down: word(BYTES_IN), up: word(BYTES_OUT) };
+            if name.starts_with(b"en") || name.starts_with(b"pd") {
+                sum.down += link.down;
+                sum.up += link.up;
+            }
+            by_name.insert(String::from_utf8_lossy(name).into_owned(), link);
         }
         rest = &rest[size..];
     }
-    sum
+    (sum, by_name)
 }
 
 /// Sums two statistics over every service of a class. `None` when no service has them.
@@ -324,9 +333,15 @@ fn battery() -> Option<Battery> {
 }
 
 /// The mean of sensors, leaving out readings no working chip would give: unpowered ones answer 0.
-fn mean_celsius(all: &[f32]) -> f32 {
-    let working: Vec<f64> = all.iter().filter(|c| (5.0..130.0).contains(*c)).map(|&c| c.into()).collect();
-    if working.is_empty() { f32::NAN } else { (working.iter().sum::<f64>() / working.len() as f64) as f32 }
+fn mean_celsius(all: impl IntoIterator<Item = f32>) -> f32 {
+    let (mut sum, mut count) = (0.0f64, 0usize);
+    for c in all {
+        if (5.0..130.0).contains(&c) {
+            sum += f64::from(c);
+            count += 1;
+        }
+    }
+    if count == 0 { f32::NAN } else { (sum / count as f64) as f32 }
 }
 
 /// Kernel tick counters are 32-bit and wrap after about 497 days of uptime.
@@ -340,14 +355,15 @@ struct Before {
     now_ns: u64,
     ticks: Vec<[u32; 4]>,
     traffic: Traffic,
+    interface_traffic: HashMap<String, Traffic>,
     disk: Disk,
 }
 
-/// Each process's start and CPU time, and when they were read. Processes may be asked for less often
-/// than everything else, so they keep their own clock.
+/// Each process's counters, and when they were read. Processes may be asked for less often than
+/// everything else, so they keep their own clock.
 struct TasksBefore {
     now_ns: u64,
-    seen: HashMap<i32, (u64, u64)>,
+    seen: HashMap<i32, ProcessCounters>,
 }
 
 struct Ledger {
@@ -360,10 +376,22 @@ impl Ledger {
     fn take(&mut self, raw: Raw) -> Snapshot {
         let [swap_total, swap_used] = raw.swap;
         let [disk_total, disk_free] = raw.space;
+        let cpu_temp = mean_celsius(
+            raw.temps[Sensor::PCores as usize].iter().chain(&raw.temps[Sensor::ECores as usize]).copied(),
+        );
+        let gpu_temp = mean_celsius(raw.temps[Sensor::Gpu as usize].iter().copied());
+        let temps = Sensor::ALL
+            .into_iter()
+            .filter_map(|kind| {
+                let celsius = mean_celsius(raw.temps[kind as usize].iter().copied());
+                celsius.is_finite().then(|| Temp { name: kind.name().to_owned(), celsius })
+            })
+            .collect();
         let mut s = Snapshot {
             load: raw.load,
-            cpu_temp: mean_celsius(&raw.cpu_temps),
-            gpu_temp: mean_celsius(&raw.gpu_temps),
+            cpu_temp,
+            gpu_temp,
+            temps,
             system_watts: raw.system_watts,
             memory_total: raw.memory_total,
             memory_pressure: raw.pressure,
@@ -377,6 +405,11 @@ impl Ledger {
         };
         let kinds = self.hardware.kinds.iter().copied().chain(std::iter::repeat(b'P'));
         s.cores = raw.ticks.iter().zip(kinds).map(|(_, kind)| Core { kind: kind.into(), usage: f32::NAN, mhz: f32::NAN }).collect();
+        s.interfaces = interface_rates(
+            &raw.active_interfaces,
+            &raw.interface_traffic,
+            self.before.as_ref().map(|b| (&b.interface_traffic, advance(raw.now_ns, b.now_ns))),
+        );
         if let Some(before) = &self.before {
             before.rates(&raw, &self.hardware.clocks, &mut s);
         }
@@ -399,25 +432,39 @@ impl Ledger {
         if let Some(tasks) = raw.tasks {
             self.rank(raw.now_ns, tasks, &mut s);
         }
-        self.before = Some(Before { now_ns: raw.now_ns, ticks: raw.ticks, traffic: raw.traffic, disk: raw.disk });
+        self.before = Some(Before {
+            now_ns: raw.now_ns,
+            ticks: raw.ticks,
+            traffic: raw.traffic,
+            interface_traffic: raw.interface_traffic,
+            disk: raw.disk,
+        });
         s
     }
 
-    /// Ranks processes by CPU and by memory footprint. macOS refuses the details of other users'
-    /// processes, so those are counted in `task_total` and not ranked.
+    /// Ranks processes by CPU, memory footprint, disk and network. macOS refuses the details of
+    /// other users' processes, so those are counted in `task_total` and not ranked.
     fn rank(&mut self, now_ns: u64, tasks: Vec<RawTask>, s: &mut Snapshot) {
-        let cpu = |t: &RawTask| {
-            let before = self.tasks.as_ref()?;
-            let (_, spent) = before.seen.get(&t.pid).filter(|(start, _)| *start == t.start)?;
-            let span = advance(now_ns, before.now_ns);
-            (span > 0).then(|| (advance(t.cpu_ns, *spent) as f64 * 100.0 / span as f64) as f32)
-        };
+        let span = self.tasks.as_ref().map_or(0, |b| advance(now_ns, b.now_ns));
         let ranked: Vec<Task> = tasks
             .iter()
-            .map(|t| Task { pid: t.pid, cpu: cpu(t).unwrap_or(0.0), memory: t.memory, name: String::new() })
+            .map(|t| {
+                let before = self.tasks.as_ref().and_then(|b| b.seen.get(&t.pid).copied());
+                let r = process_rates(t.counters, before, span);
+                Task {
+                    pid: t.pid,
+                    cpu: r.cpu,
+                    memory: t.memory,
+                    disk_read: r.disk_read,
+                    disk_write: r.disk_write,
+                    net_down: r.net_down,
+                    net_up: r.net_up,
+                    name: String::new(),
+                }
+            })
             .collect();
         s.rank(&ranked);
-        let seen = tasks.iter().map(|t| (t.pid, (t.start, t.cpu_ns))).collect();
+        let seen = tasks.into_iter().map(|t| (t.pid, t.counters)).collect();
         self.tasks = Some(TasksBefore { now_ns, seen });
     }
 }
@@ -485,8 +532,7 @@ mod tests {
             ticks: vec![[0; 4]; 2],
             load: [f32::NAN; 3],
             report: None,
-            cpu_temps: Vec::new(),
-            gpu_temps: Vec::new(),
+            temps: std::array::from_fn(|_| Vec::new()),
             system_watts: f32::NAN,
             fans: Vec::new(),
             memory: None,
@@ -494,6 +540,8 @@ mod tests {
             swap: [0; 2],
             pressure: 0,
             traffic: Traffic::default(),
+            interface_traffic: HashMap::new(),
+            active_interfaces: Vec::new(),
             disk: Disk::default(),
             space: [0; 2],
             gpu: None,
@@ -516,6 +564,8 @@ mod tests {
         let first = mac.take(Raw {
             ticks: vec![[100, 100, 800, 0], [500, 0, 500, 0]],
             traffic: Traffic { down: 1000, up: 500 },
+            interface_traffic: HashMap::from([("en0".into(), Traffic { down: 1000, up: 500 })]),
+            active_interfaces: vec![("en0".into(), vec!["192.168.1.5".into()])],
             disk: Disk { read: 4096, written: 0 },
             // Joules since the subscription opened moments ago, but the span would run from boot.
             report: Some(Report { cpu_energy: Some(3_000_000), ..Report::default() }),
@@ -524,16 +574,21 @@ mod tests {
         assert_eq!(first.cores.iter().map(|c| c.kind).collect::<String>(), "EP");
         assert!(first.cpu_usage.is_nan() && first.cores[1].usage.is_nan() && first.cpu_watts.is_nan());
         assert!(first.net_down.is_nan() && first.disk_read.is_nan());
+        assert_eq!((first.interfaces.len(), first.interfaces[0].name.as_str()), (1, "en0"));
+        assert!(first.interfaces[0].down.is_nan() && first.interfaces[0].up.is_nan());
         let second = mac.take(Raw {
             // E core: 10 user, 10 system, 80 idle. P core: 50 user, 50 idle.
             ticks: vec![[110, 110, 880, 0], [550, 0, 550, 0]],
             traffic: Traffic { down: 5000, up: 500 },
+            interface_traffic: HashMap::from([("en0".into(), Traffic { down: 5000, up: 500 })]),
+            active_interfaces: vec![("en0".into(), vec!["192.168.1.5".into()])],
             disk: Disk { read: 8192, written: 0 },
             ..raw(12)
         });
         assert_eq!((second.cores[0].usage, second.cores[1].usage), (20.0, 50.0));
         assert_eq!((second.cpu_user, second.cpu_system, second.cpu_usage), (30.0, 5.0, 35.0));
         assert_eq!((second.net_down, second.net_up, second.disk_read, second.uptime_secs), (2000.0, 0.0, 2048.0, 12));
+        assert_eq!((second.interfaces[0].down, second.interfaces[0].up), (2000.0, 0.0));
     }
 
     #[test]
@@ -545,12 +600,65 @@ mod tests {
     #[test]
     fn a_reused_pid_does_not_show_as_a_cpu_spike() {
         let mut mac = two_cores();
-        let task = |pid, start, cpu_ns| RawTask { pid, start, cpu_ns, memory: 0 };
+        let task = |pid, start, cpu_ns| RawTask {
+            pid,
+            memory: 0,
+            counters: ProcessCounters { start, cpu_ns, disk: None, net: None },
+        };
         mac.take(Raw { tasks: Some(vec![task(7, 100, 1000), task(8, 50, 0)]), ..raw(1) });
         // Pid 7 is a new process that has run for a long time already. Pid 8 ran half of the second.
         let after = mac.take(Raw { tasks: Some(vec![task(7, 900, seconds(10)), task(8, 50, 500_000_000)]), ..raw(2) });
         let top: Vec<_> = after.top_cpu.iter().map(|t| (t.pid, t.cpu)).collect();
         assert_eq!(top, [(8, 50.0)]);
+    }
+
+    #[test]
+    fn process_disk_and_network_rates_rank_and_handle_vanished_or_uncounted_pids() {
+        let mut mac = two_cores();
+        let task = |pid, start, disk, net| RawTask {
+            pid,
+            memory: 100,
+            counters: ProcessCounters { start, cpu_ns: 0, disk, net },
+        };
+        let first = mac.take(Raw {
+            tasks: Some(vec![
+                task(10, 1, Some(Disk { read: 1000, written: 500 }), Some(Traffic { down: 200, up: 400 })),
+                task(11, 2, Some(Disk { read: 0, written: 0 }), Some(Traffic { down: 5000, up: 100 })),
+                task(12, 3, Some(Disk { read: 100, written: 100 }), Some(Traffic { down: 100, up: 100 })),
+            ]),
+            ..raw(10)
+        });
+        assert!(first.top_disk.is_empty() && first.top_network.is_empty());
+        assert!(first.top_memory[0].disk_read.is_nan() && first.top_memory[0].net_down.is_nan());
+
+        // Pid 12 vanished; pid 13 is new; pid 11 closed a connection so its net down dropped.
+        let second = mac.take(Raw {
+            tasks: Some(vec![
+                task(10, 1, Some(Disk { read: 5000, written: 1500 }), Some(Traffic { down: 600, up: 400 })),
+                task(11, 2, Some(Disk { read: 0, written: 1000 }), Some(Traffic { down: 1000, up: 1100 })),
+                task(13, 4, Some(Disk { read: 9000, written: 9000 }), Some(Traffic { down: 9000, up: 9000 })),
+            ]),
+            ..raw(12)
+        });
+        assert_eq!(
+            second.top_disk.iter().map(|t| (t.pid, t.disk_read, t.disk_write)).collect::<Vec<_>>(),
+            [(10, 2000.0, 500.0), (11, 0.0, 500.0)]
+        );
+        assert_eq!(
+            second.top_network.iter().map(|t| (t.pid, t.net_down, t.net_up)).collect::<Vec<_>>(),
+            [(11, 0.0, 500.0), (10, 200.0, 0.0)]
+        );
+        let newbie = second.top_memory.iter().find(|t| t.pid == 13).unwrap();
+        assert!(newbie.disk_read.is_nan() && newbie.net_down.is_nan());
+
+        // Without nettop, every network rate is null and top_network is empty, while disk stays.
+        let no_net = mac.take(Raw {
+            tasks: Some(vec![task(10, 1, Some(Disk { read: 9000, written: 1500 }), None)]),
+            ..raw(14)
+        });
+        assert!(no_net.top_network.is_empty());
+        assert_eq!(no_net.top_disk[0].disk_read, 2000.0);
+        assert!(no_net.top_disk[0].net_down.is_nan() && no_net.top_disk[0].net_up.is_nan());
     }
 
     #[test]
@@ -566,8 +674,34 @@ mod tests {
 
     #[test]
     fn unpowered_sensors_are_left_out_of_the_temperature() {
-        assert_eq!(mean_celsius(&[0.0, 40.0, 50.0, -20.0, f32::NAN]), 45.0);
-        assert!(mean_celsius(&[0.0]).is_nan());
+        assert_eq!(mean_celsius([0.0, 40.0, 50.0, -20.0, f32::NAN]), 45.0);
+        assert!(mean_celsius([0.0]).is_nan());
+    }
+
+    #[test]
+    fn temps_group_in_order_skip_unpowered_and_keep_cpu_temp_combined() {
+        let mut mac = two_cores();
+        let mut temps: [Vec<f32>; 6] = std::array::from_fn(|_| Vec::new());
+        temps[Sensor::PCores as usize] = vec![60.0, 60.0, 60.0, 0.0];
+        temps[Sensor::ECores as usize] = vec![40.0];
+        temps[Sensor::Gpu as usize] = vec![50.0, f32::NAN];
+        temps[Sensor::Ssd as usize] = vec![35.0, 39.0];
+        // Battery has only an unpowered reading and must be left out.
+        temps[Sensor::Battery as usize] = vec![0.0];
+        temps[Sensor::Wifi as usize] = vec![42.0];
+        let s = mac.take(Raw { temps, ..raw(1) });
+        assert_eq!(
+            s.temps,
+            [
+                Temp { name: "P cores".into(), celsius: 60.0 },
+                Temp { name: "E cores".into(), celsius: 40.0 },
+                Temp { name: "GPU".into(), celsius: 50.0 },
+                Temp { name: "SSD".into(), celsius: 37.0 },
+                Temp { name: "Wi-Fi".into(), celsius: 42.0 },
+            ]
+        );
+        // Three P-core sensors at 60 and one E-core at 40 average to 55, not (60 + 40) / 2.
+        assert_eq!((s.cpu_temp, s.gpu_temp), (55.0, 50.0));
     }
 
     #[test]
@@ -598,9 +732,12 @@ mod tests {
             m
         };
         let dump = [("lo0", 9, 9), ("en0", 100, 20), ("utun3", 90, 15), ("en7", 5, 1)].map(|(n, d, u)| interface(n, d, u)).concat();
-        assert_eq!(traffic(&dump), Traffic { down: 105, up: 21 });
+        let (total, by_name) = traffic(&dump);
+        assert_eq!(total, Traffic { down: 105, up: 21 });
+        assert_eq!(by_name.get("utun3"), Some(&Traffic { down: 90, up: 15 }));
+        assert_eq!(by_name.get("en0"), Some(&Traffic { down: 100, up: 20 }));
         // A record cut short ends the walk instead of reading past it.
-        assert_eq!(traffic(&dump[..400]), Traffic { down: 100, up: 20 });
+        assert_eq!(traffic(&dump[..400]).0, Traffic { down: 100, up: 20 });
     }
 
     #[test]

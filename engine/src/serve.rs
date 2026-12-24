@@ -12,8 +12,9 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicI32, Ordering};
 use std::time::{Duration, Instant};
 
+use crate::connections::{Connections, Tracker, hour_of};
 use crate::history::{History, Store};
-use crate::machine::{self, Sampler};
+use crate::machine::{self, Follower, Sampler};
 use crate::message::{ClientMessage, ServerMessage};
 use crate::recorder::{Events, Recorder};
 use crate::settings::{PRIVATE, Settings, config_path, home_dir, remove_if_exists, secs_of, wall_secs};
@@ -22,11 +23,13 @@ use crate::snapshot::Snapshot;
 /// With nothing on screen, processes are ranked once in this many samples.
 const IDLE_TASK_SAMPLES: u64 = 5;
 /// Clients that stop reading are dropped once this many bytes wait for them.
-const MOST_WAITING: usize = 16 << 20;
+const MOST_WAITING: usize = 64 << 20;
 const LONGEST_MESSAGE: usize = 1 << 20;
 const IDLE_EXIT: Duration = Duration::from_secs(10);
 /// Rates need two samples, so the first one only starts the clocks.
 const PRIMING_DELAY: Duration = Duration::from_millis(500);
+const CONNECTIONS_APPEND: Duration = Duration::from_secs(5 * 60);
+const CONNECTIONS_REWRITE: Duration = Duration::from_secs(60 * 60);
 
 /// Says what went wrong, and goes on.
 fn report(what: &str, result: Result<(), impl Display>) {
@@ -93,11 +96,17 @@ struct Server {
     settings: Settings,
     store: Store,
     history: History,
+    connections: Connections,
+    tracker: Tracker,
+    follower: Option<Follower>,
     recorder: Recorder,
     sampler: Sampler,
     started: Instant,
     sampled: Instant,
     due: Instant,
+    connections_appended: Instant,
+    connections_rewritten: Instant,
+    last_hour: u64,
     samples: u64,
     latest: Option<Snapshot>,
     /// The `record` message clients have.
@@ -139,6 +148,12 @@ impl Server {
         }
     }
 
+    fn sync_connections(&mut self) {
+        if let Some(follower) = &mut self.follower {
+            follower.poll(&mut self.tracker, &mut self.connections);
+        }
+    }
+
     fn handle(&mut self, client: usize, message: ClientMessage) {
         match message {
             ClientMessage::Watch { on } => self.clients[client].watching = on,
@@ -147,6 +162,12 @@ impl Server {
                 self.due = Instant::now();
             }
             ClientMessage::Reload => self.reload(),
+            ClientMessage::Connections { since } => {
+                self.sync_connections();
+                self.connections.keep(self.settings.history_hours, wall_secs());
+                let rows = self.connections.since(since);
+                self.clients[client].send(&ServerMessage::Connections { since, connections: &rows }.line());
+            }
             // Only a client knows that its user asked for that: `config.json` also says off when it was
             // damaged, or when a second copy of the app saved older settings.
             ClientMessage::Forget if !self.settings.save_history => report("delete the saved history", self.store.delete()),
@@ -162,11 +183,19 @@ impl Server {
             self.due = Instant::now();
         }
         let count = self.history.minutes.len();
+        let now = wall_secs();
         if new.history_hours != old.history_hours {
-            self.history.keep(new.history_hours, wall_secs());
+            self.history.keep(new.history_hours, now);
+            self.connections.keep(new.history_hours, now);
         }
         if new.save_history && (!old.save_history || new.history_hours != old.history_hours) {
+            self.sync_connections();
             report("update the saved history", self.store.save_minutes(&self.history));
+            if self.store.has_connections_file() || !self.connections.is_empty() {
+                report("update the saved connections", self.store.save_connections(&mut self.connections));
+            }
+            let at = Instant::now();
+            (self.connections_appended, self.connections_rewritten) = (at, at);
         }
         if new.save_history && !old.save_history {
             report("save runs and incidents", self.store.save_events(&self.recorder.events));
@@ -182,9 +211,12 @@ impl Server {
             || self.recorder.curious()
             || self.samples.is_multiple_of(IDLE_TASK_SAMPLES);
         self.samples += 1;
-        let mut s = self.sampler.sample(with_tasks);
+        self.sync_connections();
+        let net = self.follower.is_some().then(|| self.tracker.by_pid());
+        let mut s = self.sampler.sample_with_net(with_tasks, net);
         if let Some(latest) = self.latest.take().filter(|_| !with_tasks) {
-            (s.top_cpu, s.top_memory) = (latest.top_cpu, latest.top_memory);
+            (s.top_cpu, s.top_memory, s.top_disk, s.top_network) =
+                (latest.top_cpu, latest.top_memory, latest.top_disk, latest.top_network);
         }
 
         let interval = Duration::from_secs(self.settings.interval_secs.into());
@@ -192,7 +224,16 @@ impl Server {
         self.sampled = Instant::now();
         let now = wall_secs();
         let mut ended = self.recorder.add(&s, secs, now);
-        let minute_done = self.history.add(&s, secs, now);
+        let minute_done = self.history.add(&s, secs, now, |at| self.tracker.take_minute_apps(at));
+        let hour = hour_of(now);
+        if hour != self.last_hour {
+            self.last_hour = hour;
+            self.connections.keep(self.settings.history_hours, now);
+            self.tracker.prune_pids(|pid| {
+                // SAFETY: signal 0 only checks whether the process exists.
+                pid > 0 && unsafe { libc::kill(pid, 0) == 0 || io::Error::last_os_error().raw_os_error() == Some(libc::EPERM) }
+            });
+        }
         match self.measure.take() {
             Some(true) => self.recorder.start(now),
             Some(false) => {
@@ -206,6 +247,19 @@ impl Server {
         }
         if self.settings.save_history && ended {
             report("save runs and incidents", self.store.save_events(&self.recorder.events));
+        }
+        if self.settings.save_history {
+            if self.connections_rewritten.elapsed() >= CONNECTIONS_REWRITE {
+                self.connections.keep(self.settings.history_hours, now);
+                if self.store.has_connections_file() || !self.connections.is_empty() {
+                    report("rewrite connections", self.store.save_connections(&mut self.connections));
+                }
+                let at = Instant::now();
+                (self.connections_appended, self.connections_rewritten) = (at, at);
+            } else if self.connections_appended.elapsed() >= CONNECTIONS_APPEND {
+                report("save connections", self.store.append_connections(&mut self.connections));
+                self.connections_appended = Instant::now();
+            }
         }
 
         if !self.clients.is_empty() {
@@ -232,19 +286,27 @@ impl Server {
             if !self.settings.save_history && !self.had_client {
                 wake = wake.min(self.started + IDLE_EXIT);
             }
+            if let Some(net_wake) = self.follower.as_ref().and_then(Follower::next_wake) {
+                wake = wake.min(net_wake);
+            }
             let ready = |fd: &dyn AsRawFd, events| libc::pollfd { fd: fd.as_raw_fd(), events, revents: 0 };
-            let mut fds = vec![ready(signals, libc::POLLIN), ready(listener, libc::POLLIN)];
+            let net_fd = self.follower.as_ref().and_then(Follower::fd).unwrap_or(-1);
+            let mut fds = vec![
+                ready(signals, libc::POLLIN),
+                ready(listener, libc::POLLIN),
+                libc::pollfd { fd: net_fd, events: libc::POLLIN, revents: 0 },
+            ];
             fds.extend(self.clients.iter().map(|c| {
                 ready(&c.stream, if c.unsent.is_empty() { libc::POLLIN } else { libc::POLLIN | libc::POLLOUT })
             }));
             // Rounded up, or the last millisecond would spin.
             let wait = wake.saturating_duration_since(Instant::now()).as_micros().div_ceil(1000) as i32;
-            // SAFETY: `fds` holds `fds.len()` descriptors, all open.
+            // SAFETY: `fds` holds `fds.len()` descriptors, all open (or -1, which `poll` skips).
             if unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, wait) } > 0 {
                 if fds[0].revents != 0 {
                     return;
                 }
-                for (i, fd) in fds[2..].iter().enumerate() {
+                for (i, fd) in fds[3..].iter().enumerate() {
                     if fd.revents & libc::POLLOUT != 0 {
                         self.clients[i].flush();
                     }
@@ -258,6 +320,7 @@ impl Server {
                     self.accept(listener);
                 }
             }
+            self.sync_connections();
             self.clients.retain(|c| !c.gone);
             if !self.done() && Instant::now() >= self.due {
                 self.tick();
@@ -337,13 +400,24 @@ pub fn serve() -> u8 {
     };
 
     let store = Store::new(&folder);
-    let (history, recorder) = if settings.save_history {
-        store.load(settings.history_hours, wall_secs())
+    let now = wall_secs();
+    let (history, recorder, mut connections) = if settings.save_history {
+        let (history, recorder) = store.load(settings.history_hours, now);
+        let connections = store.load_connections(settings.history_hours, now);
+        (history, recorder, connections)
     } else {
-        (History::new(settings.history_hours), Recorder::new(Events::default()))
+        (History::new(settings.history_hours), Recorder::new(Events::default()), Connections::new(settings.history_hours))
     };
+    if settings.save_history && (store.has_connections_file() || !connections.is_empty()) {
+        report("rewrite connections", store.save_connections(&mut connections));
+    }
+    let mut follower = Follower::open();
+    let mut tracker = Tracker::default();
+    if let Some(f) = &mut follower {
+        f.poll(&mut tracker, &mut connections);
+    }
     let mut sampler = Sampler::new();
-    sampler.sample(true);
+    sampler.sample_with_net(true, follower.is_some().then(|| tracker.by_pid()));
     let started = Instant::now();
     let mut server = Server {
         hello: ServerMessage::Hello { protocol: 1, exe: &exe.to_string_lossy(), built }.line(),
@@ -353,11 +427,17 @@ pub fn serve() -> u8 {
         settings,
         store,
         history,
+        connections,
+        tracker,
+        follower,
         recorder,
         sampler,
         started,
         sampled: started,
         due: started + PRIMING_DELAY,
+        connections_appended: started,
+        connections_rewritten: started,
+        last_hour: hour_of(now),
         samples: 0,
         latest: None,
         record: String::new(),
@@ -367,6 +447,10 @@ pub fn serve() -> u8 {
         quitting: false,
     };
     server.run(&listener, &signals);
+    if server.settings.save_history {
+        server.sync_connections();
+        report("save connections", server.store.append_connections(&mut server.connections));
+    }
     report("remove the socket", remove_if_exists(&socket));
     0
 }

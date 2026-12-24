@@ -7,11 +7,11 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Once, OnceLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use block2::RcBlock;
+use block2::{DynBlock, RcBlock};
 use dispatch2::DispatchQueue;
 use objc2::rc::{Retained, autoreleasepool};
-use objc2::runtime::{AnyClass, NSObjectProtocol};
-use objc2::{AnyThread, ClassType, MainThreadMarker};
+use objc2::runtime::{AnyClass, Bool, NSObject, NSObjectProtocol, ProtocolObject};
+use objc2::{AnyThread, ClassType, MainThreadMarker, define_class, msg_send};
 use objc2_app_kit::{
     NSAppearance, NSAppearanceCustomization, NSAppearanceNameDarkAqua, NSApplication, NSEvent, NSEventMask, NSFont, NSFontWeightMedium,
     NSFontWeightRegular, NSFontWeightSemibold, NSGraphicsContext, NSImage, NSImageSymbolConfiguration, NSPanel, NSScreen, NSWindow,
@@ -21,10 +21,15 @@ use objc2_core_foundation::{CFAttributedString, CFDictionary, CFRetained, CFStri
 use objc2_core_graphics::{CGBitmapContextCreate, CGColorSpace, CGContext, CGImageAlphaInfo, kCGColorSpaceSRGB};
 use objc2_core_text::{CTLine, kCTFontAttributeName, kCTForegroundColorFromContextAttributeName};
 use objc2_foundation::{
-    NSCalendar, NSDate, NSDateFormatter, NSDateFormatterStyle, NSNotification, NSNotificationCenter, NSNumber, NSPoint, NSRect, NSSize,
-    NSString, NSTimeZone,
+    NSBundle, NSCalendar, NSDate, NSDateFormatter, NSDateFormatterStyle, NSError, NSNotification, NSNotificationCenter, NSNumber,
+    NSPoint, NSRect, NSSize, NSString, NSTimeZone,
 };
 use objc2_io_kit::{IOPSCopyPowerSourcesInfo, IOPSCopyPowerSourcesList, IOPSGetPowerSourceDescription};
+use objc2_user_notifications::{
+    UNAuthorizationOptions, UNAuthorizationStatus, UNMutableNotificationContent, UNNotification, UNNotificationDefaultActionIdentifier,
+    UNNotificationPresentationOptions, UNNotificationRequest, UNNotificationResponse, UNNotificationSettings, UNNotificationSound,
+    UNUserNotificationCenter, UNUserNotificationCenterDelegate,
+};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Face {
@@ -343,4 +348,143 @@ pub fn status_item_place() -> Option<Place> {
         item_bottom: (height - item.min().y) as f32,
         screen: [screen.min().x as f32, screen.max().x as f32],
     })
+}
+
+/// What macOS says about SpO2 posting notifications.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum NotificationPermission {
+    /// Not yet checked or not yet asked.
+    #[default]
+    Unknown,
+    Allowed,
+    Denied,
+    /// Running outside an app bundle (such as `cargo run`), where `UNUserNotificationCenter` is unavailable.
+    Unavailable,
+}
+
+static ON_NOTIFICATION_CLICK: OnceLock<fn()> = OnceLock::new();
+
+define_class!(
+    #[unsafe(super(NSObject))]
+    #[name = "SpO2NotificationDelegate"]
+    struct NotificationDelegate;
+
+    unsafe impl NSObjectProtocol for NotificationDelegate {}
+
+    unsafe impl UNUserNotificationCenterDelegate for NotificationDelegate {
+        #[unsafe(method(userNotificationCenter:willPresentNotification:withCompletionHandler:))]
+        fn will_present(
+            &self,
+            _center: &UNUserNotificationCenter,
+            _notification: &UNNotification,
+            completion: &DynBlock<dyn Fn(UNNotificationPresentationOptions)>,
+        ) {
+            completion.call((
+                UNNotificationPresentationOptions::Banner
+                    | UNNotificationPresentationOptions::List
+                    | UNNotificationPresentationOptions::Sound,
+            ));
+        }
+
+        #[unsafe(method(userNotificationCenter:didReceiveNotificationResponse:withCompletionHandler:))]
+        fn did_receive(
+            &self,
+            _center: &UNUserNotificationCenter,
+            response: &UNNotificationResponse,
+            completion: &DynBlock<dyn Fn()>,
+        ) {
+            // SAFETY: `UNNotificationDefaultActionIdentifier` is an immutable framework constant.
+            let clicked = response.actionIdentifier().isEqualToString(unsafe { UNNotificationDefaultActionIdentifier });
+            if clicked && let Some(&on_click) = ON_NOTIFICATION_CLICK.get() {
+                DispatchQueue::main().exec_async(on_click);
+            }
+            completion.call(());
+        }
+    }
+);
+
+impl NotificationDelegate {
+    fn new() -> Retained<Self> {
+        let this = Self::alloc().set_ivars(());
+        // SAFETY: `NSObject::init` initializes the superclass with empty ivars.
+        unsafe { msg_send![super(this), init] }
+    }
+}
+
+/// `UNUserNotificationCenter` raises an Objective-C exception outside a `.app` bundle.
+fn notification_center() -> Option<Retained<UNUserNotificationCenter>> {
+    let bundle = NSBundle::mainBundle();
+    bundle.bundleIdentifier()?;
+    bundle.bundlePath().to_string().ends_with(".app").then(UNUserNotificationCenter::currentNotificationCenter)
+}
+
+/// Installs the delegate that shows banners while SpO2 is active and runs `on_click` when one is clicked.
+pub fn setup_notifications(on_click: fn()) {
+    static INIT: Once = Once::new();
+    let _ = ON_NOTIFICATION_CLICK.set(on_click);
+    INIT.call_once(|| {
+        let Some(center) = notification_center() else { return };
+        let delegate = NotificationDelegate::new();
+        center.setDelegate(Some(ProtocolObject::from_ref(&*delegate)));
+        // `setDelegate` holds a weak reference; the delegate lives for the rest of the process.
+        std::mem::forget(delegate);
+    });
+}
+
+/// Reads macOS's current notification permission without prompting.
+pub fn check_notifications(done: impl Fn(NotificationPermission) + 'static) {
+    let Some(center) = notification_center() else { return };
+    let block = RcBlock::new(move |settings: NonNull<UNNotificationSettings>| {
+        // SAFETY: macOS passes a valid `UNNotificationSettings` for the duration of the callback.
+        let status = unsafe { settings.as_ref() }.authorizationStatus();
+        let permission = match status {
+            UNAuthorizationStatus::Authorized | UNAuthorizationStatus::Provisional | UNAuthorizationStatus::Ephemeral => {
+                NotificationPermission::Allowed
+            }
+            UNAuthorizationStatus::Denied => NotificationPermission::Denied,
+            _ => NotificationPermission::Unknown,
+        };
+        done(permission);
+    });
+    center.getNotificationSettingsWithCompletionHandler(&block);
+}
+
+/// Asks macOS for notification permission, then calls `done` with the answer.
+pub fn request_notifications(done: impl Fn(NotificationPermission) + Send + 'static) {
+    let Some(center) = notification_center() else {
+        DispatchQueue::main().exec_async(move || done(NotificationPermission::Unavailable));
+        return;
+    };
+    let options = UNAuthorizationOptions::Alert | UNAuthorizationOptions::Sound;
+    let block = RcBlock::new(move |granted: Bool, error: *mut NSError| {
+        if !error.is_null() {
+            // SAFETY: macOS passes a valid `NSError` when non-null.
+            let err = unsafe { &*error };
+            eprintln!("spo2: notification permission failed: {err}");
+        }
+        done(if granted.as_bool() { NotificationPermission::Allowed } else { NotificationPermission::Denied });
+    });
+    center.requestAuthorizationWithOptions_completionHandler(options, &block);
+}
+
+/// Posts one local macOS notification. Does nothing outside an app bundle.
+pub fn post_notification(id: &str, title: &str, body: Option<&str>) {
+    autoreleasepool(|_| {
+        let Some(center) = notification_center() else { return };
+        let content = UNMutableNotificationContent::new();
+        content.setTitle(&NSString::from_str(title));
+        if let Some(body) = body.filter(|b| !b.is_empty()) {
+            content.setBody(&NSString::from_str(body));
+        }
+        content.setSound(Some(&UNNotificationSound::defaultSound()));
+        let request = UNNotificationRequest::requestWithIdentifier_content_trigger(&NSString::from_str(id), &content, None);
+        let done = RcBlock::new(|error: *mut NSError| {
+            if !error.is_null() {
+                // SAFETY: macOS passes a valid `NSError` when non-null.
+                let err = unsafe { &*error };
+                eprintln!("spo2: can't post notification: {err}");
+            }
+        });
+        center.addNotificationRequest_withCompletionHandler(&request, Some(&done));
+    });
 }

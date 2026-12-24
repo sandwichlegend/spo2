@@ -1,6 +1,7 @@
 //! The last day or so, a reading a minute, and the files that carry it past a restart.
-//! `history.jsonl` holds one `Minute` per line. `events.json` holds the recorder's runs and
-//! incidents. Both are mode 0600, as they name processes.
+//! `history.jsonl` holds one `Minute` per line, `connections.jsonl` holds hourly connection rows
+//! and their deltas, and `events.json` holds the recorder's runs and incidents. All are mode 0600,
+//! as they name processes.
 
 use std::fs::{self, OpenOptions};
 use std::io::{self, Write};
@@ -9,6 +10,7 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
+use crate::connections::{AppTraffic, ConnectionRow, Connections};
 use crate::recorder::{Events, Recorder, Tally};
 use crate::settings::{PRIVATE, remove_if_exists, replace};
 use crate::snapshot::Snapshot;
@@ -32,11 +34,14 @@ pub struct Minute {
     pub disk_write: Option<f32>,
     /// The process that used the most CPU.
     pub busiest: Option<String>,
+    /// The five apps that moved the most network bytes in this minute.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub apps: Vec<AppTraffic>,
 }
 
 pub fn minute_of(unix_secs: u64) -> u64 { unix_secs / 60 * 60 }
 
-fn tenth(v: f32) -> f32 { (v * 10.0).round() / 10.0 }
+pub fn tenth(v: f32) -> f32 { (v * 10.0).round() / 10.0 }
 
 /// A time-weighted mean of the samples that had the reading.
 #[derive(Clone, Copy, Default)]
@@ -72,11 +77,11 @@ impl OpenMinute {
         self.tally.add_cpu(s, secs);
     }
 
-    fn close(self) -> Minute {
+    fn close(self, apps: Vec<AppTraffic>) -> Minute {
         let [cpu, gpu, memory, temperature, watts, net_down, net_up, disk_read, disk_write] = self.means.map(Mean::value);
         let cpu_peak = Some(self.cpu_peak).filter(|v| v.is_finite()).map(tenth);
         let busiest = self.tally.top();
-        Minute { at: self.at, cpu, cpu_peak, gpu, memory, temperature, watts, net_down, net_up, disk_read, disk_write, busiest }
+        Minute { at: self.at, cpu, cpu_peak, gpu, memory, temperature, watts, net_down, net_up, disk_read, disk_write, busiest, apps }
     }
 }
 
@@ -97,9 +102,12 @@ impl History {
     }
 
     /// Takes in a sample covering the last `secs` seconds. True when that finished a minute.
-    pub fn add(&mut self, s: &Snapshot, secs: f32, now: u64) -> bool {
+    pub fn add(&mut self, s: &Snapshot, secs: f32, now: u64, apps: impl FnOnce(u64) -> Vec<AppTraffic>) -> bool {
         let at = minute_of(now);
-        let done = self.open.take_if(|o| o.at != at).map(OpenMinute::close);
+        let done = self.open.take_if(|o| o.at != at).map(|o| {
+            let ended_at = o.at;
+            o.close(apps(ended_at))
+        });
         self.open.get_or_insert_with(|| OpenMinute::new(at)).add(s, secs);
         let Some(minute) = done else { return false };
         // If the clock was set back, what it says now replaces what it said before.
@@ -113,13 +121,19 @@ impl History {
 pub struct Store {
     minutes: PathBuf,
     events: PathBuf,
+    connections: PathBuf,
     /// Lines added since the file was last written afresh.
     added: u32,
 }
 
 impl Store {
     pub fn new(folder: &Path) -> Self {
-        Self { minutes: folder.join("history.jsonl"), events: folder.join("events.json"), added: 0 }
+        Self {
+            minutes: folder.join("history.jsonl"),
+            events: folder.join("events.json"),
+            connections: folder.join("connections.jsonl"),
+            added: 0,
+        }
     }
 
     pub fn load(&self, hours: u32, now: u64) -> (History, Recorder) {
@@ -168,13 +182,60 @@ impl Store {
         replace(&self.minutes, &text, PRIVATE)
     }
 
+    pub fn load_connections(&self, hours: u32, now: u64) -> Connections {
+        let mut connections = Connections::new(hours);
+        let lines = fs::read(&self.connections).unwrap_or_default();
+        for line in lines.split(|&b| b == b'\n') {
+            if let Ok(row) = serde_json::from_slice::<ConnectionRow>(line) {
+                connections.load_row(row, now);
+            }
+        }
+        connections.finish_load();
+        connections
+    }
+
+    pub fn has_connections_file(&self) -> bool { self.connections.exists() }
+
+    /// Appends what each row gained since the last append or rewrite.
+    pub fn append_connections(&self, c: &mut Connections) -> io::Result<()> {
+        if !c.has_pending() {
+            return Ok(());
+        }
+        if let Some(folder) = self.connections.parent() {
+            fs::create_dir_all(folder)?;
+        }
+        let mut text = Vec::new();
+        for row in c.pending() {
+            serde_json::to_writer(&mut text, &row)?;
+            text.push(b'\n');
+        }
+        let mut file = OpenOptions::new().append(true).create(true).mode(PRIVATE).open(&self.connections)?;
+        file.set_permissions(fs::Permissions::from_mode(PRIVATE))?;
+        file.write_all(&text)?;
+        c.clear_pending();
+        Ok(())
+    }
+
+    /// Writes `connections.jsonl` afresh with whole rows.
+    pub fn save_connections(&self, c: &mut Connections) -> io::Result<()> {
+        let mut text = Vec::new();
+        for row in c.all() {
+            serde_json::to_writer(&mut text, &row)?;
+            text.push(b'\n');
+        }
+        replace(&self.connections, &text, PRIVATE)?;
+        c.clear_pending();
+        Ok(())
+    }
+
     pub fn save_events(&self, events: &Events) -> io::Result<()> {
         replace(&self.events, serde_json::to_string_pretty(events)?.as_bytes(), PRIVATE)
     }
 
     pub fn delete(&self) -> io::Result<()> {
         remove_if_exists(&self.minutes)?;
-        remove_if_exists(&self.events)
+        remove_if_exists(&self.events)?;
+        remove_if_exists(&self.connections)
     }
 }
 
@@ -196,7 +257,7 @@ mod tests {
         for i in 0..90 {
             let s = sample(if i % 2 == 0 { 20.0 } else { 40.0 });
             rec.add(&s, 2.0, START + i * 2);
-            if history.add(&s, 2.0, START + i * 2) {
+            if history.add(&s, 2.0, START + i * 2, |_| Vec::new()) {
                 store.add_minute(&history).unwrap();
             }
         }
@@ -224,9 +285,82 @@ mod tests {
     fn a_clock_set_back_replaces_what_it_said_before() {
         let mut h = History::new(24);
         for (cpu, at) in [(10.0, 0), (10.0, 60), (10.0, 120), (50.0, 60), (50.0, 120)] {
-            h.add(&sample(cpu), 2.0, START + at);
+            h.add(&sample(cpu), 2.0, START + at, |_| Vec::new());
         }
         let seen: Vec<_> = h.minutes.iter().map(|m| (m.at - START, m.cpu)).collect();
         assert_eq!(seen, [(0, Some(10.0)), (60, Some(50.0))]);
+    }
+
+    #[test]
+    fn old_history_without_apps_loads_and_empty_apps_is_omitted() {
+        let folder = std::env::temp_dir().join(format!("spo2-old-hist-{}", std::process::id()));
+        let mut store = Store::new(&folder);
+        fs::create_dir_all(&folder).unwrap();
+        let old_line = format!(r#"{{"at":{START},"cpu":12.5,"busiest":"cc"}}"#);
+        fs::write(&store.minutes, format!("{old_line}\n")).unwrap();
+
+        let (mut loaded, _) = store.load(24, START + 60);
+        assert_eq!(loaded.minutes.len(), 1);
+        assert!(loaded.minutes[0].apps.is_empty());
+        // Empty `apps` is left out when serialized.
+        assert!(!serde_json::to_string(&loaded.minutes[0]).unwrap().contains("\"apps\""));
+
+        // A minute with apps round-trips cleanly.
+        loaded.add(&sample(20.0), 2.0, START + 60, |_| Vec::new());
+        loaded.add(&sample(20.0), 2.0, START + 120, |_| {
+            vec![AppTraffic { name: "Dropbox".into(), down: 1200.0, up: 80.0 }]
+        });
+        store.save_minutes(&loaded).unwrap();
+        let (reloaded, _) = store.load(24, START + 120);
+        assert_eq!(reloaded.minutes.len(), 2);
+        assert!(reloaded.minutes[0].apps.is_empty());
+        assert_eq!(reloaded.minutes[1].apps, [AppTraffic { name: "Dropbox".into(), down: 1200.0, up: 80.0 }]);
+        fs::remove_dir_all(folder).unwrap();
+    }
+
+    #[test]
+    fn connections_deltas_merge_on_load_and_survive_a_torn_line() {
+        use crate::connections::Protocol;
+
+        let folder = std::env::temp_dir().join(format!("spo2-conns-{}", std::process::id()));
+        let store = Store::new(&folder);
+        let mut c = Connections::new(24);
+        c.record("Dropbox", "162.125.6.1", 443, Protocol::Tcp, 2, 10_000, 1_000, START + 12);
+        store.append_connections(&mut c).unwrap();
+        assert!(!c.has_pending());
+        assert_eq!(fs::metadata(&store.connections).unwrap().permissions().mode() & 0o777, 0o600);
+
+        // Second delta for the same row, with an earlier `first` and a later `last` once merged.
+        c.record("Dropbox", "162.125.6.1", 443, Protocol::Tcp, 1, 8_230, 3_200, START + 3011);
+        store.append_connections(&mut c).unwrap();
+        // Append a torn line at the end.
+        OpenOptions::new().append(true).open(&store.connections).unwrap().write_all(b"{\"at\":18000").unwrap();
+
+        let mut loaded = store.load_connections(24, START + 3011);
+        assert_eq!(
+            loaded.all(),
+            [ConnectionRow {
+                at: START,
+                app: "Dropbox".into(),
+                remote: "162.125.6.1".into(),
+                port: 443,
+                protocol: Protocol::Tcp,
+                count: 3,
+                down: 18_230,
+                up: 4_200,
+                first: START + 12,
+                last: START + 3011,
+            }]
+        );
+
+        // Rewriting afresh compacts the file to a single whole-row line.
+        store.save_connections(&mut loaded).unwrap();
+        assert_eq!(fs::read_to_string(&store.connections).unwrap().lines().count(), 1);
+        // Too old a day later.
+        assert!(store.load_connections(24, START + 24 * 3600).is_empty());
+        // `delete` removes connections.jsonl too.
+        store.delete().unwrap();
+        assert!(!store.has_connections_file());
+        fs::remove_dir_all(folder).unwrap();
     }
 }
