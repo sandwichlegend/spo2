@@ -1,6 +1,8 @@
 //! What the files under `/proc` and `/sys` say.
 
 use std::collections::HashSet;
+use std::fs;
+use std::path::{Path, PathBuf};
 
 use crate::decode::{Disk, Load, Traffic, advance};
 use crate::processes::{Process, name_or_pid};
@@ -161,6 +163,39 @@ pub fn is_numbered(name: &str, prefix: &str, suffix: &str) -> bool {
     middle.is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
 }
 
+/// Every readable temperature sensor in one `/sys/class/hwmon/hwmonN` folder, named by its label or
+/// by the chip's name when it has none.
+pub fn hwmon_sensors(folder: &Path) -> Vec<(String, PathBuf)> {
+    let chip = fs::read_to_string(folder.join("name")).unwrap_or_default();
+    let chip = chip.trim();
+    let entries = fs::read_dir(folder).into_iter().flatten().flatten();
+    let mut numbered: Vec<(u32, String)> = entries
+        .filter_map(|e| {
+            let name = e.file_name().into_string().ok()?;
+            let num = name.strip_prefix("temp")?.strip_suffix("_input")?.parse().ok()?;
+            Some((num, name))
+        })
+        .collect();
+    numbered.sort_by_key(|(num, _)| *num);
+    numbered
+        .into_iter()
+        .filter_map(|(num, file)| {
+            let input = folder.join(file);
+            fs::read_to_string(&input).ok()?.trim().parse::<i64>().ok()?;
+            let label = fs::read_to_string(folder.join(format!("temp{num}_label"))).unwrap_or_default();
+            let label = label.trim();
+            let name = if !label.is_empty() {
+                label
+            } else if !chip.is_empty() {
+                chip
+            } else {
+                folder.file_name().and_then(|n| n.to_str()).unwrap_or("temp")
+            };
+            Some((name.to_owned(), input))
+        })
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -229,5 +264,27 @@ mod tests {
         assert!(is_numbered("fan1_input", "fan", "_input") && is_numbered("intel-rapl:0", "intel-rapl:", ""));
         assert!(!is_numbered("intel-rapl:0:1", "intel-rapl:", "") && !is_numbered("card0-DP-1", "card", ""));
         assert_eq!(uptime("12345.67 99999.00\n"), 12345);
+    }
+
+    #[test]
+    fn hwmon_uses_labels_falls_back_to_chip_and_skips_broken_inputs() {
+        let folder = std::env::temp_dir().join(format!("spo2-hwmon-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&folder);
+        fs::create_dir_all(&folder).unwrap();
+        fs::write(folder.join("name"), "nvme\n").unwrap();
+        fs::write(folder.join("temp1_input"), "38000\n").unwrap();
+        fs::write(folder.join("temp1_label"), "Composite\n").unwrap();
+        fs::write(folder.join("temp2_input"), "41000\n").unwrap();
+        fs::write(folder.join("temp2_label"), "   \n").unwrap();
+        fs::write(folder.join("temp10_input"), "45000\n").unwrap();
+        fs::write(folder.join("temp3_input"), "bad\n").unwrap();
+        fs::write(folder.join("fan1_input"), "1200\n").unwrap();
+
+        let sensors = hwmon_sensors(&folder);
+        let names: Vec<&str> = sensors.iter().map(|(n, _)| n.as_str()).collect();
+        let files: Vec<&str> = sensors.iter().map(|(_, p)| p.file_name().unwrap().to_str().unwrap()).collect();
+        assert_eq!(names, ["Composite", "nvme", "nvme"]);
+        assert_eq!(files, ["temp1_input", "temp2_input", "temp10_input"]);
+        fs::remove_dir_all(&folder).unwrap();
     }
 }

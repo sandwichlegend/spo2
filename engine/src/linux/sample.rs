@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 use super::parse::{self, is_numbered};
 use super::system::processes;
 use crate::decode::{Disk, Load, Traffic, advance, per_second, percent};
-use crate::snapshot::{Core, Snapshot, Task};
+use crate::snapshot::{Core, Snapshot, Task, Temp};
 
 /// Hardware is looked for again this often. A server that starts with the computer can be up before
 /// a driver is, and a network card can come later.
@@ -39,6 +39,7 @@ struct Hardware {
     cards: HashSet<String>,
     disks: HashSet<String>,
     cpu_temps: Vec<PathBuf>,
+    temps: Vec<(String, PathBuf)>,
     fans: Vec<PathBuf>,
     /// The device folder of the graphics card with the most memory, if its driver tells how busy it is.
     gpu: Option<PathBuf>,
@@ -96,6 +97,7 @@ impl Hardware {
         }
         let fans = files.iter().filter(|f| is_numbered(f, "fan", "_input")).map(|f| folder.join(f));
         self.fans.extend(fans.filter(|path| value::<u64>(path).is_some()));
+        self.temps.extend(parse::hwmon_sensors(folder));
     }
 
     fn find_gpu(&mut self) {
@@ -185,6 +187,11 @@ impl Sampler {
             disk_total,
             disk_free,
             cpu_temp: hw.cpu_temps.iter().filter_map(celsius).fold(f32::NAN, f32::max),
+            temps: hw
+                .temps
+                .iter()
+                .filter_map(|(name, path)| Some(Temp { name: name.clone(), celsius: celsius(path)? }))
+                .collect(),
             fans: hw.fans.iter().filter_map(value).collect(),
             gpu_temp: hw.gpu_temp.as_ref().and_then(celsius).unwrap_or(f32::NAN),
             ..Snapshot::default()

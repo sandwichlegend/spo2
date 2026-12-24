@@ -10,7 +10,7 @@ use super::process;
 use super::report::{Clocks, Report, Reporter};
 use super::smc::{self, Sensor, Smc, code, sensor_of};
 use crate::decode::{Disk, Load, Traffic, advance, per_second, percent};
-use crate::snapshot::{Core, Snapshot, Task};
+use crate::snapshot::{Core, Snapshot, Task, Temp};
 
 /// What this Mac has.
 #[derive(Clone, Default)]
@@ -57,9 +57,8 @@ struct Raw {
     ticks: Vec<[u32; 4]>,
     load: [f32; 3],
     report: Option<Report>,
-    /// Every sensor's reading, unpowered ones included.
-    cpu_temps: Vec<f32>,
-    gpu_temps: Vec<f32>,
+    /// Every sensor's reading by group, unpowered ones included.
+    temps: [Vec<f32>; 6],
     system_watts: f32,
     fans: Vec<f32>,
     memory: Option<Memory>,
@@ -113,8 +112,7 @@ struct Reader {
     host: u32,
     reporter: Option<Reporter>,
     smc: Option<Smc>,
-    cpu_sensors: Vec<smc::Code>,
-    gpu_sensors: Vec<smc::Code>,
+    sensors: [Vec<smc::Code>; 6],
     fans: u32,
 }
 
@@ -123,18 +121,16 @@ impl Reader {
         // SAFETY: gives this process a right it keeps for good.
         let host = unsafe { mach_host_self() };
         let smc = Smc::open();
-        let (mut cpu_sensors, mut gpu_sensors) = (Vec::new(), Vec::new());
+        let mut sensors: [Vec<smc::Code>; 6] = std::array::from_fn(|_| Vec::new());
         for key in smc.iter().flat_map(Smc::keys) {
-            match sensor_of(key) {
-                Some(Sensor::Cpu) => cpu_sensors.push(key),
-                Some(Sensor::Gpu) => gpu_sensors.push(key),
-                None => {}
+            if let Some(kind) = sensor_of(key) {
+                sensors[kind as usize].push(key);
             }
         }
         // One digit names a fan.
         let fans = smc.as_ref().map_or(0.0, |s| s.read(code(b"FNum"))) as u32;
         let hardware = Hardware { kinds: core_kinds(cpu_ticks(host).len()), clocks: Clocks::read() };
-        (Self { host, reporter: Reporter::open(), smc, cpu_sensors, gpu_sensors, fans: fans.min(10) }, hardware)
+        (Self { host, reporter: Reporter::open(), smc, sensors, fans: fans.min(10) }, hardware)
     }
 
     fn read(&mut self, kinds: &[u8], with_tasks: bool) -> Raw {
@@ -151,8 +147,7 @@ impl Reader {
             now_ns: unsafe { clock_gettime_nsec_np(libc::CLOCK_MONOTONIC_RAW) },
             ticks: cpu_ticks(self.host),
             load: load_average(),
-            cpu_temps: self.cpu_sensors.iter().copied().map(smc).collect(),
-            gpu_temps: self.gpu_sensors.iter().copied().map(smc).collect(),
+            temps: std::array::from_fn(|i| self.sensors[i].iter().copied().map(smc).collect()),
             system_watts: smc(code(b"PSTR")),
             // "F0Ac": fan 0's actual speed.
             fans: (0..self.fans).map(|i| smc(code(b"F0Ac") + (i << 16))).collect(),
@@ -324,9 +319,15 @@ fn battery() -> Option<Battery> {
 }
 
 /// The mean of sensors, leaving out readings no working chip would give: unpowered ones answer 0.
-fn mean_celsius(all: &[f32]) -> f32 {
-    let working: Vec<f64> = all.iter().filter(|c| (5.0..130.0).contains(*c)).map(|&c| c.into()).collect();
-    if working.is_empty() { f32::NAN } else { (working.iter().sum::<f64>() / working.len() as f64) as f32 }
+fn mean_celsius(all: impl IntoIterator<Item = f32>) -> f32 {
+    let (mut sum, mut count) = (0.0f64, 0usize);
+    for c in all {
+        if (5.0..130.0).contains(&c) {
+            sum += f64::from(c);
+            count += 1;
+        }
+    }
+    if count == 0 { f32::NAN } else { (sum / count as f64) as f32 }
 }
 
 /// Kernel tick counters are 32-bit and wrap after about 497 days of uptime.
@@ -360,10 +361,22 @@ impl Ledger {
     fn take(&mut self, raw: Raw) -> Snapshot {
         let [swap_total, swap_used] = raw.swap;
         let [disk_total, disk_free] = raw.space;
+        let cpu_temp = mean_celsius(
+            raw.temps[Sensor::PCores as usize].iter().chain(&raw.temps[Sensor::ECores as usize]).copied(),
+        );
+        let gpu_temp = mean_celsius(raw.temps[Sensor::Gpu as usize].iter().copied());
+        let temps = Sensor::ALL
+            .into_iter()
+            .filter_map(|kind| {
+                let celsius = mean_celsius(raw.temps[kind as usize].iter().copied());
+                celsius.is_finite().then(|| Temp { name: kind.name().to_owned(), celsius })
+            })
+            .collect();
         let mut s = Snapshot {
             load: raw.load,
-            cpu_temp: mean_celsius(&raw.cpu_temps),
-            gpu_temp: mean_celsius(&raw.gpu_temps),
+            cpu_temp,
+            gpu_temp,
+            temps,
             system_watts: raw.system_watts,
             memory_total: raw.memory_total,
             memory_pressure: raw.pressure,
@@ -494,8 +507,7 @@ mod tests {
             ticks: vec![[0; 4]; 2],
             load: [f32::NAN; 3],
             report: None,
-            cpu_temps: Vec::new(),
-            gpu_temps: Vec::new(),
+            temps: std::array::from_fn(|_| Vec::new()),
             system_watts: f32::NAN,
             fans: Vec::new(),
             memory: None,
@@ -575,8 +587,34 @@ mod tests {
 
     #[test]
     fn unpowered_sensors_are_left_out_of_the_temperature() {
-        assert_eq!(mean_celsius(&[0.0, 40.0, 50.0, -20.0, f32::NAN]), 45.0);
-        assert!(mean_celsius(&[0.0]).is_nan());
+        assert_eq!(mean_celsius([0.0, 40.0, 50.0, -20.0, f32::NAN]), 45.0);
+        assert!(mean_celsius([0.0]).is_nan());
+    }
+
+    #[test]
+    fn temps_group_in_order_skip_unpowered_and_keep_cpu_temp_combined() {
+        let mut mac = two_cores();
+        let mut temps: [Vec<f32>; 6] = std::array::from_fn(|_| Vec::new());
+        temps[Sensor::PCores as usize] = vec![60.0, 60.0, 60.0, 0.0];
+        temps[Sensor::ECores as usize] = vec![40.0];
+        temps[Sensor::Gpu as usize] = vec![50.0, f32::NAN];
+        temps[Sensor::Ssd as usize] = vec![35.0, 39.0];
+        // Battery has only an unpowered reading and must be left out.
+        temps[Sensor::Battery as usize] = vec![0.0];
+        temps[Sensor::Wifi as usize] = vec![42.0];
+        let s = mac.take(Raw { temps, ..raw(1) });
+        assert_eq!(
+            s.temps,
+            [
+                Temp { name: "P cores".into(), celsius: 60.0 },
+                Temp { name: "E cores".into(), celsius: 40.0 },
+                Temp { name: "GPU".into(), celsius: 50.0 },
+                Temp { name: "SSD".into(), celsius: 37.0 },
+                Temp { name: "Wi-Fi".into(), celsius: 42.0 },
+            ]
+        );
+        // Three P-core sensors at 60 and one E-core at 40 average to 55, not (60 + 40) / 2.
+        assert_eq!((s.cpu_temp, s.gpu_temp), (55.0, 50.0));
     }
 
     #[test]
