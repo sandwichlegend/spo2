@@ -299,8 +299,10 @@ priv fn scan_host_keys(home: str, target: str) -> HostKeys needs { std.sys.Host,
 
 pub fn trust_host(keys: HostKeys) needs { std.sys.Fs, std.os.Libc, Posix } fails { std.sys.IoError } {
     if (try std.path.parent(keys.known_hosts)).ok() is .Some(folder) {
-        std.sys.Fs.make_dir_all(folder)?
-        set_mode(folder, 0o700)
+        if !std.sys.Fs.exists(folder)? {
+            std.sys.Fs.make_dir_all(folder)?
+            set_mode(folder, 0o700)
+        }
     }
     let saved = read_optional_text(keys.known_hosts) ?? ""
     let known: Vec<str> = []
@@ -319,7 +321,7 @@ pub fn trust_host(keys: HostKeys) needs { std.sys.Fs, std.os.Libc, Posix } fails
 pub fn probe(home: str, target: str) -> Probe needs { std.sys.Host, Posix } {
     try {
         let out = finish(start_script(home, target, "$PROBE_SYSTEM$FIND_SPO2$PROBE_SPO2", .Null, .Capture)?, "ssh")?
-        if out.status is .Code(255) && !out.stdout.contains("__SPO2_SYS__") {
+        if out.status is .Code(255) {
             if ssh_trouble(out.stderr) is .Some(why) { return Probe.Failed { why } }
             return Probe.Untrusted { keys: scan_host_keys(home, target)? }
         }
