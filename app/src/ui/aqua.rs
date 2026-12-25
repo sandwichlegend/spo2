@@ -8,7 +8,7 @@ use rune::{Color, El, ImageFilter, Phase, Pixels, PopupMenu, ScrollSpec, Shape, 
 
 use super::{Page, Ui, icons};
 use super::charts::{arc, then};
-use super::platinum::{TITLE, resize_edges};
+use super::platinum::{TITLE, dent, resize_edges, turns};
 use super::skin::{Skin, hex};
 
 /// The round corners of a window, and of the menu that hangs from the menu bar.
@@ -151,8 +151,25 @@ fn gel(rect: [f32; 4], color: Color) -> ShapeGradient {
     down(rect, &[(0.0, lit(0.75)), (0.46, lit(0.3)), (0.5, color), (1.0, lit(0.5))])
 }
 
-/// A push button's body.
-pub fn push(shape: Shape, [w, h]: [f32; 2]) -> Shape { plate(shape, [0.0, 0.0, w, h], [4.0; 4]) }
+/// A push button's glass, a line at a time from the top, as Tiger drew it: clear, the default one
+/// at rest, and any one held.
+const CLEAR: [u32; 19] = [0xf9f9f9, 0xf4f4f4, 0xf1f1f1, 0xeeeeee, 0xececec, 0xececec, 0xececec, 0xededed, 0xdadada, 0xdfdfdf, 0xe3e3e3, 0xe7e7e7, 0xebebeb, 0xf0f0f0, 0xf3f3f3, 0xf9f9f9, 0xffffff, 0xffffff, 0xffffff];
+const DEFAULT: [u32; 19] = [0xb5b6dd, 0xbec6e7, 0xadc0e4, 0x9db9e2, 0x8ab3e0, 0x7eb0e1, 0x81b1e3, 0x7cb1e5, 0x4795e2, 0x539eea, 0x58a2ec, 0x61abf8, 0x6ab4ff, 0x6eb8ff, 0x75c0ff, 0x78c6ff, 0x7fccff, 0x7ed3ff, 0x7acbec];
+const HELD: [u32; 19] = [0xc8d5ed, 0xbbd2ec, 0xb0cdea, 0xa6c7e8, 0x9fc3e8, 0x9ac1e9, 0x98c1ec, 0x97c2ee, 0x6eadee, 0x77b5f4, 0x7fbcfa, 0x88c5ff, 0x8fccff, 0x95d2ff, 0x9cd9ff, 0x9fdfff, 0xa6e6ff, 0xacefff, 0xaff9ff];
+
+/// Makes `body` a push button. The `main` one is blue at rest, and any one is while held.
+pub fn push(body: El, main: bool) -> El {
+    let lines = if main { DEFAULT } else { CLEAR }.into_iter().zip(HELD).enumerate().map(|(i, (rest, held))| {
+        turns(el().key(format!("line{i}")).w_full().h(1.0), hex(rest), hex(held))
+    });
+    let glass = col().key("glass").pin(Some(1.0), Some(1.0), Some(1.0), Some(1.0)).clip_rounded(9.5).children(lines);
+    let rim = turns(el().key("rim").pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0)).radius(10.5), hex(if main { 0x4a4a92 } else { 0x5f5f5f }), hex(0x43437d));
+    let shadow = |[w, h]: [f32; 2], _: _| Shape::new().rounded_rect([0.0, 1.0, w, h], 10.5, Color::BLACK.alpha(0.25));
+    body.press_group().h(21.0).px(16.0).radius(10.5).shape_with(shadow).child(rim).child(glass)
+}
+
+/// How dark metal and glass go while they are held.
+const DENT: f32 = 0.45;
 
 /// A row of joined buttons, of which the `chosen` one is blue. `pick` gets the place of the one pressed.
 pub fn segments(skin: &Skin, key: &'static str, label: &str, names: &[&'static str], chosen: usize, pick: impl Fn(&mut Ui, usize, &mut Tx) + Clone + 'static) -> El {
@@ -161,8 +178,7 @@ pub fn segments(skin: &Skin, key: &'static str, label: &str, names: &[&'static s
         let (on, pick) = (at == chosen, pick.clone());
         // Each has its left edge from the one before it.
         let (left, right) = (if at == 0 { 4.0 } else { 0.0 }, if at == last { 4.0 } else { 0.0 });
-        row()
-            .key(name)
+        dent(row().key(name), [left, right, right, left], DENT)
             .role("radio")
             .label(name)
             .checked(on)
@@ -171,7 +187,6 @@ pub fn segments(skin: &Skin, key: &'static str, label: &str, names: &[&'static s
             .px(12.0)
             .ml(if at == 0 { 0.0 } else { -1.0 })
             .center()
-            .press(Color::BLACK.alpha(0.18))
             .shape_with(move |[w, h], _| {
                 let face = [1.0, 1.0, w - 2.0, h - 2.0];
                 let shape = plate(Shape::new(), [0.0, 0.0, w, h], [left, right, right, left]);
@@ -327,13 +342,12 @@ fn light(kind: Light, live: bool, act: impl Fn(&mut Ui, &mut Tx) + 'static) -> E
         Light::Minimize => Shape::new().rect([3.5, 6.25, 7.0, 1.5], ink),
         Light::Zoom => Shape::new().rect([3.5, 6.25, 7.0, 1.5], ink).rect([6.25, 3.5, 1.5, 7.0], ink),
     };
-    el().key(label)
+    dent(el().key(label), [7.0; 4], DENT)
         .role("button")
         .label(label)
         .size(14.0, 14.0)
         .radius(7.0)
         .shape(face)
-        .press(Color::BLACK.alpha(0.3))
         .on_press(act)
         .child(el().key("sign").size(14.0, 14.0).a11y_hidden().shape(sign).group_opacity(0.0, 1.0))
 }
@@ -356,14 +370,13 @@ pub fn window(ui: &Ui, skin: &Skin, title: &str, side: Option<El>, said: String,
             .rounded_rect([0.0, 1.0, 26.0, 11.0], 5.5, Color::WHITE.alpha(0.7))
             .rounded_rect([0.0, 0.0, 26.0, 11.0], 5.5, hex(if live { 0x3a3a3a } else { 0xa0a0a0 }))
             .rounded_rect_gradient([1.0, 1.0, 24.0, 9.0], 4.5, down([0.0, 1.0, 0.0, 9.0], &[(0.0, hex(0xc0c0c0)), (0.15, hex(0xe9e9e9)), (0.45, hex(0xcacaca)), (0.85, hex(0xfcfcfc)), (1.0, hex(0xdcdcdc))]));
-        el().key("lozenge")
+        dent(el().key("lozenge"), [5.5; 4], DENT)
             .role("button")
             .label("Show or hide the list of pages")
             .size(26.0, 11.0)
             .radius(5.5)
             .pin(None, Some(5.0), Some(8.0), None)
             .shape(face)
-            .press(Color::BLACK.alpha(0.3))
             .on_press(|ui: &mut Ui, _: &mut Tx| ui.side_hidden = !ui.side_hidden)
     });
     let ink = if live { Color::BLACK } else { hex(0x6e6e6e) };
@@ -559,8 +572,7 @@ fn box_face(rect: [f32; 4]) -> Shape {
 /// A button that opens a menu of `options`, with arrows both ways at its end. `pick` gets the place of the one picked.
 pub fn popup(skin: &Skin, key: &'static str, label: &str, options: Vec<String>, chosen: usize, wide: f32, pick: impl Fn(&mut Ui, usize, &mut Tx) + Clone + 'static) -> El {
     let shown = options.get(chosen).cloned().unwrap_or_default();
-    row()
-        .key(key)
+    dent(row().key(key), [4.0; 4], DENT)
         .role("button")
         .label(format!("{label}: {shown}"))
         .focusable(true)
@@ -569,7 +581,6 @@ pub fn popup(skin: &Skin, key: &'static str, label: &str, options: Vec<String>, 
         .pr(22.0)
         .center_y()
         .radius(4.0)
-        .press(Color::BLACK.alpha(0.18))
         .shape_with(|[w, h], _| {
             let mut shape = plate(Shape::new(), [0.0, 0.0, w, h], [4.0; 4]);
             let middle = w - 10.5;
@@ -694,10 +705,10 @@ pub const CHOSEN: u32 = 0x3875d7;
 
 /// One of the pair of small buttons under a list: a plus, then a minus.
 pub fn square(key: &'static str, label: &str, plus: bool) -> El {
-    el().key(key).role("button").label(label.to_owned()).focusable(true).size(23.0, 20.0).press(Color::BLACK.alpha(0.18)).shape_with(move |[w, h], _| {
+    let corners = if plus { [4.0, 0.0, 0.0, 4.0] } else { [0.0, 4.0, 4.0, 0.0] };
+    dent(el().key(key), corners, DENT).role("button").label(label.to_owned()).focusable(true).size(23.0, 20.0).shape_with(move |[w, h], _| {
         let (x, y, ink) = (w / 2.0, h / 2.0, hex(0x333333));
-        let (left, right) = if plus { (4.0, 0.0) } else { (0.0, 4.0) };
-        let shape = plate(Shape::new(), [0.0, 0.0, w, h], [left, right, right, left]).rect([x - 4.0, y - 1.0, 8.0, 2.0], ink);
+        let shape = plate(Shape::new(), [0.0, 0.0, w, h], corners).rect([x - 4.0, y - 1.0, 8.0, 2.0], ink);
         if plus { shape.rect([x - 1.0, y - 4.0, 2.0, 8.0], ink) } else { shape }
     })
 }

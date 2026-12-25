@@ -36,12 +36,20 @@ pub fn graph(ui: &Ui, skin: &Skin, key: &'static str, series: &'static [Series],
     plot(skin, key, lines, bounds, HISTORY, ui.back, fit, stacked)
         .role("img")
         .label(format!("{name} over the last {HISTORY} readings"))
-        .on_pointer_move_local(|ui: &mut Ui, at, _: &mut Tx| ui.rewind(Some(points_back(at.x, at.w, HISTORY))))
-        .on_hover_change(|ui: &mut Ui, inside, _: &mut Tx| {
-            if !inside {
+        .on_pointer_move_local(move |ui: &mut Ui, at, _: &mut Tx| {
+            ui.pointed = Some(series);
+            ui.rewind(Some(points_back(at.x, at.w, HISTORY)));
+        })
+        .on_hover_change(move |ui: &mut Ui, inside, _: &mut Tx| {
+            // The graph the pointer went to hears of it first.
+            if !inside && ui.pointed == Some(series) {
                 ui.rewind(None);
             }
         })
+        // The popover's label hangs from here: a line of no width at the moment on show.
+        .children(ui.back.filter(|_| ui.pointed == Some(series)).map(|back| {
+            el().key("post").absolute_frac(1.0 - back as f32 / (HISTORY - 1) as f32, 0.0).w(0.0).h_full().inert()
+        }))
 }
 
 /// The saved history. Pointing at it picks the minute the page describes.
@@ -276,7 +284,7 @@ pub fn cores(skin: &Skin, cores: &[Core], height: f32) -> El {
                     row()
                         .key("caption")
                         .w_full()
-                        .h(16.0)
+                        .h(if skin.framed() { 13.0 } else { 16.0 })
                         .flex_wrap()
                         .justify_between()
                         .clip_rounded(0.0)

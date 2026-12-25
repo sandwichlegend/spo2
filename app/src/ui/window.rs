@@ -379,6 +379,25 @@ mod tests {
         assert_eq!(left, [Metric::Cpu, Metric::Temperature, Metric::Network, Metric::Power]);
     }
 
+    /// Turning saved history off deletes it, so a click beside the words must not.
+    #[test]
+    fn a_click_past_an_aqua_checkbox_leaves_it() {
+        let config = Config { theme: crate::config::Theme::Aqua, save_history: Some(true), ..Config::default() };
+        let mut ui = Ui::new(config, channel().0, |_| {});
+        ui.receive(crate::sample_frame());
+        ui.go(Page::General);
+        let mut rt = Runtime::new(ui, view, SIZE, Env::new(true, 2.0));
+        settle(&mut rt);
+        let [x, y, w, h] = rt.elements().into_iter().find(|e| e.text.as_deref() == Some("Save history on this Mac")).unwrap().rect;
+        for (x, saves) in [(x + w + 30.0, true), (x + w / 2.0, false)] {
+            rt.pointer_move(x, y + h / 2.0);
+            rt.pointer_down(x, y + h / 2.0);
+            rt.pointer_up(x, y + h / 2.0);
+            settle(&mut rt);
+            assert_eq!(rt.state.config.save_history, Some(saves));
+        }
+    }
+
     #[test]
     fn network_apps_expand_collapse_and_switch_period() {
         use std::sync::Arc;

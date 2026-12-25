@@ -704,8 +704,7 @@ fn classic_apps(ui: &Ui, skin: &Skin, list: &[AppSummary], picker: Option<El>) -
                 .w_full()
                 .h(20.0)
                 .center_y()
-                .press_fill(skin.accent)
-                .press_color(Color::WHITE)
+                .press_group()
                 .on_press(move |ui: &mut Ui, _: &mut Tx| ui.toggle_app(name.clone()))
                 .child(
                     row()
@@ -716,7 +715,7 @@ fn classic_apps(ui: &Ui, skin: &Skin, list: &[AppSummary], picker: Option<El>) -
                         .px(PAD)
                         .center_y()
                         .gap(6.0)
-                        .child(disclosure(open, Color::BLACK))
+                        .child(super::platinum::triangle(open))
                         .child(text(app.name.clone()).key("words").grow(1.0).flex_basis(0.0).min_w(0.0).truncate().font(skin.body()).color(skin.text).a11y_hidden()),
                 )
                 .child(row().key("servers").w(SERVERS).px(PAD).justify_end().child(text(servers_text).key("words").font(skin.small()).color(skin.dim).a11y_hidden()))
@@ -935,7 +934,7 @@ pub fn processes(ui: &Ui, skin: &Skin, s: &Snapshot, most: usize) -> El {
         if !old {
             return cell;
         }
-        cell.fill(if on { hex(0xbbbbbb) } else { hex(0xdddddd) }).press_fill(hex(0x999999)).shape_with(|[w, h], _| {
+        super::platinum::at_once(cell.fill(if on { hex(0xbbbbbb) } else { hex(0xdddddd) }).press_fill(hex(0x878787))).shape_with(|[w, h], _| {
             super::platinum::bevel(rune::Shape::new(), [0.0, 0.0, w - 1.0, h], Color::WHITE, hex(0xaaaaaa)).rect([w - 1.0, 0.0, 1.0, h], Color::BLACK)
         })
     };
