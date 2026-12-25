@@ -1197,210 +1197,79 @@ except FileNotFoundError:
 
     #[test]
     fn fleet_shares_one_ssh_stream_recovers_from_reboot_and_sleep_and_syncs_config() {
-        use std::net::TcpListener;
-        use std::process::Command as Proc;
-
         use crate::config::{Item, Look, Metric};
         use crate::fleet::ServerState;
         use crate::server_list::ServerEntry;
+        use crate::sshd::{self, Sshd};
 
-        let sshd = Path::new("/usr/sbin/sshd");
-        if !sshd.is_file() {
-            return;
-        }
-        let dir = TempDir(PathBuf::from(format!("/tmp/s2f-{}", std::process::id())));
-        std::fs::create_dir_all(&dir.0).unwrap();
-        let client_home = dir.path("h");
-        let remote_home = dir.path("r");
-        let sshd_dir = dir.path("s");
-        let data_dir = client_home.join("Library/Application Support/SpO2");
-        std::fs::create_dir_all(client_home.join(".ssh")).unwrap();
-        std::fs::create_dir_all(remote_home.join(".local/bin")).unwrap();
-        std::fs::create_dir_all(&sshd_dir).unwrap();
-        std::fs::create_dir_all(&data_dir).unwrap();
-        std::fs::set_permissions(client_home.join(".ssh"), std::fs::Permissions::from_mode(0o700)).unwrap();
-
-        let remote_bin = remote_home.join(".local/bin/spo2");
-        let built_engine = Path::new(env!("CARGO_MANIFEST_DIR")).join("../engine/target/debug/spo2");
-        if built_engine.is_file() {
-            std::os::unix::fs::symlink(std::fs::canonicalize(built_engine).unwrap(), &remote_bin).unwrap();
+        let Some(mut server) = Sshd::start("app", "/bin/tcsh") else { return };
+        server.trust(None);
+        let spo2 = server.remote.join(".local/bin/spo2");
+        let built = Path::new(env!("CARGO_MANIFEST_DIR")).join("../engine/target/debug/spo2");
+        if built.is_file() {
+            std::os::unix::fs::symlink(built, spo2).unwrap();
         } else {
-            let fake = "#!/usr/bin/env python3\nimport sys, time\nif '--version' in sys.argv: print('spo2 0.1.0'); sys.exit(0)\nprint('{\"type\":\"hello\",\"protocol\":1,\"version\":\"0.1.0\",\"os\":\"macos\",\"arch\":\"aarch64\"}', flush=True)\nonce = '--once' in sys.argv\nwhile True:\n    print('{\"type\":\"sample\",\"cpu_usage\":42.0,\"cpu_temp\":55.0,\"memory_total\":1000,\"memory_used\":500}', flush=True)\n    if once: break\n    time.sleep(1)\n";
-            std::fs::write(&remote_bin, fake).unwrap();
-            std::fs::set_permissions(&remote_bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+            let hello = r#"{"type":"hello","protocol":1,"version":"0.1.0"}"#;
+            let sample = r#"{"type":"sample","cpu_usage":42.0,"memory_total":1000,"memory_used":500}"#;
+            let script = format!("#!/bin/sh\necho '{hello}'\nwhile echo '{sample}'; do [ \"$2\" = --once ] && exit; sleep 1; done\n");
+            sshd::write(&spo2, &script, 0o755);
         }
 
-        let host_key = sshd_dir.join("host_key");
-        let client_key = client_home.join(".ssh/id_ed25519");
-        for k in [&host_key, &client_key] {
-            assert!(Proc::new("ssh-keygen").args(["-q", "-t", "ed25519", "-N", "", "-f"]).arg(k).status().unwrap().success());
-        }
-        let conn_log = sshd_dir.join("conns.log");
-        let pid_log = sshd_dir.join("pids.log");
-        let force_sh = sshd_dir.join("force.sh");
-        std::fs::write(
-            &force_sh,
-            format!(
-                "#!/bin/sh\necho CONNECT >> {}\necho $$ >> {}\nexport HOME={}\nexport SPO2_NO_APP_FALLBACK=1\nexport PATH=\"$HOME/.local/bin:/usr/bin:/bin\"\nexec /bin/tcsh -c \"$SSH_ORIGINAL_COMMAND\"\n",
-                conn_log.display(),
-                pid_log.display(),
-                remote_home.display()
-            ),
-        )
-        .unwrap();
-        std::fs::set_permissions(&force_sh, std::fs::Permissions::from_mode(0o755)).unwrap();
-
-        let pub_key = std::fs::read_to_string(client_key.with_extension("pub")).unwrap();
-        let auth_keys = sshd_dir.join("authorized_keys");
-        std::fs::write(&auth_keys, format!("command=\"{}\" {}\n", force_sh.display(), pub_key.trim())).unwrap();
-        std::fs::set_permissions(&auth_keys, std::fs::Permissions::from_mode(0o600)).unwrap();
-
-        let port = TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
-        let sshd_cfg = sshd_dir.join("sshd_config");
-        std::fs::write(
-            &sshd_cfg,
-            format!(
-                "Port {port}\nListenAddress 127.0.0.1\nHostKey {}\nAuthorizedKeysFile {}\nPidFile {}\nMaxStartups 100\nPasswordAuthentication no\nKbdInteractiveAuthentication no\nUsePAM no\nStrictModes no\n",
-                host_key.display(),
-                auth_keys.display(),
-                sshd_dir.join("sshd.pid").display()
-            ),
-        )
-        .unwrap();
-
-        let start_sshd = || {
-            let mut cmd = Proc::new(sshd);
-            cmd.arg("-f")
-                .arg(&sshd_cfg)
-                .args(["-D", "-e"])
-                .stdin(Stdio::null())
-                .stdout(Stdio::null())
-                .stderr(Stdio::null());
-            // SAFETY: `setpgid(0, 0)` is async-signal-safe.
-            unsafe {
-                cmd.pre_exec(|| {
-                    libc::setpgid(0, 0);
-                    Ok(())
-                });
-            }
-            let child = cmd.spawn().unwrap();
-            let until = Instant::now() + Duration::from_secs(5);
-            while Instant::now() < until && std::net::TcpStream::connect(("127.0.0.1", port)).is_err() {
-                thread::sleep(Duration::from_millis(25));
-            }
-            child
-        };
-        let kill_sshd = |proc: &mut Child| {
-            unsafe { libc::kill(-(proc.id() as i32), libc::SIGKILL) };
-            if let Ok(text) = std::fs::read_to_string(&pid_log) {
-                for pid in text.lines().filter_map(|l| l.trim().parse::<i32>().ok()) {
-                    unsafe { libc::kill(pid, libc::SIGKILL) };
-                }
-            }
-            proc.wait().ok();
-        };
-        let mut sshd_proc = start_sshd();
-
-        let host_pub = std::fs::read_to_string(host_key.with_extension("pub")).unwrap();
-        let mut hp = host_pub.split_whitespace();
-        let (kt, kd) = (hp.next().unwrap(), hp.next().unwrap());
-        let kh = client_home.join(".ssh/known_hosts");
-        std::fs::write(&kh, format!("[127.0.0.1]:{port} {kt} {kd}\n")).unwrap();
-        std::fs::set_permissions(&kh, std::fs::Permissions::from_mode(0o600)).unwrap();
-        std::fs::write(
-            client_home.join(".ssh/config"),
-            format!(
-                "Host box\n  HostName 127.0.0.1\n  Port {port}\n  IdentityFile {}\n  IdentitiesOnly yes\nHost idle-box\n  HostName 127.0.0.1\n  Port {port}\n  IdentityFile {}\n  IdentitiesOnly yes\n",
-                client_key.display(),
-                client_key.display()
-            ),
-        )
-        .unwrap();
-
-        let sock = data_dir.join("server.sock");
-        let listener = UnixListener::bind(&sock).unwrap();
-        let local_srv = thread::spawn(move || {
-            if let Ok((mut stream, _)) = listener.accept() {
-                stream
-                    .write_all(concat!(
-                        "{\"type\":\"hello\",\"protocol\":1,\"exe\":\"/fake\",\"built\":1}\n",
-                        "{\"type\":\"minutes\",\"minutes\":[]}\n",
-                        "{\"type\":\"record\",\"incidents\":[],\"runs\":[],\"run\":null}\n",
-                        "{\"type\":\"sample\",\"cpu_usage\":15.0,\"memory_total\":100,\"memory_used\":50}\n",
-                    ).as_bytes())
-                    .ok();
-                let mut reader = BufReader::new(stream);
-                let mut line = String::new();
-                while reader.read_line(&mut line).unwrap_or(0) > 0 {
-                    line.clear();
-                }
-            }
-        });
-
-        let cfg_path = data_dir.join("config.json");
+        let data = server.client.join("Library/Application Support/SpO2");
+        std::fs::create_dir_all(&data).unwrap();
+        let path = data.join("config.json");
+        let item = |metric, server: Option<&str>| Item::new(metric, Look::Value, server.map(Into::into));
         let config = Config {
             interval_secs: 1,
             servers: vec![ServerEntry::new("box"), ServerEntry::new("idle-box")],
-            items: vec![
-                Item::new(Metric::Cpu, Look::Value, None),
-                Item::new(Metric::Cpu, Look::Value, Some("box".into())),
-                Item::new(Metric::Memory, Look::Value, Some("box".into())),
-            ],
+            items: vec![item(Metric::Cpu, None), item(Metric::Cpu, Some("box")), item(Metric::Memory, Some("box"))],
             ..Config::default()
         };
-        config.save(&cfg_path).unwrap();
-
+        config.save(&path).unwrap();
         let (commands, inbox) = channel();
-        let (spy, _, _, _) = spy(true);
+        let (spy, ..) = spy(true);
         let (spy, fleets, configs) = spy.with_fleet();
-        let path_clone = cfg_path.clone();
-        let client = thread::spawn(move || run_with(config, path_clone, None, inbox, spy));
+        let file = path.clone();
+        let client = thread::spawn(move || run_with(config, file, None, inbox, spy));
 
-        let wait_for = |rx: &Receiver<Arc<FleetSnapshot>>, pred: &dyn Fn(&FleetSnapshot) -> bool| -> Arc<FleetSnapshot> {
+        let wait_for = |wanted: &dyn Fn(&FleetSnapshot) -> bool| {
             let until = Instant::now() + Duration::from_secs(10);
             loop {
                 let left = until.saturating_duration_since(Instant::now());
-                let snap = rx.recv_timeout(left).expect("fleet snapshot before timeout");
-                if pred(&snap) {
-                    return snap;
+                let fleet = fleets.recv_timeout(left).expect("fleet snapshot before timeout");
+                if wanted(&fleet) {
+                    return fleet;
                 }
             }
         };
+        let live = |name: &'static str| move |fleet: &FleetSnapshot| fleet.online_frame(name).is_some();
 
-        let snap = wait_for(&fleets, &|f| f.online_frame("box").is_some());
-        assert_eq!(snap.servers["idle-box"].state, ServerState::Idle);
-        let connects = std::fs::read_to_string(&conn_log).unwrap_or_default().lines().count();
-        assert_eq!(connects, 1, "expected 1 shared SSH connection for 2 items on box, got {connects}");
-
+        assert_eq!(wait_for(&live("box")).servers["idle-box"].state, ServerState::Idle);
+        let logins = std::fs::read_to_string(server.root.join("logins")).unwrap().lines().count();
+        assert_eq!(logins, 1, "two items on box share one connection");
         commands.send(Command::TestServer("idle-box".into())).unwrap();
-        let _ = wait_for(&fleets, &|f| f.online_frame("idle-box").is_some());
+        wait_for(&live("idle-box"));
 
         commands.send(Command::SystemSleep).unwrap();
-        let _ = wait_for(&fleets, &|f| f.online_frame("box").is_none());
+        wait_for(&|fleet| !live("box")(fleet));
         commands.send(Command::SystemWake).unwrap();
-        let _ = wait_for(&fleets, &|f| f.online_frame("box").is_some());
+        wait_for(&live("box"));
 
-        kill_sshd(&mut sshd_proc);
-        let _ = wait_for(&fleets, &|f| {
-            f.online_frame("box").is_none() && matches!(f.servers["box"].state, ServerState::Down(_))
-        });
-        let mut sshd_proc = start_sshd();
-        let _ = wait_for(&fleets, &|f| f.online_frame("box").is_some());
+        server.stop();
+        wait_for(&|fleet| !live("box")(fleet) && matches!(fleet.servers["box"].state, ServerState::Down(_)));
+        server.process = sshd::serve(&server.root, server.port);
+        wait_for(&live("box"));
 
-        let mut external = Config::load(&cfg_path);
+        let mut external = Config::load(&path);
         external.servers.push(ServerEntry::new("cli-added"));
-        thread::sleep(Duration::from_millis(50));
-        external.save(&cfg_path).unwrap();
+        external.save(&path).unwrap();
         let synced = configs.recv_timeout(Duration::from_secs(5)).expect("external config sync");
         assert!(synced.server("cli-added").is_some());
 
-        assert!(!data_dir.join("history.jsonl").exists());
-        assert!(!data_dir.join("events.json").exists());
-        assert!(!data_dir.join("connections.jsonl").exists());
-
         drop(commands);
         client.join().unwrap();
-        kill_sshd(&mut sshd_proc);
-        local_srv.join().unwrap();
+        for saved in ["history.jsonl", "events.json", "connections.jsonl"] {
+            assert!(!data.join(saved).exists(), "{saved}");
+        }
     }
 }

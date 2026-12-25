@@ -14,6 +14,9 @@ mod recorder;
 mod server_list;
 #[path = "../../engine/src/ssh.rs"]
 mod ssh;
+#[cfg(test)]
+#[path = "../../engine/tests/sshd/mod.rs"]
+mod sshd;
 mod strip;
 mod ui;
 
