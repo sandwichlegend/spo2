@@ -41,7 +41,7 @@ impl ServerState {
     pub fn install_target<'a>(&'a self, update: Option<&'a ssh::System>) -> Option<&'a ssh::System> {
         match self {
             Self::Down(Trouble::MissingSpo2(system) | Trouble::VersionMismatch { system, update_remote: true, .. }) => Some(system),
-            Self::Online => update,
+            Self::Online | Self::Idle => update,
             _ => None,
         }
     }
@@ -109,7 +109,7 @@ struct Server {
     past: VecDeque<Arc<Snapshot>>,
     power_step: Option<String>,
     note: Option<String>,
-    update: Option<ssh::System>,
+    update: Option<(ssh::System, String)>,
 }
 
 /// What it takes to start a connection.
@@ -214,8 +214,8 @@ impl Server {
             state: self.state.clone(),
             frame: (self.state == ServerState::Online).then(frame),
             power_step: self.power_step.clone(),
-            note: self.note.clone(),
-            update: self.update.clone(),
+            note: self.note.clone().or_else(|| self.update.as_ref().map(|(_, note)| note.clone())),
+            update: self.update.as_ref().map(|(system, _)| system.clone()),
         }
     }
 }
@@ -316,7 +316,7 @@ impl Fleet {
 
     pub fn install(&mut self, name: &str, enable_history: bool) {
         let Some(server) = self.servers.get_mut(name) else { return };
-        let Some(system) = server.state.install_target(server.update.as_ref()) else { return };
+        let Some(system) = server.state.install_target(server.update.as_ref().map(|(system, _)| system)) else { return };
         let enable_history = enable_history && system.is_linux();
         let data = self.starter.home.join("Library/Application Support/SpO2");
         let binary = ssh::binary_for(system, self.helper.clone(), &data);
@@ -427,8 +427,8 @@ impl Fleet {
         }
         let greeting = |server: &mut Server, hello: Hello| {
             if hello.is_outdated() {
-                server.note.get_or_insert_with(|| format!("spo2 {} on {name} is older than this app.", hello.version));
-                server.update = Some(hello.system);
+                let note = format!("spo2 {} on {name} is older than this app.", hello.version);
+                server.update = Some((hello.system, note));
             }
             server.power_step = hello.power_step;
         };
@@ -573,14 +573,30 @@ mod tests {
             News::Tested(hello, Some(Box::default()))
         };
         answer(&mut fleet, reading());
+        fleet.tick(Instant::now() + Duration::from_secs(11));
         let live = fleet.servers[BOX].snapshot();
+        assert_eq!(live.state, ServerState::Idle);
         assert!(live.state.install_target(live.update.as_ref()).is_some());
+        assert!(live.note.is_some());
 
         answer(&mut fleet, News::Installed(Err("permission denied".into())));
         assert_eq!(state(&fleet), &ServerState::Connecting);
         answer(&mut fleet, reading());
         assert!(is_live(&fleet));
         assert_eq!(fleet.servers[BOX].note.as_deref(), Some("Update failed: permission denied"));
+    }
+
+    #[test]
+    fn reconnecting_after_an_external_update_clears_the_version_notice() {
+        let (mut fleet, _) = one_server(true);
+        let old = serde_json::from_str(r#"{"protocol":1,"version":"0.0.1"}"#).unwrap();
+        answer(&mut fleet, News::Line(StreamLine::Hello(old)));
+        assert!(fleet.servers[BOX].snapshot().note.is_some());
+        fleet.on_sleep();
+        fleet.on_wake();
+        let current = serde_json::from_str(r#"{"protocol":1}"#).unwrap();
+        answer(&mut fleet, News::Line(StreamLine::Hello(current)));
+        assert!(fleet.servers[BOX].snapshot().note.is_none());
     }
 
     #[test]
