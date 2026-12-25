@@ -333,7 +333,7 @@ fn add(rest: &[String]) -> Result<u8, Failure> {
 /// Copies this version of `spo2` to a server. Returns what that calls itself.
 fn install(home: &Path, name: &str, system: &System) -> Result<String, Failure> {
     let mac = if cfg!(all(target_os = "macos", target_arch = "aarch64")) { own_path().ok() } else { None };
-    let binary = ssh::binary_for(system, mac).map_err(Failure::nothing)?;
+    let binary = ssh::binary_for(system, mac, &crate::machine::data_dir(home)).map_err(Failure::nothing)?;
     let mut ssh = ssh::remote(home, name, &ssh::install_script(binary.len()));
     let mut ssh = ssh.stdin(Stdio::piped()).spawn().map_err(no_ssh)?;
     let sent = ssh.stdin.take().expect("piped").write_all(&binary);

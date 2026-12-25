@@ -141,9 +141,13 @@ fn is_stand_in(home: &Path) -> bool {
     resolved(&real) != resolved(home)
 }
 
+fn program(variable: &str, default: &str) -> Command {
+    let path = std::env::var_os(variable).filter(|v| !v.is_empty());
+    Command::new(path.as_deref().unwrap_or(OsStr::new(default)))
+}
+
 fn ssh(home: &Path) -> Command {
-    let program = std::env::var_os("SPO2_SSH").filter(|v| !v.is_empty());
-    let mut ssh = Command::new(program.as_deref().unwrap_or(OsStr::new("ssh")));
+    let mut ssh = program("SPO2_SSH", "ssh");
     ssh.args(["-T", "-oBatchMode=yes", "-oStrictHostKeyChecking=yes", "-oServerAliveInterval=5", "-oServerAliveCountMax=3"]);
     ssh.arg(format!("-oConnectTimeout={}", crate::CONNECT_SECS));
     if is_stand_in(home) {
@@ -287,7 +291,7 @@ fn host_key(home: &Path, target: &str) -> Result<HostKey, String> {
     let known_hosts = setting("userknownhostsfile").and_then(|files| files.split_whitespace().next());
     let known_hosts = known_hosts.unwrap_or("~/.ssh/known_hosts");
 
-    let scan = Command::new("ssh-keyscan").args(["-T", "5", "-t", "ed25519,ecdsa,rsa", "-p", port, host]).output();
+    let scan = program("SPO2_SSH_KEYSCAN", "ssh-keyscan").args(["-T", "5", "-t", "ed25519,ecdsa,rsa", "-p", port, host]).output();
     let scan = scan.map_err(|e| format!("can't run ssh-keyscan: {e}"))?;
     let mut lines: Vec<String> = String::from_utf8_lossy(&scan.stdout)
         .lines()
@@ -317,23 +321,37 @@ fn host_key(home: &Path, target: &str) -> Result<HostKey, String> {
     Ok(HostKey { fingerprint, lines, known_hosts })
 }
 
-/// The `spo2` to copy to a server. `mac` is where the one for Apple Silicon is, if anywhere.
-pub fn binary_for(system: &System, mac: Option<PathBuf>) -> Result<Vec<u8>, String> {
-    let path = match (system.os.as_str(), system.arch.as_str()) {
-        ("Darwin", "arm64") => mac.ok_or("no Apple Silicon macOS spo2 binary is available here to copy")?,
-        ("Linux", "x86_64") => linux_binary().ok_or(
-            "no x86-64 Linux spo2 binary found locally. Build it with: cargo run --manifest-path bundle/Cargo.toml -- linux",
-        )?,
+/// The `spo2` to copy to a server. `mac` is the one for Macs, and `data` is SpO2's folder.
+pub fn binary_for(system: &System, mac: Option<PathBuf>, data: &Path) -> Result<Vec<u8>, String> {
+    let given = |variable| std::env::var_os(variable).map(PathBuf::from);
+    let mut places = Vec::new();
+    let nowhere = match (&*system.os.to_ascii_lowercase(), &*system.arch.to_ascii_lowercase()) {
+        ("darwin" | "macos", "arm64" | "aarch64") => {
+            places.extend(given("SPO2_MAC_BIN").into_iter().chain(mac));
+            "no Apple Silicon macOS spo2 binary is available here to copy"
+        }
+        ("linux", "x86_64" | "amd64") => {
+            places.extend(given("SPO2_LINUX_BIN"));
+            let exe = std::env::current_exe().and_then(fs::canonicalize).unwrap_or_default();
+            for (i, folder) in exe.ancestors().skip(1).take(5).enumerate() {
+                if i == 0 {
+                    places.extend(["", "../Resources", "../Helpers"].map(|near| folder.join(near).join("spo2-linux-x86_64")));
+                }
+                places.push(folder.join("dist/spo2-linux-x86_64"));
+                places.push(folder.join("target/x86_64-unknown-linux-musl/release/spo2"));
+                places.push(folder.join("engine/target/x86_64-unknown-linux-musl/release/spo2"));
+            }
+            if let Some(dir) = mac.as_deref().and_then(Path::parent) {
+                places.push(dir.join("spo2-linux-x86_64"));
+                places.push(dir.join("../Resources/spo2-linux-x86_64"));
+            }
+            places.push(data.join("spo2-linux-x86_64"));
+            "no x86-64 Linux spo2 binary found locally. Build it with: cargo run --manifest-path bundle/Cargo.toml -- linux"
+        }
         _ => return Err(format!("this server runs {system}; v1 supports Apple Silicon Macs and x86-64 Linux")),
     };
+    let path = places.into_iter().find(|path| path.is_file()).ok_or(nowhere)?;
     fs::read(&path).map_err(|e| format!("can't read {}: {e}", path.display()))
-}
-
-/// Beside this program, in the app it is part of, or where `bundle` builds it.
-fn linux_binary() -> Option<PathBuf> {
-    let own = std::env::current_exe().and_then(fs::canonicalize).ok()?;
-    let mut places = own.ancestors().skip(1).take(6).flat_map(|dir| ["", "Resources", "dist"].map(|sub| dir.join(sub)));
-    places.find_map(|dir| Some(dir.join("spo2-linux-x86_64")).filter(|file| file.is_file()))
 }
 
 /// Without what ssh prints on connections that work.

@@ -308,7 +308,8 @@ impl Fleet {
             return;
         };
         let enable_history = enable_history && system.is_linux();
-        let binary = ssh::binary_for(system, self.helper.clone().filter(|helper| helper.is_file()));
+        let data = self.starter.home.join("Library/Application Support/SpO2");
+        let binary = ssh::binary_for(system, self.helper.clone(), &data);
         server.note = None;
         self.changed = true;
         let binary = match binary {
