@@ -205,6 +205,14 @@ fn missing_spo2_requires_yes_and_copies_binary_over_ssh() {
     assert!(err.contains("isn't installed on box"), "stderr: {err}");
     assert!(!fx.remote.join(".local/bin/spo2").exists());
 
+    let bin = fx.remote.join(".local/bin");
+    fs::remove_dir(&bin).unwrap();
+    fs::write(&bin, "occupied").unwrap();
+    let (code, out) = fx.run_cli_pty(&["servers", "add", "box"], "y");
+    assert_eq!(code, 1, "pty out: {out}");
+    assert!(out.contains("couldn't install spo2 on box"), "pty out: {out}");
+    fs::remove_file(bin).unwrap();
+
     let (code, out) = fx.run_cli_pty(&["servers", "add", "box"], "y");
     assert_eq!(code, 0, "pty out: {out}");
     assert!(out.contains("Installed spo2") && out.contains("Added box"), "pty out: {out}");

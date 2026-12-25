@@ -74,7 +74,7 @@ pub fn say_json(value: &impl Serialize) { say(serde_json::to_string_pretty(value
 /// Runs the command in `args` and returns its exit code.
 pub fn command(args: &[String]) -> u8 {
     let (command, rest) = args.split_first().map_or(("help", args), |(c, rest)| (c.as_str(), rest));
-    if command != "run" && command != "stream" {
+    if !matches!(command, "run" | "stream" | "servers") {
         // Ends quietly when the reader has seen enough, as with `| head`.
         // SAFETY: restores the default for a signal nothing here handles.
         unsafe { libc::signal(libc::SIGPIPE, libc::SIG_DFL) };

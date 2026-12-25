@@ -337,13 +337,13 @@ fn install(home: &Path, name: &str, system: &System) -> Result<String, Failure> 
     let mut ssh = ssh::remote(home, name, &ssh::install_script(binary.len()));
     let mut ssh = ssh.stdin(Stdio::piped()).spawn().map_err(no_ssh)?;
     let sent = ssh.stdin.take().expect("piped").write_all(&binary);
-    sent.map_err(|e| Failure::nothing(format!("can't send spo2 to {name}: {e}")))?;
     let out = ssh.wait_with_output();
     let out = out.map_err(|e| Failure::nothing(format!("installing spo2 on {name} failed: {e}")))?;
     if !out.status.success() {
         let why = short_reason(&lossy(&out.stderr), "remote install failed");
         return Err(Failure::nothing(format!("couldn't install spo2 on {name}: {why}")));
     }
+    sent.map_err(|e| Failure::nothing(format!("can't send spo2 to {name}: {e}")))?;
     Ok(lossy(&out.stdout).trim().to_owned())
 }
 
