@@ -8,7 +8,7 @@ Everything lives in one folder: `~/Library/Application Support/SpO2` on macOS, `
 
 | File | Only writer | Notes |
 | --- | --- | --- |
-| `config.json` | the app, or `spo2 history on` and `off` on Linux | The server reads `interval_secs`, `save_history` and `history_hours`, and ignores the rest. |
+| `config.json` | the app, `spo2 servers add` and `remove`, or `spo2 history on` and `off` on Linux | The server reads `interval_secs`, `save_history` and `history_hours`, and ignores the rest. The app and CLI share `servers` here, so both lock `config.lock` while they read, change and write it. No remote server's readings are saved on a client. |
 | `history.jsonl`, `events.json` | the server | Mode 0600. Commands read them. |
 | `connections.jsonl` | the server | Mode 0600. See [Connections](#connections). |
 | `server.sock` | the server | Mode 0600. |
@@ -99,6 +99,43 @@ A row of `connections` adds up what one app exchanged with one server in one hou
 - Rows are sorted by `at`, then `app`, `remote`, `port` and `protocol`.
 
 They are kept for `history_hours`, and at most 50,000 rows, dropping whole hours from the oldest. With `save_history` on, every five minutes and on a clean exit the server appends to `connections.jsonl` what each row gained since the last time. Rows with the same `at`, `app`, `remote`, `port` and `protocol` are therefore parts of one: a reader adds up `count`, `down` and `up`, and takes the earliest `first` and latest `last`. The server writes the file afresh, with whole rows and without what is too old, when it starts and once an hour. `forget` deletes it.
+
+## Streaming over SSH
+
+A client reaches another server by running the system's `ssh` with `BatchMode=yes` and `StrictHostKeyChecking=yes` (keys and SSH agents only, never passwords). See [ADR-0001](adr/0001-ssh-is-the-only-connection.md).
+
+`spo2 stream [--interval SECS] [--once]` samples the server directly without requiring `spo2 serve` or root and writes one JSON line per message to stdout:
+
+1. `{"type":"hello","protocol":1,"version":"0.1.0","os":"linux","arch":"x86_64"}` (plus `"power_step"` on Linux when processor power readings need the optional one-time `sudo` udev rule).
+2. `{"type":"sample", ...}` with the same `Snapshot` fields as `server.sock`, after a 500 ms priming delay and then every `interval` seconds (clamped to 1..=60).
+
+`spo2 stream` exits with 0 when stdout closes or on `SIGTERM`, `SIGINT`, or `SIGHUP`. If a server and client speak different `protocol` or JSON `schema` versions, the client stops with an error stating which side to update.
+
+The app keeps one `ssh` connection per server that has menu bar items and shares it across all of that server's items. Servers without menu bar items connect only when tested. If a login is declined or times out, automatic reconnect stops until the user clicks **Reconnect**. On sleep, network drop, server reboot, or a stalled stream, live samples clear immediately so no old reading appears as live.
+
+Installing `spo2` on a server, with history if asked, uses one `ssh` connection. The app stops it after two minutes, or when the server is tested or removed or the app quits. A copy that is cut off, from the app or the CLI, leaves the `spo2` already there in place.
+
+## Running over SSH
+
+`spo2 run --on NAME` starts `spo2 run --stdio-v1 --report-tag TAG [...] -- COMMAND` on the server. The private `--stdio-v1` flag lets older servers reject an incompatible client before starting the command.
+
+The client sends three kinds of frames over SSH stdin.
+
+| Bytes | Meaning |
+| --- | --- |
+| `.` | Heartbeat, sent immediately and every 5 seconds |
+| `+`, a two-byte big-endian length, then the payload | Input shared by all runs of the command |
+| `-` | End of command input. Heartbeats continue. |
+
+After writing a payload to the command's input pipe, the server acknowledges it with `TAG+` and a newline on stderr. The client allows up to 32 unacknowledged payloads, about 2 MB. At that limit it pauses input but keeps sending heartbeats. This lets the server detect a lost connection even when the command stops reading.
+
+The server writes each acknowledgment in one operation. It can follow a partial line of command output. The client strips only the acknowledgment and its newline.
+
+If the SSH connection closes or no frame arrives for 30 seconds, the server stops the command and its children and cancels any remaining runs.
+
+After the last run, the server writes `TAG:` followed by the JSON report to stderr. The client uses the report to distinguish a command that exited with status 255 from an SSH failure.
+
+Background processes that keep SSH output open get 2 seconds to finish. The server then sends SIGTERM and, after another 2 seconds, SIGKILL. Processes that redirected both output streams can continue.
 
 ## What Linux reads differently
 

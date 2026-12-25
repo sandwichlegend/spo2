@@ -1,14 +1,18 @@
 //! Made-up readings for pictures of the app.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use super::{Core, Interface, Snapshot, Task, Temp, known};
+use crate::config::{Item, Look, Metric};
 use crate::connections::Connection;
+use crate::fleet::{FleetSnapshot, ServerSnapshot, ServerState};
 use crate::frame::{Frame, HISTORY};
 use crate::history::{AppRate, Minute, minute_of};
 use crate::recorder::{Incident, Record, Run, Trouble};
+use crate::server_list::{Marker, MarkerColor, MarkerIcon, ServerEntry};
+use crate::ssh;
 
 pub fn frame() -> Arc<Frame> {
     let base = Snapshot {
@@ -266,4 +270,37 @@ fn at(base: &Snapshot, t: f32) -> Snapshot {
     s.top_disk = disk.into_iter().map(|(name, _, _)| task(name)).collect();
     s.top_network = network.into_iter().map(|(name, _, _)| task(name)).collect();
     s
+}
+
+/// Two made-up servers that answer, and one that doesn't.
+pub fn apply_fleet(ui: &mut crate::ui::Ui) {
+    let server = |name: &str, label: &str, icon, color| {
+        let marker = Marker { label: label.into(), icon, color: Some(color) };
+        ServerEntry { marker, ..ServerEntry::new(name) }
+    };
+    let mut config = ui.config.clone();
+    config.servers = vec![
+        server("prod-linux", "prod", MarkerIcon::Server, MarkerColor::Orange),
+        server("mac-mini", "mini", MarkerIcon::Desktop, MarkerColor::Blue),
+        server("staging", "stg", MarkerIcon::Cloud, MarkerColor::Purple),
+    ];
+    config.items.extend([
+        Item::new(Metric::Cpu, Look::Value, Some("prod-linux".into())),
+        Item::new(Metric::Memory, Look::Stacked, Some("prod-linux".into())),
+        Item::new(Metric::Temperature, Look::Value, Some("staging".into())),
+    ]);
+    ui.configure(config);
+
+    let online = |cpu_usage, cpu_temp, [used, total]: [u64; 2]| {
+        let now = Snapshot { cpu_usage, cpu_temp, memory_used: used << 30, memory_total: total << 30, ..Snapshot::default() };
+        let frame = Frame::new(VecDeque::from([Arc::new(now)]), Record::default(), Arc::default(), None);
+        ServerSnapshot { state: ServerState::Online, frame: Some(Arc::new(frame)), ..ServerSnapshot::default() }
+    };
+    let refused = ServerState::Down(ssh::Trouble::Unreachable("Connection refused".into()));
+    let servers = BTreeMap::from([
+        ("prod-linux".into(), online(64.0, 71.0, [41, 64])),
+        ("mac-mini".into(), online(14.0, 44.0, [11, 24])),
+        ("staging".into(), ServerSnapshot { state: refused, ..ServerSnapshot::default() }),
+    ]);
+    ui.receive_fleet(Arc::new(FleetSnapshot { servers, suggestions: vec!["gpu-box".into(), "nas".into()] }));
 }

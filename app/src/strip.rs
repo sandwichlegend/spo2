@@ -1,13 +1,23 @@
-//! Draws the menu bar's components as one template image, which macOS tints to suit the bar.
+//! Draws the menu bar's components as one image. It has the ink of the bar, but for the markers of
+//! servers that have a color.
 
-use crate::config::{Config, Item, Look, Metric, Theme};
+use std::ops::Range;
+
+use crate::config::{Config, Item, Look, MarkerShow, Metric, Theme};
 use crate::engine::{Core, Snapshot, known};
+use crate::fleet::FleetSnapshot;
 use crate::frame::{Frame, Series, rate, scale};
-use crate::mac::{Face, Font};
+use crate::mac::{self, Face, Font};
+use crate::server_list::{Marker, MarkerColor, MarkerIcon};
 
 pub const HEIGHT: f32 = 22.0;
 const SCALE: f32 = 2.0;
 const GAP: f32 = 9.0;
+const GROUP_GAP: f32 = 12.0;
+const MARKER_GAP: f32 = 5.0;
+const MARKER_ICON: f32 = 13.0;
+/// How much of a server's marker and dashes shows while it is offline.
+const OFFLINE: f32 = 0.45;
 const TOP: f32 = 4.0;
 const BOTTOM: f32 = 18.0;
 const GRAPH_WIDTH: f32 = 34.0;
@@ -21,6 +31,8 @@ const TRACK: f32 = 0.25;
 pub struct Strip {
     pub width: usize,
     pub coverage: Vec<u8>,
+    /// The columns of markers that have their own color.
+    colors: Vec<(Range<usize>, MarkerColor)>,
 }
 
 impl Strip {
@@ -28,9 +40,25 @@ impl Strip {
 
     pub fn pixels(&self) -> (u32, u32) { (self.width as u32, (HEIGHT * SCALE) as u32) }
 
+    pub fn has_color(&self) -> bool { !self.colors.is_empty() }
+
     pub fn rgba(&self, ink: [u8; 3]) -> Vec<u8> {
-        self.coverage.iter().flat_map(|&a| [ink[0], ink[1], ink[2], a]).collect()
+        let pixel = |(at, &a): (usize, &u8)| {
+            let color = self.colors.iter().find(|(columns, _)| columns.contains(&(at % self.width)));
+            let [r, g, b] = color.map_or(ink, |(_, color)| color.rgb());
+            [r, g, b, a]
+        };
+        self.coverage.iter().enumerate().flat_map(pixel).collect()
     }
+}
+
+/// Items behind one marker.
+struct Group<'a> {
+    marker: Marker,
+    show: MarkerShow,
+    /// `None` while their server is offline.
+    frame: Option<&'a Frame>,
+    items: Vec<&'a Item>,
 }
 
 /// Paints into a strip, or only measures when there is no buffer yet.
@@ -38,57 +66,133 @@ struct Pen<'a> {
     strip: Option<&'a mut Strip>,
     x: f32,
     theme: Theme,
+    opacity: f32,
 }
 
-pub fn render(config: &Config, frame: &Frame) -> Strip {
-    let theme = config.theme;
-    let mut items: Vec<Item> = config.items.iter().copied().filter(|i| i.metric.present(frame.now()) && (!i.quiet || frame.matters(i.metric))).collect();
+pub fn render(config: &Config, mac: &Frame, fleet: &FleetSnapshot) -> Strip {
+    let visible = config.items.iter().enumerate().filter(|(_, item)| match fleet.frame_for(item, Some(mac)) {
+        Some(frame) => item.metric.present(frame.now()) && (!item.quiet || frame.matters(item.metric)),
+        None => !item.quiet || !config.server_of(item).is_some_and(|s| s.hide_when_offline),
+    });
+    let mut groups = group_items(config, visible);
+    let fallback = [Item::new(Metric::Cpu, Look::Bar, None)];
+    let mut items = &config.items[..];
     // An empty status item has no width, so nothing could be clicked to get the app back.
-    if items.is_empty() {
-        items.push(Item { metric: Metric::Cpu, look: Look::Bar, quiet: false });
+    if groups.is_empty() {
+        (groups, items) = (vec![vec![0]], &fallback);
     }
-    let mut measure = Pen { strip: None, x: 0.0, theme };
-    measure.items(&items, frame);
-    let width = (measure.x * SCALE).ceil() as usize;
-    let mut strip = Strip { width, coverage: vec![0; width * (HEIGHT * SCALE) as usize] };
-    Pen { strip: Some(&mut strip), x: 0.0, theme }.items(&items, frame);
+    let groups = groups.iter().map(|group| made(config, group.iter().map(|&at| &items[at]).collect(), mac, fleet));
+    draw(config.theme, &groups.collect::<Vec<_>>())
+}
+
+/// One item by itself, for the Menu Bar page.
+pub fn render_item(config: &Config, item: &Item, mac: &Frame, fleet: &FleetSnapshot) -> Strip {
+    draw(config.theme, &[made(config, vec![item], mac, fleet)])
+}
+
+/// Puts each server's items together, where its first one is, and splits them where the marker they
+/// choose changes. Takes and gives positions in `config.items`.
+pub fn group_items<'a>(config: &Config, items: impl IntoIterator<Item = (usize, &'a Item)>) -> Vec<Vec<usize>> {
+    let mut groups: Vec<(&Option<String>, MarkerShow, Vec<usize>)> = Vec::new();
+    for (at, item) in items {
+        let mut show = item.marker;
+        // Color only shows on a part that is there, for a server that has one.
+        show.color &= (show.icon || show.label) && config.server_of(item).is_some_and(|s| s.marker.color.is_some());
+        let last = groups.iter().rposition(|g| *g.0 == item.server);
+        match last {
+            Some(last) if groups[last].1 == show => groups[last].2.push(at),
+            _ => groups.insert(last.map_or(groups.len(), |last| last + 1), (&item.server, show, vec![at])),
+        }
+    }
+    groups.into_iter().map(|g| g.2).collect()
+}
+
+fn made<'a>(config: &Config, items: Vec<&'a Item>, mac: &'a Frame, fleet: &'a FleetSnapshot) -> Group<'a> {
+    let marker = config.server_of(items[0]).map(|s| s.marker.clone()).unwrap_or_else(|| {
+        let icon = if mac.now().battery_present != 0 { MarkerIcon::Laptop } else { MarkerIcon::Desktop };
+        Marker { label: "Mac".to_owned(), icon, color: None }
+    });
+    Group { marker, show: items[0].marker, frame: fleet.frame_for(items[0], Some(mac)), items }
+}
+
+fn draw(theme: Theme, groups: &[Group]) -> Strip {
+    let mut measure = Pen { strip: None, x: 0.0, theme, opacity: 1.0 };
+    measure.groups(groups);
+    let width = (measure.x * SCALE).ceil().max(2.0) as usize;
+    let mut strip = Strip { width, coverage: vec![0; width * (HEIGHT * SCALE) as usize], colors: Vec::new() };
+    Pen { strip: Some(&mut strip), x: 0.0, theme, opacity: 1.0 }.groups(groups);
     strip
 }
 
 impl Pen<'_> {
-    fn items(&mut self, items: &[Item], frame: &Frame) {
-        for (i, item) in items.iter().enumerate() {
+    fn groups(&mut self, groups: &[Group]) {
+        for (i, group) in groups.iter().enumerate() {
             if i > 0 {
-                self.x += GAP;
+                self.x += GROUP_GAP;
             }
-            self.item(*item, frame);
+            self.opacity = if group.frame.is_some() { 1.0 } else { OFFLINE };
+            if group.show.icon || group.show.label {
+                self.marker(&group.marker, group.show);
+            }
+            for (i, item) in group.items.iter().enumerate() {
+                if i > 0 {
+                    self.x += GAP;
+                }
+                // Shapes start on a whole pixel, or their edges blur.
+                self.x = (self.x * SCALE).ceil() / SCALE;
+                match group.frame {
+                    Some(frame) => self.item(item, frame),
+                    None => self.offline(item),
+                }
+            }
         }
     }
 
-    fn item(&mut self, Item { metric, look, .. }: Item, frame: &Frame) {
-        // Shapes start on a whole pixel, or their edges blur.
-        self.x = (self.x * SCALE).ceil() / SCALE;
+    fn marker(&mut self, marker: &Marker, show: MarkerShow) {
+        let start = (self.x * SCALE).ceil() as usize;
+        self.x = start as f32 / SCALE;
+        let color = marker.color.filter(|_| show.color);
+        if show.icon {
+            if let Some(strip) = &mut self.strip {
+                let side = (MARKER_ICON * SCALE) as usize;
+                let first = ((HEIGHT - MARKER_ICON) / 2.0 * SCALE) as usize * strip.width + start;
+                let picture = mac::symbol(marker.icon.symbol(), 10.5, [side; 2], SCALE);
+                for (at, [.., alpha]) in picture.as_chunks::<4>().0.iter().enumerate() {
+                    let pixel = first + at / side * strip.width + at % side;
+                    strip.coverage[pixel] = (f32::from(*alpha) * self.opacity).round() as u8;
+                }
+            }
+            self.x += MARKER_ICON + if show.label { 2.5 } else { 0.0 };
+        }
+        if show.label {
+            self.text(self.font(10.5, true), 14.8, &marker.label, if color.is_some() { 1.0 } else { 0.9 });
+        }
+        self.x += MARKER_GAP;
+        if let (Some(strip), Some(color)) = (&mut self.strip, color) {
+            strip.colors.push((start..(self.x * SCALE) as usize, color));
+        }
+    }
+
+    /// Dashes, so that a server that is offline never shows an old reading or a zero.
+    fn offline(&mut self, item: &Item) {
+        match item.look {
+            Look::Value => self.value("–", "–"),
+            Look::Labelled => self.labelled(item.metric, "–", "–"),
+            Look::Stacked => self.stacked(item.metric, self.font(10.5, true), "–", "–", 0.0),
+            _ => self.stacked(item.metric, self.font(11.0, false), "–", "–", 18.0),
+        }
+    }
+
+    fn item(&mut self, &Item { metric, look, .. }: &Item, frame: &Frame) {
         let s = frame.now();
         let (value, widest) = metric.value(s);
         match look {
             Look::Value => self.value(&value, widest),
-            Look::Labelled => {
-                let caption = self.caption(metric);
-                self.text(self.font(12.0, false), 15.2, &caption, 0.6);
-                self.x += 4.0;
-                self.value(&value, widest);
-            }
+            Look::Labelled => self.labelled(metric, &value, widest),
             Look::Stacked => match metric {
                 Metric::Network => self.pair(["↑", "↓"], [s.net_up, s.net_down]),
                 Metric::Disk => self.pair(["R", "W"], [s.disk_read, s.disk_write]),
-                _ => {
-                    let (small, large) = (self.font(7.5, true), self.font(10.5, true));
-                    let caption = self.caption(metric);
-                    let width = small.width(&caption).max(large.width(widest));
-                    self.centred(small, 8.6, &caption, 0.6, width);
-                    self.centred(large, 18.4, &value, 1.0, width);
-                    self.x += width;
-                }
+                _ => self.stacked(metric, self.font(10.5, true), &value, widest, 0.0),
             },
             Look::Bar => {
                 let small = self.font(7.5, true);
@@ -167,6 +271,21 @@ impl Pen<'_> {
         self.x += width;
     }
 
+    fn labelled(&mut self, metric: Metric, value: &str, widest: &str) {
+        self.text(self.font(12.0, false), 15.2, &self.caption(metric), 0.6);
+        self.x += 4.0;
+        self.value(value, widest);
+    }
+
+    /// The caption over the value, at least `room` wide.
+    fn stacked(&mut self, metric: Metric, font: Font, value: &str, widest: &str, room: f32) {
+        let (small, caption) = (self.font(7.5, true), self.caption(metric));
+        let width = small.width(&caption).max(font.width(widest)).max(room);
+        self.centred(small, 8.6, &caption, 0.6, width);
+        self.centred(font, 18.4, value, 1.0, width);
+        self.x += width;
+    }
+
     fn pair(&mut self, marks: [&str; 2], rates: [f32; 2]) {
         let font = self.font(9.0, false);
         let mark = font.width(marks[0]).max(font.width(marks[1])) + 3.0;
@@ -185,7 +304,7 @@ impl Pen<'_> {
 
     fn draw(&mut self, font: Font, x: f32, baseline: f32, text: &str, opacity: f32) {
         if let Some(strip) = &mut self.strip {
-            font.draw(&mut strip.coverage, strip.width, SCALE, [x, baseline], text, opacity);
+            font.draw(&mut strip.coverage, strip.width, SCALE, [x, baseline], text, opacity * self.opacity);
         }
     }
 
@@ -308,5 +427,72 @@ impl Pen<'_> {
                 *pixel = (*pixel).max((cover * 255.0).round() as u8);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::{BTreeMap, VecDeque};
+    use std::sync::Arc;
+
+    use super::*;
+    use crate::fleet::{ServerSnapshot, ServerState};
+    use crate::recorder::Record;
+    use crate::server_list::ServerEntry;
+
+    fn frame() -> Arc<Frame> {
+        let now = Snapshot { cpu_usage: 45.0, memory_total: 100, memory_used: 50, ..Snapshot::default() };
+        Arc::new(Frame::new(VecDeque::from([Arc::new(now)]), Record::default(), Arc::default(), None))
+    }
+
+    /// Two readings of the server `prod`, and between them one of this Mac.
+    fn config() -> Config {
+        let prod = |metric| Item::new(metric, Look::Value, Some("prod".into()));
+        Config {
+            servers: vec![ServerEntry::new("prod")],
+            items: vec![prod(Metric::Cpu), Item::new(Metric::Cpu, Look::Value, None), prod(Metric::Memory)],
+            ..Config::default()
+        }
+    }
+
+    #[test]
+    fn a_colored_marker_keeps_its_color_and_readings_follow_the_menu_bars_ink() {
+        let mut config = config();
+        config.servers[0].marker.color = Some(MarkerColor::Orange);
+        let online = ServerSnapshot { state: ServerState::Online, frame: Some(frame()), ..ServerSnapshot::default() };
+        let fleet = FleetSnapshot { servers: BTreeMap::from([("prod".into(), online)]), ..FleetSnapshot::default() };
+        let strip = render(&config, &frame(), &fleet);
+        assert!(strip.has_color());
+        for ink in [[255; 3], [0; 3]] {
+            let pixels = strip.rgba(ink);
+            let shows = |rgb: [u8; 3]| pixels.as_chunks::<4>().0.iter().any(|px| px[3] > 0 && px[..3] == rgb);
+            assert!(shows(MarkerColor::Orange.rgb()) && shows(ink));
+        }
+    }
+
+    #[test]
+    fn a_quiet_item_of_an_offline_server_shows_unless_the_server_hides_it() {
+        let mut config = config();
+        config.items[0].quiet = true;
+        let mut width = |hide| {
+            config.servers[0].hide_when_offline = hide;
+            render(&config, &frame(), &FleetSnapshot::default()).width
+        };
+        assert!(width(false) > width(true));
+    }
+
+    #[test]
+    fn server_items_share_a_marker_until_one_chooses_another() {
+        let mut config = config();
+        let mut width = |second: MarkerShow| {
+            config.items[2].marker = second;
+            render(&config, &frame(), &FleetSnapshot::default()).width
+        };
+        let none = MarkerShow::default();
+        let shared = width(MarkerShow::ALL);
+        let [bare, icon, label] = [none, MarkerShow { icon: true, ..none }, MarkerShow { label: true, ..none }].map(&mut width);
+        assert!(shared < bare && bare < icon && bare < label && icon != label, "{shared} {bare} {icon} {label}");
+        // The server has no color, so choosing one doesn't call for a second marker.
+        assert_eq!(width(MarkerShow { color: false, ..MarkerShow::ALL }), shared);
     }
 }

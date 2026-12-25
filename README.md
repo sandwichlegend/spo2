@@ -1,8 +1,21 @@
 # SpO2
 
-An open-source system monitor for the Mac menu bar and desktop. It shows CPU per core, GPU, memory, clocks, temperatures, power, fans, network, disk, battery and the busiest processes.
+An open-source system monitor for the Mac with menu bar and desktop apps. Built in Rust with [Rune](https://github.com/anomalyco/rune) UI components.
 
-You build your own menu bar item. Choose components, drag them into order and pick a look for each one. There are four themes. macOS is a Mac app of today, light or dark. Bondi is translucent, in the colors of the first iMacs. Aqua is Mac OS X 10.4 Tiger. Classic is Mac OS 8.
+## Key features
+
+- Customize your menu bar layout and choose from four themes.
+- Save activity history to investigate slowdowns and spot patterns over time.
+- Use the [CLI](#command-line-and-coding-agents) to check live readings and review saved history.
+- Monitor Macs and [Linux machines](#on-linux) from one menu bar. Use the CLI to check live readings across your fleet and review each machine's history.
+
+The app requires a Mac with Apple silicon. Testing so far covers one M6 desktop running macOS 27.3. The [command line](#command-line-and-coding-agents) also runs on [x86-64 Linux](#on-linux).
+
+[Install SpO2](#install) · [Build from source](#build) · [Use the app](#use)
+
+## Themes
+
+**macOS** supports light and dark mode. **Classic** takes its look from Mac OS 8 and **Aqua** from Mac OS X 10.4 Tiger. **Bondi** uses the translucent colors of the first iMacs.
 
 | macOS | Classic |
 | --- | --- |
@@ -16,13 +29,13 @@ You build your own menu bar item. Choose components, drag them into order and pi
 | --- | --- |
 | ![The menu bar popover](docs/popover.png) | ![The Network page with an app's servers open](docs/network.png) |
 
-The app drew these from sample data, except Bondi, which is a photograph of it in a virtual machine. A virtual machine has no GPU or sensor readings.
-
-The app needs an Apple Silicon Mac. It is tested on one machine, an M6 desktop with macOS 27.3. The [command line](#on-linux) also runs on Linux.
+SpO2 drew these screenshots from sample data, except for Bondi. The Bondi photo shows SpO2 in a virtual machine without GPU or sensor readings.
 
 ## Install
 
-Download the signed app with the [GitHub CLI](https://cli.github.com) and unzip it into `/Applications`:
+Download [SpO2.zip from the latest release](https://github.com/sandwichlegend/spo2/releases/latest/download/SpO2.zip), unzip it, and move **SpO2** to **Applications**.
+
+You can also install and open the signed app with the [GitHub CLI](https://cli.github.com).
 
 ```sh
 gh release download --repo sandwichlegend/spo2 --pattern SpO2.zip
@@ -30,127 +43,191 @@ ditto -x -k SpO2.zip /Applications
 open /Applications/SpO2.app
 ```
 
-Or build from source below.
-
 ## Build
 
-You need Xcode's command line tools and [Rust](https://rustup.rs).
+Install Xcode's command line tools and [Rust](https://rustup.rs). Run these commands from the repository root.
 
 ```sh
 cargo run --manifest-path bundle/Cargo.toml -- mac --install
 open /Applications/SpO2.app
 ```
 
-Run the first line again to update. Without `--install`, the app stays in `dist/`.
+To include the Linux helper for remote setup, follow the [Linux build instructions](#on-linux) before building the Mac app.
 
-`bundle/` builds the app and the `spo2` program, draws the icon, puts `spo2` at `Contents/Helpers/spo2` inside the bundle, and signs both. The default build is signed for your own Mac only. To build a signed and notarized app for other Macs, use [Release](#release).
+Rerun the Mac build command to update. Without `--install`, the app stays in `dist/`.
+
+The build draws the icon, places the `spo2` helper in `Contents/Helpers/`, and signs both the helper and the app for your Mac. To distribute the app to other Macs, follow the [release instructions](#release).
 
 ## Use
 
-- Click the menu bar item for the popover. Right-click it for the menu.
-- Open the window from either one, or by opening the app again.
-- Point at a graph to take every reading back to that moment, including the process list.
-- Press **Measure** before a build or an export, and stop when it ends. The **Recorder** tab adds up its time, CPU, heat and energy, and compares two runs.
-- The Recorder also logs high CPU, heat and short memory that last ten seconds or more. It graphs the last 24 hours too, or another length you choose in **General**.
-- Switch on **Notify me of trouble** in **General** to get a notification when one of those starts.
-- The **Network** page lists each interface with its addresses, and it and the **Disk** page rank processes by their traffic.
-- **Apps** on the **Network** page shows what each app sent and received, and the servers it spoke to, also while SpO2 was closed if history is on. Servers are addresses, not names. One an app spoke to for less than two seconds may show as Other traffic. Macs only.
-- SpO2 asks on first launch whether to save history. The switch is in **General**. With history on, the server keeps recording after the app quits and starts at login. Turning history off deletes the files.
-- Set a menu bar component to stay hidden until its reading matters.
-- Change the menu bar in the window's **Menu bar** tab. The previews are drawn by the same code as the real thing.
+Click the menu bar item to open the popover. Right-click for the menu. You can open the main window from either one or by launching SpO2 again.
 
-Settings are kept in `~/Library/Application Support/SpO2/config.json`. SpO2 reads that file at launch.
+SpO2 tracks CPU use per core, GPU use, memory, clock speeds, temperatures, power, fan speeds, network and disk activity, and battery status.
 
-Saved history sits next to it, readable only by you. Nothing is sent anywhere.
+In **Menu bar**, drag components into order and preview each style. Choose a Mac or Linux machine for each component. SpO2 groups readings from the same machine behind a marker. You can choose which parts of the marker to show and give it a color.
 
-- `history.jsonl` has one line per minute for as long as you keep history: averages for each reading, the CPU's peak and the busiest process. Percentages are 0 to 100, temperatures are Celsius, and traffic is bytes per second. `at` is seconds since 1970.
-- `events.json` has the latest 30 runs and incidents.
-- `connections.jsonl` has the servers each app connected to, by the hour: addresses, ports, times and bytes.
+Quiet components stay hidden until a reading crosses a threshold. When a server goes offline, its readings dim and show a dash. Quiet components also appear unless you enable **Hide quiet menu bar items when offline** for that server.
 
-To keep a length of history that **General** doesn't offer, set `history_hours` in `config.json` to anything from 1 to 720 and reopen SpO2.
+### Monitor other computers
+
+Open **Servers** to add, test, and remove Macs and Linux servers over SSH. SpO2 suggests aliases from `~/.ssh/config` without adding any automatically, and shares the server list with the CLI in `config.json`.
+
+- Each server has a marker with a label, an icon, and an optional color.
+- SpO2 runs the system `ssh` with keys and agents only, never passwords. On first contact, it displays the server's host key fingerprint and asks whether to trust it.
+- If `spo2` is missing or out of date on a server, SpO2 offers to copy the binary over SSH into `~/.local/bin/spo2` and, on Linux, optionally turn on 24-hour history recording. Nothing is installed without your confirmation.
+- A server with menu bar items keeps one shared SSH connection and reconnects after sleep, a network change, or a server reboot without showing stale numbers. If login is declined or times out, reconnection pauses until you click **Reconnect**.
+- Client machines never write another server's readings or history to disk.
+
+### Find out what slowed down your Mac
+
+Hover over a graph to see all readings at that moment, including the process list.
+
+**Recorder** shows the last 24 hours by default. It logs high CPU use, high temperatures, and memory pressure that last at least 10 seconds. To get an alert when an incident starts, turn on **Notify me of trouble** in **General**.
+
+To compare two builds or exports, click **Measure** before each one and stop recording when it finishes. **Recorder** compares elapsed time, CPU use, temperature, and energy across the two runs.
+
+### Check network and disk activity
+
+**Network** and **Disk** rank processes by traffic. **Network** also lists each interface and its addresses.
+
+On Mac, open **Network** → **Apps** to see how much each app sent and received and which servers it contacted. SpO2 lists servers by IP address. Connections shorter than two seconds may appear under **Other traffic**.
+
+### Manage saved history
+
+SpO2 asks whether to save history on first launch. You can change your choice and the retention period in **General**.
+
+With history on, the server starts at login and keeps recording after you quit the app, including each app's connections. **Turning history off deletes the saved history.**
+
+SpO2 keeps your data on your Mac. Only your account can read the history files in `~/Library/Application Support/SpO2/`.
+
+| File | Contents |
+| --- | --- |
+| `config.json` | Settings that SpO2 reads at launch |
+| `history.jsonl` | One record per minute with average readings, peak CPU use, and the busiest process |
+| `events.json` | The 30 most recent runs and incidents |
+| `connections.jsonl` | Each app's connections by hour, including server addresses, ports, times, and byte counts |
+
+In `history.jsonl`, percentages range from 0 to 100, temperatures use Celsius, and traffic uses bytes per second. The `at` field counts seconds since 1970.
+
+For a retention period outside the presets in **General**, set `history_hours` in `config.json` to a value from 1 to 720. Reopen SpO2 to apply the change.
 
 ## Command line and coding agents
 
-The `spo2` program inside the bundle is both the server and the command line. It needs neither root nor the app running. Install it from the built app:
+The `spo2` helper runs both the server and the command line. You can use it without root access or the app running.
+
+On Mac, run this command to link `spo2` into `~/.local/bin`. Make sure that directory is on your `PATH`.
 
 ```sh
-/Applications/SpO2.app/Contents/Helpers/spo2 install   # links ~/.local/bin/spo2
-spo2 skill install                                     # teaches coding agents when to use it
+/Applications/SpO2.app/Contents/Helpers/spo2 install
 ```
 
-| Command | Answers |
+| Command | What it shows |
 | --- | --- |
-| `spo2 now` | Is the Mac busy, with what, and how much is free? Add `--pid` to watch one process and its children. |
-| `spo2 run -- cargo build` | What did this command cost in time, CPU, memory and energy? |
-| `spo2 compare a.json b.json` | Did a change help? It takes two reports from `spo2 run --runs 5 --report FILE`, and gives no verdict on fewer than 3 runs each. |
-| `spo2 history --since 30m` | What happened earlier? It needs saved history switched on. |
+| `spo2 servers` | Lists added servers (`--json` for agents) |
+| `spo2 servers add NAME`, `remove NAME` | Adds or removes an SSH alias or `user@address` in the shared server list |
+| `spo2 now` | Busy processes, free CPU cores, and available memory |
+| `spo2 now --pid 4218 --for 30s` | Activity for process 4218 and its children over 30 seconds |
+| `spo2 now --on NAME` | Live readings from an added server (also supports `--pid`) |
+| `spo2 now --all` | Live readings from this computer and every added server in parallel |
+| `spo2 run -- cargo build` | Elapsed time, CPU use, memory, and energy for a build |
+| `spo2 run --on NAME [--dir DIR] -- COMMAND` | Runs on an added server and saves `--report` output on the client |
+| `spo2 history --since 30m` | The last 30 minutes of saved history, if enabled |
+| `spo2 history --on NAME --since 30m` | Saved history read from an added server without saving locally |
 
-`spo2 run` passes the command's output and exit code through, and reports on stderr. CPU time is exact for every process the command waited for. Memory and energy are sampled, so very short processes can be missed, and the report says when they were. `spo2 skill` prints the [skill](skill/spo2/SKILL.md), and `spo2 skill install --project` puts it in the current project instead of your home folder.
+`spo2 run` preserves the command's output and exit code and writes its report to stderr. CPU time is exact for processes the command waits for. Memory and energy samples can miss short-lived processes. The report flags missed samples. A remote `run` starts in the server's home directory unless `--dir` is given, copies no files, and stops the command and its children on Ctrl-C or a lost connection. A background process that outlasts the command is stopped too, unless its output is redirected.
+
+To compare a change, pick a command you can safely repeat. Run it before and after the change under the same conditions.
+
+```sh
+spo2 run --warmup 1 --runs 5 --report before.json -- make test
+# Make your change.
+spo2 run --warmup 1 --runs 5 --report after.json -- make test
+spo2 compare before.json after.json
+```
+
+`spo2 compare` needs at least three runs in each report to give a verdict. Reports name their server, and `spo2 compare` notes when two reports ran on different servers.
+
+Only `spo2 servers add NAME` prompts, and only in a terminal. Non-interactive runs never ask questions and return an error on untrusted host keys or missing `spo2`.
+
+For coding agents, run `spo2 skill` to read the [skill](skill/spo2/SKILL.md). Use `spo2 skill install` to install it in your home directory or `spo2 skill install --project` for the current project.
 
 ### On Linux
 
-The same commands run on x86-64 Linux, without the app. Download the binary and install it:
+Download the standalone x86-64 binary with the GitHub CLI. The installer links it into `~/.local/bin`, which must be on your `PATH`.
 
 ```sh
 gh release download --repo sandwichlegend/spo2 --pattern spo2-linux-x86_64 --output spo2
 chmod +x spo2
-./spo2 install                 # links ~/.local/bin/spo2
-spo2 history on --keep 7d      # keeps history, 24 hours unless you say otherwise
+./spo2 install
+
 ```
 
-It is one static file that needs nothing else. To build it from source on a Mac instead, install the target, build the binary, and copy `dist/spo2-linux-x86_64` to the Linux computer as `spo2`:
+To keep seven days of history, run `spo2 history on --keep 7d`. Without `--keep`, SpO2 keeps 24 hours. The server runs as a systemd user service, starts at boot, and keeps recording after logout. `spo2 history off` stops the service and deletes saved history from `~/.local/share/spo2`.
+
+Linux reports temperatures and fan speeds when the hardware provides them. GPU use is available only on AMD GPUs. Power covers the processor alone. Except on AMD chips with integrated graphics, reading the energy counter requires root access. Follow the one-time `sudo` step printed by `spo2 history on` if prompted. Linux cannot report energy for an individual command. See [Linux measurement details](docs/server.md#what-linux-reads-differently).
+
+To build the static binary on a Mac, run these commands from the repository root. Copy `dist/spo2-linux-x86_64` to the Linux machine as `spo2`.
 
 ```sh
 rustup target add x86_64-unknown-linux-musl
-cargo run --manifest-path bundle/Cargo.toml -- linux   # makes dist/spo2-linux-x86_64
+cargo run --manifest-path bundle/Cargo.toml -- linux
 ```
 
-`history on` starts the server as a systemd service under your own account. It keeps recording after you log out and starts with the computer. `spo2 history off` stops it and deletes the saved history. Everything is kept in `~/.local/share/spo2`.
+## What the numbers mean on Mac
 
-Temperature and fans show where the hardware reports them, and GPU use on AMD only. Power is the processor's, not the whole computer's. Outside AMD chips with built-in graphics only root may read it, so `history on` prints a one-time `sudo` step. A command's own energy isn't available on Linux. [docs/server.md](docs/server.md#what-linux-reads-differently) has the details.
-
-## What the numbers mean
-
-- **Clocks are requested clocks.** macOS reports the speed a core was asked to run at while awake. With every core busy, an M6 really runs about 7% slower than that. An idle core can show a high clock.
+- **Clock speed** is the requested frequency. macOS reports the speed a core was asked to run at while awake. With every core busy, an M6 runs about 7% slower than that. An idle core can show a high clock.
 - **GPU use is the time the GPU is switched on.** Activity Monitor uses a different counter and often shows a higher figure.
 - **Temperatures are averages** of the sensors on the CPU or GPU cores.
 - **CPU power is hidden** on chips that don't report it, such as the M6. The whole-machine figure is still there.
-- **Process figures** cover processes your user may inspect. CPU is a percentage of one core, so it can pass 100%.
+- **Process figures** cover processes your account can inspect. CPU is a percentage of one core, so it can pass 100%.
 
 ## How it works
 
-| Part | Job |
+SpO2 is written in Rust. The Mac interface uses [Rune](https://github.com/anomalyco/rune).
+
+| Directory | Role |
 | --- | --- |
-| `engine/` | The `spo2` program. Samples the Mac through Apple's frameworks, keeps history and the recorder, serves the app and runs every command. On Linux it reads `/proc`, `/sys` and system calls |
-| `app/` | Client of the server. Draws the menu bar, popover and window, and writes `config.json` |
-| `bundle/` | Builds the app and the Linux program |
+| [`engine/`](engine/) | Collects readings, records history and runs, serves the app, and handles CLI commands |
+| [`app/`](app/) | Draws the menu bar, popover, and window and saves settings to `config.json` |
+| [`bundle/`](bundle/) | Builds the Mac app and the Linux binary |
 
-Everything is Rust, and the interface uses [Rune](https://github.com/anomalyco/rune). The app connects to `spo2 serve` over a Unix socket in `~/Library/Application Support/SpO2/server.sock`, starting the server when nobody answers. With history on, the server keeps recording after the app quits and starts at login. [docs/server.md](docs/server.md) describes the protocol.
+The app connects to `spo2 serve` through a Unix socket at `~/Library/Application Support/SpO2/server.sock`. If the server doesn't respond, the app starts it. See the [server protocol](docs/server.md).
 
-Temperatures, clocks, power and GPU use come from interfaces Apple doesn't document. They need no password or extra permission. A macOS update can break them, and the App Store wouldn't accept them.
+On Mac, the engine reads temperatures, clock speeds, power, and GPU use through undocumented Apple interfaces. They require no extra permissions, but a macOS update can break them. Their use also rules out App Store distribution. On Linux, the engine uses `/proc`, `/sys`, and system calls.
 
 ## Develop
 
+Run each example from the repository root. First, test both crates and build the helper.
+
 ```sh
-cd engine && cargo test && cargo clippy --all-targets && cargo build --release
-cd app && cargo test && cargo clippy --all-targets
-cd app && SPO2_HELPER=../engine/target/release/spo2 cargo run
-cd app && cargo run --features snapshots -- --snap out.png --scene classic
+(cd engine && cargo test && cargo clippy --all-targets && cargo build --release)
+(cd app && cargo test && cargo clippy --all-targets)
 ```
 
-`SPO2_HELPER` points a development build of the app at a local `spo2` binary.
+Set `SPO2_HELPER` to run the app with the local helper.
 
-The last command draws a scene to a file without opening a window. Add `--panel` for the popover, or use `--list-scenes` to see the choices.
+```sh
+(cd app && SPO2_HELPER=../engine/target/release/spo2 cargo run)
+```
+
+To render the Classic theme to `app/out.png` without opening a window, run the snapshot build.
+
+```sh
+(cd app && cargo run --features snapshots -- --snap out.png --scene classic)
+```
+
+Add `--panel` for the popover or use `--list-scenes` to see the available scenes.
 
 ### Release
 
-You build and publish releases from a Mac. One-time setup is a `Developer ID Application` certificate in your keychain and a notarytool profile named `spo2`:
+Publish from a Mac with a `Developer ID Application` certificate in your keychain. Install the Linux target and create the `spo2` notary profile once.
 
 ```sh
+rustup target add x86_64-unknown-linux-musl
 xcrun notarytool store-credentials spo2
 ```
 
-To cut a release, bump `version` in `app/Cargo.toml`, `engine/Cargo.toml`, and `bundle/Cargo.toml`, update their `Cargo.lock` files, and merge to `main`. From a clean, up-to-date `main` checkout, run:
+Update `version` in `app/Cargo.toml`, `engine/Cargo.toml`, and `bundle/Cargo.toml`. Update each crate's `Cargo.lock` and merge the changes into `main`. Run the release command from a clean, up-to-date checkout of `main`.
 
 ```sh
 cargo run --manifest-path bundle/Cargo.toml -- release
@@ -162,7 +239,7 @@ The command builds the Linux binary and the Mac app, signs and notarizes the app
 
 The [`blood` branch](https://github.com/sandwichlegend/spo2/tree/blood) has the server and commands written in [Blood](https://github.com/anomalyco/blood), a young language. Both versions speak the same protocol and share the saved files, so the app works with either server. Only one server runs at a time.
 
-To check that the two still agree, build `spo2` on that branch and name it here:
+To run the parity tests, build `spo2` on the `blood` branch. From the Rust checkout, set `SPO2_OTHER` to the Blood binary.
 
 ```sh
 cd engine && SPO2_OTHER=/path/to/blood/spo2 cargo test --test parity -- --ignored
@@ -170,6 +247,6 @@ cd engine && SPO2_OTHER=/path/to/blood/spo2 cargo test --test parity -- --ignore
 
 ## License
 
-MIT
+[MIT](LICENSE)
 
 The Classic theme uses ChicagoFLF, which its author put in the public domain.

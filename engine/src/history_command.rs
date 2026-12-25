@@ -9,6 +9,7 @@ use crate::command::{Args, Failure, round, say, say_json, unknown};
 use crate::history::{Minute, Store, minute_of};
 use crate::machine::{self, short_time};
 use crate::recorder::{Incident, Run};
+use crate::servers;
 use crate::settings::{Settings, config_path, home_dir};
 use crate::words::{COMPUTER, MISSING, degrees, duration, percent, watts};
 
@@ -92,19 +93,24 @@ fn busiest<'a>(shown: &[&'a Minute]) -> Vec<Busiest<'a>> {
     all
 }
 
-pub fn main(args: &[String]) -> Result<u8, Failure> {
-    if let Some((switch @ ("on" | "off"), rest)) = args.split_first().map(|(a, rest)| (a.as_str(), rest)) {
+pub fn main(all_args: &[String]) -> Result<u8, Failure> {
+    if let Some((switch @ ("on" | "off"), rest)) = all_args.split_first().map(|(a, rest)| (a.as_str(), rest)) {
         return history_switch(switch == "on", rest);
     }
     let (mut since, mut show_minutes, mut json) = (Duration::from_secs(3600), false, false);
-    let mut args = Args::new(args);
+    let mut on = None;
+    let mut args = Args::new(all_args);
     while let Some(flag) = args.next() {
         match flag {
             "--since" => since = args.time(flag)?.max(Duration::from_secs(60)),
             "--minutes" => show_minutes = true,
             "--json" => json = true,
+            "--on" => on = Some(args.value(flag)?),
             _ => return Err(unknown(flag)),
         }
+    }
+    if let Some(name) = on {
+        return servers::tell(name, "history", all_args, json);
     }
 
     let home = home_dir();

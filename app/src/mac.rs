@@ -8,21 +8,23 @@ use std::sync::{Once, OnceLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use block2::{DynBlock, RcBlock};
-use dispatch2::DispatchQueue;
+use dispatch2::{_dispatch_source_type_signal, DispatchObject, DispatchQueue, DispatchSource};
 use objc2::rc::{Retained, autoreleasepool};
 use objc2::runtime::{AnyClass, Bool, NSObject, NSObjectProtocol, ProtocolObject};
 use objc2::{AnyThread, ClassType, MainThreadMarker, define_class, msg_send};
 use objc2_app_kit::{
-    NSAppearance, NSAppearanceCustomization, NSAppearanceNameDarkAqua, NSApplication, NSEvent, NSEventMask, NSFont, NSFontWeightMedium,
+    NSAppearance, NSAppearanceCustomization, NSAppearanceNameAqua, NSAppearanceNameDarkAqua, NSApplication,
+    NSApplicationDidChangeScreenParametersNotification, NSEvent, NSEventMask, NSFont, NSFontWeightMedium,
     NSFontWeightRegular, NSFontWeightSemibold, NSGraphicsContext, NSImage, NSImageSymbolConfiguration, NSPanel, NSScreen, NSWindow,
     NSWindowDidBecomeMainNotification, NSWindowDidChangeOcclusionStateNotification, NSWindowStyleMask, NSWorkspace,
+    NSWorkspaceDidWakeNotification, NSWorkspaceWillSleepNotification,
 };
 use objc2_core_foundation::{CFAttributedString, CFDictionary, CFRetained, CFString, CFType, CGFloat};
 use objc2_core_graphics::{CGBitmapContextCreate, CGColorSpace, CGContext, CGImageAlphaInfo, kCGColorSpaceSRGB};
 use objc2_core_text::{CTLine, kCTFontAttributeName, kCTForegroundColorFromContextAttributeName};
 use objc2_foundation::{
-    NSBundle, NSCalendar, NSDate, NSDateFormatter, NSDateFormatterStyle, NSError, NSNotification, NSNotificationCenter, NSNumber,
-    NSPoint, NSRect, NSSize, NSString, NSTimeZone,
+    NSArray, NSBundle, NSCalendar, NSDate, NSDateFormatter, NSDateFormatterStyle, NSError, NSNotification, NSNotificationCenter,
+    NSNotificationName, NSNumber, NSPoint, NSRect, NSSize, NSString, NSTimeZone,
 };
 use objc2_io_kit::{IOPSCopyPowerSourcesInfo, IOPSCopyPowerSourcesList, IOPSGetPowerSourceDescription};
 use objc2_user_notifications::{
@@ -348,6 +350,66 @@ pub fn status_item_place() -> Option<Place> {
         item_bottom: (height - item.min().y) as f32,
         screen: [screen.min().x as f32, screen.max().x as f32],
     })
+}
+
+static DARK_MENU_BAR: AtomicBool = AtomicBool::new(false);
+
+/// Whether the menu bar was dark when [`check_menu_bar`] last looked.
+pub fn dark_menu_bar() -> bool { DARK_MENU_BAR.load(Ordering::Relaxed) }
+
+/// Calls `changed` if the menu bar has turned dark or light.
+pub fn check_menu_bar(changed: fn()) {
+    DispatchQueue::main().exec_async(move || {
+        let Some(main) = MainThreadMarker::new() else { return };
+        let item = AnyClass::get(c"NSStatusBarWindow").and_then(|class| windows().into_iter().find(|w| w.isKindOfClass(class)));
+        let look = item.map_or_else(|| NSApplication::sharedApplication(main).effectiveAppearance(), |w| w.effectiveAppearance());
+        // SAFETY: AppKit's constants never change.
+        let (light, dark) = unsafe { (NSAppearanceNameAqua, NSAppearanceNameDarkAqua) };
+        let best = look.bestMatchFromAppearancesWithNames(&NSArray::from_slice(&[light, dark]));
+        let is_dark = best.is_some_and(|best| best.isEqualToString(dark));
+        if DARK_MENU_BAR.swap(is_dark, Ordering::Relaxed) != is_dark {
+            changed();
+        }
+    });
+}
+
+/// Calls these when the Mac goes to sleep, when it wakes, and when the menu bar turns dark or light.
+pub fn watch_system(on_sleep: fn(), on_wake: fn(), on_menu_bar: fn()) {
+    fn observe(center: &NSNotificationCenter, name: &NSNotificationName, then: impl Fn() + 'static) {
+        let then = RcBlock::new(move |_: NonNull<NSNotification>| then());
+        // SAFETY: the center keeps the block, and AppKit posts all of these on the main thread.
+        unsafe { center.addObserverForName_object_queue_usingBlock(Some(name), None, None, &then) };
+    }
+    check_menu_bar(on_menu_bar);
+    let (workspace, app) = (NSWorkspace::sharedWorkspace().notificationCenter(), NSNotificationCenter::defaultCenter());
+    // SAFETY: AppKit's constants never change.
+    unsafe {
+        observe(&workspace, NSWorkspaceWillSleepNotification, on_sleep);
+        observe(&workspace, NSWorkspaceDidWakeNotification, move || {
+            on_wake();
+            check_menu_bar(on_menu_bar);
+        });
+        for name in [NSApplicationDidChangeScreenParametersNotification, NSWindowDidChangeOcclusionStateNotification] {
+            observe(&app, name, move || check_menu_bar(on_menu_bar));
+        }
+    }
+}
+
+/// Runs `then` on SIGTERM, which an update quits the app with.
+pub fn catch_sigterm(then: fn()) {
+    // Not `SIG_IGN`: every `ssh` started later would inherit that and could no longer be stopped.
+    extern "C" fn caught(_: i32) {}
+    let block = RcBlock::new(then);
+    // SAFETY: the handler does nothing, a signal source takes a signal's number and no mask, and it
+    // keeps the block.
+    unsafe {
+        libc::signal(libc::SIGTERM, caught as *const () as libc::sighandler_t);
+        let kind = (&raw const _dispatch_source_type_signal).cast_mut();
+        let source = DispatchSource::new(kind, libc::SIGTERM as usize, 0, Some(DispatchQueue::main()));
+        source.set_event_handler_with_block(RcBlock::as_ptr(&block));
+        source.activate();
+        std::mem::forget(source);
+    }
 }
 
 /// What macOS says about SpO2 posting notifications.

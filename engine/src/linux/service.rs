@@ -8,13 +8,11 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::Duration;
 
-use serde_json::json;
-
 use super::system::{Sampler, data_dir};
 use crate::command::{Args, Failure, say, unknown};
 use crate::history::Store;
 use crate::install::own_path;
-use crate::settings::{LONGEST_HISTORY, Settings, config_path, home_dir, remove_if_exists, replace};
+use crate::settings::{LONGEST_HISTORY, Settings, home_dir, remove_if_exists, replace, save_history_settings};
 
 const UNIT: &str = "spo2.service";
 
@@ -23,7 +21,7 @@ const POWER_STEP: &str = r#"  echo 'SUBSYSTEM=="powercap", KERNEL=="intel-rapl:*
 
 pub fn history_switch(on: bool, rest: &[String]) -> Result<u8, Failure> {
     let home = home_dir();
-    let mut settings = Settings::load(&config_path(&home));
+    let mut keep = None;
     let mut args = Args::new(rest);
     while let Some(flag) = args.next() {
         if !on || flag != "--keep" {
@@ -33,10 +31,9 @@ pub fn history_switch(on: bool, rest: &[String]) -> Result<u8, Failure> {
         if hours > f64::from(LONGEST_HISTORY) {
             return Err(Failure::misuse(format!("--keep goes up to {}d", LONGEST_HISTORY / 24)));
         }
-        settings.history_hours = hours.ceil() as u32;
+        keep = Some(hours.ceil() as u32);
     }
-    settings.save_history = on;
-    if on { switch_on(&home, settings)? } else { switch_off(&home, settings)? }
+    if on { switch_on(&home, keep)? } else { switch_off(&home)? }
     Ok(0)
 }
 
@@ -54,9 +51,8 @@ fn write(path: &Path, text: &str) -> Result<(), Failure> {
     replace(path, text.as_bytes(), 0o644).map_err(|e| Failure::nothing(format!("can't write {}: {e}", path.display())))
 }
 
-fn save_settings(home: &Path, s: Settings) -> Result<(), Failure> {
-    let config = json!({"interval_secs": s.interval_secs, "save_history": s.save_history, "history_hours": s.history_hours});
-    write(&config_path(home), &format!("{config:#}\n"))
+fn save_settings(home: &Path, on: bool, keep: Option<u32>) -> Result<Settings, Failure> {
+    save_history_settings(home, on, keep).map_err(|e| Failure::nothing(format!("can't change the settings: {e}")))
 }
 
 /// Runs a system tool. The error is what it said.
@@ -83,9 +79,9 @@ fn end_server(home: &Path) -> Result<(), Failure> {
     Err(Failure::nothing("a server is still running and didn't stop when asked"))
 }
 
-fn switch_on(home: &Path, settings: Settings) -> Result<(), Failure> {
+fn switch_on(home: &Path, keep: Option<u32>) -> Result<(), Failure> {
     let exe = own_path()?.to_string_lossy().into_owned();
-    save_settings(home, settings)?;
+    let settings = save_settings(home, true, keep)?;
     write(&unit_path(home), &unit_text(&exe))?;
     end_server(home)?;
     // One whose program had moved may have failed too often for systemd to start it again.
@@ -110,8 +106,8 @@ fn switch_on(home: &Path, settings: Settings) -> Result<(), Failure> {
     Ok(())
 }
 
-fn switch_off(home: &Path, settings: Settings) -> Result<(), Failure> {
-    save_settings(home, settings)?;
+fn switch_off(home: &Path) -> Result<(), Failure> {
+    save_settings(home, false, None)?;
     let unit = unit_path(home);
     if unit.exists() {
         tool("systemctl", &["--user", "disable", "--now", UNIT])
@@ -127,15 +123,21 @@ fn switch_off(home: &Path, settings: Settings) -> Result<(), Failure> {
     Ok(())
 }
 
+pub fn power_step_needed(sample: &crate::snapshot::Snapshot) -> Option<&'static str> {
+    let counter = Path::new("/sys/class/powercap/intel-rapl:0/energy_uj");
+    if !counter.exists() || fs::read(counter).is_ok() || sample.system_watts.is_finite() {
+        return None;
+    }
+    Some(POWER_STEP)
+}
+
 /// Only root may read the processor's energy counter, unless told otherwise after every boot.
 /// Says how, where nothing else gives the power.
 pub fn tell_power_step() {
-    let counter = Path::new("/sys/class/powercap/intel-rapl:0/energy_uj");
-    if !counter.exists() || fs::read(counter).is_ok() || Sampler::new().sample(false).system_watts.is_finite() {
-        return;
+    if let Some(step) = power_step_needed(&Sampler::new().sample(false)) {
+        say("Power needs one more step, as only root may read it. This lets your account, now and after each boot:");
+        say(step);
     }
-    say("Power needs one more step, as only root may read it. This lets your account, now and after each boot:");
-    say(POWER_STEP);
 }
 
 #[cfg(test)]

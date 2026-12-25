@@ -1,16 +1,23 @@
 //! `spo2 run`: runs a command as if alone, and reports what it cost.
 
+use std::ffi::CStr;
 use std::io::{self, ErrorKind, Write};
-use std::process::Command;
-use std::time::{Duration, Instant};
+use std::os::unix::process::CommandExt;
+use std::process::{Command, Stdio};
+use std::sync::mpsc;
+use std::thread;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 
 use crate::command::{Args, Failure, round, tops_text, unknown};
+use crate::link::{self, Client};
 use crate::machine::{self, KNOWS_PROCESS_ENERGY, Sampler, Watch};
 use crate::processes::{Tree, busiest};
-use crate::settings::wall_secs;
+use crate::servers;
+use crate::settings::{home_dir, wall_secs};
 use crate::snapshot::Snapshot;
+use crate::ssh::{self, shell_quote, spo2_script};
 use crate::words::{COMPUTER, degrees, memory, seconds, watts};
 
 /// The computer's own power reading trails by seconds, so a shorter run would get its neighbours'
@@ -21,6 +28,8 @@ const STEADY_SECS: f64 = 10.0;
 #[derive(Serialize, Deserialize)]
 pub struct Report {
     pub schema: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub server: Option<String>,
     pub command: Vec<String>,
     /// Seconds since 1970.
     pub began: u64,
@@ -78,24 +87,33 @@ impl Cost {
     }
 }
 
+#[derive(Default)]
 struct Options<'a> {
+    on: Option<&'a str>,
+    dir: Option<&'a str>,
     runs: u32,
     warmup: u32,
     timeout: Option<Duration>,
     report: Option<&'a str>,
+    report_tag: Option<&'a str>,
+    stop_on_disconnect: bool,
     command: &'a [String],
 }
 
 impl<'a> Options<'a> {
     fn read(list: &'a [String]) -> Result<Self, Failure> {
-        let mut options = Self { runs: 1, warmup: 0, timeout: None, report: None, command: &[] };
+        let mut options = Self { runs: 1, ..Self::default() };
         let mut args = Args::new(list);
         while let Some(flag) = args.next() {
             match flag {
+                "--on" => options.on = Some(args.value(flag)?),
+                "--dir" => options.dir = Some(args.value(flag)?),
                 "--runs" => options.runs = args.number(flag)?,
                 "--warmup" => options.warmup = args.number(flag)?,
                 "--timeout" => options.timeout = Some(args.time(flag)?),
                 "--report" => options.report = Some(args.value(flag)?),
+                "--report-tag" => options.report_tag = Some(args.value(flag)?),
+                "--stdio-v1" => options.stop_on_disconnect = true,
                 "--" => {
                     options.command = args.rest();
                     break;
@@ -115,18 +133,44 @@ impl<'a> Options<'a> {
 }
 
 /// A line on stderr, which may be mixed with the command's own. The other end may be gone.
-fn note(words: impl AsRef<str>) { writeln!(io::stderr(), "spo2: {}", words.as_ref()).ok(); }
+pub fn note(words: impl AsRef<str>) { writeln!(io::stderr(), "spo2: {}", words.as_ref()).ok(); }
+
+fn host_name() -> Option<String> {
+    let mut name = [0; 256];
+    // SAFETY: the size given is that of the buffer.
+    unsafe { libc::gethostname(name.as_mut_ptr().cast(), name.len()) };
+    let name = CStr::from_bytes_until_nul(&name).ok()?.to_string_lossy().trim().to_owned();
+    Some(name).filter(|name| !name.is_empty())
+}
 
 pub fn main(args: &[String]) -> Result<u8, Failure> {
     // Here 2 could be the command's own exit code.
     let options = Options::read(args).map_err(|f| Failure { code: 125, ..f })?;
-    let mut report = Report { schema: 1, command: options.command.to_vec(), began: wall_secs(), runs: Vec::new() };
+    if let Some(name) = options.on {
+        return run_on(name, &options).map_err(|f| Failure { code: 125, ..f });
+    }
+    let client = options.stop_on_disconnect.then(|| Client::listen(options.report_tag)).transpose();
+    let client = client.map_err(|e| Failure { code: 125, words: format!("can't listen to the client: {e}") })?;
+    let mut report = Report {
+        schema: 1,
+        server: host_name(),
+        command: options.command.to_vec(),
+        began: wall_secs(),
+        runs: Vec::new(),
+    };
     let mut sampler = Sampler::new();
     sampler.sample(false);
     let mut code = 0;
     for turn in 0..options.warmup.saturating_add(options.runs) {
-        let cost = measure(&options, &mut sampler)?;
+        let cost = measure(&options, client.as_ref(), &mut sampler)?;
         code = cost.exit_code;
+        if let Some(client) = client.as_ref().filter(|c| c.gone()) {
+            // Nobody is left to tell, and words could wait forever for a dead connection.
+            client.end_output();
+            return Ok(255);
+        }
+        // A command may answer an interrupt with 0, which is no reason to start it again.
+        let last = code != 0 || cost.cut_short.is_some();
         match turn.checked_sub(options.warmup) {
             None => note(format!("warm-up {} of {}, not counted", turn + 1, options.warmup)),
             Some(n) if options.runs > 1 => note(format!("run {} of {}", n + 1, options.runs)),
@@ -134,19 +178,113 @@ pub fn main(args: &[String]) -> Result<u8, Failure> {
         }
         tell(&cost);
         // A failed warm-up is kept, or the report would hide why it is empty.
-        if turn >= options.warmup || code != 0 {
+        if turn >= options.warmup || last {
             report.runs.push(cost);
         }
-        if code != 0 {
+        if last {
             break;
         }
     }
     if let Some(file) = options.report {
-        // Trouble here must not make a good build look failed.
-        let text = serde_json::to_string_pretty(&report).expect("reports have string keys") + "\n";
-        match std::fs::write(file, text) {
-            Ok(()) => note(format!("wrote {file}")),
-            Err(e) => note(format!("can't write {file}: {e}")),
+        write_report(file, &report);
+    }
+    if let Some(tag) = options.report_tag {
+        let line = serde_json::to_string(&report).expect("reports have string keys");
+        writeln!(io::stderr(), "{tag}:{line}").ok();
+    }
+    if let Some(client) = client {
+        client.end_output();
+    }
+    Ok(u8::try_from(code).unwrap_or(255))
+}
+
+fn write_report(file: &str, report: &Report) {
+    // Trouble here must not make a good build look failed.
+    let text = serde_json::to_string_pretty(report).expect("reports have string keys") + "\n";
+    match std::fs::write(file, text) {
+        Ok(()) => note(format!("wrote {file}")),
+        Err(e) => note(format!("can't write {file}: {e}")),
+    }
+}
+
+fn run_on(name: &str, options: &Options) -> Result<u8, Failure> {
+    let home = home_dir();
+    servers::check_added(&home, name)?;
+    let nanos = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_nanos());
+    let tag = format!("__SPO2_REPORT_{}_{nanos}__", std::process::id());
+
+    let (runs, warmup) = (options.runs.to_string(), options.warmup.to_string());
+    let timeout = options.timeout.map(|most| format!("{}s", most.as_secs_f64()));
+    let mut args = vec!["run", "--stdio-v1", "--report-tag", &tag, "--runs", &runs, "--warmup", &warmup];
+    if let Some(timeout) = &timeout {
+        args.extend(["--timeout", timeout]);
+    }
+    args.push("--");
+    args.extend(options.command.iter().map(String::as_str));
+
+    let dir = options.dir.unwrap_or("~");
+    let path = match dir.strip_prefix('~') {
+        Some(rest) if rest.is_empty() || rest.starts_with('/') => format!("\"$HOME\"{}", shell_quote(rest)),
+        _ => shell_quote(dir),
+    };
+    let enter = format!("cd -- {path} || {{ printf 'spo2: can'\\''t enter %s\\n' {} >&2; exit 125; }}; ", shell_quote(dir));
+
+    link::hold_stop_signals(true);
+    let mut ssh = ssh::remote(&home, name, &spo2_script(&enter, &args));
+    let mut ssh = ssh.stdin(Stdio::piped()).stdout(Stdio::inherit()).spawn().map_err(servers::no_ssh)?;
+    let (took, taken) = mpsc::channel();
+    link::send_input(ssh.stdin.take().expect("piped"), taken);
+    let stderr = ssh.stderr.take().expect("piped");
+    let errors = thread::spawn(move || link::show_errors(stderr, &tag, &took));
+
+    let mut stopped = None::<Instant>;
+    let status = loop {
+        if link::stopped_by() != 0 {
+            let since = *stopped.get_or_insert_with(|| {
+                // SAFETY: it is our own child, not yet waited for. The server then ends the command.
+                unsafe { libc::kill(ssh.id() as i32, libc::SIGTERM) };
+                Instant::now()
+            });
+            if since.elapsed() > Duration::from_millis(500) {
+                ssh.kill().ok();
+            }
+        }
+        match ssh.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) => thread::sleep(Duration::from_millis(20)),
+            Err(e) => return Err(Failure::nothing(format!("can't wait for ssh: {e}"))),
+        }
+    };
+    link::hold_stop_signals(false);
+    let (report, errors) = errors.join().unwrap_or_default();
+    if stopped.is_some() {
+        return Ok(128 + link::stopped_by() as u8);
+    }
+
+    let report = report.map(|json| serde_json::from_str::<Report>(&json));
+    let mut code = status.code().unwrap_or(255);
+    match &report {
+        None if code == 127 && errors.contains(ssh::MISSING) => return Err(servers::not_installed(name)),
+        None if code == 125 && errors.contains("\"--stdio-v1\"") => {
+            return Err(Failure::nothing(format!(
+                "{name} has an older spo2 that doesn't support this remote run protocol. Update spo2 on {name}."
+            )));
+        }
+        // The server's spo2 reports once the command has ended, so without that it was ssh that failed.
+        None if code == 255 => return Err(servers::no_connection(name, &errors)),
+        // With it, ssh may still have failed afterwards.
+        Some(Ok(report)) if code == 255 => code = report.runs.last().map_or(code, |run| run.exit_code),
+        _ => {}
+    }
+    if let Some(file) = options.report {
+        match report {
+            Some(Ok(mut report)) => {
+                servers::check_schema(report.schema.into(), name)?;
+                report.server = Some(name.to_owned());
+                write_report(file, &report);
+            }
+            Some(Err(e)) => note(format!("can't read report from {name}: {e}")),
+            None => note(format!("no report received from {name}")),
         }
     }
     Ok(u8::try_from(code).unwrap_or(255))
@@ -171,8 +309,17 @@ impl Meanwhile {
     }
 }
 
-fn spawn(command: &[String]) -> Result<i32, Failure> {
-    let child = Command::new(&command[0]).args(&command[1..]).spawn().map_err(|e| {
+fn spawn(command: &[String], dir: Option<&str>, client: Option<&Client>) -> Result<i32, Failure> {
+    let mut cmd = Command::new(&command[0]);
+    cmd.args(&command[1..]);
+    if let Some(dir) = dir {
+        cmd.current_dir(dir);
+    }
+    if let Some(client) = client {
+        let input = client.input().map_err(|e| Failure { code: 125, words: format!("can't pass on the input: {e}") })?;
+        cmd.stdin(input).process_group(0);
+    }
+    let child = cmd.spawn().map_err(|e| {
         let code = match e.kind() {
             ErrorKind::NotFound => 127,
             ErrorKind::PermissionDenied | ErrorKind::IsADirectory => 126,
@@ -185,17 +332,18 @@ fn spawn(command: &[String]) -> Result<i32, Failure> {
     Ok(child.id() as i32)
 }
 
-fn measure(options: &Options, sampler: &mut Sampler) -> Result<Cost, Failure> {
+fn measure(options: &Options, client: Option<&Client>, sampler: &mut Sampler) -> Result<Cost, Failure> {
     let before = machine::processes();
     let start = sampler.sample(false);
     let cores = start.cores.len();
     let mut mac = Meanwhile { secs: 0.0, core_secs: 0.0, joules: 0.0, peak: start.cpu_temp, short: false };
     let began = Instant::now();
-    let pid = spawn(options.command)?;
+    let pid = spawn(options.command, options.dir, client)?;
     let mut watch = Watch::new(pid);
+    let group = client.map(|_| pid);
 
     let mut tree = Tree::new(pid);
-    let (mut samples, mut sampled, mut timed_out, mut killed) = (0, began, None::<Instant>, false);
+    let (mut samples, mut sampled, mut timed_out, mut stopped, mut killed) = (0, began, None::<Instant>, None::<Instant>, false);
     // Closest together at first, to catch what a script starts and lets go of.
     while !watch.exited(Duration::from_millis(match samples {
         0..10 => 5,
@@ -209,19 +357,31 @@ fn measure(options: &Options, sampler: &mut Sampler) -> Result<Cost, Failure> {
             mac.add(&sampler.sample(false), secs);
             sampled = Instant::now();
         }
-        if options.timeout.is_some_and(|most| began.elapsed() > most) {
-            let since = *timed_out.get_or_insert_with(|| {
-                end(&tree, libc::SIGTERM);
+        let gone = client.is_some_and(|c| c.gone() || watch.signalled());
+        let late = options.timeout.is_some_and(|most| began.elapsed() > most);
+        for (due, since, grace) in [(gone, &mut stopped, 2), (late, &mut timed_out, 5)] {
+            if !due {
+                continue;
+            }
+            let since = *since.get_or_insert_with(|| {
+                end(&tree, group, libc::SIGTERM);
                 Instant::now()
             });
-            if !killed && since.elapsed() > Duration::from_secs(5) {
+            if !killed && since.elapsed() > Duration::from_secs(grace) {
                 killed = true;
-                end(&tree, libc::SIGKILL);
+                end(&tree, group, libc::SIGKILL);
             }
         }
     }
     let wall = began.elapsed().as_secs_f64();
     tree.finish_root();
+    if client.is_some_and(|c| stopped.is_some() || c.gone() || watch.signalled()) {
+        tree.update(&machine::processes());
+        end(&tree, group, libc::SIGTERM);
+        thread::sleep(Duration::from_millis(100));
+        tree.update(&machine::processes());
+        end(&tree, group, libc::SIGKILL);
+    }
     let after = machine::processes();
     // Too short a stretch says nothing about a rate.
     if sampled.elapsed() >= Duration::from_millis(200) {
@@ -240,7 +400,7 @@ fn measure(options: &Options, sampler: &mut Sampler) -> Result<Cost, Failure> {
     let measured = mac.secs > 0.0;
     let cut_short = if timed_out.is_some() {
         Some("timeout")
-    } else if signalled || ended.status > 128 {
+    } else if stopped.is_some() || signalled || ended.status > 128 {
         Some("signal")
     } else {
         None
@@ -270,7 +430,11 @@ fn measure(options: &Options, sampler: &mut Sampler) -> Result<Cost, Failure> {
     })
 }
 
-fn end(tree: &Tree, signal: i32) {
+fn end(tree: &Tree, group: Option<i32>, signal: i32) {
+    if let Some(group) = group {
+        // SAFETY: a group of its own that the command started in.
+        unsafe { libc::kill(-group, signal) };
+    }
     for p in tree.alive() {
         // SAFETY: at worst the process is already gone.
         unsafe { libc::kill(p.pid, signal) };

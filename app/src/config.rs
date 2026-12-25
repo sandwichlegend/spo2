@@ -1,9 +1,14 @@
-//! What the user chose: the menu bar's components, the theme and the pace.
+//! What the user chose: the menu bar's components, the theme, the pace, and added servers.
 
+use std::collections::HashSet;
+use std::io::Write;
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::{fs, io};
 
 use serde::{Deserialize, Serialize};
+
+use crate::server_list::{MarkerColor, MarkerIcon, ServerEntry, check_name, lock};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -104,13 +109,84 @@ impl Flavor {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+impl MarkerIcon {
+    /// Its name, and the SF Symbol that draws it.
+    fn words(self) -> [&'static str; 2] {
+        match self {
+            MarkerIcon::Server => ["Server", "server.rack"],
+            MarkerIcon::Desktop => ["Desktop", "desktopcomputer"],
+            MarkerIcon::Laptop => ["Laptop", "laptopcomputer"],
+            MarkerIcon::Terminal => ["Terminal", "terminal"],
+            MarkerIcon::Cpu => ["Chip", "cpu"],
+            MarkerIcon::Cloud => ["Cloud", "cloud"],
+            MarkerIcon::Globe => ["Globe", "globe"],
+            MarkerIcon::Drive => ["Drive", "externaldrive"],
+        }
+    }
+
+    pub fn name(self) -> &'static str { self.words()[0] }
+
+    pub fn symbol(self) -> &'static str { self.words()[1] }
+}
+
+impl MarkerColor {
+    fn paint(self) -> (&'static str, u32) {
+        match self {
+            MarkerColor::Blue => ("Blue", 0x2e86ff),
+            MarkerColor::Green => ("Green", 0x28b84a),
+            MarkerColor::Orange => ("Orange", 0xf08524),
+            MarkerColor::Red => ("Red", 0xe84545),
+            MarkerColor::Purple => ("Purple", 0x9b5de5),
+            MarkerColor::Teal => ("Teal", 0x18a8a8),
+            MarkerColor::Yellow => ("Yellow", 0xdca510),
+            MarkerColor::Pink => ("Pink", 0xe84d8a),
+        }
+    }
+
+    pub fn name(self) -> &'static str { self.paint().0 }
+
+    pub fn hex(self) -> u32 { self.paint().1 }
+
+    pub fn rgb(self) -> [u8; 3] {
+        let [_, r, g, b] = self.hex().to_be_bytes();
+        [r, g, b]
+    }
+}
+
+/// Which parts of its server's marker an item shows.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(default)]
+pub struct MarkerShow {
+    pub icon: bool,
+    pub label: bool,
+    pub color: bool,
+}
+
+impl MarkerShow {
+    pub const ALL: Self = Self { icon: true, label: true, color: true };
+
+    pub fn is_none(&self) -> bool { *self == Self::default() }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct Item {
     pub metric: Metric,
     pub look: Look,
     /// Hidden until the metric needs attention.
     #[serde(default)]
     pub quiet: bool,
+    /// The added server it reads from. `None` is this Mac.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub server: Option<String>,
+    #[serde(default, skip_serializing_if = "MarkerShow::is_none")]
+    pub marker: MarkerShow,
+}
+
+impl Item {
+    pub fn new(metric: Metric, look: Look, server: Option<String>) -> Self {
+        let marker = if server.is_some() { MarkerShow::ALL } else { MarkerShow::default() };
+        Self { metric, look, quiet: false, server, marker }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -131,6 +207,9 @@ pub struct Config {
     /// Whether to post a macOS notification when an incident begins.
     #[serde(default)]
     pub notify_trouble: bool,
+    /// Added SSH servers, shared with the `spo2` command line.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub servers: Vec<ServerEntry>,
 }
 
 fn a_day() -> u32 { 24 }
@@ -216,7 +295,7 @@ impl Look {
 
 impl Default for Config {
     fn default() -> Self {
-        let item = |metric, look| Item { metric, look, quiet: false };
+        let item = |metric, look| Item::new(metric, look, None);
         Self {
             items: vec![
                 item(Metric::Cpu, Look::GraphValue),
@@ -231,6 +310,7 @@ impl Default for Config {
             save_history: None,
             history_hours: a_day(),
             notify_trouble: false,
+            servers: Vec::new(),
         }
     }
 }
@@ -241,18 +321,55 @@ impl Config {
         Path::new(&home).join("Library/Application Support/SpO2/config.json")
     }
 
+    /// What the file says, or `None` without one.
+    pub fn read(path: &Path) -> serde_json::Result<Option<Self>> {
+        let Ok(text) = fs::read_to_string(path) else { return Ok(None) };
+        serde_json::from_str::<Self>(&text).map(|config| Some(config.repaired()))
+    }
+
     /// The saved config. A missing file means defaults; an unreadable one is set aside, not lost.
-    pub fn load(path: &Path) -> Self {
-        let Ok(text) = fs::read_to_string(path) else { return Self::default() };
-        match serde_json::from_str::<Self>(&text) {
-            Ok(config) => config.repaired(),
-            Err(e) => {
-                let aside = path.with_extension("json.bad");
-                eprintln!("spo2: {} is not valid ({e}); moved to {}", path.display(), aside.display());
-                fs::rename(path, aside).ok();
-                Self::default()
+    pub fn load(path: &Path) -> Self { Self::read_or_set_aside(path).unwrap_or_default() }
+
+    fn read_or_set_aside(path: &Path) -> Option<Self> {
+        Self::read(path).unwrap_or_else(|e| {
+            let aside = path.with_extension("json.bad");
+            eprintln!("spo2: {} is not valid ({e}); moved to {}", path.display(), aside.display());
+            fs::rename(path, aside).ok();
+            None
+        })
+    }
+
+    /// Saves the user's edit of `before`, keeping what `spo2 servers` did to the file meanwhile.
+    /// Returns what it saved.
+    pub fn commit(&self, before: &Self, path: &Path) -> io::Result<Self> {
+        let _held = lock(path)?;
+        let merged = Self::read_or_set_aside(path).map_or_else(|| self.clone(), |disk| self.onto(before, disk));
+        merged.save(path)?;
+        Ok(merged)
+    }
+
+    fn onto(&self, before: &Self, disk: Self) -> Self {
+        fn change<T: Clone + PartialEq>(now: &mut T, old: &T, new: &T) {
+            if new != old {
+                *now = new.clone();
             }
         }
+        let mut merged = Self { servers: disk.servers, ..self.clone() };
+        merged.servers.retain(|s| self.server(&s.name).is_some() || before.server(&s.name).is_none());
+        for new in &self.servers {
+            match (before.server(&new.name), merged.server_mut(&new.name)) {
+                (Some(old), Some(now)) => {
+                    change(&mut now.marker.label, &old.marker.label, &new.marker.label);
+                    change(&mut now.marker.icon, &old.marker.icon, &new.marker.icon);
+                    change(&mut now.marker.color, &old.marker.color, &new.marker.color);
+                    change(&mut now.hide_when_offline, &old.hide_when_offline, &new.hide_when_offline);
+                }
+                (None, None) => merged.servers.push(new.clone()),
+                // Removed on the command line, or added in both places.
+                _ => {}
+            }
+        }
+        merged.repaired()
     }
 
     pub fn save(&self, path: &Path) -> io::Result<()> {
@@ -260,12 +377,25 @@ impl Config {
             fs::create_dir_all(dir)?;
         }
         let part = path.with_extension("json.part");
-        fs::write(&part, serde_json::to_string_pretty(self)?)?;
+        let mut file = fs::OpenOptions::new().write(true).create(true).truncate(true).mode(0o600).open(&part)?;
+        file.set_permissions(fs::Permissions::from_mode(0o600))?;
+        file.write_all((serde_json::to_string_pretty(self)? + "\n").as_bytes())?;
         fs::rename(part, path)
     }
 
-    /// A hand-edited file can pair a metric with a look it doesn't have.
+    pub fn server(&self, name: &str) -> Option<&ServerEntry> { self.servers.iter().find(|s| s.name == name) }
+
+    /// The server an item reads from. `None` is this Mac.
+    pub fn server_of(&self, item: &Item) -> Option<&ServerEntry> { self.server(item.server.as_deref()?) }
+
+    pub fn server_mut(&mut self, name: &str) -> Option<&mut ServerEntry> { self.servers.iter_mut().find(|s| s.name == name) }
+
+    /// A hand-edited file can pair a metric with a look it doesn't have, or name a server that isn't there.
     fn repaired(mut self) -> Self {
+        let mut names = HashSet::new();
+        self.servers.retain(|s| check_name(&s.name).is_ok() && names.insert(s.name.clone()));
+        self.servers = self.servers.into_iter().map(ServerEntry::repaired).collect();
+        self.items.retain(|i| i.server.as_ref().is_none_or(|name| names.contains(name)));
         for item in &mut self.items {
             if !item.metric.looks().contains(&item.look) {
                 item.look = item.metric.looks()[0];
@@ -281,6 +411,7 @@ impl Config {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::server_list::Marker;
 
     #[test]
     fn a_file_that_names_a_removed_theme_keeps_its_other_settings() {
@@ -292,10 +423,57 @@ mod tests {
     }
 
     #[test]
+    fn an_unknown_marker_icon_or_color_keeps_the_server_and_the_other_settings() {
+        let text = r#"{"interval_secs":5,"servers":[{"name":"prod","marker":{"label":"p","icon":"gamepad","color":"beige"}}]}"#;
+        let config: Config = serde_json::from_str(text).unwrap();
+        let marker = Marker { label: "p".to_owned(), icon: MarkerIcon::Server, color: None };
+        assert_eq!((config.interval_secs, &config.servers[0].marker), (5, &marker));
+    }
+
+    #[test]
     fn missing_notify_trouble_defaults_to_off() {
         let config: Config = serde_json::from_str("{}").unwrap();
         assert!(!config.notify_trouble);
         let on: Config = serde_json::from_str(r#"{"notify_trouble":true}"#).unwrap();
         assert!(on.notify_trouble);
+    }
+
+    #[test]
+    fn servers_and_remote_items_round_trip_and_prune_orphans() {
+        let text = r#"{
+            "servers": [
+                {"name": "prod", "marker": {"label": "prod", "icon": "cloud", "color": "orange"}, "hide_when_offline": true},
+                {"name": "-bad"}
+            ],
+            "items": [
+                {"metric": "cpu", "look": "value"},
+                {"metric": "cpu", "look": "value", "server": "prod", "marker": {"icon": true, "label": true, "color": true}},
+                {"metric": "memory", "look": "stacked", "server": "gone"}
+            ]
+        }"#;
+        let config = serde_json::from_str::<Config>(text).unwrap().repaired();
+        assert_eq!(config.servers.len(), 1);
+        assert_eq!(config.servers[0].marker.icon, MarkerIcon::Cloud);
+        assert_eq!(config.servers[0].marker.color, Some(MarkerColor::Orange));
+        assert!(config.servers[0].hide_when_offline);
+        assert_eq!(config.items.len(), 2);
+        assert_eq!(config.items[1].server.as_deref(), Some("prod"));
+    }
+
+    #[test]
+    fn adding_and_removing_servers_counts_from_both_sides() {
+        let dir = std::env::temp_dir().join(format!("s2-both-{}", std::process::id()));
+        let path = dir.join("config.json");
+        let of = |names: &[&str]| Config {
+            servers: names.iter().map(|&n| ServerEntry::new(n)).collect(),
+            items: names.iter().map(|&n| Item::new(Metric::Cpu, Look::Value, Some(n.into()))).collect(),
+            ..Config::default()
+        };
+        // The command line removes `a` and adds `c`, while the user removes `b` and adds `d`.
+        of(&["b", "c"]).save(&path).unwrap();
+        let saved = of(&["a", "d"]).commit(&of(&["a", "b"]), &path).unwrap();
+        fs::remove_dir_all(dir).unwrap();
+        assert_eq!(saved.servers, of(&["c", "d"]).servers);
+        assert_eq!(saved.items, of(&["d"]).items);
     }
 }

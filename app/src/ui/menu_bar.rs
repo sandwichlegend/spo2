@@ -1,12 +1,12 @@
-//! The Menu bar page: the components in order, and the looks of the one that is picked.
+//! The Menu bar page: the components in order, and the server, marker and looks of the one that is picked.
 
-use rune::{Color, El, LineCap, PopupItem, PopupMenu, Shape, Tx, col, el, row, text};
+use rune::{Color, El, LineCap, Pixels, PopupItem, PopupMenu, Shape, Tx, col, el, row, text};
 use rune_kit::{Kit, SortableItem, SortableList};
 
-use super::parts::{button, note, section, toggle};
+use super::parts::{button, choice, choices, note, section, toggle};
 use super::skin::{Skin, hex};
 use super::{Preview, Ui, aqua, aqua_pages};
-use crate::config::{Item, Look, Metric, Theme};
+use crate::config::{Item, Look, MarkerShow, Metric, Theme};
 
 /// The room a row keeps for its quiet switch, whichever theme draws it.
 const QUIET: f32 = 46.0;
@@ -25,14 +25,18 @@ pub fn page(ui: &Ui, skin: &Skin) -> El {
                 .items_start()
                 .gap(skin.gap())
                 .child(half("components-half", 0.92, components(ui, skin)).min_w(258.0).children((!skin.aqua_look()).then(|| adding(ui, skin))))
-                .children(ui.config.items.get(ui.picked).map(|&item| half("looks-half", 1.0, looks(ui, skin, item)))),
+                .children(ui.config.items.get(ui.picked).map(|item| half("looks-half", 1.0, looks(ui, skin, item)))),
         )
 }
 
 fn picture(skin: &Skin, preview: &Preview) -> El { inked(preview, skin.text) }
 
 fn inked(preview: &Preview, ink: Color) -> El {
-    el().key("picture").size(preview.size.0, preview.size.1).pixels(&preview.pixels).pixels_tint(ink).a11y_hidden()
+    let picture = el().key("picture").size(preview.size.0, preview.size.1).a11y_hidden();
+    let Some(strip) = &preview.colored else { return picture.pixels(&preview.pixels).pixels_tint(ink) };
+    let [r, g, b, _] = ink.premul_srgb(1.0).map(|part| (part * 255.0).round() as u8);
+    let (w, h) = strip.pixels();
+    picture.pixels(&Pixels::from_rgba(w, h, strip.rgba([r, g, b])))
 }
 
 /// What marks the picked component, in the row and in the preview: lavender in Classic, a tint of
@@ -47,6 +51,24 @@ fn picked(skin: &Skin, on: bool) -> Color {
     }
 }
 
+/// The component's metric, and the server it is from.
+fn title(ui: &Ui, item: &Item) -> String {
+    let name = item.metric.name();
+    ui.config.server_of(item).map_or_else(|| name.to_owned(), |server| format!("{name} · {}", server.marker.label))
+}
+
+/// This Mac and the added servers, one of which is chosen.
+fn servers(ui: &Ui, skin: &Skin, key: &'static str, label: &str, chosen: &Option<String>, pick: fn(&mut Ui, Option<String>)) -> El {
+    let mac = choice(skin, "This Mac", "This Mac", chosen.is_none(), move |ui: &mut Ui, _: &mut Tx| pick(ui, None));
+    let added = ui.config.servers.iter().map(|server| {
+        let name = Some(server.name.clone());
+        choice(skin, format!("target-{}", server.name), &server.marker.label, name == *chosen, move |ui: &mut Ui, _: &mut Tx| {
+            pick(ui, name.clone());
+        })
+    });
+    choices(skin, key, label).flex_wrap().child(mac).children(added)
+}
+
 /// The components as the menu bar draws them. Quiet ones are faint, and pressing one picks it.
 fn preview(ui: &Ui, skin: &Skin) -> El {
     let mut strip = row().key("strip").h(34.0).px(10.0).center_y().gap(1.0).radius(skin.corner().min(9.0)).fill(skin.track);
@@ -58,12 +80,18 @@ fn preview(ui: &Ui, skin: &Skin) -> El {
         // The menu bar itself, right across, with its items where they would be.
         strip = row().key("strip").w_full().h(26.0).px(8.0).center_y().justify_end().shape_with(|size, _| aqua::menu_bar(size));
     }
-    for (at, (item, preview)) in ui.config.items.iter().zip(&ui.items).enumerate() {
+    for (at, leads, preview) in &ui.bar {
+        let at = *at;
+        let Some(item) = ui.config.items.get(at) else { continue };
+        if *leads && at != ui.bar[0].0 {
+            strip = strip.child(el().key(format!("gap{at}")).w(5.0));
+        }
+        let server = item.server.as_ref().map_or_else(String::new, |name| format!(" on {name}"));
         strip = strip.child(
             row()
                 .key(format!("item{at}"))
                 .role("button")
-                .label(format!("Pick {}", item.metric.name()))
+                .label(format!("Pick {}{server}", item.metric.name()))
                 .focusable(true)
                 .h(26.0)
                 .px(4.0)
@@ -75,7 +103,7 @@ fn preview(ui: &Ui, skin: &Skin) -> El {
                 .child(inked(preview, if aqua && at == ui.picked { Color::WHITE } else { skin.text }).opacity(if item.quiet { 0.35 } else { 1.0 })),
         );
     }
-    let words = "Drawn by the menu bar's own code, from live readings. A faint component is quiet: it stays out of the menu bar until it has something to say.";
+    let words = "Drawn by the menu bar's own code, from live readings. A server's items sit together behind its marker, and faint items are quiet.";
     if aqua {
         return aqua_pages::titled(skin, "preview", "Your menu bar", vec![strip, note(skin, "help", "A faint item is quiet: it stays out of the menu bar until it has something to say.")]);
     }
@@ -89,7 +117,7 @@ fn components(ui: &Ui, skin: &Skin) -> El {
     let mut kit = Kit::neutral(skin.dark);
     kit.c.bg_accent = skin.accent;
     kit.c.border_focus = skin.accent;
-    let rows = ui.config.items.iter().enumerate().map(|(at, &item)| component(ui, skin, at, item));
+    let rows = ui.config.items.iter().enumerate().map(|(at, item)| component(ui, skin, at, item));
     let list = SortableList::new("components")
         .label("Menu bar components")
         .gap(0.0)
@@ -126,18 +154,19 @@ fn components(ui: &Ui, skin: &Skin) -> El {
     section(skin, "list", "Components", String::new(), vec![head, list])
 }
 
-fn component(ui: &Ui, skin: &Skin, at: usize, item: Item) -> SortableItem {
-    let (name, on) = (item.metric.name(), at == ui.picked);
+fn component(ui: &Ui, skin: &Skin, at: usize, item: &Item) -> SortableItem {
+    let (name, on, is_quiet) = (title(ui, item), at == ui.picked, item.quiet);
     let quiet = match item.metric.quiet_until() {
         Some(until) => toggle(skin, "quiet", &format!("Quiet: hide {name} until {until}"), item.quiet, move |ui: &mut Ui, _: &mut Tx| {
-            ui.edit(|config| config.items[at].quiet = !item.quiet);
+            ui.edit(|config| config.items[at].quiet = !is_quiet);
         })
         .help(format!("Hidden until {until}")),
         // A clock is never news, so it can't be quiet.
         None => text("–").key("quiet").font(skin.body()).color(skin.dim).help("Always shown"),
     };
-    // Named by metric and occurrence, so a row keeps its identity while others move around it.
-    let nth = ui.config.items[..at].iter().filter(|i| i.metric == item.metric).count();
+    // Named by title and occurrence, so a row keeps its identity while others move around it.
+    let nth = ui.config.items[..at].iter().filter(|i| title(ui, i) == name).count();
+    let key = format!("{name} {nth}");
     if skin.aqua_look() {
         let ink = if on { Color::WHITE } else { skin.text };
         let body = row()
@@ -148,10 +177,10 @@ fn component(ui: &Ui, skin: &Skin, at: usize, item: Item) -> SortableItem {
             .center_y()
             .gap(8.0)
             .fill(picked(skin, on))
-            .child(text(name).key("name").font(skin.body()).color(ink).grow(1.0).flex_basis(0.0).min_w(0.0).truncate())
+            .child(text(name.clone()).key("name").font(skin.body()).color(ink).grow(1.0).flex_basis(0.0).min_w(0.0).truncate())
             .children(ui.items.get(at).map(|p| inked(p, ink).opacity(if item.quiet { 0.35 } else { 1.0 })))
             .child(row().key("quiet-cell").w(QUIET + 12.0).center().child(quiet));
-        return SortableItem::new(format!("{name} {nth}"), name, body).selected(on).on_press(move |ui: &mut Ui, _: &mut Tx| ui.pick(at));
+        return SortableItem::new(key, name, body).selected(on).on_press(move |ui: &mut Ui, _: &mut Tx| ui.pick(at));
     }
     let ink = skin.dim;
     let remove = el()
@@ -176,11 +205,11 @@ fn component(ui: &Ui, skin: &Skin, at: usize, item: Item) -> SortableItem {
         .radius(skin.corner().min(7.0))
         .fill(picked(skin, on))
         .child(text("⠿").key("grip").font(skin.body()).color(skin.dim).a11y_hidden())
-        .child(text(name).key("name").font(if on { skin.strong() } else { skin.body() }).color(skin.text).grow(1.0).flex_basis(0.0).min_w(0.0).truncate())
+        .child(text(name.clone()).key("name").font(if on { skin.strong() } else { skin.body() }).color(skin.text).grow(1.0).flex_basis(0.0).min_w(0.0).truncate())
         .children(ui.items.get(at).map(|p| picture(skin, p).opacity(if item.quiet { 0.35 } else { 1.0 })))
         .child(row().key("quiet-cell").w(QUIET).center().child(quiet))
         .child(remove);
-    SortableItem::new(format!("{name} {nth}"), name, body).selected(on).on_press(move |ui: &mut Ui, _: &mut Tx| ui.pick(at))
+    SortableItem::new(key, name, body).selected(on).on_press(move |ui: &mut Ui, _: &mut Tx| ui.pick(at))
 }
 
 /// A row of Aqua's list of components.
@@ -188,7 +217,7 @@ const COMPONENT: f32 = 28.0;
 
 /// Aqua's plus opens a menu of what there is to add, and its minus removes the picked one.
 fn add_button(ui: &Ui) -> El {
-    let there: Vec<Metric> = Metric::ALL.into_iter().filter(|m| ui.frame.as_ref().is_none_or(|f| m.present(f.now()))).collect();
+    let there: Vec<Metric> = Metric::ALL.into_iter().filter(|m| on_offer(ui, m)).collect();
     aqua::square("add", "Add an item", true).on_press(move |_: &mut Ui, tx: &mut Tx| {
         let menu = PopupMenu::new().items(there.iter().map(|m| PopupItem::new(m.name(), m.name())));
         let there = there.clone();
@@ -206,22 +235,67 @@ fn remove_button(ui: &Ui) -> El {
     if any { made.on_press(move |ui: &mut Ui, _: &mut Tx| ui.edit(|config| _ = config.items.remove(at))) } else { made.opacity(0.5) }
 }
 
+/// What this Mac doesn't have, a server may.
+fn on_offer(ui: &Ui, metric: &Metric) -> bool {
+    ui.add_target.is_some() || ui.frame.as_ref().is_none_or(|f| metric.present(f.now()))
+}
+
+/// Adds it after the others of its server.
 fn add(ui: &mut Ui, metric: Metric) {
-    ui.edit(|config| config.items.push(Item { metric, look: metric.looks()[0], quiet: false }));
-    ui.pick(ui.config.items.len() - 1);
+    let (items, server) = (&ui.config.items, ui.add_target.clone());
+    let at = items.iter().rposition(|i| i.server == server).map_or(items.len(), |last| last + 1);
+    ui.edit(|config| config.items.insert(at, Item::new(metric, metric.looks()[0], server)));
+    ui.pick(at);
 }
 
 fn adding(ui: &Ui, skin: &Skin) -> El {
     let mut all = row().key("add").w_full().flex_wrap().gap(6.0);
-    let present = |m: &Metric| ui.frame.as_ref().is_none_or(|f| m.present(f.now()));
-    for metric in Metric::ALL.into_iter().filter(present) {
+    for metric in Metric::ALL.into_iter().filter(|m| on_offer(ui, m)) {
         all = all.child(button(skin, metric.name(), metric.name(), move |ui: &mut Ui, _: &mut Tx| add(ui, metric)));
     }
-    section(skin, "adding", "Add a component", String::new(), vec![all])
+    let target = (!ui.config.servers.is_empty()).then(|| {
+        servers(ui, skin, "add-server-target", "Server for new component", &ui.add_target, |ui, server| ui.add_target = server)
+    });
+    section(skin, "adding", "Add a component", String::new(), target.into_iter().chain([all]).collect())
+}
+
+/// Which server the picked component reads, and which parts of the server's marker it shows.
+fn origin(ui: &Ui, skin: &Skin, item: &Item) -> [El; 2] {
+    let name = |words: &'static str| text(words).key("title").font(skin.body()).color(skin.dim);
+    let picker = servers(ui, skin, "item-server", "Server", &item.server, |ui, server| {
+        let at = ui.picked;
+        ui.edit(|config| {
+            let item = &mut config.items[at];
+            if server.is_none() {
+                item.marker = MarkerShow::default();
+            } else if item.server.is_none() && item.marker.is_none() {
+                item.marker = MarkerShow::ALL;
+            }
+            item.server = server;
+        });
+    });
+    let (at, mut shown) = (ui.picked, item.marker);
+    let mut part = |key: &'static str, name: &'static str, of: fn(&mut MarkerShow) -> &mut bool| {
+        let switch = toggle(skin, format!("{key}-sw"), &format!("Show marker {name}"), *of(&mut shown), move |ui: &mut Ui, _: &mut Tx| {
+            ui.edit(|config| {
+                let part = of(&mut config.items[at].marker);
+                *part = !*part;
+            });
+        });
+        row().key(key).center_y().gap(5.0).child(switch).child(text(name).key("words").font(skin.small()).color(skin.text))
+    };
+    let mut parts = vec![part("marker-icon", "Icon", |m| &mut m.icon), part("marker-label", "Label", |m| &mut m.label)];
+    if ui.config.server_of(item).is_some_and(|s| s.marker.color.is_some()) {
+        parts.push(part("marker-color", "Color", |m| &mut m.color));
+    }
+    [
+        row().key("server-row").w_full().center_y().gap(8.0).child(name("Server")).child(picker),
+        row().key("marker-parts").w_full().center_y().flex_wrap().gap(10.0).child(name("Marker")).children(parts),
+    ]
 }
 
 /// Every look the picked component can take, and what quiet means for it.
-fn looks(ui: &Ui, skin: &Skin, item: Item) -> El {
+fn looks(ui: &Ui, skin: &Skin, item: &Item) -> El {
     let at = ui.picked;
     let mut gallery = row().key("looks").role("radiogroup").label("Look").w_full().flex_wrap().gap(6.0);
     for (look, preview) in &ui.looks {
@@ -231,20 +305,33 @@ fn looks(ui: &Ui, skin: &Skin, item: Item) -> El {
     if aqua {
         gallery = aqua::list_box(gallery.gap(0.0));
     }
-    let mut body = vec![gallery];
+    let mut body = Vec::new();
+    if !ui.config.servers.is_empty() || !item.marker.is_none() {
+        body.extend(origin(ui, skin, item));
+    }
+    body.push(gallery);
     if let Some(until) = item.metric.quiet_until() {
-        let showing = ui.frame.as_ref().is_some_and(|f| f.matters(item.metric));
-        let words = match (item.quiet, showing) {
-            (false, _) => format!("Always in the menu bar. Make it quiet to hide it until {until}."),
-            (true, true) => format!("Quiet: hidden until {until}. It is showing now."),
-            (true, false) => format!("Quiet: hidden until {until}. It is hidden now."),
+        let now = match ui.fleet.frame_for(item, ui.frame.as_deref()) {
+            Some(frame) if frame.matters(item.metric) => "It is showing now.",
+            Some(_) => "It is hidden now.",
+            None => "Server is offline.",
+        };
+        let offline = match ui.config.server_of(item) {
+            Some(server) if server.hide_when_offline => " Hidden when offline.",
+            Some(_) => " Also shown dimmed when offline.",
+            None => "",
+        };
+        let words = if item.quiet {
+            format!("Quiet: hidden until {until}. {now}{offline}")
+        } else {
+            format!("Always in the menu bar. Make it quiet to hide it until {until}.")
         };
         body.push(note(skin, "quiet", &words));
     }
     if aqua {
-        return aqua_pages::titled(skin, "inspector", &format!("Show {} as", item.metric.name()), body);
+        return aqua_pages::titled(skin, "inspector", &format!("Show {} as", title(ui, item)), body);
     }
-    section(skin, "inspector", item.metric.name(), item.look.name(), body)
+    section(skin, "inspector", &title(ui, item), item.look.name(), body)
 }
 
 /// A look, drawn by the menu bar's own renderer from live readings.

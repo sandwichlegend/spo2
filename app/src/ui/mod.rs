@@ -12,6 +12,7 @@ mod parts;
 mod plastic;
 mod platinum;
 mod recorder;
+mod servers;
 mod skin;
 mod welcome;
 pub mod window;
@@ -21,15 +22,17 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::sync::mpsc::Sender;
 
-use rune::{ColorScheme, Cx, Pixels, Tx};
+use rune::{ColorScheme, Cx, Pixels, TextEdit, Tx};
 use rune_kit::SortableState;
 
-use crate::config::{Config, Item, Look, Metric, Theme};
+use crate::config::{Config, Item, Look, MarkerShow, Metric, Theme};
 use crate::connections::Period;
 use crate::engine::Snapshot;
+use crate::fleet::FleetSnapshot;
 use crate::frame::Frame;
 use crate::mac;
 use crate::monitor::Command;
+use crate::server_list::{ServerEntry, check_name};
 use crate::recorder::Run;
 use crate::strip::{self, Strip};
 use skin::Skin;
@@ -45,15 +48,16 @@ pub enum Page {
     Disk,
     Battery,
     Recorder,
+    Servers,
     MenuBar,
     General,
 }
 
 impl Page {
     /// In the order they are listed, and that Classic's icons are stored in.
-    pub const ALL: [Page; 11] = [
+    pub const ALL: [Page; 12] = [
         Page::Overview, Page::Cpu, Page::Gpu, Page::Memory, Page::Sensors, Page::Network, Page::Disk, Page::Battery,
-        Page::Recorder, Page::MenuBar, Page::General,
+        Page::Recorder, Page::Servers, Page::MenuBar, Page::General,
     ];
     /// Those that are about something this Mac measures.
     const METRICS: [Page; 7] =
@@ -70,6 +74,7 @@ impl Page {
             Page::Disk => "Disk",
             Page::Battery => "Battery",
             Page::Recorder => "Recorder",
+            Page::Servers => "Servers",
             Page::MenuBar => "Menu Bar",
             Page::General => "General",
         }
@@ -87,6 +92,7 @@ impl Page {
             Page::Disk => "internaldrive",
             Page::Battery => "battery.75percent",
             Page::Recorder => "record.circle",
+            Page::Servers => "server.rack",
             Page::MenuBar => "menubar.rectangle",
             Page::General => "gearshape",
         }
@@ -100,10 +106,13 @@ impl Page {
 struct Preview {
     pixels: Pixels,
     size: (f32, f32),
+    /// Kept when a marker has a color, which a tint would take away.
+    colored: Option<Strip>,
 }
 
 pub struct Ui {
     pub frame: Option<Arc<Frame>>,
+    pub fleet: Arc<FleetSnapshot>,
     pub config: Config,
     pub page: Page,
     pub login: rune::LoginItemStatus,
@@ -125,11 +134,21 @@ pub struct Ui {
     order: SortableState,
     /// The menu bar component whose looks are on offer, by position.
     picked: usize,
+    /// The server that new components read from. `None` is this Mac.
+    add_target: Option<String>,
     /// Up to two runs set side by side, by number. Empty means the newest two.
     compared: Vec<u32>,
     /// Each menu bar component in its look, and every look of the picked one.
     items: Vec<Preview>,
     looks: Vec<(Look, Preview)>,
+    /// The whole menu bar: each component by position, and whether it leads a group behind its marker.
+    bar: Vec<(usize, bool, Preview)>,
+    server_draft: TextEdit,
+    server_error: Option<String>,
+    /// What the user has typed over the labels of servers.
+    label_edits: HashMap<String, TextEdit>,
+    /// The servers where installing `spo2` also turns history on.
+    with_history: HashSet<String>,
     /// How far each of Aqua's scroll bars is down, how far it can go, and how much is in view.
     scrolls: HashMap<&'static str, [f32; 3]>,
     /// The tab in front on Aqua's overview, and whether the window's toolbar is put away.
@@ -147,10 +166,11 @@ pub struct Ui {
 }
 
 impl Preview {
-    fn new(strip: &Strip) -> Self {
+    fn new(strip: Strip) -> Self {
         let (w, h) = strip.pixels();
         // White, so the theme can tint it.
-        Self { pixels: Pixels::from_rgba(w, h, strip.rgba([255; 3])), size: strip.points() }
+        let pixels = Pixels::from_rgba(w, h, strip.rgba([255; 3]));
+        Self { pixels, size: strip.points(), colored: strip.has_color().then_some(strip) }
     }
 }
 
@@ -170,6 +190,7 @@ impl Ui {
     pub fn new(config: Config, commands: Sender<Command>, open_window: fn(Page)) -> Self {
         Self {
             frame: None,
+            fleet: Arc::default(),
             config,
             page: Page::Overview,
             login: rune::LoginItemStatus::Disabled,
@@ -185,9 +206,15 @@ impl Ui {
             save_choice: true,
             order: SortableState::new(),
             picked: 0,
+            add_target: None,
             compared: Vec::new(),
             items: Vec::new(),
             looks: Vec::new(),
+            bar: Vec::new(),
+            server_draft: TextEdit::new(""),
+            server_error: None,
+            label_edits: HashMap::new(),
+            with_history: HashSet::new(),
             scrolls: HashMap::new(),
             tab: Page::Cpu,
             side_hidden: false,
@@ -202,6 +229,11 @@ impl Ui {
 
     pub fn receive(&mut self, frame: Arc<Frame>) {
         self.frame = Some(frame);
+        self.refresh_previews();
+    }
+
+    pub fn receive_fleet(&mut self, fleet: Arc<FleetSnapshot>) {
+        self.fleet = fleet;
         self.refresh_previews();
     }
 
@@ -257,12 +289,67 @@ impl Ui {
     }
 
     pub fn configure(&mut self, config: Config) {
+        // A label field nobody has typed in follows its label.
+        self.label_edits.retain(|name, edit| self.config.server(name).is_some_and(|s| edit.text != s.marker.label));
         // Not every theme can open the same readings.
         if config.theme != self.config.theme {
             self.opened = None;
         }
         self.config = config;
+        self.forget_servers();
         self.refresh_previews();
+    }
+
+    /// Drops what is kept for servers that are gone.
+    fn forget_servers(&mut self) {
+        let stays = |name: &String| self.config.server(name).is_some();
+        self.label_edits.retain(|name, _| stays(name));
+        self.with_history.retain(stays);
+        self.add_target = self.add_target.take().filter(stays);
+    }
+
+    fn add_server(&mut self, name: &str) {
+        self.server_error = if check_name(name).is_err() {
+            Some("Enter an SSH alias or user@address without spaces or a leading '-'.".to_owned())
+        } else {
+            self.config.server(name).map(|_| format!("{name} is already in your servers."))
+        };
+        if self.server_error.is_none() {
+            self.edit(|c| c.servers.push(ServerEntry::new(name)));
+            self.commands.send(Command::TestServer(name.to_owned())).ok();
+        }
+    }
+
+    fn add_drafted_server(&mut self) {
+        let name = self.server_draft.text.trim().to_owned();
+        self.add_server(&name);
+        if self.server_error.is_none() {
+            self.server_draft.clear();
+        }
+    }
+
+    fn remove_server(&mut self, name: &str) {
+        self.edit(|c| {
+            c.servers.retain(|s| s.name != name);
+            c.items.retain(|i| i.server.as_deref() != Some(name));
+        });
+    }
+
+    fn edit_server(&mut self, name: &str, change: impl FnOnce(&mut ServerEntry)) {
+        self.edit(|c| {
+            if let Some(server) = c.server_mut(name) {
+                change(server);
+            }
+        });
+    }
+
+    fn save_label(&mut self, name: &str) {
+        if let Some(edit) = self.label_edits.remove(name) {
+            self.edit_server(name, |s| {
+                s.marker.label = edit.text.clone();
+                *s = s.clone().repaired();
+            });
+        }
     }
 
     /// Applies macOS's answer after asking to turn notifications on.
@@ -293,6 +380,9 @@ impl Ui {
         self.by_memory = page == Page::Memory;
         if page != Page::Network {
             self.open_apps.clear();
+        }
+        if page == Page::Servers {
+            self.commands.send(Command::RefreshSuggestions).ok();
         }
         if self.config.save_history.is_some() {
             if page == Page::Network {
@@ -351,9 +441,11 @@ impl Ui {
 
     /// Changes the config here at once, then hands it to the monitor to save and apply.
     fn edit(&mut self, change: impl FnOnce(&mut Config)) {
+        let before = self.config.clone();
         change(&mut self.config);
+        self.forget_servers();
         self.refresh_previews();
-        self.commands.send(Command::Configure(self.config.clone())).ok();
+        self.commands.send(Command::Configure { before, after: self.config.clone() }).ok();
     }
 
     fn set_theme(&mut self, theme: Theme, tx: &mut Tx) {
@@ -367,12 +459,19 @@ impl Ui {
         let Some(frame) = self.frame.clone().filter(|_| self.page == Page::MenuBar) else { return };
         self.picked = self.picked.min(self.config.items.len().saturating_sub(1));
         // A preview shows its item even when it is quiet.
-        let draw = |metric: Metric, look: Look| {
-            let one = Config { items: vec![Item { metric, look, quiet: false }], ..self.config.clone() };
-            Preview::new(&strip::render(&one, &frame))
+        let draw = |item: &Item, look: Look, marker: MarkerShow| {
+            Preview::new(strip::render_item(&self.config, &Item { look, marker, ..item.clone() }, &frame, &self.fleet))
         };
-        self.items = self.config.items.iter().map(|i| draw(i.metric, i.look)).collect();
-        let picked = self.config.items.get(self.picked);
-        self.looks = picked.map_or_else(Vec::new, |i| i.metric.looks().iter().map(|&l| (l, draw(i.metric, l))).collect());
+        let (items, bare) = (&self.config.items, MarkerShow::default());
+        self.bar.clear();
+        for group in strip::group_items(&self.config, items.iter().enumerate()) {
+            for at in group.iter().copied() {
+                let leads = at == group[0];
+                self.bar.push((at, leads, draw(&items[at], items[at].look, if leads { items[at].marker } else { bare })));
+            }
+        }
+        self.items = items.iter().map(|i| draw(i, i.look, bare)).collect();
+        let picked = items.get(self.picked);
+        self.looks = picked.map_or_else(Vec::new, |i| i.metric.looks().iter().map(|&l| (l, draw(i, l, bare))).collect());
     }
 }

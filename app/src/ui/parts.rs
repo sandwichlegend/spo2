@@ -8,9 +8,10 @@ use super::skin::{Skin, hex};
 use crate::config::Theme;
 
 /// A titled block of readings: a card, or Classic's etched box. `value` stands at the title's far end.
-pub fn section(skin: &Skin, key: &'static str, title: &str, value: impl Into<String>, body: Vec<El>) -> El {
+pub fn section(skin: &Skin, key: impl Into<String>, title: &str, value: impl Into<String>, body: Vec<El>) -> El {
+    let key = key.into();
     let value = value.into();
-    let block = col().key(key).role("group").label(title).w_full().gap(8.0);
+    let block = col().key(key.clone()).role("group").label(title).w_full().gap(8.0);
     let name = text(title.to_owned()).key("title").font(skin.strong()).color(skin.text);
     let said = (!value.is_empty()).then(|| text(value).key("value").truncate().font(skin.small()).color(skin.dim));
     if skin.classic_look() {
@@ -19,7 +20,7 @@ pub fn section(skin: &Skin, key: &'static str, title: &str, value: impl Into<Str
     }
     if skin.aqua_look() {
         let name = name.font(skin.font(13.0, 400.0)).color(hex(0x262626));
-        return aqua::group_box(key, name, said, block.children(body));
+        return aqua::group_box(&key, name, said, block.children(body));
     }
     let head = row().key("head").w_full().center_y().gap(12.0).child(name).child(el().key("space").grow(1.0)).children(said);
     card(skin, block.px(if skin.plastic.is_some() { 0.0 } else { 16.0 }).pt(12.0).pb(14.0)).children((!title.is_empty()).then_some(head)).children(body)

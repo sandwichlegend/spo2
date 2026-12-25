@@ -58,7 +58,7 @@ fn facts(skin: &Skin, page: Page, s: &Snapshot) -> [Vec<Fact>; 2] {
             let (charge, [state, left]) = glance(page, s);
             [vec![plain("Charge", charge), plain("Status", state), plain("Time", if left.is_empty() { "–".into() } else { left })], vec![]]
         }
-        Page::Overview | Page::Recorder | Page::MenuBar | Page::General => Default::default(),
+        Page::Overview | Page::Recorder | Page::Servers | Page::MenuBar | Page::General => Default::default(),
     }
 }
 

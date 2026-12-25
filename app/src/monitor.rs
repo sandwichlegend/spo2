@@ -3,6 +3,7 @@
 
 use std::collections::VecDeque;
 use std::io::{self, BufRead, BufReader, Write};
+use std::mem;
 use std::net::Shutdown;
 use std::os::unix::net::UnixStream;
 use std::os::unix::process::CommandExt;
@@ -18,6 +19,7 @@ use serde::{Deserialize, Deserializer};
 use crate::config::Config;
 use crate::connections::{Connection, Period};
 use crate::engine::Snapshot;
+use crate::fleet::{Fleet, FleetEvent, FleetSnapshot};
 use crate::frame::{Frame, HISTORY};
 use crate::history::{Minute, minute_of};
 use crate::recorder::{self, Incident, Record};
@@ -28,15 +30,27 @@ const MAX_BACKOFF: Duration = Duration::from_secs(3);
 const START_POLL: Duration = Duration::from_millis(50);
 const START_WAIT: Duration = Duration::from_secs(2);
 const QUIT_WAIT: Duration = Duration::from_secs(2);
+/// How often to look after the servers' connections, and for changes to `config.json`.
+const TICK: Duration = Duration::from_secs(1);
 
 pub enum Command {
-    Configure(Config),
+    /// The user turned `before` into `after`.
+    Configure { before: Config, after: Config },
     /// A window or the popover appeared and needs the latest frame.
     Shown,
     /// Starts or stops measuring a run.
     Measure(bool),
     /// The Network page is on screen for this period, or has left the screen.
     Connections(Option<Period>),
+    TestServer(String),
+    TrustServer(String),
+    InstallServer { name: String, enable_history: bool },
+    RefreshSuggestions,
+    SystemSleep,
+    SystemWake,
+    MenuBarAppearance,
+    /// The app is ending. The sender is dropped once every `ssh` has been stopped.
+    Quit(Sender<()>),
 }
 
 /// Where frames go.
@@ -46,7 +60,9 @@ pub trait Surfaces: Send + 'static {
     /// Whether the main window is on screen.
     fn window_visible(&self) -> bool { self.watched() }
     fn show(&self, frame: &Arc<Frame>);
-    fn configure(&self, config: &Config);
+    fn show_fleet(&self, _fleet: &Arc<FleetSnapshot>) {}
+    /// Passes on new settings, to the window only if it doesn't have them yet.
+    fn configure(&self, config: &Config, window: bool);
     fn set_strip(&self, strip: &Strip);
     fn notify(&self, _incident: &Incident) {}
 }
@@ -57,7 +73,7 @@ fn or_default<'de, T: Default + Deserialize<'de>, D: Deserializer<'de>>(from: D)
 
 #[derive(Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
-enum Message {
+pub enum Message {
     Hello {
         #[serde(default)]
         exe: String,
@@ -83,10 +99,11 @@ enum Message {
     Other,
 }
 
-enum Event {
+pub enum Event {
     Command(Command),
     Message(u64, Message),
     Closed(u64),
+    Fleet(FleetEvent),
     Quit,
 }
 
@@ -163,6 +180,10 @@ pub fn run(config: Config, path: PathBuf, commands: Receiver<Command>, surfaces:
     run_with(config, path, helper(), commands, surfaces);
 }
 
+fn file_mtime(path: &Path) -> Option<SystemTime> {
+    std::fs::metadata(path).and_then(|m| m.modified()).ok()
+}
+
 fn run_with(
     mut config: Config,
     path: PathBuf,
@@ -188,6 +209,14 @@ fn run_with(
     let mut record: Option<Record> = None;
     let mut frame: Option<Arc<Frame>> = None;
     let mut strip: Option<Strip> = None;
+    let mut redraw = false;
+    // `config.json` is in `Library/Application Support/SpO2` there.
+    let home = path.ancestors().nth(4).map_or_else(PathBuf::new, Path::to_owned);
+    let mut fleet = Fleet::new(home, helper.clone(), events.clone(), &config);
+    let mut servers: Arc<FleetSnapshot> = Arc::default();
+    let mut config_mtime = file_mtime(&path);
+    let (mut last_loop, mut last_wall) = (Instant::now(), SystemTime::now());
+    let mut next_tick = last_loop + TICK;
 
     let mut next_id = 0u64;
     let mut checked_server = false;
@@ -216,6 +245,45 @@ fn run_with(
 
     loop {
         reap(&mut children);
+        let (now, wall) = (Instant::now(), SystemTime::now());
+        // The clock ran on without this thread, so the Mac slept.
+        if wall.duration_since(last_wall).unwrap_or_default() > now - last_loop + Duration::from_secs(15) {
+            fleet.on_sleep();
+            fleet.on_wake();
+        }
+        (last_loop, last_wall) = (now, wall);
+        if now >= next_tick {
+            next_tick = now + TICK;
+            fleet.tick(now);
+            let mtime = file_mtime(&path);
+            if mtime.is_some() && mtime != config_mtime {
+                config_mtime = mtime;
+                match Config::read(&path) {
+                    Ok(Some(disk)) if disk.servers != config.servers || disk.items != config.items => {
+                        config = disk;
+                        surfaces.configure(&config, true);
+                        fleet.reconcile(&config);
+                        redraw = true;
+                    }
+                    Ok(_) => {}
+                    // Likely a typo in a hand edit, which the next save may correct.
+                    Err(e) => eprintln!("spo2: {} is not valid ({e}); keeping the settings in use", path.display()),
+                }
+            }
+        }
+        if let Some(news) = fleet.news() {
+            surfaces.show_fleet(&news);
+            servers = news;
+            redraw = true;
+        }
+        if mem::take(&mut redraw) && let Some(frame) = &frame {
+            let new = strip::render(&config, frame, &servers);
+            if strip.as_ref() != Some(&new) {
+                surfaces.set_strip(&new);
+                strip = Some(new);
+            }
+        }
+
         if link.conn.is_none() && link.retry_at.is_some_and(|at| Instant::now() >= at) {
             match connect(&sock, &mut next_id, &events) {
                 Ok(c) => {
@@ -248,29 +316,34 @@ fn run_with(
             }
         }
 
-        let event = match link.retry_at {
-            Some(at) => match inbox.recv_timeout(at.saturating_duration_since(Instant::now())) {
-                Ok(event) => event,
-                Err(RecvTimeoutError::Timeout) => {
-                    // Timed out waiting for an old server to close after `quit`.
-                    if link.conn.as_ref().is_some_and(|c| c.replacing) {
-                        link.close();
-                        link.retry_now();
-                    }
-                    continue;
+        let until = link.retry_at.map_or(next_tick, |at| at.min(next_tick));
+        let event = match inbox.recv_timeout(until.saturating_duration_since(Instant::now())) {
+            Ok(event) => event,
+            Err(RecvTimeoutError::Timeout) => {
+                // Timed out waiting for an old server to close after `quit`.
+                if link.conn.as_ref().is_some_and(|c| c.replacing)
+                    && link.retry_at.is_some_and(|at| Instant::now() >= at)
+                {
+                    link.close();
+                    link.retry_now();
                 }
-                Err(RecvTimeoutError::Disconnected) => break,
-            },
-            None => match inbox.recv() {
-                Ok(event) => event,
-                Err(_) => break,
-            },
+                continue;
+            }
+            Err(RecvTimeoutError::Disconnected) => break,
         };
 
-        let mut redraw = false;
         match event {
             Event::Quit => break,
-            Event::Command(Command::Configure(new)) => {
+            Event::Command(Command::Quit(_done)) => {
+                fleet.shutdown();
+                break;
+            }
+            Event::Command(Command::Configure { before, after }) => {
+                let new = after.commit(&before, &path).unwrap_or_else(|e| {
+                    eprintln!("spo2: can't save {}: {e}", path.display());
+                    after.clone()
+                });
+                let window_knows = before == config && after == new;
                 // A graph can't mix samples taken at two paces.
                 if new.interval_secs != config.interval_secs {
                     past.clear();
@@ -286,9 +359,6 @@ fn run_with(
                     connections = None;
                 }
                 config = new;
-                if let Err(e) = config.save(&path) {
-                    eprintln!("spo2: can't save {}: {e}", path.display());
-                }
                 need_reload = !link.reload();
                 need_forget = need_forget && !link.forget();
                 if hours_changed
@@ -297,13 +367,15 @@ fn run_with(
                 {
                     need_connections = !ask_connections(&mut link, period, config.history_hours, &mut asked_since);
                 }
-                surfaces.configure(&config);
+                fleet.reconcile(&config);
+                surfaces.configure(&config, !window_knows);
                 redraw = true;
             }
             Event::Command(Command::Shown) => {
                 if let Some(frame) = &frame {
                     surfaces.show(frame);
                 }
+                surfaces.show_fleet(&servers);
                 sent_watch = sent_watch || link.watch(true);
             }
             Event::Command(Command::Measure(on)) => {
@@ -323,6 +395,14 @@ fn run_with(
                     }
                 }
             }
+            Event::Command(Command::TestServer(name)) => fleet.connect(&name),
+            Event::Command(Command::TrustServer(name)) => fleet.trust(&name),
+            Event::Command(Command::InstallServer { name, enable_history }) => fleet.install(&name, enable_history),
+            Event::Command(Command::RefreshSuggestions) => fleet.refresh_suggestions(&config),
+            Event::Command(Command::SystemSleep) => fleet.on_sleep(),
+            Event::Command(Command::SystemWake) => fleet.on_wake(),
+            Event::Command(Command::MenuBarAppearance) => (strip, redraw) = (None, true),
+            Event::Fleet(event) => fleet.handle(event),
             Event::Closed(id) => {
                 let Some(replacing) = link.conn.as_ref().filter(|c| c.id == id).map(|c| c.replacing) else { continue };
                 link.close();
@@ -427,16 +507,9 @@ fn run_with(
                 }
             }
         }
-
-        if redraw && let Some(frame) = &frame {
-            let new = strip::render(&config, frame);
-            if strip.as_ref() != Some(&new) {
-                surfaces.set_strip(&new);
-                strip = Some(new);
-            }
-        }
     }
 
+    fleet.shutdown();
     link.close();
     reap(&mut children);
 }
@@ -546,6 +619,8 @@ mod tests {
     struct Spy {
         watched: Arc<AtomicBool>,
         frames: Sender<Arc<Frame>>,
+        fleets: Option<Sender<Arc<FleetSnapshot>>>,
+        configs: Option<Sender<Config>>,
         strips: Sender<usize>,
         notices: Option<Sender<Notice>>,
     }
@@ -556,12 +631,29 @@ mod tests {
             self.notices = Some(tx);
             (self, rx)
         }
+
+        fn with_fleet(mut self) -> (Self, Receiver<Arc<FleetSnapshot>>, Receiver<Config>) {
+            let (ftx, frx) = channel();
+            let (ctx, crx) = channel();
+            self.fleets = Some(ftx);
+            self.configs = Some(ctx);
+            (self, frx, crx)
+        }
     }
 
     impl Surfaces for Spy {
         fn watched(&self) -> bool { self.watched.load(Ordering::Relaxed) }
         fn show(&self, frame: &Arc<Frame>) { let _ = self.frames.send(frame.clone()); }
-        fn configure(&self, _: &Config) {}
+        fn show_fleet(&self, fleet: &Arc<FleetSnapshot>) {
+            if let Some(fleets) = &self.fleets {
+                let _ = fleets.send(fleet.clone());
+            }
+        }
+        fn configure(&self, config: &Config, window: bool) {
+            if let Some(configs) = self.configs.as_ref().filter(|_| window) {
+                let _ = configs.send(config.clone());
+            }
+        }
         fn set_strip(&self, strip: &Strip) { let _ = self.strips.send(strip.width); }
         fn notify(&self, incident: &Incident) {
             if let Some(notices) = &self.notices {
@@ -574,7 +666,7 @@ mod tests {
         let flag = Arc::new(AtomicBool::new(watched));
         let (ftx, frx) = channel();
         let (stx, srx) = channel();
-        (Spy { watched: flag.clone(), frames: ftx, strips: stx, notices: None }, flag, frx, srx)
+        (Spy { watched: flag.clone(), frames: ftx, fleets: None, configs: None, strips: stx, notices: None }, flag, frx, srx)
     }
 
     fn read_line(reader: &mut BufReader<UnixStream>) -> String {
@@ -619,7 +711,8 @@ mod tests {
         let mut changed = config;
         changed.items.truncate(1);
         changed.save_history = Some(true);
-        commands.send(Command::Configure(changed.clone())).unwrap();
+        let configure = |after: &Config| Command::Configure { before: after.clone(), after: after.clone() };
+        commands.send(configure(&changed)).unwrap();
         assert!(drawn.recv_timeout(WAIT).expect("a redraw") < before);
         assert_eq!(Config::load(&path), changed);
         let sent = || sent_rx.recv_timeout(WAIT).expect("a message");
@@ -627,9 +720,9 @@ mod tests {
 
         // Only switching history off deletes it, not every save that says it's off.
         changed.save_history = Some(false);
-        commands.send(Command::Configure(changed.clone())).unwrap();
+        commands.send(configure(&changed)).unwrap();
         assert_eq!([sent(), sent()], [r#"{"type":"reload"}"#, r#"{"type":"forget"}"#]);
-        commands.send(Command::Configure(changed.clone())).unwrap();
+        commands.send(configure(&changed)).unwrap();
         commands.send(Command::Measure(true)).unwrap();
         assert_eq!([sent(), sent()], [r#"{"type":"reload"}"#, r#"{"type":"measure","on":true}"#]);
 
@@ -1054,5 +1147,129 @@ except FileNotFoundError:
         drop(commands);
         client.join().unwrap();
         server.join().unwrap();
+    }
+
+    #[test]
+    fn a_save_keeps_what_the_command_line_wrote_and_a_typo_resets_nothing() {
+        use crate::server_list::{MarkerIcon, ServerEntry};
+
+        let dir = TempDir::new();
+        let path = dir.path("config.json");
+        let start = Config { servers: vec![ServerEntry::new("a.invalid")], ..Config::default() };
+        start.save(&path).unwrap();
+        let (commands, inbox) = channel();
+        let (spy, ..) = spy(false);
+        let (spy, _fleets, configs) = spy.with_fleet();
+        let (first, file) = (start.clone(), path.clone());
+        let client = thread::spawn(move || run_with(first, file, None, inbox, spy));
+
+        // Both change the same server before the app looks at the file again.
+        let mut theirs = start.clone();
+        theirs.servers[0].marker.label = "renamed".into();
+        theirs.servers.push(ServerEntry::new("b.invalid"));
+        theirs.save(&path).unwrap();
+        let mut mine = start.clone();
+        mine.servers[0].marker.icon = MarkerIcon::Cloud;
+        commands.send(Command::Configure { before: start, after: mine }).unwrap();
+        let told = loop {
+            let told = configs.recv_timeout(WAIT).expect("the window hears of the merge");
+            if told.servers[0].marker.icon == MarkerIcon::Cloud {
+                break told;
+            }
+        };
+        assert_eq!((told.servers.len(), &*told.servers[0].marker.label), (2, "renamed"));
+        assert_eq!(Config::read(&path).unwrap().unwrap(), told);
+
+        let typo = "{\"interval_secs\": 5,}";
+        std::fs::write(&path, typo).unwrap();
+        thread::sleep(TICK * 2);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), typo);
+        assert!(configs.try_recv().is_err());
+
+        // Saving over it keeps a copy.
+        let next = Config { interval_secs: 10, ..told.clone() };
+        commands.send(Command::Configure { before: told, after: next.clone() }).unwrap();
+        drop(commands);
+        client.join().unwrap();
+        assert_eq!(Config::read(&path).unwrap().unwrap(), next);
+        assert_eq!(std::fs::read_to_string(dir.path("config.json.bad")).unwrap(), typo);
+    }
+
+    #[test]
+    fn fleet_shares_one_ssh_stream_recovers_from_reboot_and_sleep_and_syncs_config() {
+        use crate::config::{Item, Look, Metric};
+        use crate::fleet::ServerState;
+        use crate::server_list::ServerEntry;
+        use crate::sshd::{self, Sshd};
+
+        let Some(mut server) = Sshd::start("app", "/bin/tcsh") else { return };
+        server.trust(None);
+        let spo2 = server.remote.join(".local/bin/spo2");
+        let built = Path::new(env!("CARGO_MANIFEST_DIR")).join("../engine/target/debug/spo2");
+        if built.is_file() {
+            std::os::unix::fs::symlink(built, spo2).unwrap();
+        } else {
+            let hello = r#"{"type":"hello","protocol":1,"version":"0.1.0"}"#;
+            let sample = r#"{"type":"sample","cpu_usage":42.0,"memory_total":1000,"memory_used":500}"#;
+            let script = format!("#!/bin/sh\necho '{hello}'\nwhile echo '{sample}'; do [ \"$2\" = --once ] && exit; sleep 1; done\n");
+            sshd::write(&spo2, &script, 0o755);
+        }
+
+        let data = server.client.join("Library/Application Support/SpO2");
+        std::fs::create_dir_all(&data).unwrap();
+        let path = data.join("config.json");
+        let item = |metric, server: Option<&str>| Item::new(metric, Look::Value, server.map(Into::into));
+        let config = Config {
+            interval_secs: 1,
+            servers: vec![ServerEntry::new("box"), ServerEntry::new("idle-box")],
+            items: vec![item(Metric::Cpu, None), item(Metric::Cpu, Some("box")), item(Metric::Memory, Some("box"))],
+            ..Config::default()
+        };
+        config.save(&path).unwrap();
+        let (commands, inbox) = channel();
+        let (spy, ..) = spy(true);
+        let (spy, fleets, configs) = spy.with_fleet();
+        let file = path.clone();
+        let client = thread::spawn(move || run_with(config, file, None, inbox, spy));
+
+        let wait_for = |wanted: &dyn Fn(&FleetSnapshot) -> bool| {
+            let until = Instant::now() + Duration::from_secs(10);
+            loop {
+                let left = until.saturating_duration_since(Instant::now());
+                let fleet = fleets.recv_timeout(left).expect("fleet snapshot before timeout");
+                if wanted(&fleet) {
+                    return fleet;
+                }
+            }
+        };
+        let live = |name: &'static str| move |fleet: &FleetSnapshot| fleet.online_frame(name).is_some();
+
+        assert_eq!(wait_for(&live("box")).servers["idle-box"].state, ServerState::Idle);
+        let logins = std::fs::read_to_string(server.root.join("logins")).unwrap().lines().count();
+        assert_eq!(logins, 1, "two items on box share one connection");
+        commands.send(Command::TestServer("idle-box".into())).unwrap();
+        wait_for(&live("idle-box"));
+
+        commands.send(Command::SystemSleep).unwrap();
+        wait_for(&|fleet| !live("box")(fleet));
+        commands.send(Command::SystemWake).unwrap();
+        wait_for(&live("box"));
+
+        server.stop();
+        wait_for(&|fleet| !live("box")(fleet) && matches!(fleet.servers["box"].state, ServerState::Down(_)));
+        server.process = sshd::serve(&server.root, server.port);
+        wait_for(&live("box"));
+
+        let mut external = Config::load(&path);
+        external.servers.push(ServerEntry::new("cli-added"));
+        external.save(&path).unwrap();
+        let synced = configs.recv_timeout(Duration::from_secs(5)).expect("external config sync");
+        assert!(synced.server("cli-added").is_some());
+
+        drop(commands);
+        client.join().unwrap();
+        for saved in ["history.jsonl", "events.json", "connections.jsonl"] {
+            assert!(!data.join(saved).exists(), "{saved}");
+        }
     }
 }

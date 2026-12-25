@@ -7,6 +7,7 @@ use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::Deserialize;
+use serde_json::{Map, Value};
 
 use crate::machine;
 
@@ -37,7 +38,10 @@ impl Settings {
     /// Reads `config.json` text, ignoring what the server doesn't use. Invalid JSON or wrong types
     /// give the defaults.
     fn parse(text: &str) -> Self {
-        let raw: Raw = serde_json::from_str(text).unwrap_or_default();
+        Self::from_raw(serde_json::from_str(text).unwrap_or_default())
+    }
+
+    fn from_raw(raw: Raw) -> Self {
         Self {
             interval_secs: raw.interval_secs.clamp(1, 60),
             save_history: raw.save_history.unwrap_or(false),
@@ -62,6 +66,44 @@ pub fn remove_if_exists(path: &Path) -> io::Result<()> {
         Err(e) if e.kind() != io::ErrorKind::NotFound => Err(e),
         _ => Ok(()),
     }
+}
+
+/// The whole file, with what this version doesn't know. Only a missing file counts as empty.
+pub fn read_config(home: &Path) -> io::Result<Map<String, Value>> {
+    let path = config_path(home);
+    match fs::read_to_string(&path) {
+        Ok(text) => serde_json::from_str(&text)
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, format!("{} is not valid ({e})", path.display()))),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(Map::new()),
+        Err(e) => Err(e),
+    }
+}
+
+pub fn save_config(home: &Path, config: Map<String, Value>) -> io::Result<()> {
+    let text = serde_json::to_string_pretty(&Value::Object(config))? + "\n";
+    replace(&config_path(home), text.as_bytes(), PRIVATE)
+}
+
+#[cfg(any(target_os = "linux", test))]
+pub fn save_history_settings(home: &Path, on: bool, keep: Option<u32>) -> io::Result<Settings> {
+    let _held = crate::server_list::lock(&config_path(home))?;
+    let mut config = read_config(home)?;
+    let raw = serde_json::from_value(Value::Object(config.clone())).map_err(|_| {
+        let path = config_path(home);
+        io::Error::new(io::ErrorKind::InvalidData, format!(
+            "{} is not valid (interval_secs, save_history or history_hours has a wrong value)", path.display()
+        ))
+    })?;
+    let mut settings = Settings::from_raw(raw);
+    settings.save_history = on;
+    if let Some(hours) = keep {
+        settings.history_hours = hours;
+    }
+    config.insert("interval_secs".into(), settings.interval_secs.into());
+    config.insert("save_history".into(), settings.save_history.into());
+    config.insert("history_hours".into(), settings.history_hours.into());
+    save_config(home, config)?;
+    Ok(settings)
 }
 
 /// Writes a file beside `path` and renames it into place, so a reader never sees half of one.

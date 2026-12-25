@@ -4,11 +4,19 @@
 mod config;
 mod connections;
 mod engine;
+mod fleet;
 mod frame;
 mod history;
 mod mac;
 mod monitor;
 mod recorder;
+#[path = "../../engine/src/server_list.rs"]
+mod server_list;
+#[path = "../../engine/src/ssh.rs"]
+mod ssh;
+#[cfg(test)]
+#[path = "../../engine/tests/sshd/mod.rs"]
+mod sshd;
 mod strip;
 mod ui;
 
@@ -32,8 +40,11 @@ use ui::{Page, Ui, panel, window};
 
 /// Commands that older links to `SpO2` passed to the app directly.
 const COMMANDS: &[&str] = &[
-    "now", "run", "compare", "history", "skill", "install", "help", "--help", "-h", "--version", "-V",
+    "now", "run", "compare", "history", "servers", "stream", "skill", "install", "help", "--help", "-h", "--version", "-V",
 ];
+
+/// How long `ssh` waits for a server. The app tries again by itself.
+const CONNECT_SECS: u32 = 8;
 
 /// The live app, for callbacks that carry no state of their own.
 struct Live {
@@ -117,15 +128,27 @@ impl Surfaces for Outputs {
         live.panel.update(move |ui, _| ui.receive(b));
     }
 
-    fn configure(&self, config: &Config) {
+    fn show_fleet(&self, fleet: &Arc<fleet::FleetSnapshot>) {
         let Some(live) = LIVE.get() else { return };
-        // The window made the change, so only the popover hasn't heard.
-        let config = config.clone();
-        live.panel.update(move |ui, _| ui.configure(config));
+        let (a, b) = (fleet.clone(), fleet.clone());
+        live.app.update(move |ui, _| ui.receive_fleet(a));
+        live.panel.update(move |ui, _| ui.receive_fleet(b));
+    }
+
+    fn configure(&self, config: &Config, window: bool) {
+        let Some(live) = LIVE.get() else { return };
+        let (a, b) = (config.clone(), config.clone());
+        if window {
+            live.app.update(move |ui, _| ui.configure(a));
+        }
+        live.panel.update(move |ui, _| ui.configure(b));
     }
 
     fn set_strip(&self, strip: &Strip) {
         let Some(live) = LIVE.get() else { return };
+        if strip.has_color() {
+            mac::check_menu_bar(on_menu_bar);
+        }
         live.with_tray(|t| {
             if let Err(e) = t.set_icon(icon(strip)) {
                 eprintln!("spo2: can't update the menu bar: {e}");
@@ -142,8 +165,26 @@ impl Surfaces for Outputs {
 
 fn icon(strip: &Strip) -> TrayIcon {
     let ((w, h), (wide, tall)) = (strip.pixels(), strip.points());
-    TrayIcon::rgba(w, h, strip.rgba([0; 3])).point_size(wide, tall).template(true)
+    // macOS tints a template to suit the bar, but would take the color out of a server's marker too.
+    let template = !strip.has_color();
+    let ink = if !template && mac::dark_menu_bar() { [255; 3] } else { [0; 3] };
+    TrayIcon::rgba(w, h, strip.rgba(ink)).point_size(wide, tall).template(template)
 }
+
+/// Stops every `ssh`. One that waits at a login has nothing to tell it that the app is gone.
+fn stop_connections() {
+    let (stopping, stopped) = channel();
+    tell(Command::Quit(stopping));
+    stopped.recv_timeout(Duration::from_secs(1)).ok();
+}
+
+fn tell(command: Command) {
+    if let Some(live) = LIVE.get() {
+        live.commands.send(command).ok();
+    }
+}
+
+fn on_menu_bar() { tell(Command::MenuBarAppearance); }
 
 fn open_window(page: Page) {
     if let Some(live) = LIVE.get() {
@@ -241,6 +282,11 @@ fn record(ui: &mut Ui, change: impl FnOnce(&mut recorder::Record)) {
     change(&mut frame.record);
 }
 
+fn demo_fleet(_ui: &mut Ui) {
+    #[cfg(feature = "snapshots")]
+    engine::demo::apply_fleet(_ui);
+}
+
 /// Every page in every theme, and the states that have a look of their own. The window draws the
 /// page; with `--panel` the same scene sets up the popover.
 const SCENES: &[Scene] = &[
@@ -252,11 +298,14 @@ const SCENES: &[Scene] = &[
     ("network", |ui| ui.go(Page::Network)),
     ("disk", |ui| ui.go(Page::Disk)),
     ("recorder", |ui| ui.go(Page::Recorder)),
+    ("servers", |ui| { demo_fleet(ui); ui.go(Page::Servers) }),
     ("menu-bar", |ui| ui.go(Page::MenuBar)),
+    ("menu-bar-fleet", |ui| { demo_fleet(ui); ui.go(Page::MenuBar) }),
     ("general", |ui| ui.go(Page::General)),
     ("bondi", |ui| theme(ui, Theme::Bondi)),
     ("bondi-cpu", |ui| { theme(ui, Theme::Bondi); ui.go(Page::Cpu) }),
     ("bondi-recorder", |ui| { theme(ui, Theme::Bondi); ui.go(Page::Recorder) }),
+    ("bondi-servers", |ui| { theme(ui, Theme::Bondi); demo_fleet(ui); ui.go(Page::Servers) }),
     ("bondi-menu-bar", |ui| { theme(ui, Theme::Bondi); ui.go(Page::MenuBar) }),
     ("bondi-memory", |ui| { theme(ui, Theme::Bondi); ui.go(Page::Memory) }),
     ("bondi-sensors", |ui| { theme(ui, Theme::Bondi); ui.go(Page::Sensors) }),
@@ -276,6 +325,7 @@ const SCENES: &[Scene] = &[
     ("aqua-memory", |ui| { theme(ui, Theme::Aqua); ui.go(Page::Memory) }),
     ("aqua-network", |ui| { theme(ui, Theme::Aqua); ui.go(Page::Network) }),
     ("aqua-recorder", |ui| { theme(ui, Theme::Aqua); ui.go(Page::Recorder) }),
+    ("aqua-servers", |ui| { theme(ui, Theme::Aqua); demo_fleet(ui); ui.go(Page::Servers) }),
     ("aqua-menu-bar", |ui| { theme(ui, Theme::Aqua); ui.go(Page::MenuBar) }),
     ("aqua-general", |ui| { theme(ui, Theme::Aqua); ui.go(Page::General) }),
     ("aqua-welcome", |ui| { theme(ui, Theme::Aqua); ui.config.save_history = None }),
@@ -288,6 +338,7 @@ const SCENES: &[Scene] = &[
     ("classic-network", |ui| { theme(ui, Theme::Classic); ui.go(Page::Network) }),
     ("classic-disk", |ui| { theme(ui, Theme::Classic); ui.go(Page::Disk) }),
     ("classic-recorder", |ui| { theme(ui, Theme::Classic); ui.go(Page::Recorder) }),
+    ("classic-servers", |ui| { theme(ui, Theme::Classic); demo_fleet(ui); ui.go(Page::Servers) }),
     ("classic-menu-bar", |ui| { theme(ui, Theme::Classic); ui.go(Page::MenuBar) }),
     ("classic-general", |ui| { theme(ui, Theme::Classic); ui.go(Page::General) }),
     ("welcome", |ui| ui.config.save_history = None),
@@ -441,6 +492,12 @@ fn main() {
         Err(e) => eprintln!("spo2: no menu bar item: {e}"),
     }
     mac::on_outside_click(clicked_outside);
+    mac::watch_system(|| tell(Command::SystemSleep), || tell(Command::SystemWake), on_menu_bar);
+    mac::catch_sigterm(|| {
+        stop_connections();
+        std::process::exit(0);
+    });
+    rune::fast_exit(stop_connections);
     mac::square_window(config.theme.framed());
     mac::setup_notifications(open_recorder);
     refresh_notifications();
