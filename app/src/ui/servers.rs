@@ -130,42 +130,39 @@ fn card(ui: &Ui, skin: &Skin, server: &ServerEntry) -> El {
     let code = |key: &'static str, words: &str| {
         text(words.to_owned()).key(key).w_full().wrap().font(skin.small().mono()).color(skin.text)
     };
-    match &live.state {
-        ServerState::Down(Trouble::Untrusted(key)) => rows.push(
+    if let ServerState::Down(Trouble::Untrusted(key)) = &live.state {
+        rows.push(
             prompt("trust-prompt", 6.0)
                 .child(note(skin, "trust-about", "First contact. Verify this fingerprint before trusting the server:"))
                 .child(code("fingerprint", &key.fingerprint))
                 .child(row().key("trust-actions").gap(8.0).child(
                     main_button(skin, "trust-button", "Trust", send(server, Command::TrustServer)),
                 )),
-        ),
-        ServerState::Down(
-            trouble @ (Trouble::MissingSpo2(system) | Trouble::VersionMismatch { system, update_remote: true, .. }),
-        ) => {
-            let about = format!("Copy spo2 to {name} ({system}) over SSH and place it in ~/.local/bin/spo2. Nothing is installed until you confirm.");
-            let verb = if matches!(trouble, Trouble::MissingSpo2(_)) { "Install spo2" } else { "Update spo2" };
-            let (with_history, target, to_switch) = (ui.with_history.contains(name), name.clone(), name.clone());
-            let history = system.is_linux().then(|| {
-                let switch = toggle(skin, "linux-history", "Record 24h history as a user service", with_history, move |ui: &mut Ui, _: &mut Tx| {
-                    if !ui.with_history.remove(&to_switch) {
-                        ui.with_history.insert(to_switch.clone());
-                    }
-                });
-                let words = "Also turn on 24h history recording (systemd user service)";
-                row().key("linux-history-row").center_y().gap(8.0).child(switch).child(note(skin, "linux-history-label", words))
+        );
+    }
+    if let Some(system) = live.state.install_target(live.update.as_ref()) {
+        let about = format!("Copy spo2 to {name} ({system}) over SSH and place it in ~/.local/bin/spo2. Nothing is installed until you confirm.");
+        let verb = if matches!(live.state, ServerState::Down(Trouble::MissingSpo2(_))) { "Install spo2" } else { "Update spo2" };
+        let (with_history, target, to_switch) = (ui.with_history.contains(name), name.clone(), name.clone());
+        let history = system.is_linux().then(|| {
+            let switch = toggle(skin, "linux-history", "Record 24h history as a user service", with_history, move |ui: &mut Ui, _: &mut Tx| {
+                if !ui.with_history.remove(&to_switch) {
+                    ui.with_history.insert(to_switch.clone());
+                }
             });
-            let install = main_button(skin, "install-button", verb, move |ui: &mut Ui, _: &mut Tx| {
-                let command = Command::InstallServer { name: target.clone(), enable_history: ui.with_history.contains(&target) };
-                ui.commands.send(command).ok();
-            });
-            rows.push(
-                prompt("install-prompt", 6.0)
-                    .child(note(skin, "install-about", about))
-                    .children(history)
-                    .child(row().key("install-actions").gap(8.0).child(install)),
-            );
-        }
-        _ => {}
+            let words = "Also turn on 24h history recording (systemd user service)";
+            row().key("linux-history-row").center_y().gap(8.0).child(switch).child(note(skin, "linux-history-label", words))
+        });
+        let install = main_button(skin, "install-button", verb, move |ui: &mut Ui, _: &mut Tx| {
+            let command = Command::InstallServer { name: target.clone(), enable_history: ui.with_history.contains(&target) };
+            ui.commands.send(command).ok();
+        });
+        rows.push(
+            prompt("install-prompt", 6.0)
+                .child(note(skin, "install-about", about))
+                .children(history)
+                .child(row().key("install-actions").gap(8.0).child(install)),
+        );
     }
     if let Some(step) = &live.power_step {
         let about = format!("Optional one-time sudo step on {name} for processor power readings:");

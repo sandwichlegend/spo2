@@ -4,7 +4,7 @@ use std::ffi::{CStr, OsStr};
 use std::fs::{self, OpenOptions};
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::{fmt, thread};
@@ -56,8 +56,7 @@ impl HostKey {
     /// Saves it where `ssh` looks for it.
     pub fn trust(&self) -> io::Result<()> {
         if let Some(folder) = self.known_hosts.parent() {
-            fs::create_dir_all(folder)?;
-            fs::set_permissions(folder, fs::Permissions::from_mode(0o700))?;
+            fs::DirBuilder::new().recursive(true).mode(0o700).create(folder)?;
         }
         let before = fs::read_to_string(&self.known_hosts).unwrap_or_default();
         let mut add = String::new();
@@ -252,11 +251,11 @@ pub fn follow<S: DeserializeOwned>(
         _ if mismatch.is_some() => mismatch,
         _ if greeted => lost("Disconnected"),
         Some(system) if said.contains(MISSING) => Some(Trouble::MissingSpo2(system)),
+        _ if code == Some(255) => classify_ssh_error(&said),
         Some(system) if once || said.contains("no command \"stream\"") => {
             let reason = format!("{target} has an older spo2 that doesn't support streaming. Update spo2 on {target}.");
             Some(Trouble::VersionMismatch { system, update_remote: true, reason })
         }
-        _ if code == Some(255) => classify_ssh_error(&said),
         _ => lost(if once { "remote check failed" } else { "Disconnected" }),
     }
 }

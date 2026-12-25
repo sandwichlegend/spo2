@@ -37,6 +37,16 @@ pub enum ServerState {
     Down(Trouble),
 }
 
+impl ServerState {
+    pub fn install_target<'a>(&'a self, update: Option<&'a ssh::System>) -> Option<&'a ssh::System> {
+        match self {
+            Self::Down(Trouble::MissingSpo2(system) | Trouble::VersionMismatch { system, update_remote: true, .. }) => Some(system),
+            Self::Online => update,
+            _ => None,
+        }
+    }
+}
+
 fn offline(why: impl Into<String>) -> ServerState { ServerState::Down(Trouble::Unreachable(why.into())) }
 
 #[derive(Clone, Default)]
@@ -46,6 +56,7 @@ pub struct ServerSnapshot {
     pub frame: Option<Arc<Frame>>,
     pub power_step: Option<String>,
     pub note: Option<String>,
+    pub update: Option<ssh::System>,
 }
 
 #[derive(Clone, Default)]
@@ -98,6 +109,7 @@ struct Server {
     past: VecDeque<Arc<Snapshot>>,
     power_step: Option<String>,
     note: Option<String>,
+    update: Option<ssh::System>,
 }
 
 /// What it takes to start a connection.
@@ -125,6 +137,7 @@ impl Server {
             unsafe { libc::kill(pid as i32, libc::SIGTERM) };
         }
         (self.epoch, self.waiting, self.retry_at) = (0, None, None);
+        self.update = None;
         self.past.clear();
     }
 
@@ -202,6 +215,7 @@ impl Server {
             frame: (self.state == ServerState::Online).then(frame),
             power_step: self.power_step.clone(),
             note: self.note.clone(),
+            update: self.update.clone(),
         }
     }
 }
@@ -302,11 +316,7 @@ impl Fleet {
 
     pub fn install(&mut self, name: &str, enable_history: bool) {
         let Some(server) = self.servers.get_mut(name) else { return };
-        let (ServerState::Down(Trouble::MissingSpo2(system))
-        | ServerState::Down(Trouble::VersionMismatch { system, update_remote: true, .. })) = &server.state
-        else {
-            return;
-        };
+        let Some(system) = server.state.install_target(server.update.as_ref()) else { return };
         let enable_history = enable_history && system.is_linux();
         let data = self.starter.home.join("Library/Application Support/SpO2");
         let binary = ssh::binary_for(system, self.helper.clone(), &data);
@@ -415,14 +425,17 @@ impl Fleet {
         if lost {
             server.past.clear();
         }
-        let is_old = |hello: &Hello| {
-            hello.is_outdated().then(|| format!("spo2 {} on {name} is older than this app.", hello.version))
+        let greeting = |server: &mut Server, hello: Hello| {
+            if hello.is_outdated() {
+                server.note = Some(format!("spo2 {} on {name} is older than this app.", hello.version));
+                server.update = Some(hello.system);
+            }
+            server.power_step = hello.power_step;
         };
         match news {
             News::Line(StreamLine::Hello(hello)) => {
                 server.retries = 0;
-                server.note = is_old(&hello).or(server.note.take());
-                server.power_step = hello.power_step;
+                greeting(server, hello);
             }
             News::Line(StreamLine::Sample(sample)) => server.read(sample),
             News::Untrusted => server.state = offline("Checking server fingerprint…"),
@@ -434,8 +447,7 @@ impl Fleet {
                 server.state = ServerState::Down(trouble);
             }
             News::Tested(hello, sample) => {
-                server.note = is_old(&hello);
-                server.power_step = hello.power_step;
+                greeting(server, hello);
                 match sample {
                     Some(sample) => server.read(sample),
                     None => server.state = offline("No reading received"),
@@ -551,6 +563,25 @@ mod tests {
 
     /// What is heard from a connection that was stopped from here.
     fn closed() -> News { News::Ended(Trouble::Unreachable("Disconnected".into())) }
+
+    #[test]
+    fn a_compatible_old_server_still_offers_an_update() {
+        let (mut fleet, _) = one_server(false);
+        let hello = serde_json::from_str(r#"{"protocol":1,"version":"0.0.1"}"#).unwrap();
+        answer(&mut fleet, News::Tested(hello, Some(Box::default())));
+        let live = fleet.servers[BOX].snapshot();
+        assert!(live.state.install_target(live.update.as_ref()).is_some());
+    }
+
+    #[test]
+    fn the_automatic_test_keeps_history_setup_errors() {
+        let (mut fleet, _) = one_server(false);
+        let message = "History setup failed";
+        answer(&mut fleet, News::Installed(Ok((message.into(), None))));
+        let hello = serde_json::from_str(r#"{"protocol":1}"#).unwrap();
+        answer(&mut fleet, News::Tested(hello, Some(Box::default())));
+        assert_eq!(fleet.servers[BOX].snapshot().note.as_deref(), Some(message));
+    }
 
     #[test]
     fn a_refused_login_is_not_tried_again_until_reconnect() {

@@ -306,7 +306,7 @@ fn looks(ui: &Ui, skin: &Skin, item: &Item) -> El {
         gallery = aqua::list_box(gallery.gap(0.0));
     }
     let mut body = Vec::new();
-    if !ui.config.servers.is_empty() {
+    if !ui.config.servers.is_empty() || !item.marker.is_none() {
         body.extend(origin(ui, skin, item));
     }
     body.push(gallery);
