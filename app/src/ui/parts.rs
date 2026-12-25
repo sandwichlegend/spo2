@@ -3,7 +3,7 @@
 use rune::{Color, El, Shape, Tx, col, el, row, text};
 
 use super::{Ui, aqua};
-use super::platinum::{button_edges, default_ring, group_box, trough};
+use super::platinum::{at_once, default_ring, face, group_box, shade, tick, trough};
 use super::skin::{Skin, hex};
 use crate::config::Theme;
 
@@ -116,24 +116,19 @@ fn control(skin: &Skin, key: String, words: &str, weight: Weight, grouped: bool)
     let label = |style, ink| text(words.to_owned()).key("words").font(style).color(ink).a11y_hidden();
     let base = row().key(key).focusable(true).center();
     if skin.classic_look() {
-        let face = if weight == Weight::Chosen { hex(0x999999) } else { hex(0xdddddd) };
-        return base
+        let rest = if weight == Weight::Chosen { [0xc4c4c4, 0x7c7c7c, 0xb0b0b0, 0x8c8c8c, 0x9e9e9e] } else { [0x969696, 0xe7e7e7, 0xc0c0c0, 0xffffff, 0xe7e7e7] };
+        return at_once(base.press_group().press_color(Color::WHITE))
             .h(20.0)
             .px(12.0)
             .radius(3.0)
-            .fill(face)
-            .press_fill(hex(0x666666))
-            .press_color(Color::WHITE)
             .border(1.0, Color::BLACK)
-            .shape_with(move |size, _| {
-                let shape = if main { default_ring(Shape::new(), size).rounded_rect([0.0, 0.0, size[0], size[1]], 3.0, face) } else { Shape::new() };
-                if weight == Weight::Chosen { shape } else { button_edges(shape, size) }
-            })
+            .shape_with(move |size, _| if main { default_ring(Shape::new(), size).rounded_rect([0.0, 0.0, size[0], size[1]], 3.0, Color::BLACK) } else { Shape::new() })
+            .child(face(2.0, &rest, &[0xa5a5a5, 0x666666, 0x969696, 0x777777, 0x878787]))
             .child(label(skin.display(12.0, 400.0), skin.text));
     }
     if skin.aqua_look() {
         // Its joined buttons are `aqua::segments`.
-        return base.h(22.0).px(12.0).radius(4.0).press(Color::BLACK.alpha(0.18)).shape_with(|size, _| aqua::push(Shape::new(), size)).child(label(skin.font(12.0, 400.0), skin.text));
+        return aqua::push(base, main).child(label(skin.font(13.0, 400.0), skin.text));
     }
     let base = base.h(if grouped { 20.0 } else { 24.0 }).px(11.0).radius(if grouped { 5.0 } else { 7.0 });
     let style = skin.font(12.0, if weight == Weight::Plain { 400.0 } else { 500.0 });
@@ -151,7 +146,9 @@ pub fn button(skin: &Skin, key: impl Into<String>, words: &str, act: impl Fn(&mu
 
 /// The button for what to do next.
 pub fn main_button(skin: &Skin, key: impl Into<String>, words: &str, act: impl Fn(&mut Ui, &mut Tx) + 'static) -> El {
-    control(skin, key.into(), words, Weight::Main, false).role("button").label(words).on_press(act)
+    let made = control(skin, key.into(), words, Weight::Main, false).role("button").label(words).on_press(act);
+    // In the old themes its look says that Return presses it.
+    if skin.framed() { made.default_button() } else { made }
 }
 
 /// A pill in the macOS window's header.
@@ -196,15 +193,8 @@ pub fn toggle(skin: &Skin, key: impl Into<String>, label: &str, on: bool, act: i
             let base = base.size(30.0, 18.0).padding(2.0).radius(9.0).fill(if on { skin.accent } else { skin.dim.alpha(0.35) });
             (if on { base.justify_end() } else { base.justify_start() }).child(knob)
         }
-        Theme::Aqua => base.size(14.0, 14.0).radius(3.0).press(Color::BLACK.alpha(0.18)).shape_with(move |size, _| aqua::checkbox(Shape::new(), size, on)),
-        Theme::Classic => base.size(12.0, 12.0).fill(hex(0xdddddd)).press_fill(hex(0x888888)).border(1.0, Color::BLACK).shape_with(move |[w, h], _| {
-            let shape = Shape::new()
-                .rect([1.0, 1.0, w - 2.0, 1.0], Color::WHITE)
-                .rect([1.0, 1.0, 1.0, h - 2.0], Color::WHITE)
-                .rect([1.0, h - 2.0, w - 2.0, 1.0], hex(0xaaaaaa))
-                .rect([w - 2.0, 1.0, 1.0, h - 2.0], hex(0xaaaaaa));
-            if on { shape.stroke(vec![[2.5, 6.0], [5.0, 9.0], [10.5, 1.0]], 2.0, Color::BLACK) } else { shape }
-        }),
+        Theme::Aqua => base.radius(3.0).press_group().child(el().key("box").size(14.0, 14.0).a11y_hidden().child(shade([3.0; 4], 0.3)).shape_with(move |size, _| aqua::checkbox(Shape::new(), size, on))),
+        Theme::Classic => base.size(12.0, 12.0).border(1.0, Color::BLACK).press_group().child(face(0.0, &[0xa5a5a5, 0xffffff, 0xe7e7e7], &[0xb3b3b3, 0x777777, 0x969696])).children(on.then(tick)),
     }
 }
 
@@ -217,12 +207,7 @@ pub fn meter(skin: &Skin, key: &'static str, parts: Vec<(f32, Color)>) -> El {
         Theme::Classic => return place.shape_with(move |size, _| trough(Shape::new(), size, &parts)),
         Theme::Native | Theme::Bondi => {}
     }
-    place.radius(5.0).clip_rounded(5.0).fill(track).shape_with(move |[w, h], _| {
-        let mut x = 0.0;
-        parts.iter().fold(Shape::new(), |shape, &(share, color)| {
-            let (left, wide) = (x, share.clamp(0.0, 1.0) * w);
-            x += wide;
-            if wide > 2.0 { shape.rect([left, 0.0, wide - 1.5, h], color) } else { shape }
-        })
-    })
+    // Its parts are elements, so that each glides to a new reading.
+    let parts = parts.into_iter().enumerate().map(|(i, (share, color))| el().key(format!("part{i}")).h_full().w_frac(share.clamp(0.0, 1.0)).pr(1.5).child(el().key("fill").w_full().h_full().fill(color)));
+    place.radius(5.0).clip_rounded(5.0).fill(track).children(parts)
 }

@@ -139,6 +139,11 @@ pub struct Ui {
     pub connections_period: Period,
     pub open_apps: HashSet<String>,
     pub open_window: fn(Page),
+    /// The reading that is open in the popover, and the graph under the pointer.
+    opened: Option<Page>,
+    pointed: Option<&'static [crate::frame::Series]>,
+    /// The item of Aqua's menu that is blinking.
+    picked_item: Option<aqua_pages::Picked>,
 }
 
 impl Preview {
@@ -189,6 +194,9 @@ impl Ui {
             connections_period: Period::default(),
             open_apps: HashSet::new(),
             open_window,
+            opened: None,
+            pointed: None,
+            picked_item: None,
         }
     }
 
@@ -249,6 +257,10 @@ impl Ui {
     }
 
     pub fn configure(&mut self, config: Config) {
+        // Not every theme can open the same readings.
+        if config.theme != self.config.theme {
+            self.opened = None;
+        }
         self.config = config;
         self.refresh_previews();
     }

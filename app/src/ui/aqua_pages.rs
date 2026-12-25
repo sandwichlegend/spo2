@@ -1,12 +1,16 @@
 //! The pages as a Tiger app laid them out: Activity Monitor's table over a box of tabs, plain
 //! labels ending in colons, and preferences down the middle of the window.
 
-use rune::{Color, El, Shape, Tx, col, el, row, text};
+use std::rc::Rc;
+
+use rune::{Color, El, Shape, ShapeGradient, Tx, col, el, row, text};
 
 use super::aqua::{self, ROW};
 use super::charts::{Fit, graph};
 use super::pages::{app_key, by_cpu, disclosure, glance, memory_parts, more_count, series, server_meta, verdict};
+use super::panel::{FOLD, gives_way, unfold};
 use super::parts::{button, note, swatch, toggle};
+use super::platinum::dent;
 use super::skin::{Skin, hex};
 use super::{Page, Ui, general, icons};
 use crate::config::{HISTORY_HOURS, INTERVALS, Theme};
@@ -131,7 +135,7 @@ fn table(ui: &Ui, skin: &Skin, s: &Snapshot) -> El {
         let on = sorts == Some(by_memory);
         let cell = aqua::head(skin, name, on);
         match sorts {
-            Some(to) => cell.justify_end().role("button").label(format!("Sort by {name}")).focusable(true).press(Color::BLACK.alpha(0.12)).on_press(move |ui: &mut Ui, _: &mut Tx| ui.by_memory = to),
+            Some(to) => dent(cell, [0.0; 4], 0.3).justify_end().role("button").label(format!("Sort by {name}")).focusable(true).on_press(move |ui: &mut Ui, _: &mut Tx| ui.by_memory = to),
             None => cell,
         }
     };
@@ -307,6 +311,7 @@ pub fn apps(ui: &Ui, skin: &Skin, list: &[AppSummary], picker: Option<El>, max_a
                 .center_y()
                 .fill(stripe)
                 .press(Color::BLACK.alpha(0.08))
+                .press_motion(rune::Anim::INSTANT, rune::Anim::INSTANT)
                 .on_press(move |ui: &mut Ui, _: &mut Tx| ui.toggle_app(name.clone()))
                 .child(
                     row()
@@ -429,9 +434,10 @@ fn preference(skin: &Skin, key: &'static str, name: &str, control: El) -> El {
 /// How far in a preference's control starts.
 const LABELS: f32 = 190.0;
 
-fn check(skin: &Skin, key: &'static str, name: &str, on: bool, act: impl Fn(&mut Ui, &mut Tx) + Clone + 'static) -> El {
+fn check(skin: &Skin, key: &'static str, name: &str, on: bool, act: impl Fn(&mut Ui, &mut Tx) + 'static) -> El {
     let words = text(name.to_owned()).key("words").font(skin.font(13.0, 400.0)).color(Color::BLACK).a11y_hidden();
-    row().key(key).center_y().gap(7.0).child(toggle(skin, "box", name, on, act.clone())).child(row().key("name").on_press(act).child(words))
+    // The words are part of it, so holding them holds the box.
+    toggle(skin, key, name, on, act).self_start().radius(0.0).center_y().gap(7.0).child(words)
 }
 
 pub fn general(ui: &Ui, skin: &Skin) -> El {
@@ -491,27 +497,87 @@ pub fn general(ui: &Ui, skin: &Skin) -> El {
     col().key("general").w(560.0).self_center().pt(14.0).gap(14.0).children(form)
 }
 
-/// The popover: a menu, whose readings open their pages.
-pub fn menu(ui: &Ui, skin: &Skin, body: El, s: &Snapshot) -> El {
-    let (white, blue) = (Color::WHITE, hex(aqua::CHOSEN));
-    let words = |key: &'static str, words: String, ink: Color| text(words).key(key).truncate().font(skin.font(13.0, 400.0)).color(ink).group_color(white).a11y_hidden();
-    let item = |key: String, picture: Option<El>, name: &str, value: String| {
-        row()
-            .key(key)
-            .role("button")
-            .label(if value.is_empty() { name.to_owned() } else { format!("{name}: {value}") })
-            .focusable(true)
-            .hover_group()
-            .hover_fill(blue)
-            .w_full()
-            .h(20.0)
-            .px(14.0)
-            .center_y()
-            .gap(8.0)
-            .children(picture)
-            .child(words("name", name.to_owned(), Color::BLACK).grow(1.0).flex_basis(0.0).min_w(0.0))
-            .child(words("value", value, Color::BLACK))
+/// How long a picked item goes out for, then is lit again, before it acts. Tiger blinked once.
+const BLINK: f64 = 0.08;
+
+/// The item of the popover's menu that was picked.
+pub struct Picked {
+    key: String,
+    act: Rc<dyn Fn(&mut Ui)>,
+    at: f64,
+    out: bool,
+}
+
+impl Ui {
+    /// Steps the picked item through its blink, and then does what it says. For the popover's `poll`.
+    pub fn blink(&mut self, clock: f64, tx: &mut Tx) -> bool {
+        if let Some(picked) = self.picked_item.take_if(|p| clock >= p.at + 2.0 * BLINK) {
+            (picked.act)(self);
+            return true;
+        }
+        let Some(picked) = &mut self.picked_item else { return false };
+        let out = clock < picked.at + BLINK;
+        tx.wake_at(picked.at + if out { BLINK } else { 2.0 * BLINK });
+        std::mem::replace(&mut picked.out, out) != out
+    }
+}
+
+/// The gel beside a reading. Its length glides to each new one and then rests.
+fn gel(ui: &Ui, page: Page, s: &Snapshot) -> El {
+    let total = |s: &Snapshot| series(page).iter().filter_map(|x| known(x.read(s))).sum::<f32>();
+    let share = match page {
+        Page::Battery => s.battery_percent / 100.0,
+        Page::Sensors => (s.cpu_temp - 30.0) / 70.0,
+        // Rates have no full, so theirs is the most of the last few minutes, of the samples with both.
+        Page::Network | Page::Disk => {
+            let both = |s: &Snapshot| known(series(page).iter().map(|x| x.read(s)).sum());
+            total(s) / ui.frame.iter().flat_map(|f| (0..f.samples()).filter_map(|back| both(f.back(back)))).fold(1.0, f32::max)
+        }
+        _ => total(s) / 100.0,
     };
+    let color = if page == Page::Sensors && s.cpu_temp > 85.0 { hex(0xd8342a) } else { hex(0x3f8fee) };
+    let trough = Shape::new().rounded_rect([0.0, 0.0, 58.0, 11.0], 5.5, hex(0x858585)).rounded_rect_gradient([1.0, 1.0, 56.0, 9.0], 4.5, ShapeGradient::vertical(hex(0xc4c4c4), hex(0xfafafa)));
+    let glass = Shape::new().rect_gradient([0.0, 0.0, 58.0, 11.0], ShapeGradient::linear([0.0, 0.0], [0.0, 11.0], [(0.0, color.mix(Color::WHITE, 0.45)), (0.5, color), (1.0, color.mix(Color::WHITE, 0.5))]));
+    let striped = (-1..7).map(|i| 11.0 * i as f32).fold(glass, |shape, x| shape.fill(vec![[x + 6.05, 0.0], [x + 11.05, 0.0], [x + 5.0, 11.0], [x, 11.0]], Color::WHITE.alpha(0.3)));
+    let drawn = striped.rect_gradient([0.0, 0.0, 58.0, 5.06], ShapeGradient::vertical(Color::WHITE.alpha(0.75), Color::WHITE.alpha(0.18)));
+    let full = (56.0 * share.clamp(0.0, 1.0)).max(9.0);
+    el().key("gel-bar").size(58.0, 11.0).shape(trough).child(el().key("gel").absolute(1.0, 1.0).h(9.0).animated_width(full, FOLD).clip_rounded(4.5).shape(drawn))
+}
+
+fn item(ui: &Ui, skin: &Skin, key: &str, picture: Option<El>, name: &str, value: String) -> El {
+    let out = ui.picked_item.as_ref().filter(|p| p.key == key).map(|p| p.out);
+    let look = |lit: bool| if lit { (hex(aqua::CHOSEN), Color::WHITE) } else { (Color::TRANSPARENT, Color::BLACK) };
+    // A picked one takes no notice of the pointer.
+    let ((fill, ink), (hover, hover_ink)) = (look(out == Some(false)), look(out != Some(true)));
+    let words = |key: &'static str, words: String| text(words).key(key).truncate().font(skin.font(13.0, 400.0)).color(ink).group_color(hover_ink).a11y_hidden();
+    row()
+        .key(key.to_owned())
+        .role("button")
+        .label(if value.is_empty() { name.to_owned() } else { format!("{name}: {value}") })
+        .focusable(true)
+        .hover_group()
+        .fill(fill)
+        .hover_fill(hover)
+        .w_full()
+        .h(20.0)
+        .px(14.0)
+        .center_y()
+        .gap(8.0)
+        .children(picture)
+        .child(words("name", name.to_owned()).grow(1.0).flex_basis(0.0).min_w(0.0))
+        .child(words("value", value))
+}
+
+/// An item that blinks when it is picked, and then does `act`.
+pub fn action(ui: &Ui, skin: &Skin, key: &str, picture: Option<El>, name: &str, value: String, act: impl Fn(&mut Ui) + 'static) -> El {
+    let (id, act) = (key.to_owned(), Rc::new(act));
+    item(ui, skin, key, picture, name, value).on_press(move |ui: &mut Ui, tx: &mut Tx| {
+        ui.picked_item.get_or_insert_with(|| Picked { key: id.clone(), act: act.clone(), at: tx.clock(), out: true });
+    })
+}
+
+/// The popover: a menu, whose readings open where they stand.
+pub fn menu(ui: &Ui, skin: &Skin, body: El, s: &Snapshot) -> El {
     let grey = |key: &'static str, said: String| row().key(key).w_full().h(20.0).px(14.0).center_y().child(text(said).key("words").truncate().font(skin.font(13.0, 400.0)).color(hex(0x707070)));
     let Some(frame) = &ui.frame else { return body };
     let (_, state, detail) = verdict(frame);
@@ -526,24 +592,22 @@ pub fn menu(ui: &Ui, skin: &Skin, body: El, s: &Snapshot) -> El {
             _ => glance(page, s).0,
         };
         let name = if page == Page::Sensors { "Heat" } else { page.name() };
-        item(name.to_owned(), Some(aqua::icon(page, 16.0)), name, value).on_press(move |ui: &mut Ui, _: &mut Tx| (ui.open_window)(page))
+        unfold(ui, skin, page, item(ui, skin, name, Some(aqua::icon(page, 16.0)), name, value).child(gel(ui, page, s)), s)
     });
     let tasks = s.top_cpu().iter().take(5).enumerate().filter(|(_, t)| known(t.cpu).is_some()).map(|(i, task)| {
-        item(format!("task{i}"), Some(icons::process(task, true)), &task.name(), by_cpu(task)).on_press(|ui: &mut Ui, _: &mut Tx| (ui.open_window)(Page::Overview))
+        action(ui, skin, &format!("task{i}"), Some(icons::process(task, true)), &task.name(), by_cpu(task), |ui| (ui.open_window)(Page::Overview))
     });
     let run = frame.record.run.as_ref();
     let measuring = run.is_some();
-    let measure = item("measure".into(), None, if measuring { "Stop Measuring" } else { "Start Measuring" }, run.map_or(String::new(), |r| duration(r.secs)));
+    let measure = action(ui, skin, "measure", None, if measuring { "Stop Measuring" } else { "Start Measuring" }, run.map_or(String::new(), |r| duration(r.secs)), move |ui| ui.measure(!measuring));
     let body = body
         .child(grey("state", state))
         .child(row().key("graph-row").w_full().px(14.0).py(3.0).child(graph(ui, skin, "cpu", &[Series::Cpu], Fit::Tile).h(48.0)))
         .children(readings)
-        .child(aqua::menu_line("line1"))
-        .child(grey("busiest", "Busiest Processes".into()))
-        .children(tasks)
+        .child(gives_way(ui, s, col().key("list").w_full().child(aqua::menu_line("line1")).child(grey("busiest", "Busiest Processes".into())).children(tasks)))
         .child(aqua::menu_line("line2"))
-        .child(measure.on_press(move |ui: &mut Ui, _: &mut Tx| ui.measure(!measuring)))
-        .child(item("open".into(), None, "Open SpO2", String::new()).on_press(|ui: &mut Ui, _: &mut Tx| (ui.open_window)(Page::Overview)))
-        .child(item("settings".into(), None, "Menu Bar Preferences…", String::new()).on_press(|ui: &mut Ui, _: &mut Tx| (ui.open_window)(Page::MenuBar)));
+        .child(measure)
+        .child(action(ui, skin, "open", None, "Open SpO2", String::new(), |ui| (ui.open_window)(Page::Overview)))
+        .child(action(ui, skin, "settings", None, "Menu Bar Preferences…", String::new(), |ui| (ui.open_window)(Page::MenuBar)));
     aqua::menu(body)
 }

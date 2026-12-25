@@ -397,11 +397,12 @@ fn main() {
     if !first_run && !has("--window") {
         app = app.accessory().windowless();
     }
-    let popover = OverlaySpec::new("spo2-panel", (panel::OUTER, 0.0), panel::view)
+    let mut popover = OverlaySpec::new("spo2-panel", (panel::OUTER, 0.0), panel::view)
         .interactive(true)
         .options(OverlayOptions { keys: KeyPolicy::OnDemand, input: OverlayInput::Regions, ..OverlayOptions::default() })
         .fit_content_height()
         .on_key(on_panel_key);
+    popover.poll = Some(Ui::blink);
     let panel = app.overlay(popover, Ui::new(config.clone(), commands.clone(), open_window));
     let live = Live {
         app: app.handle(),
