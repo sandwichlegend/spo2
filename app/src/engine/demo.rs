@@ -5,12 +5,14 @@ use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use super::{Core, Interface, Snapshot, Task, Temp, known};
-use crate::config::{Item, Look, MarkerColor, MarkerIcon, Metric, ServerConfig};
+use crate::config::{Item, Look, Metric};
 use crate::connections::Connection;
 use crate::fleet::{FleetSnapshot, ServerSnapshot, ServerState};
 use crate::frame::{Frame, HISTORY};
 use crate::history::{AppRate, Minute, minute_of};
 use crate::recorder::{Incident, Record, Run, Trouble};
+use crate::server_list::{Marker, MarkerColor, MarkerIcon, ServerEntry};
+use crate::ssh;
 
 pub fn frame() -> Arc<Frame> {
     let base = Snapshot {
@@ -270,85 +272,35 @@ fn at(base: &Snapshot, t: f32) -> Snapshot {
     s
 }
 
-/// Sample fleet state for headless snapshots of the Servers and Menu Bar pages.
+/// Two made-up servers that answer, and one that doesn't.
 pub fn apply_fleet(ui: &mut crate::ui::Ui) {
-    let mut prod = ServerConfig::new("prod-linux");
-    prod.marker.label = "prod".into();
-    prod.marker.icon = MarkerIcon::Server;
-    prod.marker.color = Some(MarkerColor::Orange);
-
-    let mut mini = ServerConfig::new("mac-mini");
-    mini.marker.label = "mini".into();
-    mini.marker.icon = MarkerIcon::Desktop;
-    mini.marker.color = Some(MarkerColor::Blue);
-
-    let mut staging = ServerConfig::new("staging");
-    staging.marker.label = "stg".into();
-    staging.marker.icon = MarkerIcon::Cloud;
-    staging.marker.color = Some(MarkerColor::Purple);
-
-    let mut cfg = ui.config.clone();
-    cfg.servers = vec![prod, mini, staging];
-    cfg.items.push(Item::for_server(Metric::Cpu, Look::Value, Some("prod-linux".into())));
-    cfg.items.push(Item::for_server(Metric::Memory, Look::Stacked, Some("prod-linux".into())));
-    cfg.items.push(Item::for_server(Metric::Temperature, Look::Value, Some("staging".into())));
-    ui.configure(cfg);
-
-    let prod_frame = Arc::new(Frame::new(
-        VecDeque::from([Arc::new(Snapshot {
-            cpu_usage: 64.0,
-            cpu_temp: 71.0,
-            memory_total: 64 << 30,
-            memory_used: 41 << 30,
-            ..Snapshot::default()
-        })]),
-        Record::default(),
-        Arc::default(),
-        None,
-    ));
-    let mini_frame = Arc::new(Frame::new(
-        VecDeque::from([Arc::new(Snapshot {
-            cpu_usage: 14.0,
-            cpu_temp: 44.0,
-            memory_total: 24 << 30,
-            memory_used: 11 << 30,
-            ..Snapshot::default()
-        })]),
-        Record::default(),
-        Arc::default(),
-        None,
-    ));
-    let servers = BTreeMap::from([
-        (
-            "prod-linux".into(),
-            ServerSnapshot {
-                state: ServerState::Online,
-                frame: Some(prod_frame),
-                power_step: None,
-                note: None,
-            },
-        ),
-        (
-            "mac-mini".into(),
-            ServerSnapshot {
-                state: ServerState::Online,
-                frame: Some(mini_frame),
-                power_step: None,
-                note: None,
-            },
-        ),
-        (
-            "staging".into(),
-            ServerSnapshot {
-                state: ServerState::Offline { reason: "Connection refused".into() },
-                frame: None,
-                power_step: None,
-                note: None,
-            },
-        ),
+    let server = |name: &str, label: &str, icon, color| {
+        let marker = Marker { label: label.into(), icon, color: Some(color) };
+        ServerEntry { marker, ..ServerEntry::new(name) }
+    };
+    let mut config = ui.config.clone();
+    config.servers = vec![
+        server("prod-linux", "prod", MarkerIcon::Server, MarkerColor::Orange),
+        server("mac-mini", "mini", MarkerIcon::Desktop, MarkerColor::Blue),
+        server("staging", "stg", MarkerIcon::Cloud, MarkerColor::Purple),
+    ];
+    config.items.extend([
+        Item::new(Metric::Cpu, Look::Value, Some("prod-linux".into())),
+        Item::new(Metric::Memory, Look::Stacked, Some("prod-linux".into())),
+        Item::new(Metric::Temperature, Look::Value, Some("staging".into())),
     ]);
-    ui.receive_fleet(Arc::new(FleetSnapshot {
-        servers,
-        suggestions: vec!["gpu-box".into(), "nas".into()],
-    }));
+    ui.configure(config);
+
+    let online = |cpu_usage, cpu_temp, [used, total]: [u64; 2]| {
+        let now = Snapshot { cpu_usage, cpu_temp, memory_used: used << 30, memory_total: total << 30, ..Snapshot::default() };
+        let frame = Frame::new(VecDeque::from([Arc::new(now)]), Record::default(), Arc::default(), None);
+        ServerSnapshot { state: ServerState::Online, frame: Some(Arc::new(frame)), ..ServerSnapshot::default() }
+    };
+    let refused = ServerState::Down(ssh::Trouble::Unreachable("Connection refused".into()));
+    let servers = BTreeMap::from([
+        ("prod-linux".into(), online(64.0, 71.0, [41, 64])),
+        ("mac-mini".into(), online(14.0, 44.0, [11, 24])),
+        ("staging".into(), ServerSnapshot { state: refused, ..ServerSnapshot::default() }),
+    ]);
+    ui.receive_fleet(Arc::new(FleetSnapshot { servers, suggestions: vec!["gpu-box".into(), "nas".into()] }));
 }

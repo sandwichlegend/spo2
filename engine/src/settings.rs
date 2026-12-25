@@ -1,6 +1,6 @@
 //! The settings the server and `spo2 history` read from `config.json`, and small file helpers.
 
-use std::fs::{self, File, OpenOptions};
+use std::fs::{self, OpenOptions};
 use std::io::{self, Write};
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
@@ -86,7 +86,7 @@ pub fn save_config(home: &Path, config: Map<String, Value>) -> io::Result<()> {
 
 #[cfg(any(target_os = "linux", test))]
 pub fn save_history_settings(home: &Path, on: bool, keep: Option<u32>) -> io::Result<Settings> {
-    let _held = lock_config(home)?;
+    let _held = crate::server_list::lock(&config_path(home))?;
     let mut config = read_config(home)?;
     let raw = serde_json::from_value(Value::Object(config.clone())).map_err(|_| {
         let path = config_path(home);
@@ -104,17 +104,6 @@ pub fn save_history_settings(home: &Path, on: bool, keep: Option<u32>) -> io::Re
     config.insert("history_hours".into(), settings.history_hours.into());
     save_config(home, config)?;
     Ok(settings)
-}
-
-/// Held while `config.json` is read, changed and written. The app holds the same lock.
-pub fn lock_config(home: &Path) -> io::Result<File> {
-    let path = config_path(home).with_extension("lock");
-    if let Some(folder) = path.parent() {
-        fs::create_dir_all(folder)?;
-    }
-    let file = OpenOptions::new().append(true).create(true).mode(PRIVATE).open(path)?;
-    file.lock()?;
-    Ok(file)
 }
 
 /// Writes a file beside `path` and renames it into place, so a reader never sees half of one.

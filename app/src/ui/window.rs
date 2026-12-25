@@ -298,13 +298,18 @@ fn classic_list(ui: &Ui, skin: &Skin) -> El {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::BTreeMap;
+    use std::sync::Arc;
     use std::sync::mpsc::{Receiver, channel};
 
     use rune::{Env, Runtime};
 
     use super::*;
-    use crate::config::{Config, Look, Metric};
+    use crate::config::{Config, Look, MarkerShow, Metric};
+    use crate::fleet::{FleetSnapshot, ServerSnapshot, ServerState};
     use crate::monitor::Command;
+    use crate::server_list::{Marker, MarkerColor, MarkerIcon, ServerEntry};
+    use crate::ssh::{HostKey, System, Trouble};
 
     const MEMORY: &str = "components-item-Memory 0/inner/component";
 
@@ -442,142 +447,89 @@ mod tests {
         assert!(matches!(inbox.try_recv(), Ok(Command::Connections(Some(Period::Hour)))));
     }
 
-    #[test]
-    fn servers_page_adds_configures_trusts_installs_and_removes_servers() {
-        use std::collections::BTreeMap;
-        use std::path::PathBuf;
-        use std::sync::Arc;
-
-        use crate::config::{MarkerColor, MarkerIcon};
-        use crate::fleet::{FleetSnapshot, ServerSnapshot, ServerState};
-
+    /// A window on the page, tall enough to click all of it.
+    fn window(config: Config, page: Page) -> (Runtime<Ui>, Receiver<Command>) {
         let (commands, inbox) = channel();
-        let mut ui = Ui::new(Config { save_history: Some(true), ..Config::default() }, commands, |_| {});
+        let mut ui = Ui::new(Config { save_history: Some(false), ..config }, commands, |_| {});
         ui.receive(crate::sample_frame());
-        ui.receive_fleet(Arc::new(FleetSnapshot {
-            servers: BTreeMap::new(),
-            suggestions: vec!["prod".into()],
-        }));
-        ui.go(Page::Servers);
-        assert!(matches!(inbox.try_recv(), Ok(Command::RefreshSuggestions)));
-
+        ui.go(page);
         let mut rt = Runtime::new(ui, view, (920.0, 960.0), Env::new(true, 2.0));
         settle(&mut rt);
+        (rt, inbox)
+    }
 
+    fn last_saved(inbox: &Receiver<Command>) -> Config {
+        let Some(Command::Configure { after, .. }) = inbox.try_iter().last() else { panic!("nothing was sent to save") };
+        after
+    }
+
+    #[test]
+    fn servers_page_adds_configures_trusts_installs_and_removes_servers() {
+        let (mut rt, inbox) = window(Config::default(), Page::Servers);
+        assert!(matches!(inbox.try_recv(), Ok(Command::RefreshSuggestions)));
+        let hear = |rt: &mut Runtime<Ui>, fleet: FleetSnapshot| {
+            rt.update(move |ui, _| ui.receive_fleet(Arc::new(fleet)));
+            settle(rt);
+        };
+        hear(&mut rt, FleetSnapshot { suggestions: vec!["prod".into()], ..FleetSnapshot::default() });
         click(&mut rt, "add-server-section/suggestions-list/suggest-prod");
-        let mut saw_cfg = false;
-        let mut saw_test = false;
-        for cmd in inbox.try_iter() {
-            match cmd {
-                Command::Configure { after: c, .. } => {
-                    assert_eq!(c.servers.len(), 1);
-                    assert_eq!(c.servers[0].name, "prod");
-                    assert_eq!(c.servers[0].marker.label, "prod");
-                    saw_cfg = true;
-                }
-                Command::TestServer(n) if n == "prod" => saw_test = true,
-                _ => {}
-            }
-        }
-        assert!(saw_cfg && saw_test);
+        assert!(matches!(inbox.try_recv(), Ok(Command::Configure { after, .. }) if after.servers == [ServerEntry::new("prod")]));
+        assert!(matches!(inbox.try_recv(), Ok(Command::TestServer(name)) if name == "prod"));
 
         click(&mut rt, "server-prod/marker-editor/icon-row/icons/Cloud");
         click(&mut rt, "server-prod/marker-editor/color-row/colors/Orange");
         click(&mut rt, "server-prod/hide-offline-row/hide-when-offline");
-        let Some(Command::Configure { after: cfg, .. }) = inbox.try_iter().last() else { panic!("expected configure") };
-        assert_eq!(cfg.servers[0].marker.icon, MarkerIcon::Cloud);
-        assert_eq!(cfg.servers[0].marker.color, Some(MarkerColor::Orange));
-        assert!(cfg.servers[0].hide_when_offline);
+        let marker = Marker { label: "prod".into(), icon: MarkerIcon::Cloud, color: Some(MarkerColor::Orange) };
+        assert_eq!(last_saved(&inbox).servers, [ServerEntry { name: "prod".into(), marker, hide_when_offline: true }]);
 
-        rt.update(|ui, _| {
-            ui.receive_fleet(Arc::new(FleetSnapshot {
-                servers: BTreeMap::from([(
-                    "prod".into(),
-                    ServerSnapshot {
-                        state: ServerState::Untrusted {
-                            fingerprint: "256 SHA256:abc123 [10.0.0.5]:22 (ED25519)".into(),
-                            key_lines: vec!["10.0.0.5 ssh-ed25519 AAAA".into()],
-                            known_hosts: PathBuf::from("/tmp/kh"),
-                        },
-                        frame: None,
-                        power_step: None,
-                        note: None,
-                    },
-                )]),
-                suggestions: Vec::new(),
-            }));
-        });
-        settle(&mut rt);
+        let down = |trouble| {
+            let server = ServerSnapshot { state: ServerState::Down(trouble), ..ServerSnapshot::default() };
+            FleetSnapshot { servers: BTreeMap::from([("prod".into(), server)]), ..FleetSnapshot::default() }
+        };
+        let fingerprint = "256 SHA256:abc123 [10.0.0.5]:22 (ED25519)".into();
+        hear(&mut rt, down(Trouble::Untrusted(HostKey { fingerprint, lines: Vec::new(), known_hosts: "/tmp/kh".into() })));
         click(&mut rt, "server-prod/trust-prompt/trust-actions/trust-button");
-        assert!(matches!(inbox.try_recv(), Ok(Command::TrustServer(n)) if n == "prod"));
+        assert!(matches!(inbox.try_recv(), Ok(Command::TrustServer(name)) if name == "prod"));
 
-        rt.update(|ui, _| {
-            ui.receive_fleet(Arc::new(FleetSnapshot {
-                servers: BTreeMap::from([(
-                    "prod".into(),
-                    ServerSnapshot {
-                        state: ServerState::MissingSpo2 { os: "Linux".into(), arch: "x86_64".into() },
-                        frame: None,
-                        power_step: None,
-                        note: None,
-                    },
-                )]),
-                suggestions: Vec::new(),
-            }));
-        });
-        settle(&mut rt);
+        hear(&mut rt, down(Trouble::MissingSpo2(System { os: "Linux".into(), arch: "x86_64".into() })));
         click(&mut rt, "server-prod/install-prompt/linux-history-row/linux-history");
         click(&mut rt, "server-prod/install-prompt/install-actions/install-button");
-        assert!(matches!(
-            inbox.try_recv(),
-            Ok(Command::InstallServer { name, enable_history: true }) if name == "prod"
-        ));
+        assert!(matches!(inbox.try_recv(), Ok(Command::InstallServer { name, enable_history: true }) if name == "prod"));
 
         click(&mut rt, "server-prod/top/actions/remove");
-        let Some(Command::Configure { after: cfg, .. }) = inbox.try_iter().last() else { panic!("expected configure") };
-        assert!(cfg.servers.is_empty());
+        assert!(last_saved(&inbox).servers.is_empty());
     }
 
     #[test]
     fn menu_bar_adds_remote_item_and_toggles_marker_parts() {
-        use crate::config::{MarkerColor, ServerConfig};
-
-        let (commands, inbox) = channel();
-        let mut prod = ServerConfig::new("prod");
+        let mut prod = ServerEntry::new("prod");
         prod.marker.color = Some(MarkerColor::Blue);
-        let config = Config { save_history: Some(false), servers: vec![prod], ..Config::default() };
-        let mut ui = Ui::new(config, commands, |_| {});
-        ui.receive(crate::sample_frame());
-        ui.go(Page::MenuBar);
-        let mut rt = Runtime::new(ui, view, (920.0, 820.0), Env::new(true, 2.0));
-        settle(&mut rt);
+        let (mut rt, inbox) = window(Config { servers: vec![prod], ..Config::default() }, Page::MenuBar);
 
         click(&mut rt, "adding/add-server-target/target-prod");
         click(&mut rt, "adding/add/CPU");
-        let Some(Command::Configure { after: cfg, .. }) = inbox.try_iter().last() else { panic!("expected configure") };
-        let added = cfg.items.last().unwrap();
-        assert_eq!(added.server.as_deref(), Some("prod"));
-        assert!(added.marker.icon && added.marker.label && added.marker.color);
+        let added = last_saved(&inbox).items.pop().unwrap();
+        assert_eq!((added.server.as_deref(), added.marker), (Some("prod"), MarkerShow::ALL));
 
         click(&mut rt, "inspector/marker-parts/marker-label/marker-label-sw");
         click(&mut rt, "inspector/marker-parts/marker-color/marker-color-sw");
-        let Some(Command::Configure { after: cfg, .. }) = inbox.try_iter().last() else { panic!("expected configure") };
-        let updated = cfg.items.last().unwrap();
-        assert!(updated.marker.icon && !updated.marker.label && !updated.marker.color);
+        let changed = last_saved(&inbox).items.pop().unwrap();
+        assert_eq!(changed.marker, MarkerShow { icon: true, ..MarkerShow::default() });
     }
+
     #[test]
     fn a_label_changed_elsewhere_reaches_its_field_unless_the_user_is_typing() {
-        use crate::config::ServerConfig;
-
-        let mut ui = Ui::new(Config { servers: vec![ServerConfig::new("box")], ..Config::default() }, channel().0, |_| {});
+        let mut ui = Ui::new(Config { servers: vec![ServerEntry::new("box")], ..Config::default() }, channel().0, |_| {});
+        // What the field holds once clicked, if it isn't the label.
         let renamed = |ui: &mut Ui, label: &str| {
             let mut config = ui.config.clone();
             config.servers[0].marker.label = label.into();
             ui.configure(config);
-            ui.label_edits["box"].text.to_string()
+            ui.label_edits.get("box").map(|edit| edit.text.clone())
         };
-        assert_eq!(renamed(&mut ui, "web"), "web");
+        ui.label_edits.insert("box".into(), rune::TextEdit::new("box"));
+        assert_eq!(renamed(&mut ui, "web"), None);
         ui.label_edits.insert("box".into(), rune::TextEdit::new("half typ"));
-        assert_eq!(renamed(&mut ui, "db"), "half typ");
+        assert_eq!(renamed(&mut ui, "db").as_deref(), Some("half typ"));
     }
 }

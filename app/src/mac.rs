@@ -8,23 +8,23 @@ use std::sync::{Once, OnceLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use block2::{DynBlock, RcBlock};
-use dispatch2::{DispatchObject, DispatchQueue, DispatchSource, _dispatch_source_type_signal};
+use dispatch2::{_dispatch_source_type_signal, DispatchObject, DispatchQueue, DispatchSource};
 use objc2::rc::{Retained, autoreleasepool};
 use objc2::runtime::{AnyClass, Bool, NSObject, NSObjectProtocol, ProtocolObject};
 use objc2::{AnyThread, ClassType, MainThreadMarker, define_class, msg_send};
 use objc2_app_kit::{
     NSAppearance, NSAppearanceCustomization, NSAppearanceNameAqua, NSAppearanceNameDarkAqua, NSApplication,
     NSApplicationDidChangeScreenParametersNotification, NSEvent, NSEventMask, NSFont, NSFontWeightMedium,
-    NSFontWeightRegular, NSFontWeightSemibold, NSGraphicsContext, NSImage, NSImageSymbolConfiguration, NSPanel,
-    NSScreen, NSWindow, NSWindowDidBecomeMainNotification, NSWindowDidChangeOcclusionStateNotification,
-    NSWindowStyleMask, NSWorkspace, NSWorkspaceDidWakeNotification, NSWorkspaceWillSleepNotification,
+    NSFontWeightRegular, NSFontWeightSemibold, NSGraphicsContext, NSImage, NSImageSymbolConfiguration, NSPanel, NSScreen, NSWindow,
+    NSWindowDidBecomeMainNotification, NSWindowDidChangeOcclusionStateNotification, NSWindowStyleMask, NSWorkspace,
+    NSWorkspaceDidWakeNotification, NSWorkspaceWillSleepNotification,
 };
 use objc2_core_foundation::{CFAttributedString, CFDictionary, CFRetained, CFString, CFType, CGFloat};
 use objc2_core_graphics::{CGBitmapContextCreate, CGColorSpace, CGContext, CGImageAlphaInfo, kCGColorSpaceSRGB};
 use objc2_core_text::{CTLine, kCTFontAttributeName, kCTForegroundColorFromContextAttributeName};
 use objc2_foundation::{
-    NSBundle, NSCalendar, NSDate, NSDateFormatter, NSDateFormatterStyle, NSError, NSNotification, NSNotificationCenter, NSNumber,
-    NSPoint, NSRect, NSSize, NSString, NSTimeZone,
+    NSArray, NSBundle, NSCalendar, NSDate, NSDateFormatter, NSDateFormatterStyle, NSError, NSNotification, NSNotificationCenter,
+    NSNotificationName, NSNumber, NSPoint, NSRect, NSSize, NSString, NSTimeZone,
 };
 use objc2_io_kit::{IOPSCopyPowerSourcesInfo, IOPSCopyPowerSourcesList, IOPSGetPowerSourceDescription};
 use objc2_user_notifications::{
@@ -210,11 +210,6 @@ pub fn symbol(name: &str, size: f32, pixels: [usize; 2], scale: f32) -> Vec<u8> 
     })
 }
 
-/// Alpha coverage of an SF Symbol, one byte per pixel.
-pub fn symbol_coverage(name: &str, size: f32, pixels: [usize; 2], scale: f32) -> Vec<u8> {
-    symbol(name, size, pixels, scale).as_chunks::<4>().0.iter().map(|px| px[3]).collect()
-}
-
 /// The picture in a file as RGBA, `side` pixels square. `None` when there isn't one.
 pub fn picture(path: &str, side: usize) -> Option<Vec<u8>> {
     autoreleasepool(|_| Some(square(&*NSImage::initWithContentsOfFile(NSImage::alloc(), &NSString::from_str(path))?, side)))
@@ -357,30 +352,47 @@ pub fn status_item_place() -> Option<Place> {
     })
 }
 
-static MENU_BAR_DARK: AtomicBool = AtomicBool::new(false);
+static DARK_MENU_BAR: AtomicBool = AtomicBool::new(false);
 
-pub fn menu_bar_dark() -> bool { MENU_BAR_DARK.load(Ordering::Relaxed) }
+/// Whether the menu bar was dark when [`check_menu_bar`] last looked.
+pub fn dark_menu_bar() -> bool { DARK_MENU_BAR.load(Ordering::Relaxed) }
 
-pub fn refresh_menu_bar_dark(on_change: fn(bool)) {
+/// Calls `changed` if the menu bar has turned dark or light.
+pub fn check_menu_bar(changed: fn()) {
     DispatchQueue::main().exec_async(move || {
-        if let Some(main) = MainThreadMarker::new() {
-            let dark = read_menu_bar_dark(main);
-            if MENU_BAR_DARK.swap(dark, Ordering::Relaxed) != dark {
-                on_change(dark);
-            }
+        let Some(main) = MainThreadMarker::new() else { return };
+        let item = AnyClass::get(c"NSStatusBarWindow").and_then(|class| windows().into_iter().find(|w| w.isKindOfClass(class)));
+        let look = item.map_or_else(|| NSApplication::sharedApplication(main).effectiveAppearance(), |w| w.effectiveAppearance());
+        // SAFETY: AppKit's constants never change.
+        let (light, dark) = unsafe { (NSAppearanceNameAqua, NSAppearanceNameDarkAqua) };
+        let best = look.bestMatchFromAppearancesWithNames(&NSArray::from_slice(&[light, dark]));
+        let is_dark = best.is_some_and(|best| best.isEqualToString(dark));
+        if DARK_MENU_BAR.swap(is_dark, Ordering::Relaxed) != is_dark {
+            changed();
         }
     });
 }
 
-fn read_menu_bar_dark(main: MainThreadMarker) -> bool {
-    let appearance = AnyClass::get(c"NSStatusBarWindow")
-        .and_then(|class| windows().into_iter().find(|w| w.isKindOfClass(class)))
-        .map(|w| w.effectiveAppearance())
-        .unwrap_or_else(|| NSApplication::sharedApplication(main).effectiveAppearance());
-    // SAFETY: `NSAppearanceNameAqua` and `NSAppearanceNameDarkAqua` are AppKit constants.
-    let (light, dark) = unsafe { (NSAppearanceNameAqua, NSAppearanceNameDarkAqua) };
-    let choices = objc2_foundation::NSArray::from_slice(&[light, dark]);
-    appearance.bestMatchFromAppearancesWithNames(&choices).is_some_and(|best| best.isEqualToString(dark))
+/// Calls these when the Mac goes to sleep, when it wakes, and when the menu bar turns dark or light.
+pub fn watch_system(on_sleep: fn(), on_wake: fn(), on_menu_bar: fn()) {
+    fn observe(center: &NSNotificationCenter, name: &NSNotificationName, then: impl Fn() + 'static) {
+        let then = RcBlock::new(move |_: NonNull<NSNotification>| then());
+        // SAFETY: the center keeps the block, and AppKit posts all of these on the main thread.
+        unsafe { center.addObserverForName_object_queue_usingBlock(Some(name), None, None, &then) };
+    }
+    check_menu_bar(on_menu_bar);
+    let (workspace, app) = (NSWorkspace::sharedWorkspace().notificationCenter(), NSNotificationCenter::defaultCenter());
+    // SAFETY: AppKit's constants never change.
+    unsafe {
+        observe(&workspace, NSWorkspaceWillSleepNotification, on_sleep);
+        observe(&workspace, NSWorkspaceDidWakeNotification, move || {
+            on_wake();
+            check_menu_bar(on_menu_bar);
+        });
+        for name in [NSApplicationDidChangeScreenParametersNotification, NSWindowDidChangeOcclusionStateNotification] {
+            observe(&app, name, move || check_menu_bar(on_menu_bar));
+        }
+    }
 }
 
 /// Runs `then` on SIGTERM, which an update quits the app with.
@@ -398,57 +410,6 @@ pub fn catch_sigterm(then: fn()) {
         source.activate();
         std::mem::forget(source);
     }
-}
-
-/// Watches macOS sleep, wake, and menu bar light/dark appearance changes for the life of the app.
-pub fn watch_system_events(on_sleep: fn(), on_wake: fn(), on_appearance: fn(bool)) {
-    static WATCH: Once = Once::new();
-    WATCH.call_once(|| {
-        DispatchQueue::main().exec_async(move || {
-            let refresh_appearance = move || {
-                if let Some(main) = MainThreadMarker::new() {
-                    let dark = read_menu_bar_dark(main);
-                    if MENU_BAR_DARK.swap(dark, Ordering::Relaxed) != dark {
-                        on_appearance(dark);
-                    }
-                }
-            };
-            if let Some(main) = MainThreadMarker::new() {
-                let dark = read_menu_bar_dark(main);
-                MENU_BAR_DARK.store(dark, Ordering::Relaxed);
-                on_appearance(dark);
-            }
-            let ws_center = NSWorkspace::sharedWorkspace().notificationCenter();
-            let sleep_block = RcBlock::new(move |_: NonNull<NSNotification>| on_sleep());
-            let wake_block = RcBlock::new(move |_: NonNull<NSNotification>| {
-                on_wake();
-                refresh_appearance();
-            });
-            let appear_block = RcBlock::new(move |_: NonNull<NSNotification>| refresh_appearance());
-            // SAFETY: notification names are immutable AppKit constants; blocks outlive observer registration.
-            unsafe {
-                ws_center.addObserverForName_object_queue_usingBlock(
-                    Some(NSWorkspaceWillSleepNotification),
-                    None,
-                    None,
-                    &sleep_block,
-                );
-                ws_center.addObserverForName_object_queue_usingBlock(
-                    Some(NSWorkspaceDidWakeNotification),
-                    None,
-                    None,
-                    &wake_block,
-                );
-                let center = NSNotificationCenter::defaultCenter();
-                for name in [NSApplicationDidChangeScreenParametersNotification, NSWindowDidChangeOcclusionStateNotification] {
-                    center.addObserverForName_object_queue_usingBlock(Some(name), None, None, &appear_block);
-                }
-            }
-            std::mem::forget(sleep_block);
-            std::mem::forget(wake_block);
-            std::mem::forget(appear_block);
-        });
-    });
 }
 
 /// What macOS says about SpO2 posting notifications.

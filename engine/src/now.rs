@@ -4,14 +4,13 @@ use std::thread::{self, sleep};
 use std::time::{Duration, Instant};
 
 use serde::Serialize;
-use serde_json::{Value, json};
+use serde_json::Value;
 
 use crate::command::{Args, Failure, round, say, say_json, tops_text, unknown};
 use crate::machine::{self, KNOWS_PROCESS_ENERGY, Sampler};
 use crate::processes::{Process, Tree, busiest};
 use crate::servers;
 use crate::settings::home_dir;
-use crate::ssh;
 use crate::words::{COMPUTER, degrees, duration, memory, percent, storage, watts};
 
 #[derive(Serialize)]
@@ -69,8 +68,8 @@ struct One {
 }
 
 #[derive(Serialize)]
-struct AllEntry {
-    server: String,
+struct AllEntry<'a> {
+    server: &'a str,
     local: bool,
     ok: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -80,26 +79,22 @@ struct AllEntry {
 }
 
 #[derive(Serialize)]
-struct AllJson {
+struct All<'a> {
     schema: u32,
-    servers: Vec<AllEntry>,
+    servers: Vec<AllEntry<'a>>,
 }
 
-pub fn main(args: &[String]) -> Result<u8, Failure> {
-    let (mut span, mut span_raw, mut pid, mut json) = (Duration::from_secs(1), None::<String>, None, false);
-    let (mut on, mut all) = (None::<String>, false);
-    let mut args = Args::new(args);
+pub fn main(all_args: &[String]) -> Result<u8, Failure> {
+    let (mut span, mut pid, mut json) = (Duration::from_secs(1), None, false);
+    let (mut on, mut all) = (None, false);
+    let mut args = Args::new(all_args);
     while let Some(flag) = args.next() {
         match flag {
-            "--for" => {
-                let (parsed, raw) = args.time_raw(flag)?;
-                span = parsed.max(Duration::from_millis(200));
-                span_raw = Some(raw.to_owned());
-            }
+            "--for" => span = args.time(flag)?.max(Duration::from_millis(200)),
             "--pid" => pid = Some(args.number(flag)?),
-            "--json" => json = true,
-            "--on" => on = Some(args.value(flag)?.to_owned()),
+            "--on" => on = Some(args.value(flag)?),
             "--all" => all = true,
+            "--json" => json = true,
             _ => return Err(unknown(flag)),
         }
     }
@@ -109,146 +104,56 @@ pub fn main(args: &[String]) -> Result<u8, Failure> {
     if all && pid.is_some() {
         return Err(Failure::misuse("--pid can't be used with --all"));
     }
-    if let Some(target) = on {
-        return remote_now(&target, span_raw.as_deref(), pid, json);
+    if let Some(name) = on {
+        return servers::tell(name, "now", all_args, json);
     }
     if all {
-        return all_now(span, span_raw.as_deref(), json);
+        return Ok(everywhere(span, all_args, json));
     }
     match pid {
         Some(pid) => one(pid, span, json)?,
         None => {
-            let (reading, lines) = sample_whole(span);
-            if json {
+            if let Some(reading) = whole(span, json) {
                 say_json(&reading);
-            } else {
-                for line in lines {
-                    say(line);
-                }
             }
         }
     }
     Ok(0)
 }
 
-fn remote_now_args(span_raw: Option<&str>, pid: Option<i32>, json: bool) -> Vec<String> {
-    let mut remote = vec!["now".to_owned()];
-    if let Some(raw) = span_raw {
-        remote.push("--for".to_owned());
-        remote.push(raw.to_owned());
-    }
-    if let Some(p) = pid {
-        remote.push("--pid".to_owned());
-        remote.push(p.to_string());
-    }
-    if json {
-        remote.push("--json".to_owned());
-    }
-    remote
-}
-
-fn remote_error(target: &str, code: u8, stderr: &str) -> Failure {
-    let msg = ssh::short_reason(stderr, "remote command failed");
-    Failure { code: if code == 0 { 1 } else { code }, words: format!("{target}: {msg}") }
-}
-
-fn parse_remote_json(target: &str, stdout: &str) -> Result<Value, Failure> {
-    let mut value: Value = serde_json::from_str(stdout).map_err(|_| {
-        Failure::nothing(format!("{target} sent unexpected output. Update spo2 on {target}."))
-    })?;
-    if let Some(schema) = value.get("schema").and_then(Value::as_u64) {
-        ssh::check_schema(schema as u32, target)?;
-    }
-    if let Some(obj) = value.as_object_mut() {
-        obj.insert("server".to_owned(), json!(target));
-    }
-    Ok(value)
-}
-
-fn remote_now(target: &str, span_raw: Option<&str>, pid: Option<i32>, json: bool) -> Result<u8, Failure> {
+/// This computer and every added server, all over the same time. Returns 1 when a server didn't answer.
+fn everywhere(span: Duration, args: &[String], json: bool) -> u8 {
     let home = home_dir();
-    servers::find_server(&home, target)?;
-    let out = ssh::run_remote_spo2(&home, target, &remote_now_args(span_raw, pid, json))?;
-    if out.code != 0 {
-        return Err(remote_error(target, out.code, &out.stderr));
-    }
-    if json {
-        let value = parse_remote_json(target, &out.stdout)?;
-        say_json(&value);
-    } else {
-        print!("{}", out.stdout);
-    }
-    Ok(0)
-}
-
-fn all_now(span: Duration, span_raw: Option<&str>, json: bool) -> Result<u8, Failure> {
-    let home = home_dir();
-    let list = servers::load_list(&home);
-    let remote_args = remote_now_args(span_raw, None, json);
-    let handles: Vec<_> = list
-        .into_iter()
-        .map(|entry| {
-            let home = home.clone();
-            let args = remote_args.clone();
-            let name = entry.name.clone();
-            thread::spawn(move || {
-                let res = ssh::run_remote_spo2(&home, &name, &args).and_then(|out| {
-                    if out.code != 0 {
-                        Err(remote_error(&name, out.code, &out.stderr))
-                    } else if json {
-                        parse_remote_json(&name, &out.stdout).map(|v| (Some(v), String::new()))
-                    } else {
-                        Ok((None, out.stdout))
-                    }
-                });
-                (name, res)
-            })
-        })
-        .collect();
-
-    let (local_reading, local_lines) = sample_whole(span);
-    let local_name = format!("this {COMPUTER}");
-    let mut any_failed = false;
-
-    if json {
-        let mut entries = vec![AllEntry {
-            server: local_name,
-            local: true,
-            ok: true,
-            reading: Some(serde_json::to_value(&local_reading).expect("reading is JSON")),
-            error: None,
-        }];
-        for handle in handles {
-            let (name, res) = handle.join().unwrap_or_else(|_| ("unknown".into(), Err(Failure::nothing("worker panicked"))));
-            match res {
-                Ok((reading, _)) => entries.push(AllEntry { server: name, local: false, ok: true, reading, error: None }),
-                Err(why) => {
-                    any_failed = true;
-                    entries.push(AllEntry { server: name, local: false, ok: false, reading: None, error: Some(why.words) });
+    let (servers, here) = (servers::load_list(&home), format!("this {COMPUTER}"));
+    let mut failed = false;
+    thread::scope(|scope| {
+        let ask = |name| servers::ask(&home, name, "now", args, json);
+        let asked: Vec<_> = servers.iter().map(|s| (&s.name, scope.spawn(move || ask(&s.name)))).collect();
+        if !json {
+            say(&here);
+        }
+        let reading = whole(span, json).map(|own| serde_json::to_value(own).expect("readings have string keys"));
+        let mut entries = vec![AllEntry { server: &here, local: true, ok: true, reading, error: None }];
+        for (name, answer) in asked {
+            let (reading, error) = match answer.join().expect("asking doesn't panic") {
+                Ok(reading) => (Some(reading), None),
+                Err(why) => (None, Some(why.words)),
+            };
+            failed |= error.is_some();
+            if !json {
+                say(format!("\n{name}"));
+                print!("{}", reading.as_ref().and_then(Value::as_str).unwrap_or_default());
+                if let Some(why) = &error {
+                    say(format!("error   {}", why.strip_prefix(&format!("{name}: ")).unwrap_or(why)));
                 }
             }
+            entries.push(AllEntry { server: name, local: false, ok: error.is_none(), reading, error });
         }
-        say_json(&AllJson { schema: 1, servers: entries });
-    } else {
-        say(&local_name);
-        for line in local_lines {
-            say(line);
+        if json {
+            say_json(&All { schema: 1, servers: entries });
         }
-        for handle in handles {
-            let (name, res) = handle.join().unwrap_or_else(|_| ("unknown".into(), Err(Failure::nothing("worker panicked"))));
-            say("");
-            say(&name);
-            match res {
-                Ok((_, text)) => print!("{text}"),
-                Err(why) => {
-                    any_failed = true;
-                    let msg = why.words.strip_prefix(&format!("{name}: ")).unwrap_or(&why.words);
-                    say(format!("error   {msg}"));
-                }
-            }
-        }
-    }
-    Ok(u8::from(any_failed))
+    });
+    u8::from(failed)
 }
 
 fn pressure_name(level: u32) -> &'static str {
@@ -260,7 +165,8 @@ fn pressure_name(level: u32) -> &'static str {
     }
 }
 
-fn sample_whole(span: Duration) -> (Whole, Vec<String>) {
+/// Says it in words, or returns it for JSON.
+fn whole(span: Duration, json: bool) -> Option<Whole> {
     let mut sampler = Sampler::new();
     sampler.sample(false);
     let began = Instant::now();
@@ -276,48 +182,49 @@ fn sample_whole(span: Duration) -> (Whole, Vec<String>) {
     let top = busiest(&before, &after, secs, |_| false);
     let free = s.memory_total.saturating_sub(s.memory_used);
     let pressure = pressure_name(s.memory_pressure);
-    let reading = Whole {
-        schema: 1,
-        seconds: round(secs, 2),
-        cores: count,
-        busy_cores: round(busy, 2),
-        free_cores: round(idle, 2),
-        memory_total_bytes: s.memory_total,
-        memory_used_bytes: s.memory_used,
-        memory_free_bytes: free,
-        memory_pressure: pressure,
-        swap_used_bytes: s.swap_used,
-        gpu_percent: round(s.gpu_usage, 1),
-        cpu_celsius: round(s.cpu_temp, 1),
-        mac_watts: round(s.system_watts, 1),
-        disk_free_bytes: s.disk_free,
-        top_cpu: top
-            .iter()
-            .take(5)
-            .map(|b| TopCpu { name: b.name.clone(), processes: b.count, cores: round(b.cores, 2) })
-            .collect(),
-        top_memory: s
-            .top_memory
-            .iter()
-            .take(3)
-            .map(|t| Holder { name: t.name.clone(), pid: t.pid, bytes: t.memory })
-            .collect(),
-    };
-    let mut lines = Vec::new();
+    if json {
+        return Some(Whole {
+            schema: 1,
+            seconds: round(secs, 2),
+            cores: count,
+            busy_cores: round(busy, 2),
+            free_cores: round(idle, 2),
+            memory_total_bytes: s.memory_total,
+            memory_used_bytes: s.memory_used,
+            memory_free_bytes: free,
+            memory_pressure: pressure,
+            swap_used_bytes: s.swap_used,
+            gpu_percent: round(s.gpu_usage, 1),
+            cpu_celsius: round(s.cpu_temp, 1),
+            mac_watts: round(s.system_watts, 1),
+            disk_free_bytes: s.disk_free,
+            top_cpu: top
+                .iter()
+                .take(5)
+                .map(|b| TopCpu { name: b.name.clone(), processes: b.count, cores: round(b.cores, 2) })
+                .collect(),
+            top_memory: s
+                .top_memory
+                .iter()
+                .take(3)
+                .map(|t| Holder { name: t.name.clone(), pid: t.pid, bytes: t.memory })
+                .collect(),
+        });
+    }
     let mut state = vec![format!("{busy:.1} of {count} cores")];
     state.extend(s.gpu_usage.is_finite().then(|| format!("GPU {}", percent(s.gpu_usage))));
     state.extend(s.cpu_temp.is_finite().then(|| degrees(s.cpu_temp)));
     state.extend(s.system_watts.is_finite().then(|| watts(s.system_watts)));
-    lines.push(format!("busy    {}", state.join(" · ")));
-    lines.push(format!("free    {idle:.1} cores · {} memory · {} disk", memory(free), storage(s.disk_free)));
+    say(format!("busy    {}", state.join(" · ")));
+    say(format!("free    {idle:.1} cores · {} memory · {} disk", memory(free), storage(s.disk_free)));
     let (used, total, swap) = (memory(s.memory_used), memory(s.memory_total), memory(s.swap_used));
-    lines.push(format!("memory  pressure {pressure} · {used} of {total} used · {swap} swap"));
+    say(format!("memory  pressure {pressure} · {used} of {total} used · {swap} swap"));
     if top.first().is_some_and(|b| b.cores >= 0.05) {
-        lines.push(format!("top     {} cores", tops_text(&top, 4)));
+        say(format!("top     {} cores", tops_text(&top, 4)));
     }
     let large: Vec<_> = s.top_memory.iter().take(3).map(|t| format!("{} {}", t.name, memory(t.memory))).collect();
-    lines.push(format!("large   {}", large.join(" · ")));
-    (reading, lines)
+    say(format!("large   {}", large.join(" · ")));
+    None
 }
 
 fn one(pid: i32, span: Duration, json: bool) -> Result<(), Failure> {
@@ -335,6 +242,7 @@ fn one(pid: i32, span: Duration, json: bool) -> Result<(), Failure> {
         ended = !tree.contains(pid);
     }
     let secs = began.elapsed().as_secs_f64();
+    // What a new child had used before it was first seen is its own work too, all of it in this span.
     let cores = (tree.cpu_secs() - cpu) / secs;
     let draw = (tree.joules() - joules) / secs;
     let mut parts: Vec<&Process> = tree.alive().collect();

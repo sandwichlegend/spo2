@@ -1,579 +1,505 @@
-use std::ffi::CStr;
+//! SSH to added servers: what to run there, and how to read what comes back. The app compiles this file too.
+
+use std::ffi::{CStr, OsStr};
 use std::fs::{self, OpenOptions};
-use std::io::{self, BufRead, BufReader, Write};
+use std::io::{self, BufRead, BufReader, Read, Write};
+use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::sync::mpsc::Sender;
+use std::{fmt, thread};
 
 use serde::Deserialize;
+use serde::de::DeserializeOwned;
 
-use crate::command::Failure;
-use crate::message::PROTOCOL;
-use crate::settings::{PRIVATE, home_dir};
-pub use crate::ssh_shared::short_reason;
-use crate::ssh_shared::{
-    SshFailure, classify_ssh_error, install_script, login_command, probe_script, remote_spo2_script,
-};
+/// What `spo2 stream` speaks.
+pub const PROTOCOL: u32 = 1;
+/// What a script says when the server has no `spo2`.
+pub const MISSING: &str = "__SPO2_MISSING__";
+const SYSTEM: &str = "__SPO2_SYS__\t";
 
-#[derive(Clone, Debug, Default, Deserialize)]
-#[serde(default)]
-pub struct ProbeSample {
-    pub cpu_usage: Option<f32>,
-    pub memory_total: u64,
-    pub memory_used: u64,
-    pub cpu_temp: Option<f32>,
+/// What `uname` calls a server's system and processor.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct System {
+    pub os: String,
+    pub arch: String,
 }
 
-const CONNECT_TIMEOUT_SECS: &str = "10";
-const SERVER_ALIVE_INTERVAL: &str = "5";
-const SERVER_ALIVE_COUNT_MAX: &str = "3";
+impl System {
+    pub fn is_linux(&self) -> bool { self.os == "Linux" }
+}
 
-#[derive(Debug)]
-pub enum ProbeOutcome {
-    Ready {
-        os: String,
-        arch: String,
-        version: String,
-        outdated: bool,
-        power_step: Option<String>,
-        sample: Option<ProbeSample>,
-    },
-    UntrustedHost {
-        fingerprint: String,
-        key_lines: Vec<String>,
-        known_hosts_path: PathBuf,
-    },
+impl fmt::Display for System {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result { write!(f, "{} {}", self.os, self.arch) }
+}
+
+/// Why a server gives no readings.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Trouble {
+    /// Nobody has said yet that this key is the server's own.
+    Untrusted(HostKey),
     HostKeyChanged(String),
     AuthFailed(String),
     Unreachable(String),
-    MissingSpo2 {
-        os: String,
-        arch: String,
-    },
-    VersionMismatch {
-        os: String,
-        arch: String,
-        update_remote: bool,
-        message: String,
-    },
+    MissingSpo2(System),
+    VersionMismatch { system: System, update_remote: bool, reason: String },
 }
 
-#[derive(Debug)]
-pub struct HostKeyScan {
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HostKey {
     pub fingerprint: String,
-    pub key_lines: Vec<String>,
-    pub known_hosts_path: PathBuf,
+    pub lines: Vec<String>,
+    pub known_hosts: PathBuf,
+}
+
+impl HostKey {
+    /// Saves it where `ssh` looks for it.
+    pub fn trust(&self) -> io::Result<()> {
+        if let Some(folder) = self.known_hosts.parent() {
+            fs::create_dir_all(folder)?;
+            fs::set_permissions(folder, fs::Permissions::from_mode(0o700))?;
+        }
+        let before = fs::read_to_string(&self.known_hosts).unwrap_or_default();
+        let mut add = String::new();
+        if !before.is_empty() && !before.ends_with('\n') {
+            add.push('\n');
+        }
+        for line in self.lines.iter().filter(|new| !before.lines().any(|l| l.trim() == *new)) {
+            add.push_str(line);
+            add.push('\n');
+        }
+        let mut file = OpenOptions::new().create(true).append(true).mode(0o600).open(&self.known_hosts)?;
+        file.set_permissions(fs::Permissions::from_mode(0o600))?;
+        file.write_all(add.as_bytes())
+    }
+}
+
+/// Copies the new `spo2` of `size` bytes from stdin into place. A lost connection ends stdin just as
+/// the end of the file does, so only the size tells that all of it came. Each copy has its own file,
+/// as one cut off here may still be writing there when the next starts.
+pub fn install_script(size: usize) -> String {
+    format!(r#"dir="$HOME/.local/bin"
+part="$dir/spo2.part.$$"
+mkdir -p "$dir" &&
+cat > "$part" &&
+[ $(wc -c < "$part") -eq {size} ] &&
+chmod 0755 "$part" &&
+version=$("$part" --version) &&
+mv -f "$part" "$dir/spo2" || {{ rm -f "$part"; exit 1; }}
+printf '%s\n' "$version""#)
+}
+
+/// What to pass to `ssh` so that `sh` runs `script`, whatever the login shell is. In single quotes,
+/// csh still expands `!` and rejects newlines, and fish still unescapes `\\` and `\'`. So those go
+/// as octal, for `printf` to undo. `exec` leaves no login shell between sshd and `spo2`.
+pub fn login_command(script: &str) -> String {
+    let mut out = String::from(r#"exec sh -c 'eval "$(printf %b "$1")"' sh '"#);
+    for b in script.bytes() {
+        if matches!(b, b' '..=b'~') && !matches!(b, b'\'' | b'\\' | b'!') {
+            out.push(char::from(b));
+        } else {
+            out.push_str(&format!("\\0{b:03o}"));
+        }
+    }
+    out.push('\'');
+    out
+}
+
+pub fn shell_quote(arg: &str) -> String {
+    let plain = |b: u8| b.is_ascii_alphanumeric() || b"-_./:+,@%".contains(&b);
+    if !arg.is_empty() && arg.bytes().all(plain) {
+        return arg.to_owned();
+    }
+    format!("'{}'", arg.replace('\'', "'\\''"))
+}
+
+/// Does `first` on the server, then becomes its `spo2` with `args`.
+pub fn spo2_script(first: &str, args: &[impl AsRef<str>]) -> String {
+    let args: Vec<_> = args.iter().map(|a| shell_quote(a.as_ref())).collect();
+    // All in one line, as the shell names the line when `first` fails.
+    format!(
+        "export PATH=\"$HOME/.local/bin:/opt/homebrew/bin:/usr/local/bin:$PATH\"; \
+        SPO2=/Applications/SpO2.app/Contents/Helpers/spo2; \
+        if command -v spo2 >/dev/null 2>&1; then SPO2=$(command -v spo2); \
+        elif [ -n \"${{SPO2_NO_APP_FALLBACK:-}}\" ] || ! [ -x $SPO2 ]; then echo {MISSING} >&2; exit 127; fi; \
+        {first}exec \"$SPO2\" {}",
+        args.join(" ")
+    )
+}
+
+/// Whether `home` is a stand-in, as in tests. `ssh` always takes the user's real one.
+fn is_stand_in(home: &Path) -> bool {
+    // SAFETY: what `getpwuid` points to lasts until the next call. It is null for an unknown user.
+    let real = unsafe {
+        let user = libc::getpwuid(libc::getuid());
+        if user.is_null() || (*user).pw_dir.is_null() {
+            return false;
+        }
+        PathBuf::from(OsStr::from_bytes(CStr::from_ptr((*user).pw_dir).to_bytes()))
+    };
+    let resolved = |path: &Path| fs::canonicalize(path).unwrap_or_else(|_| path.to_owned());
+    resolved(&real) != resolved(home)
+}
+
+fn ssh(home: &Path) -> Command {
+    let program = std::env::var_os("SPO2_SSH").filter(|v| !v.is_empty());
+    let mut ssh = Command::new(program.as_deref().unwrap_or(OsStr::new("ssh")));
+    ssh.args(["-T", "-oBatchMode=yes", "-oStrictHostKeyChecking=yes", "-oServerAliveInterval=5", "-oServerAliveCountMax=3"]);
+    ssh.arg(format!("-oConnectTimeout={}", crate::CONNECT_SECS));
+    if is_stand_in(home) {
+        let config = Some(home.join(".ssh/config")).filter(|file| file.is_file());
+        ssh.arg("-F").arg(config.unwrap_or_else(|| "/dev/null".into()));
+        ssh.arg(format!("-oUserKnownHostsFile={}", home.join(".ssh/known_hosts").display()));
+        ssh.arg("-oGlobalKnownHostsFile=/dev/null");
+    }
+    ssh
+}
+
+/// `ssh`, to run `script` on the server `target`.
+pub fn remote(home: &Path, target: &str, script: &str) -> Command {
+    let mut ssh = ssh(home);
+    ssh.args(["--", target, &login_command(script)]);
+    ssh.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
+    ssh
+}
+
+/// `ssh`, to run `spo2 stream` for [`follow`] or [`probe`].
+pub fn stream(home: &Path, target: &str, args: &[&str]) -> Command {
+    let spo2 = spo2_script("", &[&["stream"], args].concat());
+    remote(home, target, &format!("printf '{SYSTEM}%s\\t%s\\n' \"$(uname -s)\" \"$(uname -m)\"; {spo2}"))
+}
+
+/// A line that `spo2 stream` prints.
+#[derive(Deserialize)]
+#[serde(tag = "type", rename_all = "lowercase")]
+pub enum StreamLine<S> {
+    Hello(Hello),
+    Sample(S),
 }
 
 #[derive(Deserialize)]
-struct StreamHello {
-    #[serde(rename = "type")]
-    kind: String,
+pub struct Hello {
     protocol: u32,
     #[serde(default)]
-    version: String,
-    #[serde(default)]
-    power_step: Option<String>,
+    pub version: String,
+    pub power_step: Option<String>,
+    #[serde(skip)]
+    pub system: System,
 }
 
-pub fn ssh_program() -> String {
-    std::env::var("SPO2_SSH").ok().filter(|v| !v.is_empty()).unwrap_or_else(|| "ssh".to_owned())
+impl Hello {
+    /// Whether the server's `spo2` is older than this one.
+    pub fn is_outdated(&self) -> bool { is_older(&self.version, env!("CARGO_PKG_VERSION")) }
 }
 
-pub fn pw_home_dir() -> Option<PathBuf> {
-    // SAFETY: `getpwuid` returns a pointer to static passwd data or null for current uid.
-    let pw = unsafe { libc::getpwuid(libc::getuid()) };
-    if pw.is_null() {
-        return None;
-    }
-    // SAFETY: `pw` is non-null and `pw_dir` is a NUL-terminated path when non-null.
-    let dir = unsafe { (*pw).pw_dir };
-    if dir.is_null() {
-        return None;
-    }
-    // SAFETY: `dir` is a valid C string from passwd.
-    let bytes = unsafe { CStr::from_ptr(dir) }.to_bytes();
-    Some(PathBuf::from(String::from_utf8_lossy(bytes).into_owned()))
+fn is_older(version: &str, than: &str) -> bool {
+    let numbers = |v: &str| v.split('-').next()?.split('.').map(|n| n.parse().ok()).collect::<Option<Vec<u32>>>();
+    numbers(version).zip(numbers(than)).is_some_and(|(a, b)| a < b)
 }
 
-pub fn isolated_home(home: &Path) -> bool {
-    let real = pw_home_dir().and_then(|p| fs::canonicalize(&p).ok().or(Some(p)));
-    let given = fs::canonicalize(home).ok().or_else(|| Some(home.to_path_buf()));
-    real.is_some() && real != given
-}
-
-pub fn ssh_base_command(home: &Path) -> Command {
-    let mut cmd = Command::new(ssh_program());
-    cmd.args([
-        "-T",
-        "-o",
-        "BatchMode=yes",
-        "-o",
-        "StrictHostKeyChecking=yes",
-        "-o",
-        &format!("ConnectTimeout={CONNECT_TIMEOUT_SECS}"),
-        "-o",
-        &format!("ServerAliveInterval={SERVER_ALIVE_INTERVAL}"),
-        "-o",
-        &format!("ServerAliveCountMax={SERVER_ALIVE_COUNT_MAX}"),
-    ]);
-    if isolated_home(home) {
-        let cfg = home.join(".ssh/config");
-        if cfg.is_file() {
-            cmd.arg("-F").arg(&cfg);
-        } else {
-            cmd.args(["-F", "/dev/null"]);
+/// Passes on each line of `spo2 stream` until `ssh` ends, then says why it did. That is `None` when the
+/// server's key isn't trusted yet. `once` is for a `spo2` that should stop after one reading.
+pub fn follow<S: DeserializeOwned>(
+    target: &str,
+    mut ssh: Child,
+    once: bool,
+    mut each: impl FnMut(StreamLine<S>),
+) -> Option<Trouble> {
+    let (stdout, stderr) = (ssh.stdout.take().expect("piped"), ssh.stderr.take().expect("piped"));
+    let stderr = thread::spawn(move || {
+        let mut said = Vec::new();
+        stderr.take(1 << 16).read_to_end(&mut said).ok();
+        String::from_utf8_lossy(&said).into_owned()
+    });
+    let (mut system, mut greeted, mut mismatch) = (None, false, None);
+    for line in BufReader::new(stdout).split(b'\n').map_while(Result::ok) {
+        let line = String::from_utf8_lossy(&line);
+        if let Some((os, arch)) = line.strip_prefix(SYSTEM).and_then(|names| names.split_once('\t')) {
+            system = Some(System { os: os.trim().to_owned(), arch: arch.trim().to_owned() });
+            continue;
         }
-        cmd.arg("-o").arg(format!("UserKnownHostsFile={}", home.join(".ssh/known_hosts").display()));
-        cmd.args(["-o", "GlobalKnownHostsFile=/dev/null"]);
+        match serde_json::from_str(&line) {
+            Ok(StreamLine::Hello(mut hello)) => {
+                hello.system = system.clone().unwrap_or_default();
+                let (protocol, update_remote) = (hello.protocol, hello.protocol < PROTOCOL);
+                if protocol == PROTOCOL {
+                    greeted = true;
+                    each(StreamLine::Hello(hello));
+                    continue;
+                }
+                let reason = if update_remote {
+                    format!("{target} has an older spo2 (protocol {protocol}, this client needs {PROTOCOL}). Update spo2 on {target}.")
+                } else {
+                    format!("{target} has a newer spo2 (protocol {protocol}, this client knows {PROTOCOL}). Update SpO2 on this computer.")
+                };
+                mismatch = Some(Trouble::VersionMismatch { system: hello.system, update_remote, reason });
+                // SAFETY: it is our own child, not yet waited for.
+                unsafe { libc::kill(ssh.id() as i32, libc::SIGTERM) };
+                break;
+            }
+            Ok(sample) => each(sample),
+            Err(_) => {}
+        }
     }
-    cmd
-}
-
-pub fn check_protocol(remote: u32, server: &str) -> Result<(), (bool, String)> {
-    if remote == PROTOCOL {
-        Ok(())
-    } else if remote < PROTOCOL {
-        Err((
-            true,
-            format!("{server} has an older spo2 (protocol {remote}, this client needs {PROTOCOL}). Update spo2 on {server}."),
-        ))
-    } else {
-        Err((
-            false,
-            format!("{server} has a newer spo2 (protocol {remote}, this client knows {PROTOCOL}). Update SpO2 on this computer."),
-        ))
-    }
-}
-
-pub fn check_schema(remote_schema: u32, server: &str) -> Result<(), Failure> {
-    if remote_schema == 1 {
-        Ok(())
-    } else if remote_schema < 1 {
-        Err(Failure::nothing(format!(
-            "{server} has an older spo2 (schema {remote_schema}). Update spo2 on {server}."
-        )))
-    } else {
-        Err(Failure::nothing(format!(
-            "{server} has a newer spo2 (schema {remote_schema}). Update SpO2 on this computer."
-        )))
-    }
-}
-
-pub fn parse_semver(version: &str) -> Option<(u32, u32, u32)> {
-    let clean = version.trim().strip_prefix("spo2 ").unwrap_or(version.trim());
-    let clean = clean.split('-').next().unwrap_or(clean);
-    let mut parts = clean.split('.');
-    Some((parts.next()?.parse().ok()?, parts.next()?.parse().ok()?, parts.next()?.parse().ok()?))
-}
-
-pub fn version_is_older(remote: &str, local: &str) -> bool {
-    match (parse_semver(remote), parse_semver(local)) {
-        (Some(r), Some(l)) => r < l,
-        _ => false,
+    let code = ssh.wait().ok().and_then(|status| status.code());
+    let said = stderr.join().unwrap_or_default();
+    let lost = |fallback| Some(Trouble::Unreachable(short_reason(&said, fallback)));
+    match system {
+        _ if mismatch.is_some() => mismatch,
+        _ if greeted => lost("Disconnected"),
+        Some(system) if said.contains(MISSING) => Some(Trouble::MissingSpo2(system)),
+        Some(system) if once || said.contains("no command \"stream\"") => {
+            let reason = format!("{target} has an older spo2 that doesn't support streaming. Update spo2 on {target}.");
+            Some(Trouble::VersionMismatch { system, update_remote: true, reason })
+        }
+        _ if code == Some(255) => classify_ssh_error(&said),
+        _ => lost(if once { "remote check failed" } else { "Disconnected" }),
     }
 }
 
-struct ResolvedSsh {
-    hostname: String,
-    port: u16,
-    host_key_alias: Option<String>,
-    known_hosts_path: PathBuf,
+/// The server's one reading, from `spo2 stream --once`.
+pub fn probe<S: DeserializeOwned>(home: &Path, target: &str, ssh: Child) -> Result<(Hello, Option<S>), Trouble> {
+    let (mut hello, mut sample) = (None, None);
+    let ended = follow(target, ssh, true, |line| match line {
+        StreamLine::Hello(said) => hello = Some(said),
+        StreamLine::Sample(taken) => sample = Some(taken),
+    });
+    match hello {
+        Some(hello) => Ok((hello, sample)),
+        None => Err(ended.unwrap_or_else(|| scan_host_key(home, target))),
+    }
 }
 
-fn resolve_ssh_target(home: &Path, target: &str) -> Result<ResolvedSsh, String> {
-    let mut cmd = ssh_base_command(home);
-    cmd.arg("-G").arg("--").arg(target);
-    let out = cmd.output().map_err(|e| format!("can't run ssh: {e}"))?;
+/// Fetches the key of a server that isn't trusted yet, for the user to check.
+pub fn scan_host_key(home: &Path, target: &str) -> Trouble {
+    host_key(home, target).map_or_else(Trouble::Unreachable, Trouble::Untrusted)
+}
+
+fn host_key(home: &Path, target: &str) -> Result<HostKey, String> {
+    let out = ssh(home).args(["-G", "--", target]).output().map_err(|e| format!("can't run ssh: {e}"))?;
     if !out.status.success() {
         return Err(short_reason(&String::from_utf8_lossy(&out.stderr), "can't resolve SSH server"));
     }
-    let text = String::from_utf8_lossy(&out.stdout);
-    let (mut hostname, mut port, mut alias, mut known_hosts) = (target.to_owned(), 22u16, None, None);
-    for line in text.lines() {
-        let Some((key, val)) = line.split_once(' ') else { continue };
-        let val = val.trim();
-        match key {
-            "hostname" if !val.is_empty() => hostname = val.to_owned(),
-            "port" => port = val.parse().unwrap_or(22),
-            "hostkeyalias" if !val.is_empty() && val != "none" => alias = Some(val.to_owned()),
-            "userknownhostsfile" if known_hosts.is_none() => {
-                if let Some(first) = val.split_whitespace().next() {
-                    known_hosts = Some(expand_tilde(first, home));
-                }
-            }
-            _ => {}
-        }
-    }
-    let known_hosts_path = if isolated_home(home) {
-        home.join(".ssh/known_hosts")
-    } else {
-        known_hosts.unwrap_or_else(|| home.join(".ssh/known_hosts"))
-    };
-    Ok(ResolvedSsh { hostname, port, host_key_alias: alias, known_hosts_path })
-}
+    let settings = String::from_utf8_lossy(&out.stdout);
+    let setting = |name: &str| settings.lines().find_map(|line| line.strip_prefix(name)?.strip_prefix(' '));
+    let (host, port) = (setting("hostname").unwrap_or(target), setting("port").unwrap_or("22"));
+    let alias = setting("hostkeyalias").filter(|alias| *alias != "none");
+    let known_hosts = setting("userknownhostsfile").and_then(|files| files.split_whitespace().next());
+    let known_hosts = known_hosts.unwrap_or("~/.ssh/known_hosts");
 
-fn expand_tilde(path: &str, home: &Path) -> PathBuf {
-    if let Some(rest) = path.strip_prefix("~/") {
-        home.join(rest)
-    } else {
-        PathBuf::from(path)
-    }
-}
-
-pub fn scan_host_key(home: &Path, target: &str) -> Result<HostKeyScan, String> {
-    let resolved = resolve_ssh_target(home, target)?;
-    let keyscan = std::env::var("SPO2_SSH_KEYSCAN").ok().filter(|v| !v.is_empty()).unwrap_or_else(|| "ssh-keyscan".to_owned());
-    let scan = Command::new(&keyscan)
-        .args(["-T", "5", "-t", "ed25519,ecdsa,rsa", "-p", &resolved.port.to_string(), &resolved.hostname])
-        .output()
-        .map_err(|e| format!("can't run {keyscan}: {e}"))?;
-    let mut key_lines: Vec<String> = String::from_utf8_lossy(&scan.stdout)
+    let scan = Command::new("ssh-keyscan").args(["-T", "5", "-t", "ed25519,ecdsa,rsa", "-p", port, host]).output();
+    let scan = scan.map_err(|e| format!("can't run ssh-keyscan: {e}"))?;
+    let mut lines: Vec<String> = String::from_utf8_lossy(&scan.stdout)
         .lines()
         .map(str::trim)
-        .filter(|l| !l.is_empty() && !l.starts_with('#'))
-        .map(|line| rewrite_alias(line, resolved.host_key_alias.as_deref()))
+        .filter(|line| !line.is_empty() && !line.starts_with('#'))
+        .map(|line| match (alias, line.split_once(' ')) {
+            (Some(alias), Some((_, key))) => format!("{alias} {key}"),
+            _ => line.to_owned(),
+        })
         .collect();
-    key_lines.sort();
-    key_lines.dedup();
-    if key_lines.is_empty() {
+    lines.sort();
+    lines.dedup();
+    if lines.is_empty() {
         return Err(format!("can't fetch host key fingerprint for {target} (run: ssh {target})"));
     }
-    let payload = key_lines.join("\n") + "\n";
-    let mut keygen = Command::new("ssh-keygen")
-        .args(["-lf", "-"])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .map_err(|e| format!("can't run ssh-keygen: {e}"))?;
-    if let Some(mut stdin) = keygen.stdin.take() {
-        stdin.write_all(payload.as_bytes()).ok();
-    }
+
+    let mut keygen = Command::new("ssh-keygen");
+    keygen.args(["-lf", "-"]).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
+    let mut keygen = keygen.spawn().map_err(|e| format!("can't run ssh-keygen: {e}"))?;
+    keygen.stdin.take().expect("piped").write_all((lines.join("\n") + "\n").as_bytes()).ok();
     let out = keygen.wait_with_output().map_err(|e| format!("ssh-keygen failed: {e}"))?;
-    if !out.status.success() {
+    let fingerprint = String::from_utf8_lossy(&out.stdout).trim().to_owned();
+    if !out.status.success() || fingerprint.is_empty() {
         return Err(short_reason(&String::from_utf8_lossy(&out.stderr), "can't fingerprint host key"));
     }
-    let fingerprint = String::from_utf8_lossy(&out.stdout).trim().to_owned();
-    if fingerprint.is_empty() {
-        return Err(format!("can't fingerprint host key for {target}"));
-    }
-    Ok(HostKeyScan { fingerprint, key_lines, known_hosts_path: resolved.known_hosts_path })
+    let known_hosts = known_hosts.strip_prefix("~/").map_or_else(|| known_hosts.into(), |rest| home.join(rest));
+    Ok(HostKey { fingerprint, lines, known_hosts })
 }
 
-fn rewrite_alias(line: &str, alias: Option<&str>) -> String {
-    let Some(alias) = alias else { return line.to_owned() };
-    match line.split_once(char::is_whitespace) {
-        Some((_, rest)) => format!("{alias} {}", rest.trim_start()),
-        None => line.to_owned(),
-    }
-}
-
-pub fn trust_host_key(known_hosts_path: &Path, key_lines: &[String]) -> io::Result<()> {
-    if let Some(parent) = known_hosts_path.parent() {
-        fs::create_dir_all(parent)?;
-        fs::set_permissions(parent, fs::Permissions::from_mode(0o700))?;
-    }
-    let existing = fs::read_to_string(known_hosts_path).unwrap_or_default();
-    let existing_lines: Vec<&str> = existing.lines().map(str::trim).collect();
-    let mut add = String::new();
-    if !existing.is_empty() && !existing.ends_with('\n') {
-        add.push('\n');
-    }
-    for line in key_lines {
-        let trimmed = line.trim();
-        if !trimmed.is_empty() && !existing_lines.contains(&trimmed) {
-            add.push_str(trimmed);
-            add.push('\n');
-        }
-    }
-    let mut file = OpenOptions::new().create(true).append(true).mode(PRIVATE).open(known_hosts_path)?;
-    file.set_permissions(fs::Permissions::from_mode(PRIVATE))?;
-    file.write_all(add.as_bytes())
-}
-
-pub fn probe(home: &Path, target: &str) -> ProbeOutcome {
-    let mut cmd = ssh_base_command(home);
-    cmd.arg("--").arg(target).arg(login_command(&probe_script()));
-    let out = match cmd.output() {
-        Ok(out) => out,
-        Err(e) => return ProbeOutcome::Unreachable(format!("can't run ssh: {e}")),
-    };
-    let stdout = String::from_utf8_lossy(&out.stdout);
-    let stderr = String::from_utf8_lossy(&out.stderr);
-    if out.status.code() == Some(255) && !stdout.contains("__SPO2_SYS__") {
-        return match classify_ssh_error(&stderr) {
-            SshFailure::UntrustedHost => match scan_host_key(home, target) {
-                Ok(scan) => ProbeOutcome::UntrustedHost {
-                    fingerprint: scan.fingerprint,
-                    key_lines: scan.key_lines,
-                    known_hosts_path: scan.known_hosts_path,
-                },
-                Err(why) => ProbeOutcome::Unreachable(why),
-            },
-            SshFailure::HostKeyChanged(why) => ProbeOutcome::HostKeyChanged(why),
-            SshFailure::AuthFailed(why) => ProbeOutcome::AuthFailed(why),
-            SshFailure::Unreachable(why) => ProbeOutcome::Unreachable(why),
-        };
-    }
-
-    let (mut os, mut arch, mut remote_version) = (String::new(), String::new(), String::new());
-    let mut missing = false;
-    let mut hello: Option<StreamHello> = None;
-    let mut sample: Option<ProbeSample> = None;
-    for line in stdout.lines() {
-        if let Some(rest) = line.strip_prefix("__SPO2_SYS__\t") {
-            if let Some((o, a)) = rest.split_once('\t') {
-                (os, arch) = (o.trim().to_owned(), a.trim().to_owned());
-            }
-        } else if line.trim() == "__SPO2_MISSING__" {
-            missing = true;
-        } else if let Some(rest) = line.strip_prefix("__SPO2_VER__\t") {
-            remote_version = rest.trim().to_owned();
-        } else if line.starts_with('{') {
-            if hello.is_none()
-                && let Ok(h) = serde_json::from_str::<StreamHello>(line)
-                && h.kind == "hello"
-            {
-                hello = Some(h);
-            } else if sample.is_none()
-                && line.contains("\"type\":\"sample\"")
-                && let Ok(s) = serde_json::from_str::<ProbeSample>(line)
-            {
-                sample = Some(s);
-            }
-        }
-    }
-
-    if os.is_empty() {
-        return ProbeOutcome::Unreachable(short_reason(&stderr, "remote check failed"));
-    }
-    if missing {
-        return ProbeOutcome::MissingSpo2 { os, arch };
-    }
-    let Some(hello) = hello else {
-        return ProbeOutcome::VersionMismatch {
-            os,
-            arch,
-            update_remote: true,
-            message: format!(
-                "{target} has an older spo2 that doesn't support streaming. Update spo2 on {target}."
-            ),
-        };
-    };
-    if let Err((update_remote, message)) = check_protocol(hello.protocol, target) {
-        return ProbeOutcome::VersionMismatch { os, arch, update_remote, message };
-    }
-    let version = if hello.version.is_empty() { remote_version } else { hello.version };
-    let outdated = version_is_older(&version, env!("CARGO_PKG_VERSION"));
-    ProbeOutcome::Ready { os, arch, version, outdated, power_step: hello.power_step, sample }
-}
-
-pub fn locate_binary(os: &str, arch: &str) -> Result<PathBuf, Failure> {
-    let os_norm = os.to_ascii_lowercase();
-    let arch_norm = arch.to_ascii_lowercase();
-    if (os_norm == "darwin" || os_norm == "macos") && (arch_norm == "arm64" || arch_norm == "aarch64") {
-        if let Some(path) = std::env::var_os("SPO2_MAC_BIN").filter(|v| !v.is_empty()).map(PathBuf::from)
-            && path.is_file()
-        {
-            return Ok(path);
-        }
-        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-        if let Ok(path) = crate::install::own_path() {
-            return Ok(path);
-        }
-        return Err(Failure::nothing("no Apple Silicon macOS spo2 binary is available here to copy"));
-    }
-    if os_norm == "linux" && (arch_norm == "x86_64" || arch_norm == "amd64") {
-        if let Some(path) = std::env::var_os("SPO2_LINUX_BIN").filter(|v| !v.is_empty()).map(PathBuf::from)
-            && path.is_file()
-        {
-            return Ok(path);
-        }
-        let mut candidates = Vec::new();
-        if let Ok(exe) = std::env::current_exe().and_then(fs::canonicalize)
-            && let Some(dir) = exe.parent()
-        {
-            candidates.push(dir.join("spo2-linux-x86_64"));
-            if let Some(contents) = dir.parent() {
-                candidates.push(contents.join("Resources/spo2-linux-x86_64"));
-                candidates.push(contents.join("Helpers/spo2-linux-x86_64"));
-            }
-            for ancestor in dir.ancestors().take(5) {
-                candidates.push(ancestor.join("dist/spo2-linux-x86_64"));
-                candidates.push(ancestor.join("target/x86_64-unknown-linux-musl/release/spo2"));
-                candidates.push(ancestor.join("engine/target/x86_64-unknown-linux-musl/release/spo2"));
-            }
-        }
-        let data = crate::machine::data_dir(&home_dir());
-        candidates.push(data.join("spo2-linux-x86_64"));
-        if let Some(found) = candidates.into_iter().find(|p| p.is_file()) {
-            return Ok(found);
-        }
-        return Err(Failure::nothing(
+/// The `spo2` to copy to a server. `mac` is where the one for Apple Silicon is, if anywhere.
+pub fn binary_for(system: &System, mac: Option<PathBuf>) -> Result<Vec<u8>, String> {
+    let path = match (system.os.as_str(), system.arch.as_str()) {
+        ("Darwin", "arm64") => mac.ok_or("no Apple Silicon macOS spo2 binary is available here to copy")?,
+        ("Linux", "x86_64") => linux_binary().ok_or(
             "no x86-64 Linux spo2 binary found locally. Build it with: cargo run --manifest-path bundle/Cargo.toml -- linux",
-        ));
-    }
-    Err(Failure::nothing(format!(
-        "this server runs {os} {arch}; v1 supports Apple Silicon Macs and x86-64 Linux"
-    )))
+        )?,
+        _ => return Err(format!("this server runs {system}; v1 supports Apple Silicon Macs and x86-64 Linux")),
+    };
+    fs::read(&path).map_err(|e| format!("can't read {}: {e}", path.display()))
 }
 
-pub fn install_remote_spo2(home: &Path, target: &str, os: &str, arch: &str) -> Result<String, Failure> {
-    let binary = locate_binary(os, arch)?;
-    let bytes = fs::read(&binary)
-        .map_err(|e| Failure::nothing(format!("can't read {}: {e}", binary.display())))?;
-    let mut cmd = ssh_base_command(home);
-    cmd.arg("--")
-        .arg(target)
-        .arg(login_command(&install_script(bytes.len())))
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-    let mut child = cmd.spawn().map_err(|e| Failure::nothing(format!("can't run ssh: {e}")))?;
-    if let Some(mut stdin) = child.stdin.take() {
-        stdin
-            .write_all(&bytes)
-            .map_err(|e| Failure::nothing(format!("can't send spo2 to {target}: {e}")))?;
-    }
-    let out = child
-        .wait_with_output()
-        .map_err(|e| Failure::nothing(format!("installing spo2 on {target} failed: {e}")))?;
-    if !out.status.success() {
-        let stderr = String::from_utf8_lossy(&out.stderr);
-        return Err(Failure::nothing(format!(
-            "couldn't install spo2 on {target}: {}",
-            short_reason(&stderr, "remote install failed")
-        )));
-    }
-    Ok(String::from_utf8_lossy(&out.stdout).trim().to_owned())
+/// Beside this program, in the app it is part of, or where `bundle` builds it.
+fn linux_binary() -> Option<PathBuf> {
+    let own = std::env::current_exe().and_then(fs::canonicalize).ok()?;
+    let mut places = own.ancestors().skip(1).take(6).flat_map(|dir| ["", "Resources", "dist"].map(|sub| dir.join(sub)));
+    places.find_map(|dir| Some(dir.join("spo2-linux-x86_64")).filter(|file| file.is_file()))
 }
 
-pub fn enable_remote_history(home: &Path, target: &str) -> Result<String, Failure> {
-    let script = remote_spo2_script(&["history".to_owned(), "on".to_owned()], None, false);
-    let mut cmd = ssh_base_command(home);
-    cmd.arg("--").arg(target).arg(login_command(&script));
-    let out = cmd.output().map_err(|e| Failure::nothing(format!("can't run ssh: {e}")))?;
-    let stdout = String::from_utf8_lossy(&out.stdout);
-    let stderr = String::from_utf8_lossy(&out.stderr);
-    if !out.status.success() {
-        return Err(Failure::nothing(short_reason(&stderr, "couldn't turn history on")));
-    }
-    Ok(stdout.trim().to_owned())
+/// Without what ssh prints on connections that work.
+fn telling_lines(stderr: &str) -> impl DoubleEndedIterator<Item = &str> {
+    stderr.lines().map(|l| l.trim().trim_matches(['@', ' '])).filter(|l| {
+        !l.is_empty()
+            && !l.starts_with("** ")
+            && !l.starts_with("Warning: Permanently added")
+            && !l.starts_with("Pseudo-terminal")
+    })
 }
 
-pub struct RemoteOutput {
-    pub code: u8,
-    pub stdout: String,
-    pub stderr: String,
+/// Why `ssh` couldn't connect. `None` when the server's key isn't trusted yet.
+pub fn classify_ssh_error(stderr: &str) -> Option<Trouble> {
+    let find = |tells: fn(&str) -> bool| {
+        telling_lines(stderr).find(|l| tells(&l.to_ascii_lowercase())).map(str::to_owned)
+    };
+    if let Some(line) = find(|l| {
+        l.contains("remote host identification has changed")
+            || (l.starts_with("offending ") && l.contains(" key"))
+            || (l.contains("host key for") && l.contains("has changed"))
+    }) {
+        return Some(Trouble::HostKeyChanged(line));
+    }
+    if find(|l| {
+        l.contains("host key verification failed")
+            || (l.contains("no ") && l.contains("host key is known for"))
+            || l.contains("the authenticity of host")
+    })
+    .is_some()
+    {
+        return None;
+    }
+    if let Some(line) = find(|l| {
+        l.contains("permission denied (")
+            || l.contains("agent refused operation")
+            || l.contains("signing failed")
+            || l.contains("too many authentication failures")
+            || l.contains("no more authentication methods")
+            || l.contains("authentication failed")
+    }) {
+        return Some(Trouble::AuthFailed(line));
+    }
+    // These name the cause, and ssh prints vaguer lines after them.
+    let cause = find(|l| {
+        l.starts_with("ssh: ") || l.contains("open failed: ") || l.contains("bad configuration option")
+    });
+    let last = || telling_lines(stderr).next_back().unwrap_or("can't reach server over SSH").to_owned();
+    Some(Trouble::Unreachable(cause.unwrap_or_else(last)))
 }
 
-pub fn run_remote_spo2(home: &Path, target: &str, args: &[String]) -> Result<RemoteOutput, Failure> {
-    let script = remote_spo2_script(args, None, false);
-    let mut cmd = ssh_base_command(home);
-    cmd.arg("--").arg(target).arg(login_command(&script));
-    let out = cmd.output().map_err(|e| Failure::nothing(format!("can't run ssh: {e}")))?;
-    let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
-    let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
-    if out.status.code() == Some(255) {
-        return Err(ssh_failure_to_error(target, &stderr));
-    }
-    if out.status.code() == Some(127) && stderr.contains("__SPO2_MISSING__") {
-        return Err(Failure::nothing(format!(
-            "spo2 isn't installed on {target}. Run: spo2 servers add {target}"
-        )));
-    }
-    Ok(RemoteOutput { code: u8::try_from(out.status.code().unwrap_or(1)).unwrap_or(1), stdout, stderr })
-}
-
-pub fn ssh_failure_to_error(target: &str, stderr: &str) -> Failure {
-    match classify_ssh_error(stderr) {
-        SshFailure::UntrustedHost => Failure::nothing(format!(
-            "{target} isn't trusted yet (host key unknown). Run in a terminal: spo2 servers add {target}"
-        )),
-        SshFailure::HostKeyChanged(why) => Failure::nothing(format!("{target}: {why}")),
-        SshFailure::AuthFailed(why) => Failure::nothing(format!("{target}: {why}")),
-        SshFailure::Unreachable(why) => Failure::nothing(format!("{target}: {why}")),
-    }
-}
-
-pub fn spawn_remote_run(
-    home: &Path,
-    target: &str,
-    args: &[String],
-    dir: Option<&str>,
-) -> Result<Child, Failure> {
-    let script = remote_spo2_script(args, dir, true);
-    let mut cmd = ssh_base_command(home);
-    cmd.arg("--")
-        .arg(target)
-        .arg(login_command(&script))
-        .stdin(Stdio::piped())
-        .stdout(Stdio::inherit())
-        .stderr(Stdio::piped());
-    cmd.spawn().map_err(|e| Failure { code: 125, words: format!("can't run ssh: {e}") })
-}
-
-/// Shows what the server writes to stderr, but for the lines with the tag. Those are the report, which
-/// this returns with the tail of the rest, and word that the command took some input, which goes to `took`.
-pub fn drain_tagged_stderr(stderr: impl io::Read, tag: &str, took: &Sender<()>) -> (Option<String>, String) {
-    let mut reader = BufReader::new(stderr);
-    let mut buf = Vec::new();
-    let mut tagged = None;
-    let mut captured = String::new();
-    let report = format!("{tag}:");
-    let took_line = format!("{tag}+\n");
-    let mut err_out = io::stderr().lock();
-    loop {
-        buf.clear();
-        match reader.read_until(b'\n', &mut buf) {
-            Ok(0) | Err(_) => break,
-            Ok(_) => {
-                // It may come after half a line of the command's.
-                if buf.ends_with(took_line.as_bytes()) {
-                    buf.truncate(buf.len() - took_line.len());
-                    took.send(()).ok();
-                }
-                if let Ok(text) = std::str::from_utf8(&buf)
-                    && let Some(payload) = text.strip_prefix(report.as_str())
-                {
-                    tagged = Some(payload.trim().to_owned());
-                    continue;
-                }
-                let text = String::from_utf8_lossy(&buf);
-                if text.trim() != "__SPO2_MISSING__" {
-                    err_out.write_all(&buf).ok();
-                    err_out.flush().ok();
-                }
-                captured.push_str(&text);
-                if captured.len() > 16384 {
-                    let start = captured.ceil_char_boundary(captured.len() - 8192);
-                    captured.drain(..start);
-                }
-            }
-        }
-    }
-    (tagged, captured)
+/// Why a remote command failed: what `spo2` said there, or else the last line. A server's banner
+/// and its shell's startup files may print before either.
+pub fn short_reason(stderr: &str, fallback: &str) -> String {
+    telling_lines(stderr)
+        .rev()
+        .find_map(|l| l.strip_prefix("spo2: "))
+        .or_else(|| telling_lines(stderr).next_back())
+        .unwrap_or(fallback)
+        .to_owned()
 }
 
 #[cfg(test)]
 mod tests {
+    use std::fs;
+    use std::io::Write;
+    use std::path::Path;
+    use std::process::{Command, Stdio};
+
     use super::*;
 
+    const NOISE: &str = "** WARNING: connection is not using a post-quantum key exchange algorithm.\n\
+** This session may be vulnerable to \"store now, decrypt later\" attacks.\n\
+*** Authorized use only. Offending users lose access. ***\n";
+
     #[test]
-    fn check_protocol_names_which_side_to_update() {
-        assert!(check_protocol(PROTOCOL, "prod").is_ok());
-        let (update_remote, msg) = check_protocol(0, "prod").unwrap_err();
-        assert!(update_remote && msg.contains("Update spo2 on prod"));
-        let (update_remote, msg) = check_protocol(PROTOCOL + 1, "prod").unwrap_err();
-        assert!(!update_remote && msg.contains("Update SpO2 on this computer"));
+    fn every_login_shell_passes_arguments_through_unchanged() {
+        let long = "x".repeat(20_000);
+        let args = [
+            "a'b", "$HOME", "`id`", "", "=ls", "a=b", "*", "~", "!x", "it's !! 'q'", "back\\slash", "two\\\\", "end\\",
+            "é", "l1\nl2\n", "tab\t", "{a,b}", "%s\\n", "\"", &long,
+        ];
+        let quoted: Vec<String> = args.iter().map(|a| shell_quote(a)).collect();
+        let command = login_command(&format!("printf '%s\\0' {}", quoted.join(" ")));
+        let wanted: String = args.iter().map(|a| format!("{a}\0")).collect();
+        for shell in ["sh", "bash", "zsh", "dash", "ksh", "tcsh", "fish"] {
+            let folders = ["/bin", "/usr/bin", "/usr/local/bin", "/opt/homebrew/bin"];
+            let Some(path) = folders.iter().map(|f| Path::new(f).join(shell)).find(|p| p.is_file()) else { continue };
+            let out = Command::new(path).arg("-c").arg(&command).output().unwrap();
+            assert_eq!(String::from_utf8_lossy(&out.stdout), wanted, "{shell}: {}", String::from_utf8_lossy(&out.stderr));
+        }
     }
 
     #[test]
-    fn semver_comparison_detects_outdated_remote() {
-        assert!(version_is_older("spo2 0.0.9", "0.1.0"));
-        assert!(!version_is_older("spo2 0.1.0", "0.1.0"));
-        assert!(!version_is_older("0.2.0", "0.1.0"));
+    fn a_copy_that_is_cut_off_leaves_the_old_spo2_in_place() {
+        let home = std::env::temp_dir().join(format!("spo2 install {}", std::process::id()));
+        let bin = home.join(".local/bin");
+        fs::create_dir_all(&bin).unwrap();
+        fs::write(bin.join("spo2"), "old").unwrap();
+        let new = "#!/bin/sh\necho spo2 9.9.9\n";
+        let copy = |sent: &str| {
+            let mut sh = Command::new("sh")
+                .args(["-c", &login_command(&install_script(new.len()))])
+                .env("HOME", &home)
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .spawn()
+                .unwrap();
+            sh.stdin.take().unwrap().write_all(sent.as_bytes()).unwrap();
+            let out = sh.wait_with_output().unwrap();
+            let files = fs::read_dir(&bin).unwrap().count();
+            (out.status.success(), String::from_utf8(out.stdout).unwrap(), fs::read_to_string(bin.join("spo2")).unwrap(), files)
+        };
+        assert_eq!(copy(&new[..20]), (false, String::new(), "old".to_owned(), 1));
+        assert_eq!(copy(new), (true, "spo2 9.9.9\n".to_owned(), new.to_owned(), 1));
+        fs::remove_dir_all(&home).unwrap();
+    }
+
+    #[test]
+    fn ssh_failures_are_told_apart_and_name_their_cause_behind_a_banner() {
+        let reached = |words: &str| Some(Trouble::Unreachable(words.to_owned()));
+        let refused = "ssh: connect to host 10.0.0.9 port 22: Connection refused";
+        for (said, wanted) in [
+            (
+                "No ED25519 host key is known for box and you have requested strict checking.\nHost key verification failed.\n",
+                None,
+            ),
+            (
+                "@@@@@@@@@@@@@\r\n@ WARNING: REMOTE HOST IDENTIFICATION HAS CHANGED! @\r\n@@@@@@@@@@@@@\r\nOffending ED25519 key in /home/u/.ssh/known_hosts:3\r\nHost key verification failed.\r\n",
+                Some(Trouble::HostKeyChanged("WARNING: REMOTE HOST IDENTIFICATION HAS CHANGED!".to_owned())),
+            ),
+            (
+                "u@box: Permission denied (publickey).\r\n",
+                Some(Trouble::AuthFailed("u@box: Permission denied (publickey).".to_owned())),
+            ),
+            (
+                "spo2: warning: other work took over 15%\nTimeout, server box not responding.\r\n",
+                reached("Timeout, server box not responding."),
+            ),
+            (
+                "ssh: connect to host 10.0.0.9 port 22: Connection refused\r\nConnection closed by UNKNOWN port 65535\r\n",
+                reached(refused),
+            ),
+            (
+                "channel 0: open failed: connect failed: Connection refused\nstdio forwarding failed\nConnection closed by UNKNOWN port 65535\n",
+                reached("channel 0: open failed: connect failed: Connection refused"),
+            ),
+            ("", reached("can't reach server over SSH")),
+        ] {
+            // Nothing is left to tell from when only the banner came.
+            let before = if said.is_empty() { "" } else { NOISE };
+            assert_eq!(classify_ssh_error(&format!("{before}{said}")), wanted);
+        }
+    }
+
+    #[test]
+    fn an_older_version_is_told_from_the_same_and_newer_ones() {
+        assert!(is_older("0.0.9", "0.1.0"));
+        assert!(!is_older("0.1.0", "0.1.0"));
+        assert!(!is_older("0.2.0", "0.1.0"));
+    }
+
+    #[test]
+    fn a_remote_error_is_found_behind_a_banner() {
+        assert_eq!(short_reason(&format!("{NOISE}spo2: history is off\n"), "failed"), "history is off");
+        assert_eq!(short_reason(&format!("{NOISE}mkdir: Read-only file system\n"), "failed"), "mkdir: Read-only file system");
+        assert_eq!(short_reason("** WARNING: not post-quantum\n", "failed"), "failed");
     }
 }

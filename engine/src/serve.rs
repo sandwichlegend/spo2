@@ -15,7 +15,7 @@ use std::time::{Duration, Instant};
 use crate::connections::{Connections, Tracker, hour_of};
 use crate::history::{History, Store};
 use crate::machine::{self, Follower, Sampler};
-use crate::message::{ClientMessage, PROTOCOL, ServerMessage};
+use crate::message::{ClientMessage, ServerMessage};
 use crate::recorder::{Events, Recorder};
 use crate::settings::{PRIVATE, Settings, config_path, home_dir, remove_if_exists, secs_of, wall_secs};
 use crate::snapshot::Snapshot;
@@ -420,7 +420,7 @@ pub fn serve() -> u8 {
     sampler.sample_with_net(true, follower.is_some().then(|| tracker.by_pid()));
     let started = Instant::now();
     let mut server = Server {
-        hello: ServerMessage::Hello { protocol: PROTOCOL, exe: &exe.to_string_lossy(), built }.line(),
+        hello: ServerMessage::Hello { protocol: 1, exe: &exe.to_string_lossy(), built }.line(),
         home,
         config,
         exe,

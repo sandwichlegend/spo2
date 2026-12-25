@@ -20,16 +20,19 @@ mod processes;
 mod recorder;
 mod run;
 mod serve;
+mod server_list;
 mod servers;
 mod settings;
 mod skill;
 mod snapshot;
 mod ssh;
-mod ssh_shared;
 mod stream;
 mod words;
 
 use std::process::ExitCode;
+
+/// How long `ssh` may take to connect to a server.
+const CONNECT_SECS: u32 = 10;
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args_os().skip(1).map(|a| a.to_string_lossy().into_owned()).collect();

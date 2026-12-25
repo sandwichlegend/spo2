@@ -4,7 +4,6 @@ use std::collections::{BTreeMap, HashMap};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde::Serialize;
-use serde_json::{Value, json};
 
 use crate::command::{Args, Failure, round, say, say_json, unknown};
 use crate::history::{Minute, Store, minute_of};
@@ -12,7 +11,6 @@ use crate::machine::{self, short_time};
 use crate::recorder::{Incident, Run};
 use crate::servers;
 use crate::settings::{Settings, config_path, home_dir};
-use crate::ssh;
 use crate::words::{COMPUTER, MISSING, degrees, duration, percent, watts};
 
 struct Reading {
@@ -95,29 +93,24 @@ fn busiest<'a>(shown: &[&'a Minute]) -> Vec<Busiest<'a>> {
     all
 }
 
-pub fn main(args: &[String]) -> Result<u8, Failure> {
-    if let Some((switch @ ("on" | "off"), rest)) = args.split_first().map(|(a, rest)| (a.as_str(), rest)) {
+pub fn main(all_args: &[String]) -> Result<u8, Failure> {
+    if let Some((switch @ ("on" | "off"), rest)) = all_args.split_first().map(|(a, rest)| (a.as_str(), rest)) {
         return history_switch(switch == "on", rest);
     }
-    let (mut since, mut since_raw, mut show_minutes, mut json, mut on) =
-        (Duration::from_secs(3600), None::<String>, false, false, None::<String>);
-    let mut args = Args::new(args);
+    let (mut since, mut show_minutes, mut json) = (Duration::from_secs(3600), false, false);
+    let mut on = None;
+    let mut args = Args::new(all_args);
     while let Some(flag) = args.next() {
         match flag {
-            "--since" => {
-                let (parsed, raw) = args.time_raw(flag)?;
-                since = parsed.max(Duration::from_secs(60));
-                since_raw = Some(raw.to_owned());
-            }
+            "--since" => since = args.time(flag)?.max(Duration::from_secs(60)),
             "--minutes" => show_minutes = true,
             "--json" => json = true,
-            "--on" => on = Some(args.value(flag)?.to_owned()),
+            "--on" => on = Some(args.value(flag)?),
             _ => return Err(unknown(flag)),
         }
     }
-
-    if let Some(target) = on {
-        return remote_history(&target, since_raw.as_deref(), show_minutes, json);
+    if let Some(name) = on {
+        return servers::tell(name, "history", all_args, json);
     }
 
     let home = home_dir();
@@ -209,40 +202,4 @@ use crate::linux::service::history_switch;
 #[cfg(not(target_os = "linux"))]
 fn history_switch(_: bool, _: &[String]) -> Result<u8, Failure> {
     Err(Failure::nothing("on a Mac, the switch is in the SpO2 app, under General"))
-}
-
-fn remote_history(target: &str, since_raw: Option<&str>, show_minutes: bool, json: bool) -> Result<u8, Failure> {
-    let home = home_dir();
-    servers::find_server(&home, target)?;
-    let mut remote = vec!["history".to_owned()];
-    if let Some(raw) = since_raw {
-        remote.push("--since".to_owned());
-        remote.push(raw.to_owned());
-    }
-    if show_minutes {
-        remote.push("--minutes".to_owned());
-    }
-    if json {
-        remote.push("--json".to_owned());
-    }
-    let out = ssh::run_remote_spo2(&home, target, &remote)?;
-    if out.code != 0 {
-        let msg = ssh::short_reason(&out.stderr, "remote history failed");
-        return Err(Failure { code: out.code, words: format!("{target}: {msg}") });
-    }
-    if json {
-        let mut value: Value = serde_json::from_str(&out.stdout).map_err(|_| {
-            Failure::nothing(format!("{target} sent unexpected output. Update spo2 on {target}."))
-        })?;
-        if let Some(schema) = value.get("schema").and_then(Value::as_u64) {
-            ssh::check_schema(schema as u32, target)?;
-        }
-        if let Some(obj) = value.as_object_mut() {
-            obj.insert("server".to_owned(), json!(target));
-        }
-        say_json(&value);
-    } else {
-        print!("{}", out.stdout);
-    }
-    Ok(0)
 }

@@ -10,8 +10,10 @@ mod history;
 mod mac;
 mod monitor;
 mod recorder;
-#[path = "../../engine/src/ssh_shared.rs"]
-mod ssh_shared;
+#[path = "../../engine/src/server_list.rs"]
+mod server_list;
+#[path = "../../engine/src/ssh.rs"]
+mod ssh;
 mod strip;
 mod ui;
 
@@ -37,6 +39,9 @@ use ui::{Page, Ui, panel, window};
 const COMMANDS: &[&str] = &[
     "now", "run", "compare", "history", "servers", "stream", "skill", "install", "help", "--help", "-h", "--version", "-V",
 ];
+
+/// How long `ssh` waits for a server. The app tries again by itself.
+const CONNECT_SECS: u32 = 8;
 
 /// The live app, for callbacks that carry no state of their own.
 struct Live {
@@ -127,28 +132,22 @@ impl Surfaces for Outputs {
         live.panel.update(move |ui, _| ui.receive_fleet(b));
     }
 
-    fn configure(&self, config: &Config) {
-        let Some(live) = LIVE.get() else { return };
-        // The window made the change, so only the popover hasn't heard.
-        let config = config.clone();
-        live.panel.update(move |ui, _| ui.configure(config));
-    }
-
-    fn configure_all(&self, config: &Config) {
+    fn configure(&self, config: &Config, window: bool) {
         let Some(live) = LIVE.get() else { return };
         let (a, b) = (config.clone(), config.clone());
-        live.app.update(move |ui, _| ui.configure(a));
+        if window {
+            live.app.update(move |ui, _| ui.configure(a));
+        }
         live.panel.update(move |ui, _| ui.configure(b));
     }
 
     fn set_strip(&self, strip: &Strip) {
         let Some(live) = LIVE.get() else { return };
-        let dark = mac::menu_bar_dark();
-        if strip.has_color {
-            mac::refresh_menu_bar_dark(on_menu_bar_appearance);
+        if strip.has_color() {
+            mac::check_menu_bar(on_menu_bar);
         }
         live.with_tray(|t| {
-            if let Err(e) = t.set_icon(icon(strip, dark)) {
+            if let Err(e) = t.set_icon(icon(strip)) {
                 eprintln!("spo2: can't update the menu bar: {e}");
             }
         });
@@ -161,46 +160,28 @@ impl Surfaces for Outputs {
     }
 }
 
-fn icon(strip: &Strip, dark_bar: bool) -> TrayIcon {
+fn icon(strip: &Strip) -> TrayIcon {
     let ((w, h), (wide, tall)) = (strip.pixels(), strip.points());
-    if strip.has_color {
-        let ink = if dark_bar { [255, 255, 255] } else { [0, 0, 0] };
-        TrayIcon::rgba(w, h, strip.rgba(ink)).point_size(wide, tall).template(false)
-    } else {
-        TrayIcon::rgba(w, h, strip.rgba([0; 3])).point_size(wide, tall).template(true)
-    }
+    // macOS tints a template to suit the bar, but would take the color out of a server's marker too.
+    let template = !strip.has_color();
+    let ink = if !template && mac::dark_menu_bar() { [255; 3] } else { [0; 3] };
+    TrayIcon::rgba(w, h, strip.rgba(ink)).point_size(wide, tall).template(template)
 }
 
 /// Stops every `ssh`. One that waits at a login has nothing to tell it that the app is gone.
 fn stop_connections() {
-    let Some(live) = LIVE.get() else { return };
     let (stopping, stopped) = channel();
-    live.commands.send(Command::Quit(stopping)).ok();
+    tell(Command::Quit(stopping));
     stopped.recv_timeout(Duration::from_secs(1)).ok();
 }
 
-fn on_sigterm() {
-    stop_connections();
-    std::process::exit(0);
-}
-
-fn on_sleep() {
+fn tell(command: Command) {
     if let Some(live) = LIVE.get() {
-        live.commands.send(Command::SystemSleep).ok();
+        live.commands.send(command).ok();
     }
 }
 
-fn on_wake() {
-    if let Some(live) = LIVE.get() {
-        live.commands.send(Command::SystemWake).ok();
-    }
-}
-
-fn on_menu_bar_appearance(_dark: bool) {
-    if let Some(live) = LIVE.get() {
-        live.commands.send(Command::MenuBarAppearance).ok();
-    }
-}
+fn on_menu_bar() { tell(Command::MenuBarAppearance); }
 
 fn open_window(page: Page) {
     if let Some(live) = LIVE.get() {
@@ -298,11 +279,10 @@ fn record(ui: &mut Ui, change: impl FnOnce(&mut recorder::Record)) {
     change(&mut frame.record);
 }
 
-#[cfg(feature = "snapshots")]
-fn demo_fleet(ui: &mut Ui) { engine::demo::apply_fleet(ui); }
-
-#[cfg(not(feature = "snapshots"))]
-fn demo_fleet(_: &mut Ui) {}
+fn demo_fleet(_ui: &mut Ui) {
+    #[cfg(feature = "snapshots")]
+    engine::demo::apply_fleet(_ui);
+}
 
 /// Every page in every theme, and the states that have a look of their own. The window draws the
 /// page; with `--panel` the same scene sets up the popover.
@@ -508,8 +488,11 @@ fn main() {
         Err(e) => eprintln!("spo2: no menu bar item: {e}"),
     }
     mac::on_outside_click(clicked_outside);
-    mac::watch_system_events(on_sleep, on_wake, on_menu_bar_appearance);
-    mac::catch_sigterm(on_sigterm);
+    mac::watch_system(|| tell(Command::SystemSleep), || tell(Command::SystemWake), on_menu_bar);
+    mac::catch_sigterm(|| {
+        stop_connections();
+        std::process::exit(0);
+    });
     rune::fast_exit(stop_connections);
     mac::square_window(config.theme.framed());
     mac::setup_notifications(open_recorder);

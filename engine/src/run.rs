@@ -1,9 +1,9 @@
 //! `spo2 run`: runs a command as if alone, and reports what it cost.
 
+use std::ffi::CStr;
 use std::io::{self, ErrorKind, Write};
 use std::os::unix::process::CommandExt;
-use std::process::Command;
-use std::sync::atomic::{AtomicI32, Ordering};
+use std::process::{Command, Stdio};
 use std::sync::mpsc;
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -17,7 +17,7 @@ use crate::processes::{Tree, busiest};
 use crate::servers;
 use crate::settings::{home_dir, wall_secs};
 use crate::snapshot::Snapshot;
-use crate::ssh;
+use crate::ssh::{self, shell_quote, spo2_script};
 use crate::words::{COMPUTER, degrees, memory, seconds, watts};
 
 /// The computer's own power reading trails by seconds, so a shorter run would get its neighbours'
@@ -93,7 +93,6 @@ struct Options<'a> {
     runs: u32,
     warmup: u32,
     timeout: Option<Duration>,
-    timeout_raw: Option<&'a str>,
     report: Option<&'a str>,
     report_tag: Option<&'a str>,
     stop_on_disconnect: bool,
@@ -108,7 +107,6 @@ impl<'a> Options<'a> {
             runs: 1,
             warmup: 0,
             timeout: None,
-            timeout_raw: None,
             report: None,
             report_tag: None,
             stop_on_disconnect: false,
@@ -121,11 +119,7 @@ impl<'a> Options<'a> {
                 "--dir" => options.dir = Some(args.value(flag)?),
                 "--runs" => options.runs = args.number(flag)?,
                 "--warmup" => options.warmup = args.number(flag)?,
-                "--timeout" => {
-                    let (parsed, raw) = args.time_raw(flag)?;
-                    options.timeout = Some(parsed);
-                    options.timeout_raw = Some(raw);
-                }
+                "--timeout" => options.timeout = Some(args.time(flag)?),
                 "--report" => options.report = Some(args.value(flag)?),
                 "--report-tag" => options.report_tag = Some(args.value(flag)?),
                 "--stdio-v1" => options.stop_on_disconnect = true,
@@ -150,28 +144,25 @@ impl<'a> Options<'a> {
 /// A line on stderr, which may be mixed with the command's own. The other end may be gone.
 pub fn note(words: impl AsRef<str>) { writeln!(io::stderr(), "spo2: {}", words.as_ref()).ok(); }
 
-fn local_hostname() -> Option<String> {
-    let mut buf = [0u8; 256];
-    // SAFETY: `gethostname` writes at most `buf.len()` bytes.
-    if unsafe { libc::gethostname(buf.as_mut_ptr().cast(), buf.len()) } != 0 {
-        return None;
-    }
-    let end = buf.iter().position(|&b| b == 0).unwrap_or(buf.len());
-    let name = String::from_utf8_lossy(&buf[..end]).trim().to_owned();
-    (!name.is_empty()).then_some(name)
+fn host_name() -> Option<String> {
+    let mut name = [0; 256];
+    // SAFETY: the size given is that of the buffer.
+    unsafe { libc::gethostname(name.as_mut_ptr().cast(), name.len()) };
+    let name = CStr::from_bytes_until_nul(&name).ok()?.to_string_lossy().trim().to_owned();
+    Some(name).filter(|name| !name.is_empty())
 }
 
 pub fn main(args: &[String]) -> Result<u8, Failure> {
     // Here 2 could be the command's own exit code.
     let options = Options::read(args).map_err(|f| Failure { code: 125, ..f })?;
-    if let Some(target) = options.on {
-        return run_on(target, &options);
+    if let Some(name) = options.on {
+        return run_on(name, &options).map_err(|f| Failure { code: 125, ..f });
     }
     let client = options.stop_on_disconnect.then(|| Client::listen(options.report_tag)).transpose();
     let client = client.map_err(|e| Failure { code: 125, words: format!("can't listen to the client: {e}") })?;
     let mut report = Report {
         schema: 1,
-        server: local_hostname(),
+        server: host_name(),
         command: options.command.to_vec(),
         began: wall_secs(),
         runs: Vec::new(),
@@ -204,7 +195,7 @@ pub fn main(args: &[String]) -> Result<u8, Failure> {
         }
     }
     if let Some(file) = options.report {
-        write_report_file(file, &report);
+        write_report(file, &report);
     }
     if let Some(tag) = options.report_tag {
         let line = serde_json::to_string(&report).expect("reports have string keys");
@@ -216,7 +207,7 @@ pub fn main(args: &[String]) -> Result<u8, Failure> {
     Ok(u8::try_from(code).unwrap_or(255))
 }
 
-fn write_report_file(file: &str, report: &Report) {
+fn write_report(file: &str, report: &Report) {
     // Trouble here must not make a good build look failed.
     let text = serde_json::to_string_pretty(report).expect("reports have string keys") + "\n";
     match std::fs::write(file, text) {
@@ -225,122 +216,87 @@ fn write_report_file(file: &str, report: &Report) {
     }
 }
 
-static REMOTE_CANCEL_SIGNAL: AtomicI32 = AtomicI32::new(0);
-
-extern "C" fn on_remote_cancel(sig: libc::c_int) {
-    REMOTE_CANCEL_SIGNAL.store(sig, Ordering::Relaxed);
-}
-
-fn run_on(target: &str, options: &Options) -> Result<u8, Failure> {
+fn run_on(name: &str, options: &Options) -> Result<u8, Failure> {
     let home = home_dir();
-    servers::find_server(&home, target).map_err(|f| Failure { code: 125, ..f })?;
+    servers::check_added(&home, name)?;
     let nanos = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_nanos());
     let tag = format!("__SPO2_REPORT_{}_{nanos}__", std::process::id());
 
-    let mut remote_args = vec!["run".to_owned(), "--stdio-v1".to_owned()];
-    if options.runs != 1 {
-        remote_args.push("--runs".to_owned());
-        remote_args.push(options.runs.to_string());
+    let (runs, warmup) = (options.runs.to_string(), options.warmup.to_string());
+    let timeout = options.timeout.map(|most| format!("{}s", most.as_secs_f64()));
+    let mut args = vec!["run", "--stdio-v1", "--report-tag", &tag, "--runs", &runs, "--warmup", &warmup];
+    if let Some(timeout) = &timeout {
+        args.extend(["--timeout", timeout]);
     }
-    if options.warmup != 0 {
-        remote_args.push("--warmup".to_owned());
-        remote_args.push(options.warmup.to_string());
-    }
-    if let Some(timeout) = options.timeout_raw {
-        remote_args.push("--timeout".to_owned());
-        remote_args.push(timeout.to_owned());
-    }
-    remote_args.extend(["--report-tag".to_owned(), tag.clone(), "--".to_owned()]);
-    remote_args.extend(options.command.iter().cloned());
+    args.push("--");
+    args.extend(options.command.iter().map(String::as_str));
 
-    REMOTE_CANCEL_SIGNAL.store(0, Ordering::Relaxed);
-    for sig in [libc::SIGINT, libc::SIGTERM, libc::SIGHUP] {
-        // SAFETY: `on_remote_cancel` only stores into an `AtomicI32`.
-        unsafe { libc::signal(sig, on_remote_cancel as extern "C" fn(libc::c_int) as libc::sighandler_t) };
-    }
+    let dir = options.dir.unwrap_or("~");
+    let path = match dir.strip_prefix('~') {
+        Some(rest) if rest.is_empty() || rest.starts_with('/') => format!("\"$HOME\"{}", shell_quote(rest)),
+        _ => shell_quote(dir),
+    };
+    let enter = format!("cd -- {path} || {{ printf 'spo2: can'\\''t enter %s\\n' {} >&2; exit 125; }}; ", shell_quote(dir));
 
-    let mut child = ssh::spawn_remote_run(&home, target, &remote_args, options.dir)?;
+    link::hold_stop_signals(true);
+    let mut ssh = ssh::remote(&home, name, &spo2_script(&enter, &args));
+    let mut ssh = ssh.stdin(Stdio::piped()).stdout(Stdio::inherit()).spawn().map_err(servers::no_ssh)?;
     let (took, taken) = mpsc::channel();
-    link::send_input(child.stdin.take().expect("stdin is piped"), taken);
-    let stderr = child.stderr.take().expect("stderr is piped");
-    let reader = thread::spawn(move || ssh::drain_tagged_stderr(stderr, &tag, &took));
+    link::send_input(ssh.stdin.take().expect("piped"), taken);
+    let stderr = ssh.stderr.take().expect("piped");
+    let errors = thread::spawn(move || link::show_errors(stderr, &tag, &took));
 
-    let mut cancel_started: Option<(i32, Instant)> = None;
+    let mut stopped = None::<Instant>;
     let status = loop {
-        let sig = REMOTE_CANCEL_SIGNAL.load(Ordering::Relaxed);
-        if sig != 0 {
-            let (_, since) = *cancel_started.get_or_insert_with(|| {
-                // SAFETY: terminating our own ssh child closes the SSH channel immediately.
-                unsafe { libc::kill(child.id() as i32, libc::SIGTERM) };
-                (sig, Instant::now())
+        if link::stopped_by() != 0 {
+            let since = *stopped.get_or_insert_with(|| {
+                // SAFETY: it is our own child, not yet waited for. The server then ends the command.
+                unsafe { libc::kill(ssh.id() as i32, libc::SIGTERM) };
+                Instant::now()
             });
             if since.elapsed() > Duration::from_millis(500) {
-                child.kill().ok();
+                ssh.kill().ok();
             }
         }
-        match child.try_wait() {
+        match ssh.try_wait() {
             Ok(Some(status)) => break status,
             Ok(None) => thread::sleep(Duration::from_millis(20)),
-            Err(e) => {
-                restore_cancel_signals();
-                return Err(Failure { code: 125, words: format!("can't wait for ssh: {e}") });
-            }
+            Err(e) => return Err(Failure::nothing(format!("can't wait for ssh: {e}"))),
         }
     };
-    restore_cancel_signals();
+    link::hold_stop_signals(false);
+    let (report, errors) = errors.join().unwrap_or_default();
+    if stopped.is_some() {
+        return Ok(128 + link::stopped_by() as u8);
+    }
 
-    let (tagged, captured_err) = reader.join().unwrap_or((None, String::new()));
-    if let Some((sig, _)) = cancel_started {
-        return Ok(128u8.saturating_add(u8::try_from(sig).unwrap_or(2)));
-    }
+    let report = report.map(|json| serde_json::from_str::<Report>(&json));
     let mut code = status.code().unwrap_or(255);
-    if code == 127 && captured_err.contains("__SPO2_MISSING__") {
-        return Err(Failure {
-            code: 125,
-            words: format!("spo2 isn't installed on {target}. Run: spo2 servers add {target}"),
-        });
-    }
-    if code == 125 && tagged.is_none()
-        && (captured_err.contains("\"--report-tag\"") || captured_err.contains("\"--stdio-v1\""))
-    {
-        return Err(Failure {
-            code: 125,
-            words: format!("{target} has an older spo2 that doesn't support this remote run protocol. Update spo2 on {target}."),
-        });
-    }
-    if code == 255 {
-        // The server's spo2 reports once the command has ended, so without that it was ssh that failed.
-        let Some(raw) = &tagged else {
-            let err = ssh::ssh_failure_to_error(target, &captured_err);
-            return Err(Failure { code: 125, ..err });
-        };
-        // With it, ssh may still have failed afterwards.
-        if let Ok(report) = serde_json::from_str::<Report>(raw) {
-            code = report.runs.last().map_or(code, |run| run.exit_code);
+    match &report {
+        None if code == 127 && errors.contains(ssh::MISSING) => return Err(servers::not_installed(name)),
+        None if code == 125 && errors.contains("\"--stdio-v1\"") => {
+            return Err(Failure::nothing(format!(
+                "{name} has an older spo2 that doesn't support this remote run protocol. Update spo2 on {name}."
+            )));
         }
+        // The server's spo2 reports once the command has ended, so without that it was ssh that failed.
+        None if code == 255 => return Err(servers::no_connection(name, &errors)),
+        // With it, ssh may still have failed afterwards.
+        Some(Ok(report)) if code == 255 => code = report.runs.last().map_or(code, |run| run.exit_code),
+        _ => {}
     }
     if let Some(file) = options.report {
-        if let Some(raw) = tagged {
-            match serde_json::from_str::<Report>(&raw) {
-                Ok(mut report) => {
-                    ssh::check_schema(report.schema, target).map_err(|f| Failure { code: 125, ..f })?;
-                    report.server = Some(target.to_owned());
-                    write_report_file(file, &report);
-                }
-                Err(e) => note(format!("can't read report from {target}: {e}")),
+        match report {
+            Some(Ok(mut report)) => {
+                servers::check_schema(report.schema.into(), name)?;
+                report.server = Some(name.to_owned());
+                write_report(file, &report);
             }
-        } else {
-            note(format!("no report received from {target}"));
+            Some(Err(e)) => note(format!("can't read report from {name}: {e}")),
+            None => note(format!("no report received from {name}")),
         }
     }
     Ok(u8::try_from(code).unwrap_or(255))
-}
-
-fn restore_cancel_signals() {
-    for sig in [libc::SIGINT, libc::SIGTERM, libc::SIGHUP] {
-        // SAFETY: restores default signal disposition after ssh exits.
-        unsafe { libc::signal(sig, libc::SIG_DFL) };
-    }
 }
 
 /// Sums over the whole computer, a sample at a time.

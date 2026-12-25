@@ -74,7 +74,7 @@ pub fn say_json(value: &impl Serialize) { say(serde_json::to_string_pretty(value
 /// Runs the command in `args` and returns its exit code.
 pub fn command(args: &[String]) -> u8 {
     let (command, rest) = args.split_first().map_or(("help", args), |(c, rest)| (c.as_str(), rest));
-    if command != "run" {
+    if command != "run" && command != "stream" {
         // Ends quietly when the reader has seen enough, as with `| head`.
         // SAFETY: restores the default for a signal nothing here handles.
         unsafe { libc::signal(libc::SIGPIPE, libc::SIG_DFL) };
@@ -126,15 +126,13 @@ impl<'a> Args<'a> {
         value.parse().map_err(|_| Failure::misuse(format!("{flag} needs a whole number, not \"{value}\"")))
     }
 
-    pub fn time_raw(&mut self, flag: &str) -> Result<(Duration, &'a str), Failure> {
+    pub fn time(&mut self, flag: &str) -> Result<Duration, Failure> {
         let value = self.value(flag)?;
-        let parsed = parse_time(value)
-            .ok_or_else(|| Failure::misuse(format!("{flag} needs a time such as 30s, 5m or 2h, not \"{value}\"")))?;
-        Ok((parsed, value))
+        time(value).ok_or_else(|| Failure::misuse(format!("{flag} needs a time such as 30s, 5m or 2h, not \"{value}\"")))
     }
 }
 
-pub fn parse_time(words: &str) -> Option<Duration> {
+fn time(words: &str) -> Option<Duration> {
     let at = words.find(|c: char| c.is_ascii_alphabetic())?;
     let unit = match &words[at..] {
         "ms" => 0.001,
@@ -171,10 +169,10 @@ mod tests {
     #[test]
     fn times_need_a_unit_and_a_length() {
         for (words, ms) in [("500ms", 500), ("1.5s", 1500), ("5m", 300_000), ("2h", 7_200_000), ("1d", 86_400_000)] {
-            assert_eq!(parse_time(words), Some(Duration::from_millis(ms)));
+            assert_eq!(time(words), Some(Duration::from_millis(ms)));
         }
         for words in ["0s", "-5s", "30", "30w", "s", "1e2s", "99999999999d"] {
-            assert_eq!(parse_time(words), None, "{words}");
+            assert_eq!(time(words), None, "{words}");
         }
     }
 

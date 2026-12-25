@@ -1,57 +1,45 @@
-//! The Servers page: add, test, trust, install, configure markers, and remove SSH servers.
+//! The Servers page: adding, testing and removing SSH servers, trusting their keys, installing `spo2`
+//! there, and what marks each in the menu bar.
 
 use rune::{Color, El, TextEdit, Tx, col, el, row, text, text_input};
 
 use super::parts::{Mark, button, main_button, mark, note, section, toggle};
 use super::skin::Skin;
 use super::{Ui, icons};
-use crate::config::{MarkerColor, MarkerIcon, ServerConfig};
-use crate::fleet::{ServerSnapshot, ServerState};
+use crate::fleet::ServerState;
 use crate::frame::{degrees, memory_percent, percent};
+use crate::monitor::Command;
+use crate::server_list::{MarkerColor, MarkerIcon, ServerEntry};
+use crate::ssh::Trouble;
 
 pub fn page(ui: &Ui, skin: &Skin) -> El {
-    let mut body = vec![add_section(ui, skin)];
+    let page = col().key("servers").w_full().gap(skin.gap()).child(adding(ui, skin));
     if ui.config.servers.is_empty() {
-        body.push(section(
-            skin,
-            "servers-empty",
-            "Servers",
-            String::new(),
-            vec![note(
-                skin,
-                "empty",
-                "No servers added yet. Add an SSH alias or user@address above, or run spo2 servers add NAME.",
-            )],
-        ));
-    } else {
-        for server in &ui.config.servers {
-            body.push(server_card(ui, skin, server, ui.fleet.server(&server.name)));
-        }
+        let words = "No servers added yet. Add an SSH alias or user@address above, or run spo2 servers add NAME.";
+        return page.child(section(skin, "servers-empty", "Servers", "", vec![note(skin, "empty", words)]));
     }
-    col().key("servers").w_full().gap(skin.gap()).children(body)
+    page.children(ui.config.servers.iter().map(|server| card(ui, skin, server)))
 }
 
-fn input_box(skin: &Skin, key: impl Into<String>, field: El) -> El {
-    let face = if skin.framed() {
-        Color::WHITE
-    } else if skin.dark {
-        Color::WHITE.alpha(0.08)
-    } else {
-        Color::WHITE
-    };
-    let border = if skin.classic_look() { Color::BLACK } else { skin.hairline };
-    row()
-        .key(key.into())
-        .h(26.0)
-        .px(8.0)
-        .center_y()
-        .radius(skin.corner().min(6.0))
-        .fill(face)
-        .border(1.0, border)
-        .child(field.w_full())
+/// A press that sends a command about the server.
+fn send(server: &ServerEntry, command: fn(String) -> Command) -> impl Fn(&mut Ui, &mut Tx) + use<> {
+    let name = server.name.clone();
+    move |ui, _| _ = ui.commands.send(command(name.clone()))
 }
 
-fn add_section(ui: &Ui, skin: &Skin) -> El {
+/// A press that changes the server's settings.
+fn change<F: Fn(&mut ServerEntry)>(server: &ServerEntry, change: F) -> impl Fn(&mut Ui, &mut Tx) + use<F> {
+    let name = server.name.clone();
+    move |ui, _| ui.edit_server(&name, &change)
+}
+
+fn boxed(skin: &Skin, field: El) -> El {
+    let face = if skin.dark && !skin.framed() { Color::WHITE.alpha(0.08) } else { Color::WHITE };
+    let edge = if skin.classic_look() { Color::BLACK } else { skin.hairline };
+    row().key("box").h(26.0).px(8.0).center_y().radius(skin.corner().min(6.0)).fill(face).border(1.0, edge).child(field.w_full())
+}
+
+fn adding(ui: &Ui, skin: &Skin) -> El {
     let field = text_input(&ui.server_draft, skin.body())
         .key("server-input")
         .label("SSH alias or user@address")
@@ -59,395 +47,208 @@ fn add_section(ui: &Ui, skin: &Skin) -> El {
         .color(skin.text)
         .placeholder("SSH alias or user@address", skin.dim)
         .on_edit(|ui: &mut Ui| &mut ui.server_draft)
-        .on_submit(|ui: &mut Ui, _: &mut Tx| ui.add_server_from_draft());
-    let entry_row = row()
+        .on_submit(|ui: &mut Ui, _: &mut Tx| ui.add_drafted_server());
+    let entry = row()
         .key("entry")
         .w_full()
         .center_y()
         .gap(8.0)
-        .child(input_box(skin, "input-box", field).grow(1.0).flex_basis(0.0).min_w(0.0))
-        .child(main_button(skin, "add-server", "Add", |ui: &mut Ui, _: &mut Tx| {
-            ui.add_server_from_draft();
-        }));
-    let mut rows = vec![entry_row];
-    if let Some(err) = &ui.server_error {
-        rows.push(text(err.clone()).key("add-error").w_full().wrap().font(skin.small()).color(skin.bad));
-    }
+        .child(boxed(skin, field).grow(1.0).flex_basis(0.0).min_w(0.0))
+        .child(main_button(skin, "add-server", "Add", |ui: &mut Ui, _: &mut Tx| ui.add_drafted_server()));
+    let mut rows = vec![entry];
+    rows.extend(ui.server_error.as_ref().map(|error| note(skin, "add-error", error).color(skin.bad)));
     if !ui.fleet.suggestions.is_empty() {
-        let mut pills = row().key("suggestions-list").w_full().flex_wrap().gap(6.0);
-        for name in ui.fleet.suggestions.iter().take(12) {
-            let target = name.clone();
-            pills = pills.child(button(skin, format!("suggest-{name}"), name, move |ui: &mut Ui, _: &mut Tx| {
-                ui.add_server(&target);
-            }));
-        }
+        let pills = ui.fleet.suggestions.iter().take(12).cloned().map(|name| {
+            button(skin, format!("suggest-{name}"), &name.clone(), move |ui: &mut Ui, _: &mut Tx| ui.add_server(&name))
+        });
         rows.push(note(skin, "suggestions-note", "From your SSH config (none are added automatically):"));
-        rows.push(pills);
+        rows.push(row().key("suggestions-list").w_full().flex_wrap().gap(6.0).children(pills));
     }
-    section(skin, "add-server-section", "Add a server", String::new(), rows)
+    section(skin, "add-server-section", "Add a server", "", rows)
 }
 
-fn server_card(ui: &Ui, skin: &Skin, server: &ServerConfig, live: Option<&ServerSnapshot>) -> El {
-    let name = server.name.clone();
-    let state = live.map(|s| &s.state);
-    let marker_color = server.marker.color.map(|c| Color::srgb(c.hex())).unwrap_or(skin.text);
-
-    let (dot_color, status_text, is_error) = match (state, live.and_then(|s| s.frame.as_deref())) {
-        (Some(ServerState::Online), Some(frame)) => {
-            let s = frame.now();
-            let readings = format!(
-                "CPU {} · Memory {} · {}",
-                percent(s.cpu_usage),
-                percent(memory_percent(s)),
-                degrees(s.cpu_temp)
-            );
-            (skin.good, readings, false)
+fn card(ui: &Ui, skin: &Skin, server: &ServerEntry) -> El {
+    let name = &server.name;
+    let live = ui.fleet.servers.get(name).cloned().unwrap_or_default();
+    let (dot, status) = match &live.state {
+        ServerState::Idle => (skin.dim, "Not connected".to_owned()),
+        ServerState::Connecting => (skin.warn, "Connecting…".to_owned()),
+        ServerState::Installing => (skin.warn, "Installing spo2…".to_owned()),
+        ServerState::Online => {
+            let readings = live.frame.as_ref().map(|frame| {
+                let s = frame.now();
+                format!("CPU {} · Memory {} · {}", percent(s.cpu_usage), percent(memory_percent(s)), degrees(s.cpu_temp))
+            });
+            (skin.good, readings.unwrap_or_default())
         }
-        (Some(ServerState::Connecting), _) => (skin.warn, "Connecting…".to_owned(), false),
-        (Some(ServerState::Installing), _) => (skin.warn, "Installing spo2…".to_owned(), false),
-        (Some(ServerState::Offline { reason }), _) => (skin.bad, reason.clone(), true),
-        (Some(ServerState::AuthStopped { reason }), _) => (skin.bad, format!("{reason} (paused)"), true),
-        (Some(ServerState::Untrusted { .. }), _) => (skin.warn, "First contact: verify host key fingerprint".to_owned(), false),
-        (Some(ServerState::HostKeyChanged { reason }), _) => (skin.bad, reason.clone(), true),
-        (Some(ServerState::MissingSpo2 { os, arch }), _) => {
-            (skin.warn, format!("spo2 is not installed on this server ({os} {arch})"), false)
-        }
-        (Some(ServerState::VersionMismatch { reason, .. }), _) => (skin.bad, reason.clone(), true),
-        _ => (skin.dim, "Not connected".to_owned(), false),
+        ServerState::Down(trouble) => match trouble {
+            Trouble::Untrusted(_) => (skin.warn, "First contact: verify host key fingerprint".to_owned()),
+            Trouble::MissingSpo2(system) => (skin.warn, format!("spo2 is not installed on this server ({system})")),
+            Trouble::AuthFailed(reason) => (skin.bad, format!("{reason} (paused)")),
+            Trouble::HostKeyChanged(reason) | Trouble::Unreachable(reason) | Trouble::VersionMismatch { reason, .. } => {
+                (skin.bad, reason.clone())
+            }
+        },
     };
-
-    let chip_fill = if skin.framed() { Color::WHITE } else { skin.track };
-    let marker_chip = row()
+    let ink = server.marker.color.map_or(skin.text, |color| Color::srgb(color.hex()));
+    let marker = row()
         .key("marker-chip")
         .center_y()
         .gap(5.0)
         .px(7.0)
         .h(22.0)
         .radius(skin.corner().min(6.0))
-        .fill(chip_fill)
+        .fill(if skin.framed() { Color::WHITE } else { skin.track })
         .border(if skin.classic_look() { 1.0 } else { 0.0 }, Color::BLACK)
-        .child(icons::symbol(server.marker.icon.symbol(), 12.0, marker_color))
-        .child(text(server.marker.label.clone()).key("label").font(skin.strong()).color(marker_color));
-
-    let test_label = match state {
-        Some(ServerState::AuthStopped { .. } | ServerState::Offline { .. } | ServerState::HostKeyChanged { .. }) => {
-            "Reconnect"
-        }
-        _ => "Test",
-    };
-    let name_for_test = name.clone();
-    let name_for_remove = name.clone();
+        .child(icons::symbol(server.marker.icon.symbol(), 12.0, ink))
+        .child(text(server.marker.label.clone()).key("label").font(skin.strong()).color(ink));
+    let status = note(skin, "status", status).grow(1.0).flex_basis(0.0).min_w(0.0).color(if dot == skin.bad { dot } else { skin.dim });
+    let info = col()
+        .key("info")
+        .grow(1.0)
+        .flex_basis(0.0)
+        .min_w(0.0)
+        .gap(2.0)
+        .child(text(name.clone()).key("target").truncate().font(skin.strong()).color(skin.text))
+        .child(row().key("status-row").center_y().gap(6.0).child(mark(Mark::Dot, dot)).child(status));
+    let again = matches!(
+        live.state,
+        ServerState::Down(Trouble::AuthFailed(_) | Trouble::Unreachable(_) | Trouble::HostKeyChanged(_))
+    );
+    let gone = name.clone();
     let actions = row()
         .key("actions")
         .center_y()
         .gap(6.0)
-        .child(button(skin, "test", test_label, move |ui: &mut Ui, _: &mut Tx| {
-            ui.test_server(&name_for_test);
-        }))
-        .child(button(skin, "remove", "Remove", move |ui: &mut Ui, _: &mut Tx| {
-            ui.remove_server(&name_for_remove);
-        }));
+        .child(button(skin, "test", if again { "Reconnect" } else { "Test" }, send(server, Command::TestServer)))
+        .child(button(skin, "remove", "Remove", move |ui: &mut Ui, _: &mut Tx| ui.remove_server(&gone)));
+    let mut rows = vec![row().key("top").w_full().center_y().gap(10.0).child(marker).child(info).child(actions)];
 
-    let top = row()
-        .key("top")
-        .w_full()
-        .center_y()
-        .gap(10.0)
-        .child(marker_chip)
-        .child(
-            col()
-                .key("info")
-                .grow(1.0)
-                .flex_basis(0.0)
-                .min_w(0.0)
-                .gap(2.0)
-                .child(text(name.clone()).key("target").truncate().font(skin.strong()).color(skin.text))
-                .child(
-                    row()
-                        .key("status-row")
-                        .center_y()
-                        .gap(6.0)
-                        .child(mark(Mark::Dot, dot_color))
-                        .child(
-                            text(status_text)
-                                .key("status")
-                                .grow(1.0)
-                                .flex_basis(0.0)
-                                .min_w(0.0)
-                                .wrap()
-                                .font(skin.small())
-                                .color(if is_error { skin.bad } else { skin.dim }),
-                        ),
-                ),
-        )
-        .child(actions);
-
-    let mut rows = vec![top];
-
-    if let Some(ServerState::Untrusted { fingerprint, .. }) = state {
-        let trust_name = name.clone();
-        rows.push(
-            col()
-                .key("trust-prompt")
-                .w_full()
-                .padding(10.0)
-                .gap(6.0)
-                .radius(skin.corner().min(8.0))
-                .fill(skin.track)
-                .child(note(skin, "trust-about", "First contact. Verify this fingerprint before trusting the server:"))
-                .child(text(fingerprint.clone()).key("fingerprint").w_full().wrap().font(skin.small().mono()).color(skin.text))
-                .child(row().key("trust-actions").gap(8.0).child(main_button(
-                    skin,
-                    "trust-button",
-                    "Trust",
-                    move |ui: &mut Ui, _: &mut Tx| ui.trust_server(&trust_name),
-                ))),
-        );
-    }
-
-    let install_offer = match state {
-        Some(ServerState::MissingSpo2 { os, arch }) => Some((os.as_str(), arch.as_str(), "Install spo2")),
-        Some(ServerState::VersionMismatch { os, arch, update_remote: true, .. }) => {
-            Some((os.as_str(), arch.as_str(), "Update spo2"))
-        }
-        _ => None,
+    let prompt = |key: &'static str, gap: f32| {
+        col().key(key).w_full().padding(10.0).gap(gap).radius(skin.corner().min(8.0)).fill(skin.track)
     };
-    if let Some((os, arch, verb)) = install_offer {
-        let is_linux = os.eq_ignore_ascii_case("linux");
-        let hist_on = ui.linux_history_opt.get(&name).copied().unwrap_or(false);
-        let hist_name = name.clone();
-        let install_name = name.clone();
-        let mut box_rows = vec![note(
-            skin,
-            "install-about",
-            format!("Copy spo2 to {name} ({os} {arch}) over SSH and place it in ~/.local/bin/spo2. Nothing is installed until you confirm."),
-        )];
-        if is_linux {
-            box_rows.push(
-                row()
-                    .key("linux-history-row")
-                    .center_y()
-                    .gap(8.0)
-                    .child(toggle(
-                        skin,
-                        "linux-history",
-                        "Record 24h history as a user service",
-                        hist_on,
-                        move |ui: &mut Ui, _: &mut Tx| {
-                            let entry = ui.linux_history_opt.entry(hist_name.clone()).or_insert(false);
-                            *entry = !*entry;
-                        },
-                    ))
-                    .child(note(skin, "linux-history-label", "Also turn on 24h history recording (systemd user service)")),
+    let code = |key: &'static str, words: &str| {
+        text(words.to_owned()).key(key).w_full().wrap().font(skin.small().mono()).color(skin.text)
+    };
+    match &live.state {
+        ServerState::Down(Trouble::Untrusted(key)) => rows.push(
+            prompt("trust-prompt", 6.0)
+                .child(note(skin, "trust-about", "First contact. Verify this fingerprint before trusting the server:"))
+                .child(code("fingerprint", &key.fingerprint))
+                .child(row().key("trust-actions").gap(8.0).child(
+                    main_button(skin, "trust-button", "Trust", send(server, Command::TrustServer)),
+                )),
+        ),
+        ServerState::Down(
+            trouble @ (Trouble::MissingSpo2(system) | Trouble::VersionMismatch { system, update_remote: true, .. }),
+        ) => {
+            let about = format!("Copy spo2 to {name} ({system}) over SSH and place it in ~/.local/bin/spo2. Nothing is installed until you confirm.");
+            let verb = if matches!(trouble, Trouble::MissingSpo2(_)) { "Install spo2" } else { "Update spo2" };
+            let (with_history, target, to_switch) = (ui.with_history.contains(name), name.clone(), name.clone());
+            let history = system.is_linux().then(|| {
+                let switch = toggle(skin, "linux-history", "Record 24h history as a user service", with_history, move |ui: &mut Ui, _: &mut Tx| {
+                    if !ui.with_history.remove(&to_switch) {
+                        ui.with_history.insert(to_switch.clone());
+                    }
+                });
+                let words = "Also turn on 24h history recording (systemd user service)";
+                row().key("linux-history-row").center_y().gap(8.0).child(switch).child(note(skin, "linux-history-label", words))
+            });
+            let install = main_button(skin, "install-button", verb, move |ui: &mut Ui, _: &mut Tx| {
+                let command = Command::InstallServer { name: target.clone(), enable_history: ui.with_history.contains(&target) };
+                ui.commands.send(command).ok();
+            });
+            rows.push(
+                prompt("install-prompt", 6.0)
+                    .child(note(skin, "install-about", about))
+                    .children(history)
+                    .child(row().key("install-actions").gap(8.0).child(install)),
             );
         }
-        box_rows.push(row().key("install-actions").gap(8.0).child(main_button(
-            skin,
-            "install-button",
-            verb,
-            move |ui: &mut Ui, _: &mut Tx| ui.install_server(&install_name),
-        )));
-        rows.push(
-            col()
-                .key("install-prompt")
-                .w_full()
-                .padding(10.0)
-                .gap(6.0)
-                .radius(skin.corner().min(8.0))
-                .fill(skin.track)
-                .children(box_rows),
-        );
+        _ => {}
     }
-
-    if let Some(step) = live.and_then(|s| s.power_step.as_ref()) {
-        rows.push(
-            col()
-                .key("power-step")
-                .w_full()
-                .padding(10.0)
-                .gap(4.0)
-                .radius(skin.corner().min(8.0))
-                .fill(skin.track)
-                .child(note(skin, "power-about", format!("Optional one-time sudo step on {name} for processor power readings:")))
-                .child(text(step.clone()).key("power-cmd").w_full().wrap().font(skin.small().mono()).color(skin.text)),
-        );
+    if let Some(step) = &live.power_step {
+        let about = format!("Optional one-time sudo step on {name} for processor power readings:");
+        rows.push(prompt("power-step", 4.0).child(note(skin, "power-about", about)).child(code("power-cmd", step)));
     }
-
-    if let Some(msg) = live.and_then(|s| s.note.as_ref()) {
-        rows.push(note(skin, "server-note", msg.clone()));
-    }
-
+    rows.extend(live.note.map(|words| note(skin, "server-note", words)));
     rows.push(marker_editor(ui, skin, server));
 
-    let hide = server.hide_when_offline;
-    let hide_name = name.clone();
+    let (hide, about) = (server.hide_when_offline, "Hide quiet menu bar items when offline");
     rows.push(
         row()
             .key("hide-offline-row")
             .w_full()
             .center_y()
             .gap(12.0)
-            .child(
-                text("Hide quiet menu bar items when offline")
-                    .key("name")
-                    .grow(1.0)
-                    .font(skin.body())
-                    .color(skin.text),
-            )
-            .child(toggle(
-                skin,
-                "hide-when-offline",
-                "Hide quiet menu bar items when offline",
-                hide,
-                move |ui: &mut Ui, _: &mut Tx| {
-                    ui.edit(|c| {
-                        if let Some(s) = c.server_mut(&hide_name) {
-                            s.hide_when_offline = !hide;
-                        }
-                    });
-                },
-            )),
+            .child(text(about).key("name").grow(1.0).font(skin.body()).color(skin.text))
+            .child(toggle(skin, "hide-when-offline", about, hide, change(server, move |s| s.hide_when_offline = !hide))),
     );
-
-    section(skin, format!("server-{name}"), "", String::new(), rows)
+    section(skin, format!("server-{name}"), "", "", rows)
 }
 
-fn marker_editor(ui: &Ui, skin: &Skin, server: &ServerConfig) -> El {
-    let name = server.name.clone();
-    let fallback_edit = TextEdit::new(&server.marker.label);
-    let edit_ref = ui.label_edits.get(&name).unwrap_or(&fallback_edit);
+fn marker_editor(ui: &Ui, skin: &Skin, server: &ServerEntry) -> El {
+    let (name, marker) = (&server.name, &server.marker);
+    let line = |key: &'static str, title: &'static str, inside: El| {
+        let title = text(title).key("title").w(58.0).font(skin.body()).color(skin.dim);
+        row().key(key).w_full().center_y().gap(8.0).child(title).child(inside)
+    };
+    let radio = |made: El, key: &'static str, label: &str, on: bool| {
+        made.key(key).role("radio").label(label).checked(on).focusable(true)
+    };
+    let edge = |on: bool| if on { (1.5, skin.accent) } else { (0.5, skin.hairline) };
 
-    let edit_name = name.clone();
-    let submit_name = name.clone();
-    let save_name = name.clone();
-    let label_field = text_input(edit_ref, skin.body())
+    let (saved, submitted, typed, label) = (name.clone(), name.clone(), name.clone(), marker.label.clone());
+    let field = text_input(ui.label_edits.get(name).unwrap_or(&TextEdit::new(&label)), skin.body())
         .key("marker-label")
         .label(format!("Marker label for {name}"))
         .single_line()
         .color(skin.text)
         .placeholder("Label", skin.dim)
-        .on_edit_opt(move |ui: &mut Ui| ui.label_edits.get_mut(&edit_name))
-        .on_submit(move |ui: &mut Ui, _: &mut Tx| ui.commit_marker_label(&submit_name));
-    let label_row = row()
-        .key("label-row")
-        .w_full()
-        .center_y()
-        .gap(8.0)
-        .child(text("Marker").key("title").w(58.0).font(skin.body()).color(skin.dim))
-        .child(input_box(skin, "label-box", label_field).w(140.0))
-        .child(button(skin, "save-label", "Save", move |ui: &mut Ui, _: &mut Tx| {
-            ui.commit_marker_label(&save_name);
-        }));
+        .on_edit(move |ui: &mut Ui| ui.label_edits.entry(typed.clone()).or_insert_with(|| TextEdit::new(&label)))
+        .on_submit(move |ui: &mut Ui, _: &mut Tx| ui.save_label(&submitted));
+    let save = button(skin, "save-label", "Save", move |ui: &mut Ui, _: &mut Tx| ui.save_label(&saved));
 
-    let mut icon_row = row()
-        .key("icons")
-        .role("radiogroup")
-        .label(format!("Marker icon for {name}"))
-        .center_y()
-        .flex_wrap()
-        .gap(4.0);
-    for icon in MarkerIcon::ALL {
-        let on = server.marker.icon == icon;
-        let icon_name = name.clone();
-        icon_row = icon_row.child(
-            row()
-                .key(icon.name())
-                .role("radio")
-                .label(icon.name())
-                .checked(on)
-                .focusable(true)
-                .size(26.0, 24.0)
-                .center()
-                .radius(skin.corner().min(6.0))
-                .fill(if on { skin.accent.alpha(0.2) } else { skin.track })
-                .border(if on { 1.5 } else { 0.5 }, if on { skin.accent } else { skin.hairline })
-                .on_press(move |ui: &mut Ui, _: &mut Tx| {
-                    ui.edit(|c| {
-                        if let Some(s) = c.server_mut(&icon_name) {
-                            s.marker.icon = icon;
-                        }
-                    });
-                })
-                .child(icons::symbol(icon.symbol(), 12.0, if on { skin.accent } else { skin.text })),
-        );
-    }
-
-    let none_on = server.marker.color.is_none();
-    let none_name = name.clone();
-    let mut color_row = row()
-        .key("colors")
-        .role("radiogroup")
-        .label(format!("Marker color for {name}"))
-        .center_y()
-        .flex_wrap()
-        .gap(6.0)
-        .child(
-            row()
-                .key("None")
-                .role("radio")
-                .label("No color")
-                .checked(none_on)
-                .focusable(true)
-                .h(20.0)
-                .px(7.0)
-                .center()
-                .radius(10.0)
-                .fill(skin.track)
-                .border(if none_on { 1.5 } else { 0.5 }, if none_on { skin.accent } else { skin.hairline })
-                .on_press(move |ui: &mut Ui, _: &mut Tx| {
-                    ui.edit(|c| {
-                        if let Some(s) = c.server_mut(&none_name) {
-                            s.marker.color = None;
-                        }
-                    });
-                })
-                .child(text("None").key("words").font(skin.small()).color(skin.text).a11y_hidden()),
-        );
-    for color in MarkerColor::ALL {
-        let on = server.marker.color == Some(color);
-        let color_name = name.clone();
-        color_row = color_row.child(
-            el().key(color.name())
-                .role("radio")
-                .label(color.name())
-                .checked(on)
-                .focusable(true)
-                .size(18.0, 18.0)
-                .radius(9.0)
-                .fill(Color::srgb(color.hex()))
-                .border(1.0, Color::WHITE.alpha(0.45))
-                .outline(if on { 2.0 } else { 0.0 }, 2.0, skin.accent)
-                .on_press(move |ui: &mut Ui, _: &mut Tx| {
-                    ui.edit(|c| {
-                        if let Some(s) = c.server_mut(&color_name) {
-                            s.marker.color = Some(color);
-                        }
-                    });
-                }),
-        );
-    }
-
+    let icons = MarkerIcon::ALL.map(|icon| {
+        let on = marker.icon == icon;
+        let (width, color) = edge(on);
+        radio(row(), icon.name(), icon.name(), on)
+            .size(26.0, 24.0)
+            .center()
+            .radius(skin.corner().min(6.0))
+            .fill(if on { skin.accent.alpha(0.2) } else { skin.track })
+            .border(width, color)
+            .on_press(change(server, move |s| s.marker.icon = icon))
+            .child(icons::symbol(icon.symbol(), 12.0, if on { skin.accent } else { skin.text }))
+    });
+    let (width, color) = edge(marker.color.is_none());
+    let none = radio(row(), "None", "No color", marker.color.is_none())
+        .h(20.0)
+        .px(7.0)
+        .center()
+        .radius(10.0)
+        .fill(skin.track)
+        .border(width, color)
+        .on_press(change(server, |s| s.marker.color = None))
+        .child(text("None").key("words").font(skin.small()).color(skin.text).a11y_hidden());
+    let colors = MarkerColor::ALL.map(|color| {
+        let on = marker.color == Some(color);
+        radio(el(), color.name(), color.name(), on)
+            .size(18.0, 18.0)
+            .radius(9.0)
+            .fill(Color::srgb(color.hex()))
+            .border(1.0, Color::WHITE.alpha(0.45))
+            .outline(if on { 2.0 } else { 0.0 }, 2.0, skin.accent)
+            .on_press(change(server, move |s| s.marker.color = Some(color)))
+    });
+    let group = |key: &'static str, what: &str, gap: f32| {
+        row().key(key).role("radiogroup").label(format!("Marker {what} for {name}")).center_y().flex_wrap().gap(gap)
+    };
     col()
         .key("marker-editor")
         .w_full()
         .gap(6.0)
-        .child(label_row)
-        .child(
-            row()
-                .key("icon-row")
-                .w_full()
-                .center_y()
-                .gap(8.0)
-                .child(text("Icon").key("title").w(58.0).font(skin.body()).color(skin.dim))
-                .child(icon_row),
-        )
-        .child(
-            row()
-                .key("color-row")
-                .w_full()
-                .center_y()
-                .gap(8.0)
-                .child(text("Color").key("title").w(58.0).font(skin.body()).color(skin.dim))
-                .child(color_row),
-        )
+        .child(line("label-row", "Marker", boxed(skin, field).w(140.0)).child(save))
+        .child(line("icon-row", "Icon", group("icons", "icon", 4.0).children(icons)))
+        .child(line("color-row", "Color", group("colors", "color", 6.0).child(none).children(colors)))
 }

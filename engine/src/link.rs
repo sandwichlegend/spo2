@@ -7,11 +7,11 @@
 
 use std::collections::HashSet;
 use std::fs::File;
-use std::io::{self, BufReader, ErrorKind, PipeReader, PipeWriter, Read, Write};
+use std::io::{self, BufRead, BufReader, ErrorKind, PipeReader, PipeWriter, Read, Write};
 use std::os::fd::{AsFd, AsRawFd};
 use std::process::{ChildStdin, Stdio};
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{self, Receiver};
+use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
+use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -19,6 +19,7 @@ use std::time::{Duration, Instant};
 use crate::machine;
 use crate::processes::Process;
 use crate::run::note;
+use crate::ssh::MISSING;
 
 const BEAT: Duration = Duration::from_secs(5);
 /// Longer than the client's ssh takes to give up, so that a command never ends under a client that is
@@ -69,6 +70,53 @@ pub fn send_input(ssh: ChildStdin, taken: Receiver<()>) {
         }
     });
 }
+
+/// Shows what the server writes to stderr, but for the lines with the tag. Those are the report, which
+/// this returns with the tail of the rest, and word that the command took some input, which goes to `took`.
+pub fn show_errors(stderr: impl Read, tag: &str, took: &Sender<()>) -> (Option<String>, String) {
+    let (report, took_line) = (format!("{tag}:"), format!("{tag}+\n"));
+    let (mut reader, mut line) = (BufReader::new(stderr), Vec::new());
+    let (mut found, mut tail) = (None, String::new());
+    while reader.read_until(b'\n', &mut line).is_ok_and(|len| len > 0) {
+        // It may come after half a line of the command's.
+        if line.ends_with(took_line.as_bytes()) {
+            line.truncate(line.len() - took_line.len());
+            took.send(()).ok();
+        }
+        let text = String::from_utf8_lossy(&line);
+        if let Some(json) = text.strip_prefix(&report) {
+            found = Some(json.to_owned());
+        } else {
+            if text.trim() != MISSING {
+                io::stderr().write_all(&line).ok();
+            }
+            tail.push_str(&text);
+            if tail.len() > 16384 {
+                tail.drain(..tail.ceil_char_boundary(tail.len() - 8192));
+            }
+        }
+        line.clear();
+    }
+    (found, tail)
+}
+
+static STOPPED_BY: AtomicI32 = AtomicI32::new(0);
+
+extern "C" fn note_stop(signal: libc::c_int) {
+    STOPPED_BY.compare_exchange(0, signal, Ordering::Relaxed, Ordering::Relaxed).ok();
+}
+
+/// Has signals that would end this program show in [`stopped_by`] instead, or end it again.
+pub fn hold_stop_signals(hold: bool) {
+    let handler = if hold { note_stop as extern "C" fn(libc::c_int) as libc::sighandler_t } else { libc::SIG_DFL };
+    for signal in [libc::SIGINT, libc::SIGTERM, libc::SIGHUP] {
+        // SAFETY: the handler only sets a number.
+        unsafe { libc::signal(signal, handler) };
+    }
+}
+
+/// The first signal held back, or 0.
+pub fn stopped_by() -> i32 { STOPPED_BY.load(Ordering::Relaxed) }
 
 /// The client that a command runs for, seen from the server.
 pub struct Client {
@@ -204,7 +252,7 @@ impl Read for Listening {
     }
 }
 
-fn pipe_closed(fd: i32) -> bool {
+pub fn pipe_closed(fd: i32) -> bool {
     let mut pfd = libc::pollfd { fd, events: libc::POLLOUT, revents: 0 };
     // SAFETY: single valid pollfd entry.
     unsafe { libc::poll(&mut pfd, 1, 0) > 0 && (pfd.revents & (libc::POLLHUP | libc::POLLERR | libc::POLLNVAL)) != 0 }

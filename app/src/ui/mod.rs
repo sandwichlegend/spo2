@@ -22,16 +22,17 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::sync::mpsc::Sender;
 
-use rune::{Color, ColorScheme, Cx, Pixels, TextEdit, Tx};
+use rune::{ColorScheme, Cx, Pixels, TextEdit, Tx};
 use rune_kit::SortableState;
 
-use crate::config::{Config, Item, Look, Metric, ServerConfig, Theme, default_server_label, valid_server_name};
+use crate::config::{Config, Item, Look, MarkerShow, Metric, Theme};
 use crate::connections::Period;
 use crate::engine::Snapshot;
 use crate::fleet::FleetSnapshot;
 use crate::frame::Frame;
 use crate::mac;
 use crate::monitor::Command;
+use crate::server_list::{ServerEntry, check_name};
 use crate::recorder::Run;
 use crate::strip::{self, Strip};
 use skin::Skin;
@@ -53,6 +54,7 @@ pub enum Page {
 }
 
 impl Page {
+    /// In the order they are listed, and that Classic's icons are stored in.
     pub const ALL: [Page; 12] = [
         Page::Overview, Page::Cpu, Page::Gpu, Page::Memory, Page::Sensors, Page::Network, Page::Disk, Page::Battery,
         Page::Recorder, Page::Servers, Page::MenuBar, Page::General,
@@ -100,30 +102,12 @@ impl Page {
     fn present(self, s: &Snapshot) -> bool { self != Page::Battery || Metric::Battery.present(s) }
 }
 
-/// A strip rendered for the Menu Bar settings page, preserving colored markers when present.
+/// A strip rendered for the settings page, with its size in points.
 struct Preview {
-    strip: Strip,
-    mono: Pixels,
+    pixels: Pixels,
     size: (f32, f32),
-}
-
-impl Preview {
-    fn new(strip: Strip) -> Self {
-        let (w, h) = strip.pixels();
-        let size = strip.points();
-        let mono = Pixels::from_rgba(w, h, strip.rgba([255; 3]));
-        Self { strip, mono, size }
-    }
-
-    fn pixels_for(&self, ink: Color) -> (Pixels, Option<Color>) {
-        if !self.strip.has_color {
-            return (self.mono.clone(), Some(ink));
-        }
-        let [r, g, b, _] = ink.premul_srgb(1.0);
-        let rgb = [(r * 255.0).round() as u8, (g * 255.0).round() as u8, (b * 255.0).round() as u8];
-        let (w, h) = self.strip.pixels();
-        (Pixels::from_rgba(w, h, self.strip.rgba(rgb)), None)
-    }
+    /// Kept when a marker has a color, which a tint would take away.
+    colored: Option<Strip>,
 }
 
 pub struct Ui {
@@ -150,19 +134,21 @@ pub struct Ui {
     order: SortableState,
     /// The menu bar component whose looks are on offer, by position.
     picked: usize,
-    /// Which server newly added menu bar items read from (`None` = this Mac).
+    /// The server that new components read from. `None` is this Mac.
     add_target: Option<String>,
     /// Up to two runs set side by side, by number. Empty means the newest two.
     compared: Vec<u32>,
-    /// Each menu bar component in its look (with marker on group leaders), row previews, and look swatches.
-    bar_previews: Vec<Preview>,
+    /// Each menu bar component in its look, and every look of the picked one.
     items: Vec<Preview>,
     looks: Vec<(Look, Preview)>,
-    /// Draft text for adding a server on the Servers page.
-    pub server_draft: TextEdit,
-    pub server_error: Option<String>,
-    pub label_edits: HashMap<String, TextEdit>,
-    pub linux_history_opt: HashMap<String, bool>,
+    /// The whole menu bar: each component by position, and whether it leads a group behind its marker.
+    bar: Vec<(usize, bool, Preview)>,
+    server_draft: TextEdit,
+    server_error: Option<String>,
+    /// What the user has typed over the labels of servers.
+    label_edits: HashMap<String, TextEdit>,
+    /// The servers where installing `spo2` also turns history on.
+    with_history: HashSet<String>,
     /// How far each of Aqua's scroll bars is down, how far it can go, and how much is in view.
     scrolls: HashMap<&'static str, [f32; 3]>,
     /// The tab in front on Aqua's overview, and whether the window's toolbar is put away.
@@ -172,6 +158,15 @@ pub struct Ui {
     pub connections_period: Period,
     pub open_apps: HashSet<String>,
     pub open_window: fn(Page),
+}
+
+impl Preview {
+    fn new(strip: Strip) -> Self {
+        let (w, h) = strip.pixels();
+        // White, so the theme can tint it.
+        let pixels = Pixels::from_rgba(w, h, strip.rgba([255; 3]));
+        Self { pixels, size: strip.points(), colored: strip.has_color().then_some(strip) }
+    }
 }
 
 impl Theme {
@@ -188,7 +183,7 @@ impl Theme {
 
 impl Ui {
     pub fn new(config: Config, commands: Sender<Command>, open_window: fn(Page)) -> Self {
-        let mut ui = Self {
+        Self {
             frame: None,
             fleet: Arc::default(),
             config,
@@ -208,22 +203,20 @@ impl Ui {
             picked: 0,
             add_target: None,
             compared: Vec::new(),
-            bar_previews: Vec::new(),
             items: Vec::new(),
             looks: Vec::new(),
+            bar: Vec::new(),
             server_draft: TextEdit::new(""),
             server_error: None,
             label_edits: HashMap::new(),
-            linux_history_opt: HashMap::new(),
+            with_history: HashSet::new(),
             scrolls: HashMap::new(),
             tab: Page::Cpu,
             side_hidden: false,
             connections_period: Period::default(),
             open_apps: HashSet::new(),
             open_window,
-        };
-        ui.sync_label_edits();
-        ui
+        }
     }
 
     pub fn receive(&mut self, frame: Arc<Frame>) {
@@ -289,87 +282,62 @@ impl Ui {
 
     pub fn configure(&mut self, config: Config) {
         // A label field nobody has typed in follows its label.
-        self.label_edits.retain(|name, edit| self.config.server(name).is_none_or(|s| edit.text != s.marker.label));
+        self.label_edits.retain(|name, edit| self.config.server(name).is_some_and(|s| edit.text != s.marker.label));
         self.config = config;
-        if let Some(target) = &self.add_target
-            && self.config.server(target).is_none()
-        {
-            self.add_target = None;
-        }
-        self.sync_label_edits();
+        self.forget_servers();
         self.refresh_previews();
     }
 
-    fn sync_label_edits(&mut self) {
-        let names: HashSet<String> = self.config.servers.iter().map(|s| s.name.clone()).collect();
-        self.label_edits.retain(|k, _| names.contains(k));
-        for s in &self.config.servers {
-            self.label_edits.entry(s.name.clone()).or_insert_with(|| TextEdit::new(&s.marker.label));
+    /// Drops what is kept for servers that are gone.
+    fn forget_servers(&mut self) {
+        let stays = |name: &String| self.config.server(name).is_some();
+        self.label_edits.retain(|name, _| stays(name));
+        self.with_history.retain(stays);
+        self.add_target = self.add_target.take().filter(stays);
+    }
+
+    fn add_server(&mut self, name: &str) {
+        self.server_error = if check_name(name).is_err() {
+            Some("Enter an SSH alias or user@address without spaces or a leading '-'.".to_owned())
+        } else {
+            self.config.server(name).map(|_| format!("{name} is already in your servers."))
+        };
+        if self.server_error.is_none() {
+            self.edit(|c| c.servers.push(ServerEntry::new(name)));
+            self.commands.send(Command::TestServer(name.to_owned())).ok();
         }
     }
 
-    pub fn add_server_from_draft(&mut self) {
-        let target = self.server_draft.text.trim().to_owned();
-        if self.add_server(&target) {
+    fn add_drafted_server(&mut self) {
+        let name = self.server_draft.text.trim().to_owned();
+        self.add_server(&name);
+        if self.server_error.is_none() {
             self.server_draft.clear();
         }
     }
 
-    pub fn add_server(&mut self, name: &str) -> bool {
-        let trimmed = name.trim();
-        if !valid_server_name(trimmed) {
-            self.server_error = Some("Enter an SSH alias or user@address without spaces or a leading '-'.".to_owned());
-            return false;
-        }
-        if self.config.server(trimmed).is_some() {
-            self.server_error = Some(format!("{trimmed} is already in your servers."));
-            return false;
-        }
-        self.server_error = None;
-        let entry = ServerConfig::new(trimmed);
-        self.label_edits.insert(entry.name.clone(), TextEdit::new(&entry.marker.label));
-        self.edit(|c| c.servers.push(entry));
-        self.commands.send(Command::TestServer(trimmed.to_owned())).ok();
-        true
-    }
-
-    pub fn remove_server(&mut self, name: &str) {
-        self.label_edits.remove(name);
-        self.linux_history_opt.remove(name);
-        if self.add_target.as_deref() == Some(name) {
-            self.add_target = None;
-        }
+    fn remove_server(&mut self, name: &str) {
         self.edit(|c| {
-            c.remove_server(name);
+            c.servers.retain(|s| s.name != name);
+            c.items.retain(|i| i.server.as_deref() != Some(name));
         });
     }
 
-    pub fn test_server(&self, name: &str) {
-        self.commands.send(Command::TestServer(name.to_owned())).ok();
-    }
-
-    pub fn trust_server(&self, name: &str) {
-        self.commands.send(Command::TrustServer(name.to_owned())).ok();
-    }
-
-    pub fn install_server(&self, name: &str) {
-        let enable_history = self.linux_history_opt.get(name).copied().unwrap_or(false);
-        self.commands.send(Command::InstallServer { name: name.to_owned(), enable_history }).ok();
-    }
-
-    pub fn commit_marker_label(&mut self, name: &str) {
-        let next = self
-            .label_edits
-            .get(name)
-            .map(|e| e.text.trim().to_owned())
-            .filter(|s| !s.is_empty())
-            .unwrap_or_else(|| default_server_label(name));
-        self.label_edits.insert(name.to_owned(), TextEdit::new(&next));
+    fn edit_server(&mut self, name: &str, change: impl FnOnce(&mut ServerEntry)) {
         self.edit(|c| {
-            if let Some(s) = c.server_mut(name) {
-                s.marker.label = next;
+            if let Some(server) = c.server_mut(name) {
+                change(server);
             }
         });
+    }
+
+    fn save_label(&mut self, name: &str) {
+        if let Some(edit) = self.label_edits.remove(name) {
+            self.edit_server(name, |s| {
+                s.marker.label = edit.text.clone();
+                *s = s.clone().repaired();
+            });
+        }
     }
 
     /// Applies macOS's answer after asking to turn notifications on.
@@ -402,7 +370,6 @@ impl Ui {
             self.open_apps.clear();
         }
         if page == Page::Servers {
-            self.sync_label_edits();
             self.commands.send(Command::RefreshSuggestions).ok();
         }
         if self.config.save_history.is_some() {
@@ -464,7 +431,7 @@ impl Ui {
     fn edit(&mut self, change: impl FnOnce(&mut Config)) {
         let before = self.config.clone();
         change(&mut self.config);
-        self.sync_label_edits();
+        self.forget_servers();
         self.refresh_previews();
         self.commands.send(Command::Configure { before, after: self.config.clone() }).ok();
     }
@@ -479,23 +446,20 @@ impl Ui {
     fn refresh_previews(&mut self) {
         let Some(frame) = self.frame.clone().filter(|_| self.page == Page::MenuBar) else { return };
         self.picked = self.picked.min(self.config.items.len().saturating_sub(1));
-        let draw = |item: &Item, look: Look, show_marker: bool| {
-            let preview_item = Item { look, quiet: false, ..item.clone() };
-            Preview::new(strip::render_item_preview(&self.config, &preview_item, &frame, &self.fleet, show_marker))
+        // A preview shows its item even when it is quiet.
+        let draw = |item: &Item, look: Look, marker: MarkerShow| {
+            Preview::new(strip::render_item(&self.config, &Item { look, marker, ..item.clone() }, &frame, &self.fleet))
         };
-        let leaders: HashSet<usize> =
-            strip::group_items(&self.config, self.config.items.iter().enumerate()).iter().map(|g| g[0]).collect();
-        self.bar_previews = self
-            .config
-            .items
-            .iter()
-            .enumerate()
-            .map(|(idx, i)| draw(i, i.look, leaders.contains(&idx)))
-            .collect();
-        self.items = self.config.items.iter().map(|i| draw(i, i.look, false)).collect();
-        let picked = self.config.items.get(self.picked);
-        self.looks = picked.map_or_else(Vec::new, |i| {
-            i.metric.looks().iter().map(|&l| (l, draw(i, l, false))).collect()
-        });
+        let (items, bare) = (&self.config.items, MarkerShow::default());
+        self.bar.clear();
+        for group in strip::group_items(&self.config, items.iter().enumerate()) {
+            for at in group.iter().copied() {
+                let leads = at == group[0];
+                self.bar.push((at, leads, draw(&items[at], items[at].look, if leads { items[at].marker } else { bare })));
+            }
+        }
+        self.items = items.iter().map(|i| draw(i, i.look, bare)).collect();
+        let picked = items.get(self.picked);
+        self.looks = picked.map_or_else(Vec::new, |i| i.metric.looks().iter().map(|&l| (l, draw(i, l, bare))).collect());
     }
 }

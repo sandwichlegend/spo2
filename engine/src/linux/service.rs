@@ -16,7 +16,7 @@ use crate::settings::{LONGEST_HISTORY, Settings, home_dir, remove_if_exists, rep
 
 const UNIT: &str = "spo2.service";
 
-pub const POWER_STEP: &str = r#"  echo 'SUBSYSTEM=="powercap", KERNEL=="intel-rapl:*", ACTION=="add", RUN+="/bin/chown '"$(id -un)"' /sys%p/energy_uj"' | sudo tee /etc/udev/rules.d/70-spo2.rules
+const POWER_STEP: &str = r#"  echo 'SUBSYSTEM=="powercap", KERNEL=="intel-rapl:*", ACTION=="add", RUN+="/bin/chown '"$(id -un)"' /sys%p/energy_uj"' | sudo tee /etc/udev/rules.d/70-spo2.rules
   sudo udevadm control --reload && sudo udevadm trigger --action=add --subsystem-match=powercap"#;
 
 pub fn history_switch(on: bool, rest: &[String]) -> Result<u8, Failure> {
@@ -27,7 +27,7 @@ pub fn history_switch(on: bool, rest: &[String]) -> Result<u8, Failure> {
         if !on || flag != "--keep" {
             return Err(unknown(flag));
         }
-        let hours = args.time_raw(flag)?.0.as_secs_f64() / 3600.0;
+        let hours = args.time(flag)?.as_secs_f64() / 3600.0;
         if hours > f64::from(LONGEST_HISTORY) {
             return Err(Failure::misuse(format!("--keep goes up to {}d", LONGEST_HISTORY / 24)));
         }
