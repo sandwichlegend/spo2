@@ -137,7 +137,6 @@ impl Server {
             unsafe { libc::kill(pid as i32, libc::SIGTERM) };
         }
         (self.epoch, self.waiting, self.retry_at) = (0, None, None);
-        self.update = None;
         self.past.clear();
     }
 
@@ -171,6 +170,7 @@ impl Server {
 
     /// Opens the stream of a server that the menu bar reads, and tests any other.
     fn connect(&mut self, name: &str, starter: &mut Starter) {
+        self.update = None;
         let (home, target) = (starter.home.clone(), name.to_owned());
         if self.watched {
             let ssh = ssh::stream(&home, name, &["--interval", &starter.interval_secs.to_string()]);
@@ -325,7 +325,7 @@ impl Fleet {
         let binary = match binary {
             Ok(binary) => binary,
             Err(why) => {
-                server.state = offline(why);
+                server.note = Some(why);
                 return;
             }
         };
@@ -427,7 +427,7 @@ impl Fleet {
         }
         let greeting = |server: &mut Server, hello: Hello| {
             if hello.is_outdated() {
-                server.note = Some(format!("spo2 {} on {name} is older than this app.", hello.version));
+                server.note.get_or_insert_with(|| format!("spo2 {} on {name} is older than this app.", hello.version));
                 server.update = Some(hello.system);
             }
             server.power_step = hello.power_step;
@@ -453,12 +453,13 @@ impl Fleet {
                     None => server.state = offline("No reading received"),
                 }
             }
-            News::Installed(Ok((said, power_step))) => {
-                server.note = Some(said);
-                server.power_step = power_step.or(server.power_step.take());
+            News::Installed(Err(why)) if server.update.is_none() => server.state = offline(why),
+            News::Installed(result) => {
+                let (note, step) = result.unwrap_or_else(|why| (format!("Update failed: {why}"), None));
+                server.note = Some(note);
+                server.power_step = step.or(server.power_step.take());
                 server.connect(&name, &mut self.starter);
             }
-            News::Installed(Err(why)) => server.state = offline(why),
         }
     }
 
@@ -567,10 +568,19 @@ mod tests {
     #[test]
     fn a_compatible_old_server_still_offers_an_update() {
         let (mut fleet, _) = one_server(false);
-        let hello = serde_json::from_str(r#"{"protocol":1,"version":"0.0.1"}"#).unwrap();
-        answer(&mut fleet, News::Tested(hello, Some(Box::default())));
+        let reading = || {
+            let hello = serde_json::from_str(r#"{"protocol":1,"version":"0.0.1"}"#).unwrap();
+            News::Tested(hello, Some(Box::default()))
+        };
+        answer(&mut fleet, reading());
         let live = fleet.servers[BOX].snapshot();
         assert!(live.state.install_target(live.update.as_ref()).is_some());
+
+        answer(&mut fleet, News::Installed(Err("permission denied".into())));
+        assert_eq!(state(&fleet), &ServerState::Connecting);
+        answer(&mut fleet, reading());
+        assert!(is_live(&fleet));
+        assert_eq!(fleet.servers[BOX].note.as_deref(), Some("Update failed: permission denied"));
     }
 
     #[test]
