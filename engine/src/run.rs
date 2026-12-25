@@ -87,6 +87,7 @@ impl Cost {
     }
 }
 
+#[derive(Default)]
 struct Options<'a> {
     on: Option<&'a str>,
     dir: Option<&'a str>,
@@ -101,17 +102,7 @@ struct Options<'a> {
 
 impl<'a> Options<'a> {
     fn read(list: &'a [String]) -> Result<Self, Failure> {
-        let mut options = Self {
-            on: None,
-            dir: None,
-            runs: 1,
-            warmup: 0,
-            timeout: None,
-            report: None,
-            report_tag: None,
-            stop_on_disconnect: false,
-            command: &[],
-        };
+        let mut options = Self { runs: 1, ..Self::default() };
         let mut args = Args::new(list);
         while let Some(flag) = args.next() {
             match flag {
@@ -326,16 +317,7 @@ fn spawn(command: &[String], dir: Option<&str>, client: Option<&Client>) -> Resu
     }
     if let Some(client) = client {
         let input = client.input().map_err(|e| Failure { code: 125, words: format!("can't pass on the input: {e}") })?;
-        cmd.stdin(input);
-        // SAFETY: `setpgid(0, 0)` is async-signal-safe and isolates the child's process group for tree cleanup.
-        unsafe {
-            cmd.pre_exec(|| {
-                if libc::setpgid(0, 0) < 0 {
-                    return Err(io::Error::last_os_error());
-                }
-                Ok(())
-            });
-        }
+        cmd.stdin(input).process_group(0);
     }
     let child = cmd.spawn().map_err(|e| {
         let code = match e.kind() {
@@ -358,6 +340,7 @@ fn measure(options: &Options, client: Option<&Client>, sampler: &mut Sampler) ->
     let began = Instant::now();
     let pid = spawn(options.command, options.dir, client)?;
     let mut watch = Watch::new(pid);
+    let group = client.map(|_| pid);
 
     let mut tree = Tree::new(pid);
     let (mut samples, mut sampled, mut timed_out, mut stopped, mut killed) = (0, began, None::<Instant>, None::<Instant>, false);
@@ -374,24 +357,19 @@ fn measure(options: &Options, client: Option<&Client>, sampler: &mut Sampler) ->
             mac.add(&sampler.sample(false), secs);
             sampled = Instant::now();
         }
-        if client.is_some_and(|c| c.gone() || watch.signalled()) {
-            let since = *stopped.get_or_insert_with(|| {
-                end_tree(pid, &tree, libc::SIGTERM, true);
-                Instant::now()
-            });
-            if !killed && since.elapsed() > Duration::from_secs(2) {
-                killed = true;
-                end_tree(pid, &tree, libc::SIGKILL, true);
+        let gone = client.is_some_and(|c| c.gone() || watch.signalled());
+        let late = options.timeout.is_some_and(|most| began.elapsed() > most);
+        for (due, since, grace) in [(gone, &mut stopped, 2), (late, &mut timed_out, 5)] {
+            if !due {
+                continue;
             }
-        }
-        if options.timeout.is_some_and(|most| began.elapsed() > most) {
-            let since = *timed_out.get_or_insert_with(|| {
-                end_tree(pid, &tree, libc::SIGTERM, client.is_some());
+            let since = *since.get_or_insert_with(|| {
+                end(&tree, group, libc::SIGTERM);
                 Instant::now()
             });
-            if !killed && since.elapsed() > Duration::from_secs(5) {
+            if !killed && since.elapsed() > Duration::from_secs(grace) {
                 killed = true;
-                end_tree(pid, &tree, libc::SIGKILL, client.is_some());
+                end(&tree, group, libc::SIGKILL);
             }
         }
     }
@@ -399,10 +377,10 @@ fn measure(options: &Options, client: Option<&Client>, sampler: &mut Sampler) ->
     tree.finish_root();
     if client.is_some_and(|c| stopped.is_some() || c.gone() || watch.signalled()) {
         tree.update(&machine::processes());
-        end_tree(pid, &tree, libc::SIGTERM, true);
+        end(&tree, group, libc::SIGTERM);
         thread::sleep(Duration::from_millis(100));
         tree.update(&machine::processes());
-        end_tree(pid, &tree, libc::SIGKILL, true);
+        end(&tree, group, libc::SIGKILL);
     }
     let after = machine::processes();
     // Too short a stretch says nothing about a rate.
@@ -452,10 +430,10 @@ fn measure(options: &Options, client: Option<&Client>, sampler: &mut Sampler) ->
     })
 }
 
-fn end_tree(root: i32, tree: &Tree, signal: i32, own_group: bool) {
-    if own_group {
-        // SAFETY: `root` started in its own process group (`setpgid(0, 0)`).
-        unsafe { libc::kill(-root, signal) };
+fn end(tree: &Tree, group: Option<i32>, signal: i32) {
+    if let Some(group) = group {
+        // SAFETY: a group of its own that the command started in.
+        unsafe { libc::kill(-group, signal) };
     }
     for p in tree.alive() {
         // SAFETY: at worst the process is already gone.

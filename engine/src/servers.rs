@@ -389,92 +389,66 @@ mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     use super::*;
-    use crate::settings::config_path;
+    use crate::settings::{Settings, save_history_settings};
 
     struct TempHome(PathBuf);
 
     impl TempHome {
-        fn new() -> Self {
+        /// With `config` in its `config.json`.
+        fn new(config: &str) -> Self {
             static NEXT: AtomicUsize = AtomicUsize::new(0);
-            let dir = std::env::temp_dir().join(format!(
-                "spo2-servers-{}-{}",
-                std::process::id(),
-                NEXT.fetch_add(1, Ordering::Relaxed)
-            ));
-            fs::create_dir_all(&dir).unwrap();
-            Self(dir)
+            let id = NEXT.fetch_add(1, Ordering::Relaxed);
+            let home = Self(std::env::temp_dir().join(format!("spo2-servers-{}-{id}", std::process::id())));
+            let path = config_path(&home.0);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, config).unwrap();
+            home
         }
+
+        fn text(&self) -> String { fs::read_to_string(config_path(&self.0)).unwrap() }
+
+        fn json(&self) -> Value { serde_json::from_str(&self.text()).unwrap() }
     }
 
     impl Drop for TempHome {
-        fn drop(&mut self) {
-            fs::remove_dir_all(&self.0).ok();
-        }
+        fn drop(&mut self) { fs::remove_dir_all(&self.0).ok(); }
     }
 
     #[test]
     fn config_roundtrip_preserves_app_settings_and_prunes_removed_items() {
-        let home = TempHome::new();
-        let cfg = config_path(&home.0);
-        fs::create_dir_all(cfg.parent().unwrap()).unwrap();
-        fs::write(
-            &cfg,
-            r#"{
-  "theme": "bondi",
-  "interval_secs": 5,
-  "items": [
-    {"metric": "cpu", "look": "value"},
-    {"metric": "cpu", "look": "value", "server": "prod"},
-    {"metric": "memory", "look": "stacked", "server": "lab"}
-  ]
-}
-"#,
-        )
-        .unwrap();
+        let item = |server| json!({"metric": "cpu", "look": "value", "server": server});
+        let own = json!({"metric": "cpu", "look": "value"});
+        let config = json!({"theme": "bondi", "interval_secs": 5, "items": [own, item("prod"), item("lab")]});
+        let home = TempHome::new(&config.to_string());
 
         let mut prod = ServerEntry::new("prod");
         prod.marker.color = Some(MarkerColor::Orange);
+        let lab = ServerEntry::new("lab");
         assert!(!save_server(&home.0, prod.clone()).unwrap());
-        assert!(!save_server(&home.0, ServerEntry::new("lab")).unwrap());
+        assert!(!save_server(&home.0, lab.clone()).unwrap());
         assert!(save_server(&home.0, prod.clone()).unwrap());
-
-        let loaded = load_list(&home.0);
-        assert_eq!(loaded.len(), 2);
-        assert_eq!(loaded[0], prod);
+        assert_eq!(load_list(&home.0), [prod, lab.clone()]);
 
         assert!(remove_server(&home.0, "prod").unwrap());
         assert!(!remove_server(&home.0, "prod").unwrap());
-
-        let raw: Value = serde_json::from_str(&fs::read_to_string(&cfg).unwrap()).unwrap();
-        assert_eq!(raw["theme"], "bondi");
-        assert_eq!(raw["interval_secs"], 5);
-        assert_eq!(raw["servers"].as_array().unwrap().len(), 1);
-        assert_eq!(raw["items"].as_array().unwrap().len(), 2);
-        assert!(raw["items"].as_array().unwrap().iter().all(|i| i.get("server").and_then(Value::as_str) != Some("prod")));
+        let left = json!({"theme": "bondi", "interval_secs": 5, "items": [own, item("lab")], "servers": [lab]});
+        assert_eq!(home.json(), left);
     }
 
     #[test]
     fn servers_from_a_newer_version_survive_adding_and_removing_others() {
-        let home = TempHome::new();
-        let cfg = config_path(&home.0);
-        fs::create_dir_all(cfg.parent().unwrap()).unwrap();
         let newer = json!({"name": "lab", "marker": {"label": "lab", "icon": "gamepad", "color": "beige"}, "new": 1});
-        fs::write(&cfg, json!({"servers": [newer]}).to_string()).unwrap();
-
+        let home = TempHome::new(&json!({"servers": [newer]}).to_string());
         assert_eq!(load_list(&home.0), [ServerEntry::new("lab")]);
         assert!(!save_server(&home.0, ServerEntry::new("prod")).unwrap());
         assert!(remove_server(&home.0, "prod").unwrap());
-        let raw: Value = serde_json::from_str(&fs::read_to_string(&cfg).unwrap()).unwrap();
-        assert_eq!(raw["servers"], json!([newer]));
+        assert_eq!(home.json()["servers"], json!([newer]));
     }
 
     #[test]
     fn switching_history_keeps_saved_servers() {
-        use crate::settings::{Settings, save_history_settings};
-
-        let home = TempHome::new();
         let server = ServerEntry::new("build");
-        save_server(&home.0, server.clone()).unwrap();
+        let home = TempHome::new(&json!({"servers": [server]}).to_string());
         for save_history in [true, false] {
             let settings = Settings { interval_secs: 2, save_history, history_hours: 72 };
             save_history_settings(&home.0, save_history, save_history.then_some(72)).unwrap();
@@ -484,25 +458,17 @@ mod tests {
     }
 
     #[test]
-    fn switching_history_refuses_invalid_settings() {
-        let home = TempHome::new();
-        let path = config_path(&home.0);
-        fs::create_dir_all(path.parent().unwrap()).unwrap();
-        let invalid = r#"{"history_hours":"forever","save_history":true}"#;
-        fs::write(&path, invalid).unwrap();
-        assert!(crate::settings::save_history_settings(&home.0, false, None).is_err());
-        assert_eq!(fs::read_to_string(path).unwrap(), invalid);
-    }
-
-    #[test]
     fn a_config_that_cant_be_read_is_left_alone() {
-        let home = TempHome::new();
-        let cfg = config_path(&home.0);
-        fs::create_dir_all(cfg.parent().unwrap()).unwrap();
-        for text in [r#"{"theme": "bondi", oops}"#, r#"{"servers": {"name": "prod"}}"#] {
-            fs::write(&cfg, text).unwrap();
-            assert!(save_server(&home.0, ServerEntry::new("lab")).is_err());
-            assert_eq!(fs::read_to_string(&cfg).unwrap(), text);
+        let add = |home: &Path| save_server(home, ServerEntry::new("lab")).is_err();
+        let switch = |home: &Path| save_history_settings(home, false, None).is_err();
+        for (text, refuses) in [
+            (r#"{"theme": "bondi", oops}"#, add as fn(&Path) -> bool),
+            (r#"{"servers": {"name": "prod"}}"#, add),
+            (r#"{"history_hours":"forever","save_history":true}"#, switch),
+        ] {
+            let home = TempHome::new(text);
+            assert!(refuses(&home.0), "{text}");
+            assert_eq!(home.text(), text);
         }
     }
 }
