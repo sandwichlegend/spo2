@@ -40,8 +40,9 @@ pub fn graph(ui: &Ui, skin: &Skin, key: &'static str, series: &'static [Series],
             ui.pointed = Some(series);
             ui.rewind(Some(points_back(at.x, at.w, HISTORY)));
         })
-        .on_hover_change(|ui: &mut Ui, inside, _: &mut Tx| {
-            if !inside {
+        .on_hover_change(move |ui: &mut Ui, inside, _: &mut Tx| {
+            // The graph the pointer went to hears of it first.
+            if !inside && ui.pointed == Some(series) {
                 ui.rewind(None);
             }
         })

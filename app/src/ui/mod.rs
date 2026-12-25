@@ -257,6 +257,10 @@ impl Ui {
     }
 
     pub fn configure(&mut self, config: Config) {
+        // Not every theme can open the same readings.
+        if config.theme != self.config.theme {
+            self.opened = None;
+        }
         self.config = config;
         self.refresh_previews();
     }

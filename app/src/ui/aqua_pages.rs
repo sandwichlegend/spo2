@@ -437,7 +437,7 @@ const LABELS: f32 = 190.0;
 fn check(skin: &Skin, key: &'static str, name: &str, on: bool, act: impl Fn(&mut Ui, &mut Tx) + 'static) -> El {
     let words = text(name.to_owned()).key("words").font(skin.font(13.0, 400.0)).color(Color::BLACK).a11y_hidden();
     // The words are part of it, so holding them holds the box.
-    toggle(skin, key, name, on, act).radius(0.0).center_y().gap(7.0).child(words)
+    toggle(skin, key, name, on, act).self_start().radius(0.0).center_y().gap(7.0).child(words)
 }
 
 pub fn general(ui: &Ui, skin: &Skin) -> El {

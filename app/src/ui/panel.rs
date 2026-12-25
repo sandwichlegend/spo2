@@ -298,6 +298,7 @@ pub fn unfold(ui: &Ui, skin: &Skin, page: Page, line: El, s: &Snapshot) -> El {
 /// The list of busiest processes gives way to the one in the open reading.
 pub fn gives_way(ui: &Ui, s: &Snapshot, list: El) -> El {
     let shut = ui.opened.is_some_and(|page| !users(page, s).0.is_empty());
+    let list = if shut { list.inert().a11y_hidden() } else { list };
     col().key("busiest-fold").w_full().animated_height_auto(!shut, FOLD).child(list)
 }
 
@@ -315,10 +316,10 @@ fn inside(ui: &Ui, skin: &Skin, page: Page, s: &Snapshot) -> El {
         Page::Battery => vec![plain("Health", percent(s.battery_health)), plain("Cycles", s.battery_cycles.to_string())],
         _ => Vec::new(),
     };
-    let facts = facts.into_iter().map(|(name, value, swatch)| {
+    let facts = facts.into_iter().enumerate().map(|(i, (name, value, swatch))| {
         let said = |key: &'static str, words: String, ink: Color| text(words).key(key).font(skin.small()).color(ink);
         row()
-            .key(name)
+            .key(format!("fact{i}"))
             .grow(1.0)
             .flex_basis(120.0)
             .h(16.0)
