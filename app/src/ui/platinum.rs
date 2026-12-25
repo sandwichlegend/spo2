@@ -1,6 +1,6 @@
 //! What Mac OS 8 drew: bevels, group boxes, wells, cylinders, and the window frame itself.
 
-use rune::{Color, El, ResizeEdge, Shape, ShapeGradient, Tx, col, el, row, text};
+use rune::{Anim, Color, Curve, Easing, El, ResizeEdge, Shape, ShapeGradient, Tx, col, el, row, text};
 
 use super::Ui;
 use super::skin::{Skin, hex};
@@ -95,23 +95,61 @@ pub fn column(shape: Shape, [w, h]: [f32; 2], share: f32, color: Color) -> Shape
         .rect([2.0, y, wide, 1.0], dark)
 }
 
-/// The lit edges of a button, inside its black outline.
-pub fn button_edges(shape: Shape, [w, h]: [f32; 2]) -> Shape {
-    let (lit, shaded) = (Color::WHITE, hex(0xaaaaaa));
-    shape
-        .rect([2.0, 1.0, w - 4.0, 1.0], lit)
-        .rect([1.0, 2.0, 1.0, h - 4.0], lit)
-        .rect([2.0, h - 2.0, w - 4.0, 1.0], shaded)
-        .rect([w - 2.0, 2.0, 1.0, h - 4.0], shaded)
+/// The old systems changed what was pressed at once, with no fade either way.
+pub fn at_once(el: El) -> El { el.press_motion(Anim::INSTANT, Anim::INSTANT) }
+
+/// Fills part of a press group with `rest`, and with `held` while the group is held.
+pub fn turns(el: El, rest: Color, held: Color) -> El { at_once(el.a11y_hidden().fill(rest).group_press().press_fill(held)) }
+
+/// Makes `el` go darker while it is held, for one drawn as a shape, which `press` has no effect on.
+pub fn dent(el: El, corners: [f32; 4], by: f32) -> El { el.press_group().child(shade(corners, by)) }
+
+/// The dark over what is held, in a press group.
+pub fn shade(corners: [f32; 4], by: f32) -> El {
+    turns(el().key("shade").absolute(0.0, 0.0).w_full().h_full().corners(corners), Color::TRANSPARENT, Color::BLACK.alpha(by))
+}
+
+/// The face of a button or a checkbox, inside its black outline: boxes on boxes, by their greys at
+/// rest and while held. These are from Mac OS 8.1's own.
+pub fn face(round: f32, rest: &[u32], held: &[u32]) -> El {
+    let boxes = rest.iter().zip(held).enumerate().map(|(i, (&rest, &held))| {
+        // Each is a dot further in than the last, by turns at the right and bottom and then the left and top.
+        let (near, far) = ((i / 2) as f32, i.div_ceil(2) as f32);
+        turns(el().key(format!("box{i}")).pin(Some(near), Some(near), Some(far), Some(far)), hex(rest), hex(held))
+    });
+    el().key("face").pin(Some(1.0), Some(1.0), Some(1.0), Some(1.0)).clip_rounded(round).children(boxes)
+}
+
+/// The mark in a checkbox, and its shadow, as runs of dots from Mac OS 8.1's own.
+pub fn tick() -> El {
+    const TICK: [[f32; 3]; 10] = [[11.0, 1.0, 2.0], [10.0, 2.0, 1.0], [9.0, 3.0, 2.0], [8.0, 4.0, 2.0], [2.0, 5.0, 2.0], [7.0, 5.0, 2.0], [3.0, 6.0, 2.0], [6.0, 6.0, 2.0], [4.0, 7.0, 3.0], [5.0, 8.0, 1.0]];
+    const SHADOW: [[f32; 3]; 6] = [[10.0, 4.0, 1.0], [9.0, 5.0, 2.0], [8.0, 6.0, 1.0], [7.0, 7.0, 1.0], [6.0, 8.0, 1.0], [5.0, 9.0, 1.0]];
+    let dots = |shape, runs: &[[f32; 3]], ink| runs.iter().fold(shape, |shape: Shape, &[x, y, wide]| shape.rect([x, y, wide, 1.0], ink));
+    el().key("tick").absolute(0.0, 0.0).size(13.0, 12.0).inert().a11y_hidden().shape(dots(dots(Shape::new(), &TICK, Color::BLACK), &SHADOW, Color::BLACK.alpha(0.35)))
+}
+
+/// The sign for something that opens in place, in a press group. It is blue while held, and turns
+/// in the twelfth of a second that Mac OS 8.1 took.
+pub fn triangle(open: bool) -> El {
+    let wide = |y: u8| f32::from(y.min(8 - y) + 1);
+    let outline = (0..9).fold(Shape::new(), |shape, y| shape.rect([2.0, f32::from(y), wide(y), 1.0], Color::BLACK));
+    let inside = (2..7).map(|y| turns(el().key(format!("line{y}")).absolute(3.0, f32::from(y)).size(wide(y) - 2.0, 1.0), hex(0xccccff), hex(0x5454b3)));
+    el().key("triangle")
+        .size(9.0, 9.0)
+        .a11y_hidden()
+        .rotate(if open { std::f32::consts::FRAC_PI_2 } else { 0.0 })
+        .rotate_motion(Curve::Tween { duration: 0.083, easing: Easing::Linear })
+        .shape(outline)
+        .children(inside)
 }
 
 /// The second outline of the button that Return would press.
 pub fn default_ring(shape: Shape, [w, h]: [f32; 2]) -> Shape {
     shape
-        .rounded_rect([-4.0, -4.0, w + 8.0, h + 8.0], 7.0, Color::BLACK)
-        .rounded_rect([-3.0, -3.0, w + 6.0, h + 6.0], 6.0, hex(0x888888))
-        .rounded_rect([-3.0, -3.0, w + 5.0, h + 5.0], 5.5, hex(0xdddddd))
-        .rounded_rect([-2.0, -2.0, w + 4.0, h + 4.0], 5.0, hex(0xaaaaaa))
+        .rounded_rect([-3.0, -3.0, w + 6.0, h + 6.0], 6.0, Color::BLACK)
+        .rounded_rect([-2.0, -2.0, w + 4.0, h + 4.0], 5.0, hex(0x969696))
+        .rounded_rect([-2.0, -2.0, w + 3.0, h + 3.0], 5.0, hex(0xe7e7e7))
+        .rounded_rect([-1.0, -1.0, w + 2.0, h + 2.0], 4.0, hex(0xc0c0c0))
 }
 
 /// The ridges of a title bar in use.
@@ -148,7 +186,7 @@ fn gadget(kind: Gadget, side: f32, act: impl Fn(&mut Ui, &mut Tx) + 'static) -> 
         Gadget::Zoom => face.rect([2.0, 7.0, 6.0, 1.0], ink).rect([7.0, 2.0, 1.0, 6.0], ink),
         Gadget::Collapse => face.rect([2.0, 5.0, side - 3.0, 1.0], ink).rect([2.0, 8.0, side - 3.0, 1.0], ink),
     };
-    el().key(key).role("button").label(label).size(side, side).shape(face).press(Color::BLACK.alpha(0.35)).on_press(act)
+    dent(el().key(key), [0.0; 4], 0.27).role("button").label(label).size(side, side).shape(face).on_press(act)
 }
 
 /// A window's outline and body, all but what is in it.
