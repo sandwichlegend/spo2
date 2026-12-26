@@ -1,6 +1,6 @@
 [package]
 name = "spo2"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 license = "MIT"
 description = "A menu bar and desktop system monitor for Apple Silicon Macs"
