@@ -198,9 +198,10 @@ priv fn read_requests(mut heard: std.bytes.Bytes) -> Option<Vec<ClientCmd>> need
     let data: Vec<u8> = Vec.zeroed_u8(4096)
     let got = read_some(0, mut data)
     if got == 0 || heard.len() + got > MAX_CLIENT_READ_BUF { return .None }
+    let seen = heard.len()
     heard.push_bytes(data.view_range(0, got))
     let asked: Vec<ClientCmd> = []
-    for line in take_lines(mut heard) {
+    for line in take_lines(mut heard, seen) {
         if remote_request(line) is .Some(cmd) { asked.push(cmd) }
     }
     .Some(asked)
@@ -280,8 +281,9 @@ priv fn relay_server(server: i32, mut relay: Relay, once: bool, watching: bool, 
             for cmd in asked { to_server.push_str("${std.json.encode(cmd)}\n") }
         }
         if batch.items[1].revents != 0 {
+            let seen = from_server.len()
             ending = !send_some(server, mut to_server) || !fill(server, mut from_server, MAX_CLIENT_WRITE_BUF)
-            for line in take_lines(mut from_server) {
+            for line in take_lines(mut from_server, seen) {
                 let .Some((kind, said)) = relay.translate(line) else { continue }
                 to_client.push_str(said)
                 if once && kind == "sample" {

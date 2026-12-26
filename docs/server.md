@@ -74,7 +74,7 @@ The names in `temps` on macOS, each from the SMC keys that begin with the letter
 
 A process's network rates on macOS come from the counts described under [Connections](#connections). They leave out the loopback, and include connections that opened and closed between two samples. A process that moved nothing has rates of 0.
 
-A client that stops reading is dropped once 64 MB wait for it. It never holds up a sample. The server stops handling messages from a client once it is gone, and answers at most one `connections` request per client per sample (the latest one, and none while an earlier answer is still unsent).
+A client that stops reading is dropped once 64 MB wait for it. It never holds up a sample. It answers a client's `connections` requests at most once a second: the latest one, and none while an earlier answer is still unsent.
 
 ## Connections
 
