@@ -43,6 +43,9 @@ pub struct Task {
     /// Percent of one core.
     #[serde(default = "nan", deserialize_with = "or_nan")]
     pub cpu: f32,
+    /// Percent of the time that the GPU spent on it.
+    #[serde(default = "nan", deserialize_with = "or_nan")]
+    pub gpu: f32,
     #[serde(default)]
     pub memory: u64,
     #[serde(default = "nan", deserialize_with = "or_nan")]
@@ -131,6 +134,8 @@ pub struct Snapshot {
     #[serde(deserialize_with = "or_default")]
     pub(crate) top_memory: Vec<Task>,
     #[serde(deserialize_with = "or_default")]
+    pub(crate) top_gpu: Vec<Task>,
+    #[serde(deserialize_with = "or_default")]
     pub(crate) top_disk: Vec<Task>,
     #[serde(deserialize_with = "or_default")]
     pub(crate) top_network: Vec<Task>,
@@ -183,6 +188,7 @@ impl Default for Snapshot {
             task_memory: 0,
             top_cpu: Vec::new(),
             top_memory: Vec::new(),
+            top_gpu: Vec::new(),
             top_disk: Vec::new(),
             top_network: Vec::new(),
         }
@@ -212,6 +218,7 @@ impl Snapshot {
     pub fn interfaces(&self) -> &[Interface] { &self.interfaces }
     pub fn top_cpu(&self) -> &[Task] { &self.top_cpu }
     pub fn top_memory(&self) -> &[Task] { &self.top_memory }
+    pub fn top_gpu(&self) -> &[Task] { &self.top_gpu }
     pub fn top_disk(&self) -> &[Task] { &self.top_disk }
     pub fn top_network(&self) -> &[Task] { &self.top_network }
 
@@ -283,13 +290,14 @@ mod tests {
         .unwrap();
         assert!(older.temps.is_empty());
         assert!(older.interfaces().is_empty());
+        assert!(older.top_gpu().is_empty());
         assert!(older.top_disk().is_empty());
         assert!(older.top_network().is_empty());
         assert_eq!(older.task_memory, 0);
         assert!(older.memory_pressure_percent.is_nan());
         assert_eq!(older.temperatures(), vec![("CPU", 51.0), ("GPU", 46.0)]);
         let t = &older.top_cpu()[0];
-        assert!(t.disk_read.is_nan() && t.disk_write.is_nan() && t.net_down.is_nan() && t.net_up.is_nan());
+        assert!(t.gpu.is_nan() && t.disk_read.is_nan() && t.disk_write.is_nan() && t.net_down.is_nan() && t.net_up.is_nan());
 
         let newer: Snapshot = serde_json::from_str(
             r#"{

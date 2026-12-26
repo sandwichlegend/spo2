@@ -65,6 +65,7 @@ fn during_build(calm: &Snapshot, at: usize) -> Snapshot {
         list.iter_mut().filter(|task| task.name() == "clang").for_each(|task| task.cpu = clang);
     }
     s.top_cpu.sort_by(|a, b| b.cpu.total_cmp(&a.cpu));
+    s.top_gpu.iter_mut().for_each(|task| task.gpu *= s.gpu_usage / calm.gpu_usage);
     s
 }
 
@@ -328,11 +329,15 @@ fn at(base: &Snapshot, t: f32) -> Snapshot {
         let pid = name.bytes().fold(7, |sum, b| (sum * 31 + i32::from(b)) % 1900);
         let (disk_read, disk_write) = pair_of(&disk, name);
         let (net_down, net_up) = pair_of(&network, name);
-        Task { pid, cpu: of(&cpu, name), memory: gb(of(&memory, name)), disk_read, disk_write, net_down, net_up, name: name.into() }
+        Task { pid, cpu: of(&cpu, name), gpu: f32::NAN, memory: gb(of(&memory, name)), disk_read, disk_write, net_down, net_up, name: name.into() }
     };
     s.top_cpu = cpu.into_iter().map(|(name, _)| task(name)).collect();
     s.top_memory = memory.into_iter().map(|(name, _)| task(name)).collect();
     s.task_memory = s.top_memory.iter().map(|t| t.memory).sum::<u64>() + gb(3.4);
+    let gpu = [("WindowServer", 0.46), ("Safari", 0.21), ("Xcode", 0.12), ("Photos", 0.08), ("Music", 0.05), ("Terminal", 0.03), ("Finder", 0.01)];
+    s.top_gpu = gpu.into_iter().map(|(name, part)| Task { gpu: s.gpu_usage * part, ..task(name) }).collect();
+    // It belongs to another user, so only the GPU driver tells of it.
+    (s.top_gpu[0].cpu, s.top_gpu[0].memory) = (f32::NAN, 0);
     s.top_disk = disk.into_iter().map(|(name, _, _)| task(name)).collect();
     s.top_network = network.into_iter().map(|(name, _, _)| task(name)).collect();
     s
@@ -392,6 +397,7 @@ fn demo_prod() -> ServerSnapshot {
             .map(|(j, &(name, cpu, mem))| Task {
                 pid: 400 + j as i32 * 17,
                 cpu: (cpu * scale).max(0.1),
+                gpu: f32::NAN,
                 memory: mem,
                 disk_read: if j == 0 { 6_200_000.0 } else { 400_000.0 },
                 disk_write: if j == 0 { 22_000_000.0 } else { 1_500_000.0 },
@@ -479,6 +485,7 @@ fn demo_mini() -> ServerSnapshot {
             .map(|(j, &(name, cpu, mem))| Task {
                 pid: 500 + j as i32 * 13,
                 cpu,
+                gpu: f32::NAN,
                 memory: mem,
                 disk_read: f32::NAN,
                 disk_write: f32::NAN,
@@ -651,7 +658,7 @@ pub fn apply_memory_pressure(ui: &mut crate::ui::Ui, pressure: u32) {
         .into_iter()
         .map(|(name, mem, cpu)| {
             let pid = name.bytes().fold(7, |sum, b| (sum * 31 + i32::from(b)) % 1900);
-            Task { pid, cpu, memory: gb(mem), disk_read: 0.0, disk_write: 0.0, net_down: 0.0, net_up: 0.0, name: name.into() }
+            Task { pid, cpu, gpu: f32::NAN, memory: gb(mem), disk_read: 0.0, disk_write: 0.0, net_down: 0.0, net_up: 0.0, name: name.into() }
         })
         .collect();
     let task_memory = tasks.iter().map(|t| t.memory).sum::<u64>() + gb(25.5);
