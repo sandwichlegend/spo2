@@ -198,7 +198,18 @@ test "missing sensors, fans, GPU and battery read as missing, never zero" {
     assert std.f32.is_nan(out.system_watts) && out.fan_count == 0
     assert std.f32.is_nan(out.gpu_usage) && std.f32.is_nan(out.cpu_watts)
     assert std.f32.is_nan(out.cores[0].mhz) && std.f32.is_nan(out.gpu_mhz)
+    assert std.f32.is_nan(out.memory_pressure_percent)
     assert out.battery_present == 0
+}
+
+test "mac memory_pressure_percent is 100 minus memorystatus_level clamped to 0..100" {
+    let st: State = new_state()
+    let mid = sample_with(mut st, two_cores(), Raw { now_ns: seconds(1), pressure: 2, memorystatus_level: .Some(46) })
+    assert mid.memory_pressure == 2 && mid.memory_pressure_percent == 54.0
+    let low = sample_with(mut st, two_cores(), Raw { now_ns: seconds(2), pressure: 1, memorystatus_level: .Some(120) })
+    assert low.memory_pressure_percent == 0.0
+    let high = sample_with(mut st, two_cores(), Raw { now_ns: seconds(3), pressure: 4, memorystatus_level: .Some(-5) })
+    assert high.memory_pressure_percent == 100.0
 }
 
 test "unpowered sensors are left out of the temperature" {

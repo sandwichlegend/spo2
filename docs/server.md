@@ -43,7 +43,7 @@ The server sends `hello`, `minutes` and `record` when a client connects, then th
 | Message | Fields |
 | --- | --- |
 | `hello` | `protocol` (1), `exe` (its own path, links resolved), `built` (that file's modification time when the server started, seconds since 1970) |
-| `minutes` | `minutes`: every saved minute, oldest first, each as in `history.jsonl`. Sent again when `reload` changes them. |
+| `minutes` | `minutes`: every saved minute, oldest first, each as in `history.jsonl`. Sent again when `reload` changes them. Each minute holds `at`, `cpu`, `cpu_peak`, `gpu`, `memory`, `pressure` (time-weighted mean of `memory_pressure_percent`), `pressure_level` (worst `memory_pressure` level in the minute, or `null` when unknown throughout), `temperature`, `watts`, `net_down`, `net_up`, `disk_read`, `disk_write`, `busiest` and optional `apps`. |
 | `minute` | `minute`: the one that just ended. The client drops what is older than `history_hours`. |
 | `connections` | `since`, as asked; `connections`: the rows described under [Connections](#connections). Sent only when asked for. |
 | `record` | `incidents`, `runs` as in `events.json`, newest first, each incident with `ongoing`; `run`: the one under way, or null. Sent when any of it changed. |
@@ -55,6 +55,7 @@ A `sample` has the fields of `Snapshot` in `engine/types.blood`, by the same nam
 - `fans` is a list of rpm, and replaces `fan_count` and `fan_rpm`.
 - `temps` is a list of `{"name":"P cores","celsius":44.2}`, one for each kind of temperature the computer reports, in the order below. A kind with several sensors gives their mean, as `cpu_temp` does. A kind with no working sensor is left out.
 - `interfaces` is a list of `{"name":"en0","addresses":["192.168.1.5"],"down":1200.0,"up":80.0}`, sorted by name: every interface that is up and has an address that isn't link-local, but not the loopback. `addresses` leaves out the link-local ones, and IPv4 comes first. `down` and `up` are bytes per second, and `null` in the first sample.
+- `memory_pressure_percent` is a 0–100 percentage of memory pressure, or `null` when unknown: on macOS, `100` minus `kern.memorystatus_level` (the kernel's percentage of memory available without compressing), clamped to `0`–`100`; on Linux, `avg10` from the `some` line of `/proc/pressure/memory` (percentage of the last ten seconds where at least one task waited on memory).
 - `task_memory` is the sum of `memory` in bytes over every process the sampler read before cutting to twelve, or 0 when unknown.
 - `top_cpu`, `top_memory`, `top_disk` and `top_network` are lists of `{"pid","cpu","memory","disk_read","disk_write","net_down","net_up","name"}`, twelve at most. The four rates are bytes per second, and `null` for a process first seen in this sample or one the system doesn't count. `top_disk` ranks by `disk_read` plus `disk_write`, and `top_network` by `net_down` plus `net_up`. A process without a name is called `pid N`. A sample that didn't rank processes repeats `task_memory` and the last ranking.
 
@@ -109,4 +110,4 @@ They are kept for `history_hours`, and at most 50,000 rows, dropping whole hours
 - `gpu_usage` is there for AMD only. Clocks and the battery aren't read.
 - `temps` has one entry for each temperature under `/sys/class/hwmon`, named by its label, or by its chip when it has none.
 - A process's disk rates come from `/proc/PID/io`, which only the user's own processes show. Its network rates are always `null`, and `top_network` is empty. It follows no connections: `apps` is left out and `connections` is empty.
-- `memory_pressure` comes from `/proc/pressure/memory`: 2 when some work waited for memory in 10% of the last ten seconds, and 4 when all of it did.
+- `memory_pressure` and `memory_pressure_percent` come from `/proc/pressure/memory`: `memory_pressure` is 2 when some work waited for memory in 10% of the last ten seconds and 4 when all of it did, and `memory_pressure_percent` is `avg10` from the `some` line (or `null` when absent).

@@ -87,6 +87,7 @@ pub struct Raw {
     swap_total: u64 = 0
     swap_used: u64 = 0
     pressure: u32 = 0
+    memorystatus_level: Option<i32> = .None
     traffic: Traffic = Traffic { down: 0, up: 0 }
     interface_traffic: Map<str, Traffic> = Map.new()
     active_interfaces: Vec<ActiveInterface> = []
@@ -115,6 +116,18 @@ priv fn sysctl_bytes(name: std.ffi.CStr, size: u64) -> std.bytes.Bytes needs { K
     let slice: [u8] = out.slice_mut(0, size)
     let _ = Kernel.sysctl_named(name, mut slice, mut len, 0, 0)
     out
+}
+
+/// A named 32-bit signed sysctl, or none when missing.
+priv fn sysctl_i32(name: std.ffi.CStr) -> Option<i32> needs { Kernel } {
+    let out: std.bytes.Bytes = std.bytes.Bytes.zeroed(4)
+    let len: u64 = 4
+    let slice: [u8] = out.slice_mut(0, 4)
+    if Kernel.sysctl_named(name, mut slice, mut len, 0, 0) == 0 && len == 4 {
+        .Some(le_i32(out.view_of(), 0))
+    } else {
+        .None
+    }
 }
 
 priv fn smc_number(conn: u32, key: u32) -> f32 needs { darwin.Apple } {
@@ -187,6 +200,7 @@ priv fn read_live(mut st: State, with_tasks: bool, has_net: bool, net: Map<i32, 
     raw.swap_total = le_u64(swap.view_of(), 0)
     raw.swap_used = le_u64(swap.view_of(), 16)
     raw.pressure = le_u32(sysctl_bytes(c"kern.memorystatus_vm_pressure_level", 4).view_of(), 0)
+    raw.memorystatus_level = sysctl_i32(c"kern.memorystatus_level")
 
     let (total_net, by_iface) = read_traffic()
     raw.traffic = total_net
@@ -347,6 +361,9 @@ priv fn take_memory(mut out: Snapshot, raw: Raw) {
     out.swap_total = raw.swap_total
     out.swap_used = raw.swap_used
     out.memory_pressure = raw.pressure
+    if raw.memorystatus_level is .Some(level) {
+        out.memory_pressure_percent = pressure_percent_from_level(level)
+    }
 }
 
 priv fn take_devices(mut out: Snapshot, raw: Raw) {

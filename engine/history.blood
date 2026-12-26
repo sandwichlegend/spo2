@@ -13,6 +13,8 @@ pub struct Minute {
     pub cpu_peak: Option<f32> = .None
     pub gpu: Option<f32> = .None
     pub memory: Option<f32> = .None
+    pub pressure: Option<f32> = .None
+    pub pressure_level: Option<u32> = .None
     pub temperature: Option<f32> = .None
     pub watts: Option<f32> = .None
     pub net_down: Option<f32> = .None
@@ -26,9 +28,10 @@ pub struct Minute {
 
 priv struct OpenMinute {
     at: u64
-    sums: [f32; 9] = [0.0; 9]
-    times: [f32; 9] = [0.0; 9]
+    sums: [f32; 10] = [0.0; 10]
+    times: [f32; 10] = [0.0; 10]
     cpu_peak: f32 = std.f32.NAN
+    pressure_level: u32 = 0
     tally: Tally = Tally {}
 }
 
@@ -51,17 +54,18 @@ priv fn minute_of(unix_secs: u64) -> u64 { unix_secs / 60 * 60 }
 priv fn tenth(v: f32) -> f32 { std.f32.round(v * 10.0) / 10.0 }
 
 priv fn OpenMinute.add(mut o: OpenMinute, s: Snapshot, secs: f32) {
-    let vals: [f32; 9] = [
-        s.cpu_usage, s.gpu_usage, memory_percent(s), s.cpu_temp, s.system_watts,
+    let vals: [f32; 10] = [
+        s.cpu_usage, s.gpu_usage, memory_percent(s), s.memory_pressure_percent, s.cpu_temp, s.system_watts,
         s.net_down, s.net_up, s.disk_read, s.disk_write,
     ]
-    for i in 0..9u64 {
+    for i in 0..10u64 {
         if std.f32.is_finite(vals[i]) {
             o.sums[i] += vals[i] * secs
             o.times[i] += secs
         }
     }
     o.cpu_peak = std.f32.max(o.cpu_peak, s.cpu_usage)
+    o.pressure_level = std.num.max(o.pressure_level, s.memory_pressure)
     o.tally.add_cpu(s, secs)
 }
 
@@ -71,18 +75,21 @@ priv fn avg_or_none(sum: f32, time: f32) -> Option<f32> {
 
 priv fn OpenMinute.close(o: OpenMinute, move apps: Vec<AppTraffic>) -> Minute {
     let cpu_peak: Option<f32> = if std.f32.is_finite(o.cpu_peak) { .Some(tenth(o.cpu_peak)) } else { .None }
+    let pressure_level: Option<u32> = if o.pressure_level > 0 { .Some(o.pressure_level) } else { .None }
     Minute {
         at: o.at,
         cpu: avg_or_none(o.sums[0], o.times[0]),
         cpu_peak,
         gpu: avg_or_none(o.sums[1], o.times[1]),
         memory: avg_or_none(o.sums[2], o.times[2]),
-        temperature: avg_or_none(o.sums[3], o.times[3]),
-        watts: avg_or_none(o.sums[4], o.times[4]),
-        net_down: avg_or_none(o.sums[5], o.times[5]),
-        net_up: avg_or_none(o.sums[6], o.times[6]),
-        disk_read: avg_or_none(o.sums[7], o.times[7]),
-        disk_write: avg_or_none(o.sums[8], o.times[8]),
+        pressure: avg_or_none(o.sums[3], o.times[3]),
+        pressure_level,
+        temperature: avg_or_none(o.sums[4], o.times[4]),
+        watts: avg_or_none(o.sums[5], o.times[5]),
+        net_down: avg_or_none(o.sums[6], o.times[6]),
+        net_up: avg_or_none(o.sums[7], o.times[7]),
+        disk_read: avg_or_none(o.sums[8], o.times[8]),
+        disk_write: avg_or_none(o.sums[9], o.times[9]),
         busiest: o.tally.top(),
         apps,
     }
@@ -363,6 +370,8 @@ test "old history without apps loads and empty apps is omitted" {
 
         let (loaded, _) = store.load(24, start + 60)
         assert loaded.minutes.len() == 1
+        assert loaded.minutes[0].pressure is .None
+        assert loaded.minutes[0].pressure_level is .None
         assert loaded.minutes[0].apps.is_empty()
         assert !std.json.encode(loaded.minutes[0]).contains("\"apps\"")
 
@@ -419,4 +428,34 @@ test "connections deltas merge on load and survive a torn line" {
         store.delete()?
         assert !store.has_connections_file()
     }
+}
+
+test "minute records time-weighted pressure mean and worst pressure level" {
+    let start: u64 = 1800000000
+    let h = History.new(24)
+
+    let s1 = empty_snapshot()
+    s1.memory_pressure = 1
+    s1.memory_pressure_percent = 20.0
+    assert !h.add(s1, 1.0, start, [])
+
+    let s2 = empty_snapshot()
+    s2.memory_pressure = 4
+    s2.memory_pressure_percent = std.f32.NAN
+    assert !h.add(s2, 2.0, start + 2, [])
+
+    let s3 = empty_snapshot()
+    s3.memory_pressure = 2
+    s3.memory_pressure_percent = 50.0
+    assert !h.add(s3, 3.0, start + 5, [])
+
+    let unknown = empty_snapshot()
+    assert h.add(unknown, 2.0, start + 60, [])
+    assert h.add(unknown, 2.0, start + 120, [])
+
+    assert h.minutes.len() == 2
+    assert h.minutes[0].pressure == .Some(42.5)
+    assert h.minutes[0].pressure_level == .Some(4)
+    assert h.minutes[1].pressure is .None
+    assert h.minutes[1].pressure_level is .None
 }
