@@ -10,7 +10,8 @@ commits)
     shift
     folder=$(mktemp -d)
     trap 'rm -rf "$folder"' EXIT
-    for commit in $(git rev-list "$@" --not --remotes=origin); do
+    commits=$(git rev-list "$@" --not --remotes=origin)
+    for commit in $commits; do
         {
             git log -1 --format='%an %ae %cn %ce%n%B' "$commit"
             # Only what a commit adds, so one that takes a leak out passes.
