@@ -26,12 +26,19 @@ priv struct Client {
     watching: bool = false
     want_write: bool = false
     dead: bool = false
+    /// The `since` of the latest `connections` request that waits for an answer.
+    asked: Option<u64> = .None
+    /// `Server.sample_count` at the last answer.
+    answered_at: Option<u64> = .None
+    /// How much of `write_buf` has to go before that answer is out.
+    answer_left: u64 = 0
 }
 
 priv struct Server {
     home: str
     cfg_path: str
     exe: str
+    built: u64
     hello_msg: str
     settings: Settings
     store: Store
@@ -122,7 +129,9 @@ priv fn Client.queue(mut c: Client, mut poller: std.sys.Poller, msg: str) needs 
 priv fn Client.flush(mut c: Client, mut poller: std.sys.Poller) needs { std.sys.Poll, std.os.Libc } {
     if !c.dead && c.write_off < c.write_buf.len() {
         let rem = c.write_buf.view_of()[c.write_off..c.write_buf.len()]
-        c.write_off += c.write_nonblocking(rem)
+        let sent = c.write_nonblocking(rem)
+        c.write_off += sent
+        c.answer_left = advance(c.answer_left, sent)
     }
     if c.dead { return }
     if c.write_off >= c.write_buf.len() {
@@ -135,30 +144,27 @@ priv fn Client.flush(mut c: Client, mut poller: std.sys.Poller) needs { std.sys.
     }
 }
 
-priv fn Client.read_lines(mut c: Client) -> Vec<str> needs { std.os.Libc } {
+/// Reads what `fd` holds now, without waiting. False once it has ended, failed, or holds more than
+/// `most` bytes of unfinished work.
+priv fn fill(fd: i32, mut into: std.bytes.Bytes, most: u64) -> bool needs { std.os.Libc } {
     let tmp: [u8; 4096] = [0u8; 4096]
-    let eof = false
-    while !c.dead {
-        let n = std.os.Libc.read(c.fd, mut tmp) catch {
+    while true {
+        let n = std.os.Libc.read(fd, mut tmp) catch {
             std.os.Errno { code } => {
                 if code == std.os.EINTR { continue }
-                if code == std.os.EAGAIN { break }
-                c.dead = true
-                break
+                return code == std.os.EAGAIN
             }
         }
-        if n == 0 {
-            eof = true
-            break
-        }
-        if c.read_buf.len() + n.to_u64() > MAX_CLIENT_READ_BUF {
-            c.dead = true
-            break
-        }
-        c.read_buf.push_bytes(tmp[0..n.to_u64()])
+        if n <= 0 || into.len() + n.to_u64() > most { return false }
+        into.push_bytes(tmp[0..n.to_u64()])
     }
+    false
+}
+
+/// Takes the whole lines off the front.
+priv fn take_lines(mut from: std.bytes.Bytes) -> Vec<str> {
     let lines: Vec<str> = []
-    let raw = c.read_buf.view_of()
+    let raw = from.view_of()
     let start: u64 = 0
     for i in 0..raw.len() {
         if raw[i] == '\n' {
@@ -167,9 +173,40 @@ priv fn Client.read_lines(mut c: Client) -> Vec<str> needs { std.os.Libc } {
             start = i + 1
         }
     }
-    drop_prefix(mut c.read_buf, start)
-    if eof { c.dead = true }
+    drop_prefix(mut from, start)
     lines
+}
+
+/// The whole lines that have come in. None once the client is gone, whatever it said last.
+priv fn Client.read_lines(mut c: Client) -> Vec<str> needs { std.os.Libc } {
+    if !c.dead && !fill(c.fd, mut c.read_buf, MAX_CLIENT_READ_BUF) { c.dead = true }
+    if c.dead { return [] }
+    take_lines(mut c.read_buf)
+}
+
+/// Queues the answer to a `connections` request.
+priv fn Client.answer(mut c: Client, mut poller: std.sys.Poller, msg: str, sample: u64) needs { std.sys.Poll, std.os.Libc } {
+    c.asked = .None
+    c.answered_at = .Some(sample)
+    c.queue(mut poller, msg)
+    c.answer_left = c.write_buf.len() - c.write_off
+}
+
+/// The `connections` request to answer now: one for each sample, once the last answer is out.
+priv fn Client.request(c: Client, sample: u64) -> Option<u64> {
+    if c.dead || c.answer_left > 0 || c.answered_at == .Some(sample) { .None } else { c.asked }
+}
+
+/// Names the minutes in memory, so that a client that comes back can tell if those it kept are still
+/// the same. Never saved.
+priv fn new_history_id() -> str needs { std.sys.Random, std.sys.Clock } {
+    try { std.text.to_hex(std.sys.Random.bytes(16)?) } catch {
+        std.os.Errno { .. } => std.text.fmt_hex_u64(std.sys.Clock.wall().ns.to_u64(), 32),
+    }
+}
+
+priv fn Server.renew_history_id(mut s: Server) needs { std.sys.Random, std.sys.Clock } {
+    s.hello_msg = encode_hello_msg(s.exe, s.built, new_history_id())
 }
 
 priv fn Server.should_exit(s: Server, now_ns: u64) -> bool {
@@ -280,6 +317,20 @@ priv fn Server.stop_follower(mut s: Server, mut poller: std.sys.Poller) needs { 
     }
 }
 
+priv fn Server.answer_connections(mut s: Server, mut poller: std.sys.Poller) needs { std.sys.Poll, std.sys.Stdio, std.sys.Clock, std.os.Libc, Machine } {
+    let ready = false
+    for i in 0..s.clients.len() {
+        let .Some(since) = s.clients[i].request(s.sample_count) else { continue }
+        if !ready {
+            s.sync_connections(mut poller)
+            s.connections.keep(s.settings.history_hours, wall_secs())
+            ready = true
+        }
+        let msg = encode_connections_msg(since, s.connections.since(since))
+        s.clients[i].answer(mut poller, msg, s.sample_count)
+    }
+}
+
 priv fn Server.handle_message(mut s: Server, ci: u64, line: str, mut poller: std.sys.Poller) needs { std.sys.Host, std.os.Libc, Machine } {
     let .Some(cmd) = decode_client_cmd(line) else { return }
     match cmd {
@@ -289,12 +340,7 @@ priv fn Server.handle_message(mut s: Server, ci: u64, line: str, mut poller: std
             s.due_ns = std.sys.Clock.now()
         }
         .Reload => s.reload(mut poller),
-        .Connections { since } => {
-            s.sync_connections(mut poller)
-            s.connections.keep(s.settings.history_hours, wall_secs())
-            let rows = s.connections.since(since)
-            s.clients[ci].queue(mut poller, encode_connections_msg(since, move rows))
-        }
+        .Connections { since } => { s.clients[ci].asked = .Some(since) }
         .Forget => s.forget(),
         .Quit => { s.running = false }
     }
@@ -303,12 +349,11 @@ priv fn Server.handle_message(mut s: Server, ci: u64, line: str, mut poller: std
 priv fn Server.on_client(mut s: Server, ci: u64, ev: std.sys.PollEvent, mut poller: std.sys.Poller) needs { std.sys.Host, std.os.Libc, Machine } {
     if ev.writable { s.clients[ci].flush(mut poller) }
     if ev.readable || ev.hangup || ev.error {
-        let lines = s.clients[ci].read_lines()
-        for line in lines {
-            s.handle_message(ci, line, mut poller)
-            if !s.running { break }
-        }
         if ev.error { s.clients[ci].dead = true }
+        for line in s.clients[ci].read_lines() {
+            s.handle_message(ci, line, mut poller)
+            if !s.running || s.clients[ci].dead { break }
+        }
     }
 }
 
@@ -354,6 +399,7 @@ priv fn Server.reload(mut s: Server, mut poller: std.sys.Poller) needs { std.sys
         }
     }
     Machine.start_at_login(s.home, s.exe, fresh.save_history)
+    if fresh.history_hours != old.history_hours { s.renew_history_id() }
     if s.history.minutes.len() != old_len {
         s.broadcast(mut poller, encode_minutes_msg(s.history.minutes))
     }
@@ -393,7 +439,9 @@ priv fn Server.tick(mut s: Server, mut poller: std.sys.Poller) needs { std.sys.H
     } else {
         []
     }
-    let minute_done = s.history.add(snap, secs, now_wall, move apps)
+    let added = s.history.add(snap, secs, now_wall, move apps)
+    let minute_done = added != .Open
+    if added == .Replaced { s.renew_history_id() }
     s.sampled_ns = after_sample_ns
 
     let hour = hour_of(now_wall)
@@ -461,6 +509,7 @@ priv fn Server.tick(mut s: Server, mut poller: std.sys.Poller) needs { std.sys.H
     s.last_sample = snap
     s.has_sample = true
 
+    s.answer_connections(mut poller)
     s.prune_clients(mut poller)
     // Time asleep or stalled is skipped, not caught up on.
     let after_ns = std.sys.Clock.now()
@@ -593,7 +642,7 @@ pub fn serve() -> u8 needs { std.sys.Host, std.os.Libc, Machine, Posix } {
     let engine_state = new_state()
     let started_ns = std.sys.Clock.now()
     let srv = Server {
-        home, cfg_path, exe: exe.clone(), hello_msg: encode_hello_msg(exe, built),
+        home, cfg_path, exe: exe.clone(), built, hello_msg: encode_hello_msg(exe, built, new_history_id()),
         settings, store, history, connections, tracker, follower, net_fd, recorder, engine_state,
         started_ns, sampled_ns: started_ns, due_ns: started_ns + PRIMING_DELAY_NS,
         connections_appended_ns: started_ns, connections_rewritten_ns: started_ns,
@@ -638,6 +687,7 @@ pub fn serve() -> u8 needs { std.sys.Host, std.os.Libc, Machine, Posix } {
         }
 
         srv.sync_connections(mut poller)
+        srv.answer_connections(mut poller)
         srv.prune_clients(mut poller)
         if !srv.running { break }
 
@@ -655,4 +705,48 @@ pub fn serve() -> u8 needs { std.sys.Host, std.os.Libc, Machine, Posix } {
     srv.stop_follower(mut poller)
     srv.close_clients()
     0
+}
+
+test "a flood of requests gets one answer a sample, the latest, and a client that left gets none" {
+    provide { std.sys.Host, std.os.Libc } {
+        let tmp = std.r#test.TempDir.with_prefix("sp2s-")?
+        defer tmp.close()?
+        let path = std.path.join(tmp.path(), "s")
+        let listener = std.os.unix_listen(path, 1)?
+        defer std.os.close_quiet(move listener)
+        let peer = std.os.into_raw(move std.os.unix_connect(path)?)
+        let own = std.os.unix_accept(listener)?
+        defer std.os.close_quiet(move own)
+        std.os.set_nonblocking(own)?
+        std.os.fcntl_nonblocking(peer, true)?
+        let c = Client { id: TOKEN_CLIENT_BASE, fd: own.borrow().raw_fd() }
+        let poller = std.sys.Poll.open()?
+        defer std.sys.Poll.close(mut poller)?
+        std.sys.Poll.register(mut poller, c.fd, std.sys.Token { raw: c.id }, std.sys.Interest.of(.Readable))?
+
+        let flood: str = ""
+        for i in 0..100u64 { flood.push("{\"type\":\"connections\",\"since\":$i}\n") }
+        assert std.os.Libc.write(peer, std.bytes.of_str(flood).view_of())? == flood.len().to_i64()
+        let lines = c.read_lines()
+        assert lines.len() == 100
+        for line in lines { if decode_client_cmd(line) is .Some(.Connections { since }) { c.asked = .Some(since) } }
+        assert c.request(1) == .Some(99)
+
+        // More than the socket holds, so part of it waits here.
+        c.answer(mut poller, "x".repeat(4_000_000), 1)
+        assert c.request(1) is .None
+        c.asked = .Some(7)
+        assert c.answer_left > 0 && c.request(2) is .None
+        let got = std.bytes.Bytes.new()
+        while c.answer_left > 0 {
+            assert fill(peer, mut got, 5_000_000)
+            c.flush(mut poller)
+        }
+        assert c.request(1) is .None
+        assert c.request(2) == .Some(7)
+
+        let _ = std.os.Libc.write(peer, std.bytes.of_str("{\"type\":\"quit\"}\n").view_of())?
+        std.os.close_quiet(std.os.from_raw(peer))
+        assert c.read_lines().is_empty() && c.dead && c.request(2) is .None
+    }
 }

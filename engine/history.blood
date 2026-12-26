@@ -35,6 +35,17 @@ priv struct OpenMinute {
     tally: Tally = Tally {}
 }
 
+/// What a sample did to the minutes.
+@derive(Copy, Eq)
+pub enum Added {
+    /// The minute goes on.
+    Open
+    /// It ended one, newer than all before.
+    Appended
+    /// It ended one after the clock was set back, so later ones may be gone.
+    Replaced
+}
+
 pub struct History {
     pub minutes: Vec<Minute>
     open: Option<OpenMinute>
@@ -113,11 +124,13 @@ pub fn History.ending_minute(h: History, now_secs: u64) -> Option<u64> {
     if h.open is .Some(o) && o.at != at { .Some(o.at) } else { .None }
 }
 
-/// Takes in a sample covering the last `secs` seconds. True when that finished a minute.
-pub fn History.add(mut h: History, s: Snapshot, secs: f32, now_secs: u64, move apps: Vec<AppTraffic>) -> bool {
+/// Takes in a sample covering the last `secs` seconds.
+pub fn History.add(mut h: History, s: Snapshot, secs: f32, now_secs: u64, move apps: Vec<AppTraffic>) -> Added {
     let at = minute_of(now_secs)
     let done: Option<Minute> = .None
+    let clock_back = false
     if h.open is .Some(o) && o.at != at {
+        clock_back = at < o.at
         let closed = std.mem.replace(mut h.open, .None)
         if closed is .Some(prev) {
             done = .Some(prev.close(move apps))
@@ -129,13 +142,14 @@ pub fn History.add(mut h: History, s: Snapshot, secs: f32, now_secs: u64, move a
     }
     open.add(s, secs)
     h.open = .Some(move open)
-    let .Some(minute) = done else { return false }
+    let .Some(minute) = done else { return .Open }
     // If the clock was set back, what it says now replaces what it said before.
     let m_at = minute.at
     let span = h.secs
+    let replaced = clock_back || (!h.minutes.is_empty() && h.minutes[h.minutes.len() - 1].at >= m_at)
     h.minutes.retain { m => m.at < m_at && m.at + span > m_at }
     h.minutes.push(move minute)
-    true
+    if replaced { .Replaced } else { .Appended }
 }
 
 pub fn Store.new(dir: str) -> Store {
@@ -304,7 +318,7 @@ test "a day survives a restart, a torn line, clock set back and mode 0600" {
         for i in 0..90u64 {
             s.cpu_usage = if i % 2 == 0 { 20.0 } else { 40.0 }
             let _ = rec.add(s, 2.0, start + i * 2)
-            if history.add(s, 2.0, start + i * 2, []) {
+            if history.add(s, 2.0, start + i * 2, []) != .Open {
                 store.add_minute(history)?
             }
         }
@@ -342,13 +356,13 @@ test "a day survives a restart, a torn line, clock set back and mode 0600" {
         // Clock set back replaces newer minutes.
         let back = History.new(24)
         s.cpu_usage = 10.0
-        let _ = back.add(s, 2.0, start, [])
-        let _ = back.add(s, 2.0, start + 60, [])
-        let _ = back.add(s, 2.0, start + 120, [])
+        assert back.add(s, 2.0, start, []) == .Open
+        assert back.add(s, 2.0, start + 60, []) == .Appended
+        assert back.add(s, 2.0, start + 120, []) == .Appended
         assert back.minutes.len() == 2
         s.cpu_usage = 50.0
-        let _ = back.add(s, 2.0, start + 60, [])
-        let _ = back.add(s, 2.0, start + 120, [])
+        assert back.add(s, 2.0, start + 60, []) == .Replaced
+        assert back.add(s, 2.0, start + 120, []) == .Replaced
         assert back.minutes.len() == 2
         assert back.minutes[1].at == start + 60
         assert back.minutes[1].cpu == .Some(50.0)
@@ -437,21 +451,21 @@ test "minute records time-weighted pressure mean and worst pressure level" {
     let s1 = empty_snapshot()
     s1.memory_pressure = 1
     s1.memory_pressure_percent = 20.0
-    assert !h.add(s1, 1.0, start, [])
+    assert h.add(s1, 1.0, start, []) == .Open
 
     let s2 = empty_snapshot()
     s2.memory_pressure = 4
     s2.memory_pressure_percent = std.f32.NAN
-    assert !h.add(s2, 2.0, start + 2, [])
+    assert h.add(s2, 2.0, start + 2, []) == .Open
 
     let s3 = empty_snapshot()
     s3.memory_pressure = 2
     s3.memory_pressure_percent = 50.0
-    assert !h.add(s3, 3.0, start + 5, [])
+    assert h.add(s3, 3.0, start + 5, []) == .Open
 
     let unknown = empty_snapshot()
-    assert h.add(unknown, 2.0, start + 60, [])
-    assert h.add(unknown, 2.0, start + 120, [])
+    assert h.add(unknown, 2.0, start + 60, []) == .Appended
+    assert h.add(unknown, 2.0, start + 120, []) == .Appended
 
     assert h.minutes.len() == 2
     assert h.minutes[0].pressure == .Some(42.5)

@@ -90,7 +90,7 @@ priv struct SampleJson {
 @derive(std.Json)
 @std.Json(tag: "type", rename_all: "lowercase")
 priv enum ServerMsg {
-    Hello { protocol: u32, exe: str, built: u64 }
+    Hello { protocol: u32, exe: str, built: u64, history_id: str }
     Minutes { minutes: Vec<Minute> }
     Minute { minute: Minute }
     Connections { since: u64, connections: Vec<ConnectionRow> }
@@ -100,8 +100,8 @@ priv enum ServerMsg {
 
 priv fn encode_msg(msg: ServerMsg) -> str { "${std.json.encode(msg)}\n" }
 
-pub fn encode_hello_msg(exe: str, built: u64) -> str {
-    encode_msg(ServerMsg.Hello { protocol: PROTOCOL, exe: exe.clone(), built })
+pub fn encode_hello_msg(exe: str, built: u64, move history_id: str) -> str {
+    encode_msg(ServerMsg.Hello { protocol: PROTOCOL, exe: exe.clone(), built, history_id })
 }
 
 pub fn encode_minutes_msg(minutes: Vec<Minute>) -> str {
