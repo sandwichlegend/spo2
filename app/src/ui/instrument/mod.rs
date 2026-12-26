@@ -33,7 +33,7 @@ fn ctrl_shadow(skin: &Skin) -> Color { Color::BLACK.alpha(if skin.dark { 0.16 } 
 fn faint(skin: &Skin) -> Color { hex(if skin.dark { 0xa1a1ab } else { 0x777881 }) }
 
 /// The blue of links, a little lighter in dark mode than the accent colour.
-pub(super) fn link_ink(skin: &Skin) -> Color { hex(if skin.dark { 0x50a5ff } else { 0x0072ed }) }
+fn link_ink(skin: &Skin) -> Color { hex(if skin.dark { 0x50a5ff } else { 0x0072ed }) }
 
 /// An app's own icon, or a terminal badge for plain programs and everything on a server.
 pub fn process_icon(task: &Task, remote: bool, size: f32) -> El {

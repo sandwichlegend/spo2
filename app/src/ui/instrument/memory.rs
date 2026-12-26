@@ -14,6 +14,8 @@ use crate::ui::skin::{Skin, hex};
 use crate::ui::{Channel, Page, Ui};
 
 const SWAP_GAP: f32 = 16.0;
+const GAP: f32 = 4.0;
+const TILE_GAP: f32 = 3.0;
 const MAP_A_H: f32 = 290.0;
 const MAP_B_H: f32 = 330.0;
 const MAP_C_H: f32 = 300.0;
@@ -24,6 +26,11 @@ struct Rect {
     y: f32,
     w: f32,
     h: f32,
+}
+
+/// Boxes keep a gap of `gap` between them, so the layout runs that much past the right and bottom edges.
+fn past_edges(w: f32, h: f32, gap: f32) -> Rect {
+    Rect { x: 0.0, y: 0.0, w: w + gap, h: h + gap }
 }
 
 /// Squarified treemap layout: returns each positive item placed inside `(x, y, w, h)`.
@@ -487,8 +494,8 @@ fn memory_groups(b: &Breakdown, include_free: bool) -> Vec<Group> {
     let proc_note = if b.compressed > 0 { format!("{} of it compressed", memory(b.compressed)) } else { String::new() };
     let mut list = vec![
         Group { kind: GroupKind::Proc, name: "Apps and processes", bytes: b.held, note: proc_note, glass: 0x72c0ff, frame: 0x1a56a3, inner: 0x336eb8 },
-        Group { kind: GroupKind::Cached, name: "Cached files", bytes: b.cached, note: "macOS can take this back".into(), glass: 0xa2b6bf, frame: 0x4b4d57, inner: 0x666873 },
-        Group { kind: GroupKind::Wired, name: "Wired", bytes: b.wired, note: "macOS itself".into(), glass: 0xffc27a, frame: 0x7c3d10, inner: 0x9c582a },
+        Group { kind: GroupKind::Cached, name: "Cached files", bytes: b.cached, note: "given back when apps need it".into(), glass: 0xa2b6bf, frame: 0x4b4d57, inner: 0x666873 },
+        Group { kind: GroupKind::Wired, name: "Wired", bytes: b.wired, note: "the system itself".into(), glass: 0xffc27a, frame: 0x7c3d10, inner: 0x9c582a },
     ];
     if include_free {
         list.push(Group { kind: GroupKind::Free, name: "Free", bytes: b.free, note: String::new(), glass: 0x7f939c, frame: 0, inner: 0 });
@@ -497,7 +504,7 @@ fn memory_groups(b: &Breakdown, include_free: bool) -> Vec<Group> {
 }
 
 /// Lays out "Apps and processes" on the left and squarifies the remaining non-zero groups on the right.
-fn layout_groups(groups: Vec<Group>, w: f32, h: f32) -> Vec<(Group, Rect)> {
+fn layout_groups(groups: Vec<Group>, Rect { w, h, .. }: Rect) -> Vec<(Group, Rect)> {
     let active: Vec<Group> = groups.into_iter().filter(|g| g.bytes > 0).collect();
     let sum: f64 = active.iter().map(|g| g.bytes as f64).sum();
     if active.is_empty() || sum <= 0.0 || w <= 0.0 || h <= 0.0 {
@@ -600,13 +607,12 @@ fn map_a(ui: &Ui, skin: &Skin, s: &Snapshot, b: &Breakdown, total_w: f32) -> El 
     let remote = ui.viewed.is_some();
     let ram_ref = b.held.saturating_add(b.wired).saturating_add(b.cached).saturating_add(b.free).max(1) as f64;
     let (ram_w, swap_info) = split_swap_width(total_w, ram_ref, b);
-    let placed = layout_groups(memory_groups(b, true), ram_w, MAP_A_H);
+    let placed = layout_groups(memory_groups(b, true), past_edges(ram_w, MAP_A_H, GAP));
 
     let mut ram = el().key("ram-map").size(ram_w, MAP_A_H);
     for (g, r) in placed {
-        let inset = 2.0f32;
-        let gw = (r.w - inset * 2.0).max(0.0);
-        let gh = (r.h - inset * 2.0).max(0.0);
+        let gw = (r.w - GAP).max(0.0);
+        let gh = (r.h - GAP).max(0.0);
         let c = hex(g.glass);
         let pct = pct_words(g.bytes as f64, b.total);
         let help = if g.note.is_empty() {
@@ -617,7 +623,7 @@ fn map_a(ui: &Ui, skin: &Skin, s: &Snapshot, b: &Breakdown, total_w: f32) -> El 
 
         let mut box_el = el()
             .key(g.name)
-            .absolute(r.x + inset, r.y + inset)
+            .absolute(r.x, r.y)
             .size(gw, gh)
             .radius(7.0)
             .clip_rounded(7.0)
@@ -630,7 +636,7 @@ fn map_a(ui: &Ui, skin: &Skin, s: &Snapshot, b: &Breakdown, total_w: f32) -> El 
             box_el = box_el.fill(c.alpha(0.06)).border(1.0, c.alpha(0.38));
         }
 
-        if gw > 28.0 && gh > 20.0 {
+        if gw > 40.0 && gh > 20.0 {
             let label = if gw > 75.0 { g.name.to_ascii_uppercase() } else { g.name.to_owned() };
             let show_size = g.kind == GroupKind::Proc || gw > 145.0;
             let px = if gw > 56.0 { 9.0 } else { 4.0 };
@@ -708,16 +714,15 @@ fn map_b(ui: &Ui, skin: &Skin, s: &Snapshot, b: &Breakdown, total_w: f32) -> El 
     let placed = if zoom {
         let mut all = memory_groups(b, false);
         all.truncate(1);
-        vec![(all.remove(0), Rect { x: 0.0, y: 0.0, w: ram_w, h: MAP_B_H })]
+        vec![(all.remove(0), past_edges(ram_w, MAP_B_H, GAP))]
     } else {
-        layout_groups(memory_groups(b, false), ram_w, MAP_B_H)
+        layout_groups(memory_groups(b, false), past_edges(ram_w, MAP_B_H, GAP))
     };
 
     let mut ram = el().key("ram-map").size(ram_w, MAP_B_H);
     for (g, r) in placed {
-        let inset = 2.0f32;
-        let gw = (r.w - inset * 2.0).max(0.0);
-        let gh = (r.h - inset * 2.0).max(0.0);
+        let gw = (r.w - GAP).max(0.0);
+        let gh = (r.h - GAP).max(0.0);
         let pct = pct_words(g.bytes as f64, b.total);
         let help = if g.note.is_empty() {
             format!("{} — {} ({pct})", g.name, memory(g.bytes))
@@ -727,7 +732,7 @@ fn map_b(ui: &Ui, skin: &Skin, s: &Snapshot, b: &Breakdown, total_w: f32) -> El 
 
         let mut box_el = el()
             .key(g.name)
-            .absolute(r.x + inset, r.y + inset)
+            .absolute(r.x, r.y)
             .size(gw, gh)
             .radius(8.0)
             .clip_rounded(8.0)
@@ -742,7 +747,7 @@ fn map_b(ui: &Ui, skin: &Skin, s: &Snapshot, b: &Breakdown, total_w: f32) -> El 
                 .gap(8.0);
             if g.kind == GroupKind::Proc {
                 let title = format!("{}  {pct}", g.name);
-                let sub = if g.note.is_empty() { memory(g.bytes) } else { format!("{}, {}", memory(g.bytes), g.note) };
+                let sub = if g.note.is_empty() || gw < 360.0 { memory(g.bytes) } else { format!("{}, {}", memory(g.bytes), g.note) };
                 hdr = hdr
                     .child(text(title).key("title").font(skin.font(14.0, 600.0)).color(Color::WHITE))
                     .child(text(sub).key("sub").grow(1.0).flex_basis(0.0).min_w(0.0).truncate().font(skin.font(11.0, 400.0)).color(Color::WHITE.alpha(0.85)));
@@ -898,13 +903,12 @@ fn processes_c(ui: &Ui, skin: &Skin, s: &Snapshot, card_inner_w: f32) -> El {
         let tile_base = hex(if skin.dark { 0x2b2b2f } else { 0xf1f2f5 });
         let heat = skin.series[0];
         let items: Vec<(&Task, f64)> = tasks.into_iter().map(|t| (t, t.memory as f64)).collect();
-        let placed = squarify(items, Rect { x: 0.0, y: 0.0, w: card_inner_w, h: MAP_C_H });
+        let placed = squarify(items, past_edges(card_inner_w, MAP_C_H, TILE_GAP));
 
         let mut map = el().key("process-tiles").w_full().h(MAP_C_H);
         for (task, r) in placed {
-            let inset = 1.5f32;
-            let tw = (r.w - inset * 2.0).max(0.0);
-            let th = (r.h - inset * 2.0).max(0.0);
+            let tw = (r.w - TILE_GAP).max(0.0);
+            let th = (r.h - TILE_GAP).max(0.0);
             let cpu = known(task.cpu).unwrap_or(0.0).max(0.0);
             let alpha = 0.03 + 0.47 * (cpu / 100.0).sqrt().min(1.0);
             let fill = srgb_over(heat, alpha, tile_base);
@@ -915,7 +919,7 @@ fn processes_c(ui: &Ui, skin: &Skin, s: &Snapshot, card_inner_w: f32) -> El {
 
             let mut tile = el()
                 .key(format!("tile-{}", task.pid))
-                .absolute(r.x + inset, r.y + inset)
+                .absolute(r.x, r.y)
                 .size(tw, th)
                 .radius(7.0)
                 .clip_rounded(7.0)
@@ -953,7 +957,7 @@ fn processes_c(ui: &Ui, skin: &Skin, s: &Snapshot, card_inner_w: f32) -> El {
                             .color(skin.text),
                     );
                 }
-                if r.h > s_fit + 52.0 && r.w > 48.0 {
+                if r.h > s_fit + 52.0 && r.w > 66.0 {
                     stack = stack.child(text(size_str).key("mem").w_full().truncate().mt(1.0).font(skin.font(12.0, 400.0)).color(skin.text));
                 }
                 tile = tile.child(stack);
