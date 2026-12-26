@@ -301,6 +301,8 @@ priv fn relay_server(server: i32, mut relay: Relay, config: str, once: bool, wat
             let seen = from_server.len()
             ending = !send_some(server, mut to_server) || !fill(server, mut from_server, MAX_CLIENT_WRITE_BUF)
             let lines = take_lines(mut from_server, seen)
+            // Before the samples it applies to: the app clears its readings when the pace changes.
+            if !lines.is_empty() && relay.update(load_settings(config)) is .Some(hello) { to_client.push_str(hello) }
             for line in lines {
                 let .Some((kind, said)) = relay.translate(line) else { continue }
                 to_client.push_str(said)
@@ -309,7 +311,6 @@ priv fn relay_server(server: i32, mut relay: Relay, config: str, once: bool, wat
                     break
                 }
             }
-            if !ending && !lines.is_empty() && relay.update(load_settings(config)) is .Some(hello) { to_client.push_str(hello) }
         }
         if !send_some(1, mut to_client) { return }
     }
