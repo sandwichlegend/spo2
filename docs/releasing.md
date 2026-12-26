@@ -20,7 +20,13 @@ A release is a pull request that raises the version, one command that drafts the
    ```
 
 2. Merge that branch into `main`.
-3. Draft the release from the merged commit.
+3. If you keep the notary settings in a file, load them into this shell. `set -a` passes them on to the release command.
+
+   ```sh
+   set -a; . /path/to/notary-settings.env; set +a
+   ```
+
+4. Draft the release from the merged commit.
 
    ```sh
    git fetch origin && git switch --detach origin/main
@@ -28,9 +34,28 @@ A release is a pull request that raises the version, one command that drafts the
    ```
 
    The command checks the version, the commit and the notary login first. Then it runs the tests, builds the Linux program and the Mac app, checks both for private details, notarizes the app and uploads a draft that only the repository's writers can see.
-4. Download the draft with `gh release download v0.3.0` and try it. Use a virtual machine that has the previous version, so that you test the update too.
-5. Read the draft's notes. They list the titles of the merged pull requests.
-6. Publish it.
+5. Download the draft to a folder outside the repository.
+
+   ```sh
+   gh release download v0.3.0 --dir ~/Downloads/spo2-0.3.0
+   ```
+
+6. Test the downloaded files, not your own build. Install the previous release in a macOS virtual machine, turn on history, and replace the app with the new one. Check that:
+   - macOS opens the app without a warning.
+   - The settings, the servers and the history are still there.
+   - The window and the popover open in every theme.
+   - A server that you add over SSH shows live readings in the popover and the window.
+   - On an x86-64 Linux computer, `chmod +x spo2-linux-x86_64 && ./spo2-linux-x86_64 now` prints readings.
+7. Write the notes. The draft lists the titles of the merged pull requests. Above them, say in a few plain sentences what is new and what changes for people who update.
+
+   ```sh
+   gh release view v0.3.0 --json body --jq .body > ~/Downloads/spo2-0.3.0/notes.md
+   # Edit notes.md, then:
+   bundle/leaks.sh files ~/Downloads/spo2-0.3.0/notes.md
+   gh release edit v0.3.0 --notes-file ~/Downloads/spo2-0.3.0/notes.md
+   ```
+
+8. Publish the release.
 
    ```sh
    gh release edit v0.3.0 --draft=false
