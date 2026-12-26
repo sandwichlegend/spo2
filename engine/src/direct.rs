@@ -90,17 +90,15 @@ impl Access {
 
     /// Adds a client that has the code, and so spends it.
     fn admit(&mut self, key: String, greeting: Greeting) -> io::Result<()> {
-        let code = self.code.as_ref().filter(|c| wall_secs() < c.expires && greeting.secret.is_some_and(|s| same(&s, &c.secret)));
+        let code = self.code.as_ref().filter(|c| wall_secs() < c.expires && greeting.secret.as_ref() == Some(&c.secret));
         code.ok_or(ErrorKind::PermissionDenied)?;
         self.code = None;
         let name: String = greeting.name.chars().filter(|c| c.is_alphanumeric() || " .-_".contains(*c)).take(64).collect();
+        self.clients.retain(|c| c.key != key);
         self.clients.push(PairedClient { name, key });
         Ok(())
     }
 }
-
-/// Compares all of both, so that the time it takes tells nothing.
-fn same(a: &str, b: &str) -> bool { a.len() == b.len() && a.bytes().zip(b.bytes()).fold(0, |all, (a, b)| all | (a ^ b)) == 0 }
 
 fn hex(bytes: &[u8]) -> String { bytes.iter().map(|b| format!("{b:02x}")).collect() }
 
@@ -167,8 +165,8 @@ fn serve(mut stream: TcpStream, folder: &Path) -> Result<(), Box<dyn Error>> {
     write_frame(&mut stream, &sealed[..len])?;
     let len = noise.read_message(&read_frame(&mut stream)?, &mut plain)?;
     let key = hex(noise.get_remote_static().ok_or("no key")?);
-    if !Access::load(folder)?.knows(&key) {
-        let greeting = serde_json::from_slice(&plain[..len])?;
+    let greeting: Greeting = serde_json::from_slice(&plain[..len])?;
+    if greeting.secret.is_some() || !Access::load(folder)?.knows(&key) {
         Access::change(folder, |access| access.admit(key.clone(), greeting))?;
     }
     let mut noise = noise.into_transport_mode()?;
@@ -254,6 +252,9 @@ mod tests {
         assert_eq!(connect(port, &server, &laptop, Some(&secret)).unwrap(), b"hello\n");
         assert_eq!(connect(port, &server, &laptop, None).unwrap(), b"hello\n");
         assert!(connect(port, &server, &other, Some(&secret)).is_err(), "a used code");
+        let again = code(Duration::from_secs(60));
+        assert_eq!(connect(port, &server, &laptop, Some(&again)).unwrap(), b"hello\n");
+        assert!(connect(port, &server, &other, Some(&again)).is_err(), "a code that a paired client used");
         assert!(connect(port, &other, &laptop, None).is_err(), "another server's key");
 
         assert_eq!(fs::metadata(folder.join("paired.json")).unwrap().permissions().mode() & 0o777, 0o600);
