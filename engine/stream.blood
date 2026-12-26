@@ -4,6 +4,8 @@ namespace engine
 priv const STREAM_PRIMING_DELAY_NS: u64 = 500_000_000
 priv const STREAM_DEFAULT_INTERVAL_SECS: u32 = 2
 priv const STREAM_POLL_STEP_MS: i32 = 200
+/// How often to look for a server that was just started, 50 ms apart.
+priv const START_TRIES: i32 = 100
 
 @derive(std.Json)
 priv struct StreamHelloMsg {
@@ -33,7 +35,7 @@ priv fn target_arch_slug() -> str {
     }
 }
 
-priv fn stream_power_step(s: Snapshot) -> Option<str> needs { std.sys.Fs } {
+pub fn stream_power_step(s: Snapshot) -> Option<str> needs { std.sys.Fs } {
     if std.os.target() is .Linux { power_step_needed(s) } else { .None }
 }
 
@@ -67,6 +69,44 @@ priv fn wait_until_due(due_ns: u64, signals: std.sys.SignalWatcher) -> bool need
     false
 }
 
+/// Passes on all that the server on this computer says, its history first. Starts it if none runs.
+priv fn relay() -> u8 needs { std.sys.Host, std.os.Libc, Machine } fails { Failure } {
+    std.sys.Process.ignore_sigpipe()
+    let path = std.path.join(Machine.data_dir(home_dir()), "server.sock")
+    let server = connect(path)
+    if server < 0 {
+        let command = std.sys.Command {
+            program: "/bin/sh", args: ["-c", "\"$0\" serve </dev/null >/dev/null 2>&1 &", own_path()?],
+            cwd: "", stdout: .Inherit, stderr: .Inherit, timeout_ns: 0,
+        }
+        let _ = std.sys.Process.run_status(command) catch {
+            std.sys.IoError { kind, .. } => fail Failure.nothing("can't start the server: ${std.sys.IoKind.message(kind)}"),
+        }
+        for _ in 0..START_TRIES {
+            server = connect(path)
+            if server >= 0 { break }
+            std.sys.Clock.sleep(std.time.millis(50))
+        }
+    }
+    if server < 0 { fail Failure.nothing("can't reach the server") }
+    let socket = std.os.from_raw(server)
+    defer std.os.close_quiet(move socket)
+    let out = std.os.from_raw(1)
+    let data: Vec<u8> = Vec.zeroed_u8(65536)
+    while true {
+        let got = read_some(server, mut data)
+        if got == 0 { break }
+        std.os.write_all(out, data.view_range(0, got)) catch { std.os.Errno { .. } => break }
+    }
+    let _ = std.os.into_raw(move out)
+    0
+}
+
+/// The server's socket, or -1 when none answers.
+priv fn connect(path: str) -> i32 needs { std.os.Libc } {
+    std.os.into_raw(move std.os.unix_connect(path) catch { std.os.Errno { .. } => return -1 })
+}
+
 pub fn stream_cmd(args: Vec<str>) -> u8 needs { std.sys.Host, std.os.Libc, Machine } fails { Failure } {
     let interval_secs: u32 = STREAM_DEFAULT_INTERVAL_SECS
     let once = false
@@ -76,6 +116,8 @@ pub fn stream_cmd(args: Vec<str>) -> u8 needs { std.sys.Host, std.os.Libc, Machi
             interval_secs = std.num.clamp(parsed.number_u32(flag)?, 1, 60)
         } else if flag == "--once" {
             once = true
+        } else if flag == "--history" {
+            return relay()?
         } else {
             fail unknown(flag)
         }

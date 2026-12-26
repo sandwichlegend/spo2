@@ -29,7 +29,7 @@ run       --on NAME  --dir DIR  --runs N  --warmup N  --timeout TIME  --report F
 compare   --json
 history   --on NAME  --since TIME (1h)  --minutes  --json
           on [--keep TIME (24h)]  off, which deletes it
-stream    --interval SECS (2)  --once
+stream    --interval SECS (2)  --once  --history
 skill     install [--project]
 
 TIME is 500ms, 30s, 5m, 2h or 7d.

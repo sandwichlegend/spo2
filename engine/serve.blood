@@ -32,7 +32,8 @@ priv struct Server {
     home: str
     cfg_path: str
     exe: str
-    hello_msg: str
+    built: u64
+    power_step: Option<str> = .None
     settings: Settings
     store: Store
     history: History
@@ -190,6 +191,8 @@ priv fn Server.find_client(s: Server, id: u64) -> Option<u64> {
     .None
 }
 
+priv fn Server.hello_msg(s: Server) -> str { encode_hello_msg(s.exe, s.built, s.settings, s.power_step) }
+
 priv fn Server.broadcast(mut s: Server, mut poller: std.sys.Poller, msg: str) needs { std.sys.Poll, std.os.Libc } {
     for c in mut s.clients { c.queue(mut poller, msg) }
 }
@@ -235,7 +238,7 @@ priv fn Server.accept(mut s: Server, listener: std.os.Fd, mut poller: std.sys.Po
         s.ever_had_client = true
         let rec_json = encode_record_msg(s.recorder.record())
         if s.clients.is_empty() { s.last_record_json = rec_json.clone() }
-        c.queue(mut poller, s.hello_msg)
+        c.queue(mut poller, s.hello_msg())
         c.queue(mut poller, encode_minutes_msg(s.history.minutes))
         c.queue(mut poller, rec_json)
         if s.has_sample { c.queue(mut poller, encode_sample_msg(s.last_sample)) }
@@ -354,6 +357,7 @@ priv fn Server.reload(mut s: Server, mut poller: std.sys.Poller) needs { std.sys
         }
     }
     Machine.start_at_login(s.home, s.exe, fresh.save_history)
+    s.broadcast(mut poller, s.hello_msg())
     if s.history.minutes.len() != old_len {
         s.broadcast(mut poller, encode_minutes_msg(s.history.minutes))
     }
@@ -593,7 +597,7 @@ pub fn serve() -> u8 needs { std.sys.Host, std.os.Libc, Machine, Posix } {
     let engine_state = new_state()
     let started_ns = std.sys.Clock.now()
     let srv = Server {
-        home, cfg_path, exe: exe.clone(), hello_msg: encode_hello_msg(exe, built),
+        home, cfg_path, exe: exe.clone(), built,
         settings, store, history, connections, tracker, follower, net_fd, recorder, engine_state,
         started_ns, sampled_ns: started_ns, due_ns: started_ns + PRIMING_DELAY_NS,
         connections_appended_ns: started_ns, connections_rewritten_ns: started_ns,
@@ -603,6 +607,7 @@ pub fn serve() -> u8 needs { std.sys.Host, std.os.Libc, Machine, Posix } {
     let prime_snap = empty_snapshot()
     // Rates need two samples, so the first one only starts the clocks.
     Machine.sample_with_net(mut srv.engine_state, mut prime_snap, true, srv.follower is .Some(_), srv.tracker.by_pid)
+    srv.power_step = stream_power_step(prime_snap)
     let events: Vec<std.sys.PollEvent> = Vec.with_capacity(64)
 
     while srv.running {

@@ -86,7 +86,7 @@ priv fn readable(fd: i32) -> bool needs { std.os.Libc } {
 }
 
 /// 0 at the end, and when it can't be read.
-priv fn read_some(fd: i32, mut into: Vec<u8>) -> u64 needs { std.os.Libc } {
+pub fn read_some(fd: i32, mut into: Vec<u8>) -> u64 needs { std.os.Libc } {
     while true {
         let got = std.os.Libc.read(fd, mut into) catch {
             std.os.Errno { code } => if code == std.os.EINTR { continue } else { 0 },

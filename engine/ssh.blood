@@ -24,7 +24,8 @@ cat > "$part" &&
 chmod 0755 "$part" &&
 version=$("$part" --version) &&
 mv -f "$part" "$dir/spo2" || { rm -f "$part"; exit 1; }
-printf '%s\n' "$version""#
+printf '%s\n' "$version"
+systemctl --user try-restart spo2.service >/dev/null 2>&1 || true"#
 
 priv const NO_SPO2: str = "__SPO2_MISSING__"
 
