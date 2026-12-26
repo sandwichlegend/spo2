@@ -160,7 +160,7 @@ impl Breakdown {
         let cached = s.memory_cached;
         let free = total.saturating_sub(used.saturating_add(cached));
         let base_cap = total as f64 * 3.0 / 16.0;
-        let swap_cap = (s.swap_used as f64).max(base_cap).min(total as f64 * 0.5);
+        let swap_cap = (s.swap_used as f64).max(base_cap);
         Self {
             total,
             held,
@@ -398,9 +398,8 @@ fn split_swap_width(total_w: f32, ram_ref: f64, b: &Breakdown) -> (f32, Option<(
     }
     let avail = (total_w - SWAP_GAP).max(0.0);
     let ratio = b.swap_cap / ram_ref;
-    let ram_w = (avail / (1.0 + ratio) as f32).floor().max(avail * 0.55);
+    let ram_w = (avail / (1.0 + ratio) as f32).floor();
     let swap_w = (avail - ram_w).max(0.0);
-    // Keep exact px² per GB until the swap slot is full.
     let fill_frac = if swap_w > 0.0 {
         (b.swap as f64 * (f64::from(ram_w) / ram_ref) / f64::from(swap_w)).min(1.0) as f32
     } else {
