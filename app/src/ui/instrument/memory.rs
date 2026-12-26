@@ -739,7 +739,7 @@ fn map_b(ui: &Ui, skin: &Skin, s: &Snapshot, b: &Breakdown, total_w: f32) -> El 
             .fill(hex(g.frame))
             .help(help);
 
-        if gw > 44.0 && gh > 26.0 {
+        if gw > 64.0 && gh > 26.0 {
             let mut hdr = row()
                 .key("hdr")
                 .pin(Some(12.0), Some(8.0), Some(10.0), None)
@@ -749,7 +749,7 @@ fn map_b(ui: &Ui, skin: &Skin, s: &Snapshot, b: &Breakdown, total_w: f32) -> El 
                 let title = format!("{}  {pct}", g.name);
                 let sub = if g.note.is_empty() || gw < 360.0 { memory(g.bytes) } else { format!("{}, {}", memory(g.bytes), g.note) };
                 hdr = hdr
-                    .child(text(title).key("title").font(skin.font(14.0, 600.0)).color(Color::WHITE))
+                    .child(text(title).key("title").truncate().font(skin.font(14.0, 600.0)).color(Color::WHITE))
                     .child(text(sub).key("sub").grow(1.0).flex_basis(0.0).min_w(0.0).truncate().font(skin.font(11.0, 400.0)).color(Color::WHITE.alpha(0.85)));
             } else {
                 let title = if gw > 150.0 { format!("{}  {}", g.name, memory(g.bytes)) } else { g.name.to_owned() };
@@ -767,14 +767,16 @@ fn map_b(ui: &Ui, skin: &Skin, s: &Snapshot, b: &Breakdown, total_w: f32) -> El 
             let iw = (gw - 20.0).max(0.0);
             let ih = (gh - 45.0).max(0.0);
             if iw > 8.0 && ih > 8.0 {
-                let fs = (ih / 2.4).clamp(11.0, 34.0);
-                let inner = el()
+                let fs = (ih / 2.4).min(iw / 2.4).min(34.0);
+                let mut inner = el()
                     .key("inner")
                     .absolute(10.0, 35.0)
                     .size(iw, ih)
                     .radius(4.0)
-                    .fill(hex(g.inner))
-                    .child(row().key("val").pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0)).center().child(text(pct).key("pct").font(skin.font(fs, 600.0)).color(Color::WHITE)));
+                    .fill(hex(g.inner));
+                if fs >= 11.0 {
+                    inner = inner.child(row().key("val").pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0)).center().child(text(pct).key("pct").font(skin.font(fs, 600.0)).color(Color::WHITE)));
+                }
                 box_el = box_el.child(inner);
             }
         }
