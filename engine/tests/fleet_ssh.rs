@@ -707,3 +707,42 @@ fn history_stream_relays_serve_resumes_gap_filters_requests_and_cleans_up() {
     assert!(!client_data.join("events.json").exists());
     assert!(!client_data.join("connections.jsonl").exists());
 }
+
+#[test]
+fn history_stream_tells_changed_settings_and_outlives_a_server_that_hangs() {
+    let Some(fx) = added_server("history-hang") else { return };
+    let data = fx.remote.join(DATA_REL);
+    fs::create_dir_all(&data).unwrap();
+    let settings = |secs: u32| {
+        let text = format!(r#"{{"save_history":true,"history_hours":48,"interval_secs":{secs}}}"#);
+        fs::write(data.join("config.json"), text).unwrap();
+    };
+    settings(1);
+    let serve = start_remote_serve(&fx.remote);
+    // SAFETY: signals our own child.
+    let signal = |signal| unsafe { libc::kill(serve.0.id() as i32, signal) };
+
+    let (mut ssh, stdin, mut out) = ssh_stream(&fx, &["--history", "--once"]);
+    next_json(&mut out, "sample");
+    assert!(ssh.wait().unwrap().success());
+    drop(stdin);
+
+    let (mut ssh, stdin, mut out) = ssh_stream(&fx, &["--history"]);
+    let first = next_json(&mut out, "hello");
+    next_json(&mut out, "sample");
+    settings(2);
+    let second = next_json(&mut out, "hello");
+    assert_eq!((&second["interval_secs"], &second["history_id"]), (&json!(2), &first["history_id"]));
+    drop(stdin);
+    assert!(ssh.wait().unwrap().success());
+
+    signal(libc::SIGSTOP);
+    let (mut ssh, stdin, mut out) = ssh_stream(&fx, &["--history", "--interval", "1"]);
+    assert_eq!(next_json(&mut out, "hello")["history"], false);
+    next_json(&mut out, "sample");
+    signal(libc::SIGCONT);
+    assert_eq!(next_json(&mut out, "hello")["history"], true);
+    next_json(&mut out, "minutes");
+    drop(stdin);
+    assert!(ssh.wait().unwrap().success());
+}

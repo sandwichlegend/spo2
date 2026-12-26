@@ -709,7 +709,7 @@ mod tests {
             interval_secs: 5,
             saves_history: Some(true),
             history_hours: 72,
-            os: Some("linux".into()),
+            os: Some("macos".into()),
             ..ServerSnapshot::default()
         };
         let without_history = ServerSnapshot {

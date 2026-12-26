@@ -396,6 +396,10 @@ pub fn app_key(name: &str) -> String {
 
 /// Which apps used the network over the chosen period, and which servers each contacted.
 fn apps(ui: &Ui, skin: &Skin, frame: &Frame) -> Option<El> {
+    // Only a Mac records connections. Linux answers with none.
+    if ui.viewed_server().is_some_and(|s| s.os.as_deref() == Some("linux")) {
+        return None;
+    }
     let rows = frame.connections.as_ref()?;
     let now = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs());
     let since = ui.connections_period.since(now, ui.active_history_hours());

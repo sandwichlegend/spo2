@@ -74,7 +74,7 @@ The names in `temps` on macOS, each from the SMC keys that begin with the letter
 
 A process's network rates on macOS come from the counts described under [Connections](#connections). They leave out the loopback, and include connections that opened and closed between two samples. A process that moved nothing has rates of 0.
 
-A client that stops reading is dropped once 64 MB wait for it. It never holds up a sample. The server stops handling messages from a client once it is gone, and answers at most one `connections` request per client per sample (the latest one, and none while an earlier answer is still unsent).
+A client that stops reading is dropped once 64 MB wait for it. It never holds up a sample. It answers a client's `connections` requests at most once a second: the latest one, and none while an earlier answer is still unsent.
 
 ## Connections
 
@@ -113,7 +113,7 @@ A client reaches another server by running the system's `ssh` with `BatchMode=ye
 - Without `--history`, it samples the server directly without requiring `spo2 serve` or root:
   1. `{"type":"hello","protocol":1,"version":"0.2.2","os":"linux","arch":"x86_64"}` (plus `"power_step"` on Linux when processor power readings need the optional one-time `sudo` udev rule).
   2. `{"type":"sample", ...}` with the same `Snapshot` fields as `server.sock`, after a 500 ms priming delay and then every `interval` seconds (clamped to 1..=60).
-- With `--history`, it relays `server.sock` if a server answers, or samples directly with `"history":false` until one does, then sends that server's `hello` and all its minutes on the same stream. Its remote `hello` carries `protocol`, `version`, `os`, `arch`, optional `power_step`, `interval_secs`, `history`, `history_hours`, and optional `history_id` (never `exe` or `built`). It relays `minutes`, `minute`, `record`, `connections`, and `sample`. When `--since` and `--history-id` match the server's `history_id`, the first `minutes` holds only those at or after `since` and carries `"since"`; otherwise it sends all minutes without `"since"`. Stdin accepts only `watch` and `connections` lines, and EOF on stdin ends the program.
+- With `--history`, it relays `server.sock` if a server says hello within 2 seconds, or samples directly with `"history":false` until one does, then sends that server's `hello` and all its minutes on the same stream. Its remote `hello` carries `protocol`, `version`, `os`, `arch`, optional `power_step`, `interval_secs`, `history`, `history_hours`, and optional `history_id` (never `exe` or `built`), and is sent again when the server's settings change. It relays `minutes`, `minute`, `record`, `connections`, and `sample`. When `--since` and `--history-id` match the server's `history_id`, the first `minutes` holds only those at or after `since` and carries `"since"`; otherwise it sends all minutes without `"since"`. Stdin accepts only `watch` and `connections` lines, and EOF on stdin ends the program.
 
 `spo2 stream` exits with 0 when stdout closes, when stdin closes under `--history`, or on `SIGTERM`, `SIGINT`, or `SIGHUP`. If a server and client speak different `protocol` or JSON `schema` versions, the client stops with an error stating which side to update. If an older server rejects `--history`, the client falls back to a plain stream and offers an update.
 

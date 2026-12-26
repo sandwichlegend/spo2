@@ -18,6 +18,8 @@ use crate::settings::{Settings, config_path, home_dir};
 use crate::ssh::PROTOCOL;
 
 const PRIMING_DELAY: Duration = Duration::from_millis(500);
+/// How long a server gets to say hello before this samples instead, as one that hangs would.
+const HELLO_WAIT: Duration = Duration::from_secs(2);
 const OUT_PAUSE: usize = 1 << 20;
 const MAX_STDIN_LINE: usize = 64 << 10;
 const MAX_SOCK_LINE: usize = 64 << 20;
@@ -58,11 +60,14 @@ pub fn main(args: &[String]) -> Result<u8, Failure> {
     }
 
     let home = home_dir();
-    let settings = Settings::load(&config_path(&home));
+    let config = config_path(&home);
+    let settings = Settings::load(&config);
     let socket = machine::data_dir(&home).join("server.sock");
-    if let Ok(sock) = UnixStream::connect(&socket) {
+    if let Ok(sock) = UnixStream::connect(&socket)
+        && greets(&sock, HELLO_WAIT) != Some(false)
+    {
         let info = relay_info(&settings, linux_power_step(None));
-        relay_server(sock, Relay::new(info, Resume { since, history_id }), false);
+        relay_server(sock, Relay::new(info, Resume { since, history_id }), &config, info.power_step, once, false);
         return Ok(0);
     }
 
@@ -75,9 +80,10 @@ pub fn main(args: &[String]) -> Result<u8, Failure> {
         history_hours: settings.history_hours,
     };
     if let Some((sock, watching)) = sample_with_stdin(sampler, interval, once, info, &socket) {
-        let info = relay_info(&Settings::load(&config_path(&home)), info.power_step);
+        let power_step = info.power_step;
+        let info = relay_info(&Settings::load(&config), power_step);
         // The client dropped its minutes at the first hello, so it needs them all.
-        relay_server(sock, Relay::new(info, Resume::default()), watching);
+        relay_server(sock, Relay::new(info, Resume::default()), &config, power_step, false, watching);
     }
     Ok(0)
 }
@@ -147,8 +153,17 @@ fn write_fd(fd: i32, buf: &[u8]) -> io::Result<usize> {
     if n < 0 { Err(io::Error::last_os_error()) } else { Ok(n as usize) }
 }
 
-fn drain_lines(buf: &mut Vec<u8>, mut each: impl FnMut(&str)) {
-    let Some(whole) = buf.iter().rposition(|&b| b == b'\n').map(|at| at + 1) else { return };
+/// Whether a server sent something within `wait`. None when it hung up.
+fn greets(sock: &UnixStream, wait: Duration) -> Option<bool> {
+    let mut pfd = libc::pollfd { fd: sock.as_raw_fd(), events: libc::POLLIN, revents: 0 };
+    // SAFETY: `pfd` holds one open descriptor.
+    unsafe { libc::poll(&mut pfd, 1, wait.as_millis() as i32) };
+    (pfd.revents & !libc::POLLIN == 0).then_some(pfd.revents != 0)
+}
+
+/// Passes on the whole lines in `buf`. What came before `new` was looked through already.
+fn drain_lines(buf: &mut Vec<u8>, new: usize, mut each: impl FnMut(&str)) {
+    let Some(whole) = buf[new..].iter().rposition(|&b| b == b'\n').map(|at| new + at + 1) else { return };
     let block: Vec<u8> = buf.drain(..whole).collect();
     for raw in block.split(|&b| b == b'\n') {
         if raw.is_empty() {
@@ -192,7 +207,14 @@ fn flush_sock(sock: &mut UnixStream, to_sock: &mut Vec<u8>) -> bool {
 
 /// Relays `server.sock` to stdout and allowed client requests from stdin to `server.sock`.
 /// Exits as soon as stdin closes, stdout closes, `server.sock` closes, or a stop signal arrives.
-fn relay_server(mut sock: UnixStream, mut relay: Relay, watching: bool) {
+fn relay_server(
+    mut sock: UnixStream,
+    mut relay: Relay,
+    config: &Path,
+    power_step: Option<&'static str>,
+    once: bool,
+    watching: bool,
+) {
     if sock.set_nonblocking(true).is_err()
         || !set_nonblocking(libc::STDIN_FILENO)
         || !set_nonblocking(libc::STDOUT_FILENO)
@@ -205,15 +227,20 @@ fn relay_server(mut sock: UnixStream, mut relay: Relay, watching: bool) {
         to_sock.extend_from_slice(RemoteRequest::Watch { on: true }.line().as_bytes());
     }
     let mut chunk = [0u8; 8192];
+    let mut done = false;
 
     while stopped_by() == 0 && !pipe_closed(libc::STDOUT_FILENO) {
-        let read_sock = to_stdout.len() < OUT_PAUSE;
+        if done && to_stdout.is_empty() {
+            return;
+        }
+        let read_sock = !done && to_stdout.len() < OUT_PAUSE;
         let sock_events = if read_sock { libc::POLLIN } else { 0 }
             | if !to_sock.is_empty() { libc::POLLOUT } else { 0 };
         let stdout_events = if !to_stdout.is_empty() { libc::POLLOUT } else { 0 };
         let mut fds = [
             libc::pollfd { fd: libc::STDIN_FILENO, events: libc::POLLIN, revents: 0 },
-            libc::pollfd { fd: sock.as_raw_fd(), events: sock_events, revents: 0 },
+            // Left out when there is nothing to do, or a hang-up would keep waking this.
+            libc::pollfd { fd: if sock_events == 0 { -1 } else { sock.as_raw_fd() }, events: sock_events, revents: 0 },
             libc::pollfd { fd: libc::STDOUT_FILENO, events: stdout_events, revents: 0 },
         ];
         // SAFETY: `fds` holds 3 open file descriptors.
@@ -234,6 +261,7 @@ fn relay_server(mut sock: UnixStream, mut relay: Relay, watching: bool) {
             return;
         }
         if fds[0].revents != 0 {
+            let new = from_stdin.len();
             loop {
                 match read_fd(libc::STDIN_FILENO, &mut chunk) {
                     Ok(0) => return,
@@ -248,7 +276,7 @@ fn relay_server(mut sock: UnixStream, mut relay: Relay, watching: bool) {
                     Err(_) => return,
                 }
             }
-            drain_lines(&mut from_stdin, |line| {
+            drain_lines(&mut from_stdin, new, |line| {
                 if let Some(req) = RemoteRequest::parse(line) {
                     to_sock.extend_from_slice(req.line().as_bytes());
                 }
@@ -262,6 +290,7 @@ fn relay_server(mut sock: UnixStream, mut relay: Relay, watching: bool) {
         }
         if read_sock && fds[1].revents & !libc::POLLOUT != 0 {
             let mut sock_eof = false;
+            let new = from_sock.len();
             while to_stdout.len() < OUT_PAUSE {
                 match sock.read(&mut chunk) {
                     Ok(0) => {
@@ -279,11 +308,17 @@ fn relay_server(mut sock: UnixStream, mut relay: Relay, watching: bool) {
                     Err(_) => return,
                 }
             }
-            drain_lines(&mut from_sock, |line| {
-                if let Some(out) = relay.translate(line) {
+            let mut whole = false;
+            drain_lines(&mut from_sock, new, |line| {
+                whole = true;
+                if let Some(out) = relay.translate(line).filter(|_| !done) {
                     to_stdout.extend_from_slice(out.as_bytes());
+                    done = once && out.starts_with(r#"{"type":"sample""#);
                 }
             });
+            if whole && !done && let Some(hello) = relay.update(relay_info(&Settings::load(config), power_step)) {
+                to_stdout.extend_from_slice(hello.as_bytes());
+            }
             if !to_stdout.is_empty() && !flush_stdout(&mut to_stdout) {
                 return;
             }
@@ -314,6 +349,7 @@ fn sample_with_stdin(
     let mut from_stdin = Vec::new();
     let mut chunk = [0u8; 4096];
     let mut last_sample: Option<Instant> = None;
+    let mut server: Option<UnixStream> = None;
     let mut due = Instant::now() + PRIMING_DELAY;
 
     while stopped_by() == 0 && !pipe_closed(libc::STDOUT_FILENO) {
@@ -329,6 +365,7 @@ fn sample_with_stdin(
             return None;
         }
         if ready > 0 && pfd.revents != 0 {
+            let new = from_stdin.len();
             loop {
                 match read_fd(libc::STDIN_FILENO, &mut chunk) {
                     Ok(0) => return None,
@@ -344,18 +381,24 @@ fn sample_with_stdin(
                 }
             }
             let was_watching = watching;
-            drain_lines(&mut from_stdin, |line| {
+            drain_lines(&mut from_stdin, new, |line| {
                 if let Some(RemoteRequest::Watch { on }) = RemoteRequest::parse(line) {
                     watching = on;
                 }
             });
-            if watching && !was_watching && last_sample.is_some_and(|at| at.elapsed() >= PRIMING_DELAY) {
-                due = Instant::now();
+            if watching && !was_watching && let Some(at) = last_sample {
+                due = due.min(at + PRIMING_DELAY);
             }
         }
         if Instant::now() >= due {
-            if !once && let Ok(sock) = UnixStream::connect(socket) {
-                return Some((sock, watching));
+            // One connection is kept to a server that hangs, as more would fill its queue.
+            if !once {
+                server = server.or_else(|| UnixStream::connect(socket).ok());
+                match server.as_ref().map(|sock| greets(sock, Duration::from_millis(100))) {
+                    Some(Some(true)) => return server.map(|sock| (sock, watching)),
+                    Some(None) => server = None,
+                    _ => {}
+                }
             }
             let line = ServerMessage::Sample(&sampler.sample(watching)).line();
             if io::stdout().write_all(line.as_bytes()).is_err() || once {

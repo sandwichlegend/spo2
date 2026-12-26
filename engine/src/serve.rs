@@ -29,6 +29,8 @@ const IDLE_EXIT: Duration = Duration::from_secs(10);
 /// Rates need two samples, so the first one only starts the clocks.
 const PRIMING_DELAY: Duration = Duration::from_millis(500);
 const CONNECTIONS_APPEND: Duration = Duration::from_secs(5 * 60);
+/// The least time between two `connections` answers to one client.
+const CONNECTIONS_PAUSE: Duration = Duration::from_secs(1);
 const CONNECTIONS_REWRITE: Duration = Duration::from_secs(60 * 60);
 
 /// Says what went wrong, and goes on.
@@ -64,8 +66,8 @@ struct Client {
     gone: bool,
     /// Latest requested `connections` cutoff waiting to be answered.
     pending_connections: Option<u64>,
-    /// `Server::samples` value when the last `connections` answer was queued.
-    connections_sent_at: Option<u64>,
+    /// When the last `connections` answer was queued.
+    connections_sent_at: Option<Instant>,
     /// Bytes at the front of `unsent` that belong to an earlier `connections` answer.
     connections_unsent: usize,
 }
@@ -92,12 +94,18 @@ impl Client {
     }
 
     /// Sends a `connections` answer and tracks how many bytes remain unsent.
-    fn send_connections(&mut self, line: &str, sample: u64) {
+    fn send_connections(&mut self, line: &str) {
         self.unsent.extend_from_slice(line.as_bytes());
         self.connections_unsent = self.unsent.len();
-        self.connections_sent_at = Some(sample);
+        self.connections_sent_at = Some(Instant::now());
         self.flush();
         self.gone |= self.unsent.len() >= MOST_WAITING;
+    }
+
+    /// When a waiting `connections` request may be answered. None while an earlier answer is unsent.
+    fn connections_due(&self) -> Option<Instant> {
+        self.pending_connections.filter(|_| !self.gone && self.connections_unsent == 0)?;
+        Some(self.connections_sent_at.map_or_else(Instant::now, |at| at + CONNECTIONS_PAUSE))
     }
 
     fn flush(&mut self) {
@@ -114,7 +122,7 @@ impl Client {
         self.connections_unsent = self.connections_unsent.saturating_sub(sent);
     }
 
-    /// The whole lines that have come in. Returns nothing once the client is gone.
+    /// The whole lines that have come in, also from a client that hung up right after.
     fn receive(&mut self) -> Vec<ClientMessage> {
         let mut buffer = [0; 4096];
         while !self.gone {
@@ -128,10 +136,6 @@ impl Client {
                 Err(e) if e.kind() == ErrorKind::WouldBlock => break,
                 Err(_) => self.gone = true,
             }
-        }
-        if self.gone {
-            self.unread.clear();
-            return Vec::new();
         }
         let whole = self.unread.iter().rposition(|&b| b == b'\n').map_or(0, |at| at + 1);
         let lines: Vec<u8> = self.unread.drain(..whole).collect();
@@ -220,22 +224,19 @@ impl Server {
 
     fn answer_connections(&mut self) {
         let mut synced = false;
-        let samples = self.samples;
         for i in 0..self.clients.len() {
-            let c = &self.clients[i];
-            if c.gone || c.connections_unsent > 0 || c.connections_sent_at == Some(samples) {
+            if self.clients[i].connections_due().is_none_or(|due| due > Instant::now()) {
                 continue;
             }
-            let Some(since) = c.pending_connections else { continue };
+            let Some(since) = self.clients[i].pending_connections.take() else { continue };
             if !synced {
                 self.sync_connections();
                 self.connections.keep(self.settings.history_hours, wall_secs());
                 synced = true;
             }
-            self.clients[i].pending_connections = None;
             let rows = self.connections.since(since);
             let line = ServerMessage::Connections { since, connections: &rows }.line();
-            self.clients[i].send_connections(&line, samples);
+            self.clients[i].send_connections(&line);
         }
     }
 
@@ -378,6 +379,9 @@ impl Server {
             if let Some(net_wake) = self.follower.as_ref().and_then(Follower::next_wake) {
                 wake = wake.min(net_wake);
             }
+            if let Some(due) = self.clients.iter().filter_map(Client::connections_due).min() {
+                wake = wake.min(due);
+            }
             let ready = |fd: &dyn AsRawFd, events| libc::pollfd { fd: fd.as_raw_fd(), events, revents: 0 };
             let net_fd = self.follower.as_ref().and_then(Follower::fd).unwrap_or(-1);
             let mut fds = vec![
@@ -401,9 +405,6 @@ impl Server {
                     }
                     if fd.revents & !libc::POLLOUT != 0 {
                         for message in self.clients[i].receive() {
-                            if self.clients[i].gone {
-                                break;
-                            }
                             self.handle(i, message);
                         }
                     }
@@ -417,7 +418,6 @@ impl Server {
             self.clients.retain(|c| !c.gone);
             if !self.done() && Instant::now() >= self.due {
                 self.tick();
-                self.answer_connections();
                 self.clients.retain(|c| !c.gone);
             }
         }
@@ -621,7 +621,7 @@ mod tests {
     }
 
     #[test]
-    fn connections_flood_answers_latest_once_per_sample_and_respects_queue_limit() {
+    fn connections_flood_answers_latest_at_most_once_a_second_and_respects_queue_limit() {
         let home = std::env::temp_dir().join(format!("spo2-serve-flood-{}", std::process::id()));
         fs::create_dir_all(machine::data_dir(&home)).unwrap();
         let settings = Settings { interval_secs: 1, save_history: false, history_hours: 24 };
@@ -683,9 +683,6 @@ mod tests {
                 Ok(n) => written += n,
                 Err(e) if e.kind() == ErrorKind::WouldBlock => {
                     for msg in server.clients[0].receive() {
-                        if server.clients[0].gone {
-                            break;
-                        }
                         server.handle(0, msg);
                     }
                 }
@@ -693,9 +690,6 @@ mod tests {
             }
         }
         for msg in server.clients[0].receive() {
-            if server.clients[0].gone {
-                break;
-            }
             server.handle(0, msg);
         }
         server.answer_connections();
@@ -703,9 +697,9 @@ mod tests {
         assert!(elapsed < Duration::from_secs(1), "512 requests took {elapsed:?}");
         assert!(!server.clients[0].gone);
         assert!(server.clients[0].unsent.len() < MOST_WAITING);
-        // Because the peer hasn't read yet, an unsent answer blocks further answers even on a new sample.
+        // Because the peer hasn't read yet, an unsent answer blocks further answers however long it takes.
         assert!(server.clients[0].connections_unsent > 0);
-        server.samples += 1;
+        server.clients[0].connections_sent_at = Some(Instant::now() - CONNECTIONS_PAUSE);
         server.handle(0, ClientMessage::Connections { since: hour });
         server.answer_connections();
         assert_eq!(server.clients[0].pending_connections, Some(hour));
@@ -717,7 +711,7 @@ mod tests {
         assert_eq!(first["since"], latest_since);
         assert_eq!(first["connections"].as_array().unwrap().len(), 1000);
 
-        // Once flushed and on the next sample, the pending request is answered.
+        // Once flushed and a second later, the pending request is answered.
         assert_eq!(server.clients[0].connections_unsent, 0);
         server.answer_connections();
         assert_eq!(server.clients[0].pending_connections, None);
@@ -726,11 +720,11 @@ mod tests {
         assert_eq!(second["type"], "connections");
         assert_eq!(second["since"], hour);
 
-        // Once gone (closed peer), queued messages are ignored and never handled.
+        // A client may quit right after asking for something, such as to forget the saved history.
+        peer.write_all(b"{\"type\":\"forget\"}\n").unwrap();
         drop(peer);
-        let msgs = server.clients[0].receive();
+        assert!(matches!(server.clients[0].receive()[..], [ClientMessage::Forget]));
         assert!(server.clients[0].gone);
-        assert!(msgs.is_empty());
         fs::remove_dir_all(home).ok();
     }
 }

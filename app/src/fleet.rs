@@ -270,6 +270,8 @@ impl Server {
                 let refs: Vec<&str> = args.iter().map(String::as_str).collect();
                 ssh::stream_history(&home, name, &refs)
             } else {
+                // A plain stream's hello doesn't say how often it samples.
+                self.remote.interval_secs = starter.interval_secs;
                 ssh::stream(&home, name, &["--interval", &interval])
             };
             self.start(name, starter, ServerState::Connecting, ssh, history, move |ssh, tell| {
@@ -1145,7 +1147,9 @@ mod tests {
     fn older_server_rejecting_history_falls_back_to_plain_stream_and_offers_update() {
         let (mut fleet, _) = one_server(true);
         let first_epoch = fleet.servers[BOX].epoch;
+        fleet.starter.interval_secs = 10;
         answer(&mut fleet, News::UnsupportedHistory);
+        assert_eq!(fleet.servers[BOX].snapshot().interval_secs, 10);
         assert!(fleet.servers[BOX].plain_only);
         assert!(fleet.servers[BOX].epoch > first_epoch);
         assert_eq!(state(&fleet), &ServerState::Connecting);

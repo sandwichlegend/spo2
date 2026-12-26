@@ -76,6 +76,7 @@ pub struct Relay {
     info: RemoteInfo,
     resume: Resume,
     server_history_id: Option<String>,
+    greeted: bool,
     sent_first_minutes: bool,
 }
 
@@ -103,7 +104,14 @@ struct ResumedMinutes<'a> {
 
 impl Relay {
     pub fn new(info: RemoteInfo, resume: Resume) -> Self {
-        Self { info, resume, server_history_id: None, sent_first_minutes: false }
+        Self { info, resume, server_history_id: None, greeted: false, sent_first_minutes: false }
+    }
+
+    /// Takes in the server's current settings. The `hello` that tells the client, if they changed.
+    pub fn update(&mut self, info: RemoteInfo) -> Option<String> {
+        let changed = self.info != info;
+        self.info = info;
+        (changed && self.greeted).then(|| RemoteHello::new(info, self.server_history_id.as_deref()).line())
     }
 
     /// Translates one JSON line from `server.sock` into a line (ending with `\n`) for a remote client.
@@ -111,7 +119,7 @@ impl Relay {
         let env: Envelope<'_> = serde_json::from_str(line).ok()?;
         match env.kind {
             "hello" => {
-                self.server_history_id = env.history_id;
+                (self.greeted, self.server_history_id) = (true, env.history_id);
                 Some(RemoteHello::new(self.info, self.server_history_id.as_deref()).line())
             }
             "minutes" => {
