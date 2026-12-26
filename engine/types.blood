@@ -43,6 +43,8 @@ pub struct Task {
     pid: i32
     /// Percent of one core, so a busy two-threaded process reads 200.
     cpu: f32
+    /// Percent of the time that the GPU spent on it.
+    gpu: f32
     memory: u64
     /// Bytes per second, like the three after it.
     disk_read: f32
@@ -55,7 +57,7 @@ pub struct Task {
 pub fn empty_task() -> Task {
     let none: f32 = std.f32.NAN
     Task {
-        pid: 0, cpu: 0.0, memory: 0,
+        pid: 0, cpu: 0.0, gpu: none, memory: 0,
         disk_read: none, disk_write: none, net_down: none, net_up: none,
         name: [0u8; 40],
     }
@@ -118,6 +120,8 @@ pub struct Snapshot {
 
     top_cpu: Vec<Task>
     top_memory: Vec<Task>
+    /// May hold processes that no other ranking counts.
+    top_gpu: Vec<Task>
     top_disk: Vec<Task>
     top_network: Vec<Task>
 }
@@ -150,6 +154,8 @@ pub struct State {
     clocks: [u32; 96]
     sensors: Vec<Vec<u32>>
     marks: Map<i32, ProcessCounters>
+    /// macOS: each GPU client's time so far, by its registry id.
+    gpu_marks: Map<u64, u64>
     /// macOS: the IOReport subscription and SMC connection the first sample opens.
     handles: darwin.Handles
     linux: LinuxState
@@ -162,7 +168,7 @@ pub fn new_state() -> State {
         taken_ns: 0, tasks_ns: 0, net_down: 0, net_up: 0, interface_traffic: Map.new(),
         disk_read: 0, disk_write: 0,
         kinds: [0u8; 64], ticks: [0u32; 256], clocks: [0u32; 96], sensors: empty_sensor_groups(),
-        marks: Map.new(),
+        marks: Map.new(), gpu_marks: Map.new(),
         handles: darwin.Handles {},
         linux: new_linux_state(),
     }
@@ -184,6 +190,6 @@ pub fn empty_snapshot() -> Snapshot {
         gpu_memory: 0, memory_total: 0, memory_used: 0, memory_app: 0, memory_wired: 0, memory_compressed: 0,
         memory_cached: 0, swap_total: 0, swap_used: 0, disk_total: 0, disk_free: 0, uptime_secs: 0,
         task_total: 0, task_memory: 0,
-        top_cpu: [], top_memory: [], top_disk: [], top_network: [],
+        top_cpu: [], top_memory: [], top_gpu: [], top_disk: [], top_network: [],
     }
 }

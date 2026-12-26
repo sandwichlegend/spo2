@@ -189,6 +189,36 @@ test "process disk and network rates rank and handle vanished or uncounted pids"
     assert std.f32.is_nan(no_net.top_disk[0].net_down) && std.f32.is_nan(no_net.top_disk[0].net_up)
 }
 
+test "GPU time ranks processes that only the driver tells of" {
+    let st: State = new_state()
+    let first = sample_with(mut st, two_cores(), Raw {
+        now_ns: seconds(10),
+        tasks: [RawTask { pid: 10, start: 1, ticks: 0, memory: 100 }],
+        gpu_clients: [
+            GpuClient { id: 1, pid: 10, name: "p10", ns: seconds(50) },
+            GpuClient { id: 2, pid: 622, name: "WindowServer", ns: seconds(900) },
+        ],
+    })
+    assert first.top_gpu.is_empty() && std.f32.is_nan(first.top_memory[0].gpu)
+
+    // Pid 10 opened a second client and did half a second of work in each.
+    let second = sample_with(mut st, two_cores(), Raw {
+        now_ns: seconds(12),
+        tasks: [RawTask { pid: 10, start: 1, ticks: 0, memory: 100 }],
+        gpu_clients: [
+            GpuClient { id: 1, pid: 10, name: "p10", ns: seconds(50) + 500000000 },
+            GpuClient { id: 2, pid: 622, name: "WindowServer", ns: seconds(900) + 500000000 },
+            GpuClient { id: 3, pid: 10, name: "p10", ns: 500000000 },
+        ],
+    })
+    assert second.top_gpu.len() == 2
+    assert second.top_gpu[0].pid == 10 && second.top_gpu[0].gpu == 50.0 && second.top_gpu[0].memory == 100
+    let server: Task = second.top_gpu[1].clone()
+    assert server.pid == 622 && server.gpu == 25.0 && server.display_name() == "WindowServer"
+    assert std.f32.is_nan(server.cpu) && server.memory == 0
+    assert second.top_memory.len() == 1 && second.top_memory[0].gpu == 50.0 && second.task_memory == 100
+}
+
 test "missing sensors, fans, GPU and battery read as missing, never zero" {
     let st: State = new_state()
     let bare: Hardware = Hardware { kinds: ['P'] }

@@ -60,6 +60,17 @@ pub struct RawTask {
     net: Option<Traffic> = .None
 }
 
+/// One connection a process has open to the GPU. A process may have several.
+pub struct GpuClient {
+    /// Its number in the I/O Registry, which is never used again.
+    id: u64
+    pid: i32
+    /// The process's name, cut to 16 letters.
+    name: str
+    /// GPU time so far.
+    ns: u64
+}
+
 @derive(Copy)
 pub struct Space {
     total: u64
@@ -99,6 +110,7 @@ pub struct Raw {
     gpu_memory: u64 = 0
     battery: Option<[i64; 11]> = .None
     tasks: Vec<RawTask> = []
+    gpu_clients: Vec<GpuClient> = []
     /// Every process, including those of other users that can't be inspected.
     task_total: u64 = 0
 }
@@ -226,6 +238,7 @@ priv fn read_live(mut st: State, with_tasks: bool, has_net: bool, net: Map<i32, 
     if darwin.battery(mut battery) { raw.battery = .Some(battery) }
 
     if with_tasks {
+        raw.gpu_clients = darwin.gpu_clients()
         let pids: Vec<i32> = Vec.with_capacity(MAX_TASKS)
         for _ in 0..MAX_TASKS { pids.push(0) }
         let answered: i32 = Kernel.pids(mut pids, (MAX_TASKS * 4).to_i32())
@@ -374,8 +387,9 @@ priv fn take_devices(mut out: Snapshot, raw: Raw) {
     if raw.battery is .Some(b) { decode_battery(mut out, b[0..11]) }
 }
 
-/// Ranks processes by CPU, memory footprint, disk and network. macOS refuses the details of
-/// other users' processes, so those are counted in `task_total` and not ranked.
+/// Ranks processes by CPU, memory footprint, GPU, disk and network. macOS refuses the details of
+/// other users' processes, so those are counted in `task_total` and only ranked by GPU, which the
+/// driver tells for everyone.
 priv fn take_tasks(mut st: State, mut out: Snapshot, raw: Raw) {
     // Tasks may be sampled less often than everything else, so they keep their own clock.
     let first: bool = st.tasks_ns == 0
@@ -384,6 +398,15 @@ priv fn take_tasks(mut st: State, mut out: Snapshot, raw: Raw) {
     out.task_total = raw.task_total
     let numer: u64 = st.timebase_numer.to_u64()
     let denom: u64 = if st.timebase_denom == 0 { 1 } else { st.timebase_denom.to_u64() }
+    let gpu_ns: Map<i32, u64> = Map.new()
+    let next_gpu_marks: Map<u64, u64> = Map.new()
+    for c in raw.gpu_clients {
+        // One that wasn't there before did all its work since.
+        let spent: u64 = advance(c.ns, st.gpu_marks.lookup(c.id) ?? 0)
+        if !first { gpu_ns.insert(c.pid, (gpu_ns.lookup(c.pid) ?? 0) + spent) }
+        next_gpu_marks.insert(c.id, c.ns)
+    }
+    st.gpu_marks = next_gpu_marks
     let next_marks: Map<i32, ProcessCounters> = Map.new()
     for p in raw.tasks {
         let cpu_ns: u64 = p.ticks / denom * numer + p.ticks % denom * numer / denom
@@ -395,6 +418,7 @@ priv fn take_tasks(mut st: State, mut out: Snapshot, raw: Raw) {
         let t: Task = empty_task()
         t.pid = p.pid
         t.cpu = r.cpu
+        if gpu_ns.remove(p.pid) is .Some(spent) { t.gpu = percent(spent, span_ns) }
         t.memory = p.memory
         t.disk_read = r.disk_read
         t.disk_write = r.disk_write
@@ -402,10 +426,21 @@ priv fn take_tasks(mut st: State, mut out: Snapshot, raw: Raw) {
         t.net_up = r.net_up
         keep_top(mut out.top_cpu, TOP_TASKS, t, |t: Task| -> f64 { t.cpu.to_f64() })
         keep_top(mut out.top_memory, TOP_TASKS, t, |t: Task| -> f64 { t.memory.to_f64() })
+        keep_top(mut out.top_gpu, TOP_TASKS, t, |t: Task| -> f64 { t.gpu.to_f64() })
         keep_top(mut out.top_disk, TOP_TASKS, t, |t: Task| -> f64 { t.disk_read.to_f64() + t.disk_write.to_f64() })
         keep_top(mut out.top_network, TOP_TASKS, t, |t: Task| -> f64 { t.net_down.to_f64() + t.net_up.to_f64() })
     }
     st.marks = next_marks
+    // What is left are processes that only the driver tells of, such as WindowServer.
+    for c in raw.gpu_clients {
+        let .Some(spent) = gpu_ns.remove(c.pid) else { continue }
+        let t: Task = empty_task()
+        t.pid = c.pid
+        t.cpu = std.f32.NAN
+        t.gpu = percent(spent, span_ns)
+        for i in 0..std.num.min(c.name.len(), NAME_BYTES) { t.name[i] = c.name.byte(i) }
+        keep_top(mut out.top_gpu, TOP_TASKS, t, |t: Task| -> f64 { t.gpu.to_f64() })
+    }
 }
 
 priv fn sample_mac(mut st: State, mut out: Snapshot, with_tasks: bool, has_net: bool, net: Map<i32, Traffic>) needs { Counters } {
@@ -425,6 +460,7 @@ priv fn sample_mac(mut st: State, mut out: Snapshot, with_tasks: bool, has_net: 
         take_tasks(mut st, mut out, raw)
         for t in mut out.top_cpu { Counters.name(t.pid, mut t.name) }
         for t in mut out.top_memory { Counters.name(t.pid, mut t.name) }
+        for t in mut out.top_gpu { if t.name[0] == 0 { Counters.name(t.pid, mut t.name) } }
         for t in mut out.top_disk { Counters.name(t.pid, mut t.name) }
         for t in mut out.top_network { Counters.name(t.pid, mut t.name) }
     }

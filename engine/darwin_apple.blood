@@ -25,6 +25,8 @@ pub shareable extern service Apple {
     priv fn type_of(x: u64) -> u64 = "CFGetTypeID";
     priv fn boolean_type() -> u64 = "CFBooleanGetTypeID";
     priv fn number_type() -> u64 = "CFNumberGetTypeID";
+    priv fn string_type() -> u64 = "CFStringGetTypeID";
+    priv fn array_type() -> u64 = "CFArrayGetTypeID";
     priv fn data_type() -> u64 = "CFDataGetTypeID";
     priv fn dictionary_type() -> u64 = "CFDictionaryGetTypeID";
     priv fn boolean_value(b: u64) -> bool = "CFBooleanGetValue";
@@ -53,6 +55,7 @@ pub shareable extern service Apple {
 
     priv fn registry_path(port: u32, path: std.ffi.CStr) -> u32 = "IORegistryEntryFromPath";
     priv fn children(entry: u32, plane: std.ffi.CStr, mut it: u32) -> i32 = "IORegistryEntryGetChildIterator";
+    priv fn entry_id(entry: u32, mut id: u64) -> i32 = "IORegistryEntryGetRegistryEntryID";
     priv fn next(it: u32) -> u32 = "IOIteratorNext";
     priv fn object_release(o: u32) -> i32 = "IOObjectRelease";
     priv fn properties(entry: u32, mut out: u64, alloc: u64, options: u32) -> i32 = "IORegistryEntryCreateCFProperties";
@@ -381,6 +384,62 @@ pub fn disk(mut out: [i64]) -> u32 needs { Apple } {
 /// GPU utilization in percent and the system memory it has in use.
 pub fn gpu(mut out: [i64]) -> u32 needs { Apple } {
     if out.len() < 2 { 0 } else { sum_stats(c"IOAccelerator", c"PerformanceStatistics", c"Device Utilization %", c"In use system memory", mut out) }
+}
+
+/// Every connection a process has open to the GPU, those of other users' processes too. They are
+/// children of the driver and not services of their own.
+pub fn gpu_clients() -> Vec<engine.GpuClient> needs { Apple } {
+    let out: Vec<engine.GpuClient> = []
+    let gpus: u32 = 0
+    if Apple.services(MAIN_PORT, Apple.matching(c"IOAccelerator"), mut gpus) != 0 { return out }
+    let creator: u64 = cf(c"IOUserClientCreator")
+    let usage: u64 = cf(c"AppUsage")
+    while true {
+        let gpu: u32 = Apple.next(gpus)
+        if gpu == 0 { break }
+        let clients: u32 = 0
+        if Apple.children(gpu, c"IOService", mut clients) == 0 {
+            while true {
+                let e: u32 = Apple.next(clients)
+                if e == 0 { break }
+                if gpu_client(e, creator, usage) is .Some(c) { out.push(move c) }
+                let _ = Apple.object_release(e)
+            }
+            let _ = Apple.object_release(clients)
+        }
+        let _ = Apple.object_release(gpu)
+    }
+    Apple.release(creator)
+    Apple.release(usage)
+    let _ = Apple.object_release(gpus)
+    out
+}
+
+priv fn gpu_client(e: u32, creator: u64, usage: u64) -> Option<engine.GpuClient> needs { Apple } {
+    let id: u64 = 0
+    if Apple.entry_id(e, mut id) != 0 { return .None }
+    // "pid 622, WindowServer"
+    let who: u64 = Apple.property(e, creator, 0, 0)
+    if who == 0 { return .None }
+    let by: str = if Apple.type_of(who) == Apple.string_type() { text(who) } else { "" }
+    Apple.release(who)
+    let comma: u64 = by.find(", ") ?? return .None
+    if !by.starts_with("pid ") { return .None }
+    let pid: i32 = std.num.parse_i32(by[4..comma]) catch { std.Malformed { .. } | std.Overflow { .. } => return .None }
+    // One entry for each command queue.
+    let queues: u64 = Apple.property(e, usage, 0, 0)
+    if queues == 0 { return .None }
+    let ns: u64 = 0
+    if Apple.type_of(queues) == Apple.array_type() {
+        for i in 0..Apple.array_count(queues) {
+            let q: u64 = Apple.array_get(queues, i)
+            if Apple.type_of(q) == Apple.dictionary_type() {
+                ns += std.num.max(number(q, c"accumulatedGPUTime") ?? 0, 0).to_u64()
+            }
+        }
+    }
+    Apple.release(queues)
+    .Some(engine.GpuClient { id, pid, name: by[comma + 2..by.len()].clone(), ns })
 }
 
 /// The battery's registry values in the order `engine.decode_battery` reads them; false on a Mac
