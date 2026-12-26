@@ -113,6 +113,7 @@ pub struct Snapshot {
     disk_free: u64
     uptime_secs: u64
     task_total: u64
+    task_memory: u64
 
     top_cpu: Vec<Task>
     top_memory: Vec<Task>
@@ -180,7 +181,8 @@ pub fn empty_snapshot() -> Snapshot {
         battery_cycles: 0, battery_charging: 0, battery_minutes: 0,
         memory_pressure: 0,
         gpu_memory: 0, memory_total: 0, memory_used: 0, memory_app: 0, memory_wired: 0, memory_compressed: 0,
-        memory_cached: 0, swap_total: 0, swap_used: 0, disk_total: 0, disk_free: 0, uptime_secs: 0, task_total: 0,
+        memory_cached: 0, swap_total: 0, swap_used: 0, disk_total: 0, disk_free: 0, uptime_secs: 0,
+        task_total: 0, task_memory: 0,
         top_cpu: [], top_memory: [], top_disk: [], top_network: [],
     }
 }

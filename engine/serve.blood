@@ -374,6 +374,7 @@ priv fn Server.tick(mut s: Server, mut poller: std.sys.Poller) needs { std.sys.H
     let snap = empty_snapshot()
     Machine.sample_with_net(mut s.engine_state, mut snap, with_tasks, s.follower is .Some(_), s.tracker.by_pid)
     if !with_tasks && s.has_sample {
+        snap.task_memory = s.last_sample.task_memory
         snap.top_cpu = s.last_sample.top_cpu.clone()
         snap.top_memory = s.last_sample.top_memory.clone()
         snap.top_disk = s.last_sample.top_disk.clone()

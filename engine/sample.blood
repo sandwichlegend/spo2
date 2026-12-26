@@ -374,6 +374,7 @@ priv fn take_tasks(mut st: State, mut out: Snapshot, raw: Raw) {
         let before: Option<ProcessCounters> = if first { .None } else { st.marks.lookup(p.pid) }
         let r: ProcessRates = process_rates(counters, before, span_ns)
         next_marks.insert(p.pid, counters)
+        out.task_memory = saturating_add(out.task_memory, p.memory)
         let t: Task = empty_task()
         t.pid = p.pid
         t.cpu = r.cpu

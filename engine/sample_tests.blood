@@ -119,6 +119,25 @@ test "the busiest and largest processes are ranked and named" {
     assert after.top_cpu[1].display_name() == "p3" && after.top_cpu[1].cpu == 25.0
     assert after.top_memory.len() == 3
     assert after.top_memory[0].pid == 2 && after.top_memory[1].pid == 3 && after.top_memory[2].pid == 1
+    assert after.task_memory == 1800
+}
+
+test "task_memory sums every sampled process, not only the top twelve" {
+    let st: State = new_state()
+    let tasks: Vec<RawTask> = []
+    for i in 1..16u64 {
+        tasks.push(RawTask { pid: i.to_i32(), start: 1, ticks: 0, memory: i * 100 })
+    }
+    let ranked = sample_with(mut st, two_cores(), Raw { now_ns: seconds(1), tasks: tasks.clone(), task_total: 15 })
+    assert ranked.top_memory.len() == TOP_TASKS
+    assert ranked.task_memory == 12000
+
+    let unranked: Snapshot = empty_snapshot()
+    let empty: Map<i32, Traffic> = Map.new()
+    provide { Counters.Fake(two_cores(), Raw { now_ns: seconds(2), tasks, task_total: 15 }) } {
+        sample_mac(mut st, mut unranked, false, false, empty)
+    }
+    assert unranked.task_memory == 0
 }
 
 test "process disk and network rates rank and handle vanished or uncounted pids" {
