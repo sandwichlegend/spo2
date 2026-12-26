@@ -119,12 +119,11 @@ impl RemoteState {
                 } else if !hello.system.os.is_empty() {
                     self.os = Some(hello.system.os.to_ascii_lowercase());
                 }
-                if hello.history_id.is_none() {
+                // Minutes from another history can't be added to, even if this stream ends before sending its own.
+                if hello.history_id.is_none() || hello.history_id != self.history_id {
                     self.minutes = Arc::default();
                     self.record = Record::default();
                     self.connections = None;
-                    self.history_id = None;
-                } else {
                     self.history_id = hello.history_id.clone();
                 }
                 Applied::Hello(hello)
@@ -250,6 +249,10 @@ mod tests {
         state.apply(RemoteMessage::Minute { minute: minute(now + 19 * 3600, 35.0) });
         let ats: Vec<u64> = state.minutes().iter().map(|m| m.at).collect();
         assert_eq!(ats, [now, now + 19 * 3600]);
+
+        // A stream that ends between another history's hello and its minutes must not resume from the old ones.
+        state.apply(hello(r#"{"protocol":1,"interval_secs":2,"history":true,"history_hours":48,"history_id":"h2"}"#));
+        assert_eq!(state.resume_args(), None);
 
         // Reconnecting to a server with no history_id (e.g. history turned off) clears stale history.
         state.apply(hello(r#"{"protocol":1,"interval_secs":2,"history":false,"history_hours":24}"#));

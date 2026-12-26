@@ -37,7 +37,7 @@ pub fn server_history(ui: &Ui) -> String {
         return format!("Update spo2 on {label} to see its history and processes.");
     }
     match ui.viewed_server().and_then(|s| s.os.as_deref()) {
-        Some("linux") => format!("History is off on {label}. Run spo2 history on there to save it."),
+        Some("linux") => format!("History is off on {label}. To save it, run this there: spo2 history on"),
         Some("macos" | "darwin") => format!("History is off on {label}. Turn on Save history in SpO2 there."),
         _ => format!("History is off on {label}. Turn it on there to save earlier readings."),
     }

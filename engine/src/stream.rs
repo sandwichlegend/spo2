@@ -3,6 +3,7 @@
 use std::io::{self, ErrorKind, Read, Write};
 use std::os::fd::AsRawFd;
 use std::os::unix::net::UnixStream;
+use std::path::Path;
 use std::thread::sleep;
 use std::time::{Duration, Instant};
 
@@ -60,14 +61,8 @@ pub fn main(args: &[String]) -> Result<u8, Failure> {
     let settings = Settings::load(&config_path(&home));
     let socket = machine::data_dir(&home).join("server.sock");
     if let Ok(sock) = UnixStream::connect(&socket) {
-        let power_step = linux_power_step(None);
-        let info = RemoteInfo {
-            power_step,
-            interval_secs: settings.interval_secs,
-            history: settings.save_history,
-            history_hours: settings.history_hours,
-        };
-        relay_server(sock, Relay::new(info, Resume { since, history_id }));
+        let info = relay_info(&settings, linux_power_step(None));
+        relay_server(sock, Relay::new(info, Resume { since, history_id }), false);
         return Ok(0);
     }
 
@@ -79,8 +74,21 @@ pub fn main(args: &[String]) -> Result<u8, Failure> {
         history: false,
         history_hours: settings.history_hours,
     };
-    sample_with_stdin(sampler, interval, once, info);
+    if let Some((sock, watching)) = sample_with_stdin(sampler, interval, once, info, &socket) {
+        let info = relay_info(&Settings::load(&config_path(&home)), info.power_step);
+        // The client dropped its minutes at the first hello, so it needs them all.
+        relay_server(sock, Relay::new(info, Resume::default()), watching);
+    }
     Ok(0)
+}
+
+fn relay_info(settings: &Settings, power_step: Option<&'static str>) -> RemoteInfo {
+    RemoteInfo {
+        power_step,
+        interval_secs: settings.interval_secs,
+        history: settings.save_history,
+        history_hours: settings.history_hours,
+    }
 }
 
 fn linux_power_step(sample: Option<&crate::snapshot::Snapshot>) -> Option<&'static str> {
@@ -184,7 +192,7 @@ fn flush_sock(sock: &mut UnixStream, to_sock: &mut Vec<u8>) -> bool {
 
 /// Relays `server.sock` to stdout and allowed client requests from stdin to `server.sock`.
 /// Exits as soon as stdin closes, stdout closes, `server.sock` closes, or a stop signal arrives.
-fn relay_server(mut sock: UnixStream, mut relay: Relay) {
+fn relay_server(mut sock: UnixStream, mut relay: Relay, watching: bool) {
     if sock.set_nonblocking(true).is_err()
         || !set_nonblocking(libc::STDIN_FILENO)
         || !set_nonblocking(libc::STDOUT_FILENO)
@@ -193,6 +201,9 @@ fn relay_server(mut sock: UnixStream, mut relay: Relay) {
     }
     let (mut from_stdin, mut from_sock) = (Vec::new(), Vec::new());
     let (mut to_sock, mut to_stdout) = (Vec::new(), Vec::new());
+    if watching {
+        to_sock.extend_from_slice(RemoteRequest::Watch { on: true }.line().as_bytes());
+    }
     let mut chunk = [0u8; 8192];
 
     while stopped_by() == 0 && !pipe_closed(libc::STDOUT_FILENO) {
@@ -283,14 +294,21 @@ fn relay_server(mut sock: UnixStream, mut relay: Relay) {
     }
 }
 
-/// Samples directly when no `spo2 serve` answers `server.sock`, honouring `watch` on stdin.
-fn sample_with_stdin(mut sampler: Sampler, interval: u32, once: bool, info: RemoteInfo) {
+/// Samples directly while no `spo2 serve` answers `server.sock`, honouring `watch` on stdin. Once one does,
+/// as when it starts after a reboot, returns the connection to it and whether the client is watching.
+fn sample_with_stdin(
+    mut sampler: Sampler,
+    interval: u32,
+    once: bool,
+    info: RemoteInfo,
+    socket: &Path,
+) -> Option<(UnixStream, bool)> {
     let interval = Duration::from_secs(interval.into());
     if io::stdout().write_all(RemoteHello::new(info, None).line().as_bytes()).is_err() {
-        return;
+        return None;
     }
     if !set_nonblocking(libc::STDIN_FILENO) {
-        return;
+        return None;
     }
     let mut watching = false;
     let mut from_stdin = Vec::new();
@@ -308,21 +326,21 @@ fn sample_with_stdin(mut sampler: Sampler, interval: u32, once: bool, info: Remo
             if io::Error::last_os_error().kind() == ErrorKind::Interrupted {
                 continue;
             }
-            return;
+            return None;
         }
         if ready > 0 && pfd.revents != 0 {
             loop {
                 match read_fd(libc::STDIN_FILENO, &mut chunk) {
-                    Ok(0) => return,
+                    Ok(0) => return None,
                     Ok(n) => {
                         from_stdin.extend_from_slice(&chunk[..n]);
                         if from_stdin.len() > MAX_STDIN_LINE {
-                            return;
+                            return None;
                         }
                     }
                     Err(e) if e.kind() == ErrorKind::Interrupted => {}
                     Err(e) if e.kind() == ErrorKind::WouldBlock => break,
-                    Err(_) => return,
+                    Err(_) => return None,
                 }
             }
             let was_watching = watching;
@@ -336,14 +354,18 @@ fn sample_with_stdin(mut sampler: Sampler, interval: u32, once: bool, info: Remo
             }
         }
         if Instant::now() >= due {
+            if !once && let Ok(sock) = UnixStream::connect(socket) {
+                return Some((sock, watching));
+            }
             let line = ServerMessage::Sample(&sampler.sample(watching)).line();
             if io::stdout().write_all(line.as_bytes()).is_err() || once {
-                return;
+                return None;
             }
             last_sample = Some(Instant::now());
             due = (due + interval).max(Instant::now() + interval / 2);
         }
     }
+    None
 }
 
 /// Returns false if it is time to end instead.

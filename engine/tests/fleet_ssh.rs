@@ -691,6 +691,13 @@ fn history_stream_relays_serve_resumes_gap_filters_requests_and_cleans_up() {
         }
     };
     assert!(!watched["top_cpu"].as_array().unwrap().is_empty());
+    // Once `spo2 serve` starts, as after a reboot, the same stream sends its history and still ranks processes.
+    let _serve5 = start_remote_serve(&fx.remote);
+    let hello6 = next_json(&mut out5, "hello");
+    assert_eq!(hello6["history"], true);
+    assert!(hello6["history_id"].is_string());
+    assert!(!next_json(&mut out5, "minutes")["minutes"].as_array().unwrap().is_empty());
+    while next_json(&mut out5, "sample")["top_cpu"].as_array().unwrap().is_empty() {}
     drop(stdin5);
     assert!(ssh5.wait().unwrap().success());
 

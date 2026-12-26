@@ -257,7 +257,7 @@ fn run_with(
     };
     // A server stays on show for a tick after its surface closes, as the window that the popover opens shows up later.
     let mut lately = HashSet::new();
-    let mut sync_viewed = |fleet: &mut Fleet, config: &Config, surfaces: &dyn Surfaces, win: &Option<String>, pop: &Option<String>, tick: bool| {
+    let mut sync_viewed = |fleet: &mut Fleet, config: &Config, surfaces: &dyn Surfaces, win: &Option<String>, pop: &Option<String>, period: Option<Period>, tick: bool| {
         let mut active = HashSet::new();
         if surfaces.window_visible() && let Some(name) = win {
             active.insert(name.clone());
@@ -268,6 +268,7 @@ fn run_with(
         let viewed: HashSet<String> = lately.union(&active).cloned().collect();
         lately = if tick { active } else { viewed.clone() };
         fleet.set_viewed(config, viewed);
+        fleet.set_connections(win.clone().filter(|_| surfaces.window_visible()).zip(period));
     };
 
     loop {
@@ -280,7 +281,7 @@ fn run_with(
         (last_loop, last_wall) = (now, wall);
         if now >= next_tick {
             next_tick = now + TICK;
-            sync_viewed(&mut fleet, &config, &surfaces, &viewed_window, &viewed_popover, true);
+            sync_viewed(&mut fleet, &config, &surfaces, &viewed_window, &viewed_popover, network_period, true);
             fleet.tick(now);
             let mtime = file_mtime(&path);
             if mtime.is_some() && mtime != config_mtime {
@@ -403,7 +404,7 @@ fn run_with(
                 if let Some(frame) = &frame {
                     surfaces.show(frame);
                 }
-                sync_viewed(&mut fleet, &config, &surfaces, &viewed_window, &viewed_popover, false);
+                sync_viewed(&mut fleet, &config, &surfaces, &viewed_window, &viewed_popover, network_period, false);
                 surfaces.show_fleet(&servers);
                 sent_watch = sent_watch || link.watch(true);
             }
@@ -412,23 +413,21 @@ fn run_with(
                     Surface::Window => {
                         viewed_window = server;
                         match (network_period, &viewed_window) {
-                            (Some(period), Some(name)) => {
-                                fleet.set_connections(Some((name.clone(), period)));
+                            (Some(_), Some(_)) => {
                                 need_connections = false;
                                 was_network_visible = false;
                             }
                             (Some(period), None) => {
-                                fleet.set_connections(None);
                                 let sent = ask_connections(&mut link, period, config.history_hours, &mut asked_since);
                                 need_connections = !sent;
                                 was_network_visible = sent;
                             }
-                            (None, _) => fleet.set_connections(None),
+                            (None, _) => {}
                         }
                     }
                     Surface::Popover => viewed_popover = server,
                 }
-                sync_viewed(&mut fleet, &config, &surfaces, &viewed_window, &viewed_popover, false);
+                sync_viewed(&mut fleet, &config, &surfaces, &viewed_window, &viewed_popover, network_period, false);
             }
             Event::Command(Command::Measure(on)) => {
                 link.measure(on);
@@ -436,23 +435,17 @@ fn run_with(
             Event::Command(Command::Connections(period)) => {
                 network_period = period;
                 match (period, &viewed_window) {
-                    (Some(period), Some(name)) => {
-                        fleet.set_connections(Some((name.clone(), period)));
-                        need_connections = false;
-                        was_network_visible = false;
-                    }
                     (Some(period), None) => {
-                        fleet.set_connections(None);
                         let sent = ask_connections(&mut link, period, config.history_hours, &mut asked_since);
                         need_connections = !sent;
                         was_network_visible = sent;
                     }
-                    (None, _) => {
-                        fleet.set_connections(None);
+                    _ => {
                         need_connections = false;
                         was_network_visible = false;
                     }
                 }
+                sync_viewed(&mut fleet, &config, &surfaces, &viewed_window, &viewed_popover, network_period, false);
             }
             Event::Command(Command::TestServer(name)) => fleet.connect(&name),
             Event::Command(Command::TrustServer(name)) => fleet.trust(&name),

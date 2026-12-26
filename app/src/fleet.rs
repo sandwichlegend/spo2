@@ -383,7 +383,7 @@ impl Fleet {
         }
     }
 
-    /// Updates which server's Network page is open, requesting its connections when ready.
+    /// Updates which server's Network page is on show, requesting its connections when ready.
     pub fn set_connections(&mut self, target: Option<(String, Period)>) {
         if self.connections_target == target {
             return;
