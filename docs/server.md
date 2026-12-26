@@ -111,9 +111,9 @@ A client reaches another server by running the system's `ssh` with `BatchMode=ye
 1. `{"type":"hello","protocol":1,"version":"0.1.0","os":"linux","arch":"x86_64"}` (plus `"power_step"` on Linux when processor power readings need the optional one-time `sudo` udev rule).
 2. `{"type":"sample", ...}` with the same `Snapshot` fields as `server.sock`, after a 500 ms priming delay and then every `interval` seconds (clamped to 1..=60).
 
-`spo2 stream --history` passes on all that `server.sock` says instead, so the client gets the saved minutes each time it connects, and readings at the server's own pace. It starts `spo2 serve` if none runs. That one exits with its last client unless history is on. The app asks for this first, and falls back to readings only on a `spo2` that is too old.
+`spo2 stream --history` passes on all that `server.sock` says instead, so the client gets the saved minutes each time it connects, and readings at the server's own pace. It starts `spo2 serve` if none runs. That one exits with its last client unless history is on. The app asks for this first, and falls back to readings only on a `spo2` that is too old or can't start its server, which exits with 2.
 
-`spo2 stream` exits with 0 when stdout closes or on `SIGTERM`, `SIGINT`, or `SIGHUP`. If a server and client speak different `protocol` or JSON `schema` versions, the client stops with an error stating which side to update.
+`spo2 stream` exits with 0 when stdout closes, and without `--history` also on `SIGTERM`, `SIGINT`, or `SIGHUP`. If a server and client speak different `protocol` or JSON `schema` versions, the client stops with an error stating which side to update.
 
 The app keeps one `ssh` connection per server that has menu bar items and shares it across all of that server's items. Servers without menu bar items connect only when tested. If a login is declined or times out, automatic reconnect stops until the user clicks **Reconnect**. On sleep, network drop, server reboot, or a stalled stream, live samples clear immediately so no old reading appears as live.
 
