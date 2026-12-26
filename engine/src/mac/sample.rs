@@ -11,7 +11,7 @@ use super::report::{Clocks, Report, Reporter};
 use super::smc::{self, Sensor, Smc, code, sensor_of};
 use crate::decode::{Disk, Load, ProcessCounters, Traffic, advance, interface_rates, per_second, percent, process_rates};
 use crate::machine::active_interfaces;
-use crate::snapshot::{Core, Snapshot, Task, Temp};
+use crate::snapshot::{Core, Snapshot, Task, Temp, top};
 
 /// What this Mac has.
 #[derive(Clone, Default)]
@@ -25,6 +25,14 @@ struct RawTask {
     pid: i32,
     memory: u64,
     counters: ProcessCounters,
+}
+
+/// One of a process's connections to the GPU driver.
+struct GpuClient {
+    pid: i32,
+    name: String,
+    /// What the GPU has spent on its open command queues.
+    busy_ns: u64,
 }
 
 /// Activity Monitor's breakdown.
@@ -77,6 +85,8 @@ struct Raw {
     battery: Option<Battery>,
     /// `None` when processes weren't asked for.
     tasks: Option<Vec<RawTask>>,
+    /// By registry id, and read only along with processes.
+    gpu_clients: HashMap<u64, GpuClient>,
     /// Every process, including those of other users that can't be inspected.
     task_total: u64,
 }
@@ -97,8 +107,10 @@ impl Sampler {
     pub fn sample_with_net(&mut self, with_tasks: bool, net: Option<&HashMap<i32, Traffic>>) -> Snapshot {
         let raw = self.reader.read(&self.ledger.hardware.kinds, with_tasks, net);
         let mut s = self.ledger.take(raw);
-        // A name costs a call, so only the ranked have theirs looked up.
-        for t in s.top_cpu.iter_mut().chain(&mut s.top_memory).chain(&mut s.top_disk).chain(&mut s.top_network) {
+        // A name costs a call, so only the ranked have theirs looked up. The GPU driver gave those of
+        // other users, which macOS doesn't tell.
+        let lists = [&mut s.top_cpu, &mut s.top_memory, &mut s.top_gpu, &mut s.top_disk, &mut s.top_network];
+        for t in lists.into_iter().flatten().filter(|t| t.name.is_empty()) {
             t.name = process::name(t.pid);
         }
         s
@@ -177,6 +189,7 @@ impl Reader {
             battery: battery(),
             task_total: pids.len() as u64,
             tasks: with_tasks.then(|| pids.into_iter().filter_map(task).collect()),
+            gpu_clients: if with_tasks { gpu_clients() } else { HashMap::new() },
         }
     }
 }
@@ -305,6 +318,20 @@ fn gpu() -> Option<[i64; 2]> {
     sum_stats(c"IOAccelerator", c"PerformanceStatistics", [c"Device Utilization %", c"In use system memory"])
 }
 
+/// The driver tells who opened each client, such as "pid 622, WindowServer", for every user.
+fn gpu_clients() -> HashMap<u64, GpuClient> {
+    // Clients aren't registered services, so only their parent leads to them.
+    let clients = Entry::services(c"IOAccelerator").flat_map(|e| e.children(c"IOService"));
+    let read = |e: Entry| {
+        let creator = e.property(c"IOUserClientCreator")?.text();
+        let (pid, name) = creator.strip_prefix("pid ")?.split_once(", ")?;
+        let queues = e.property(c"AppUsage")?.items();
+        let busy_ns = queues.iter().filter_map(|q| q.number(c"accumulatedGPUTime")).map(|ns| ns.max(0) as u64).sum();
+        Some((e.id(), GpuClient { pid: pid.parse().ok()?, name: name.to_owned(), busy_ns }))
+    };
+    clients.filter_map(read).collect()
+}
+
 fn space() -> [u64; 2] {
     // SAFETY: the struct is only numbers and bytes, and the path is NUL-terminated.
     unsafe {
@@ -367,6 +394,7 @@ struct Before {
 struct TasksBefore {
     now_ns: u64,
     seen: HashMap<i32, ProcessCounters>,
+    gpu_clients: HashMap<u64, GpuClient>,
 }
 
 struct Ledger {
@@ -434,7 +462,7 @@ impl Ledger {
             b.describe(&mut s);
         }
         if let Some(tasks) = raw.tasks {
-            self.rank(raw.now_ns, tasks, &mut s);
+            self.rank(raw.now_ns, tasks, raw.gpu_clients, &mut s);
         }
         self.before = Some(Before {
             now_ns: raw.now_ns,
@@ -447,10 +475,19 @@ impl Ledger {
     }
 
     /// Ranks processes by CPU, memory footprint, disk and network. macOS refuses the details of
-    /// other users' processes, so those are counted in `task_total` and not ranked.
-    fn rank(&mut self, now_ns: u64, tasks: Vec<RawTask>, s: &mut Snapshot) {
+    /// other users' processes, so those are counted in `task_total` and ranked only by GPU.
+    fn rank(&mut self, now_ns: u64, tasks: Vec<RawTask>, gpu_clients: HashMap<u64, GpuClient>, s: &mut Snapshot) {
         let span = self.tasks.as_ref().map_or(0, |b| advance(now_ns, b.now_ns));
-        let ranked: Vec<Task> = tasks
+        let mut on_gpu: HashMap<i32, (u64, &str)> = HashMap::new();
+        if let Some(before) = &self.tasks {
+            for (id, client) in &gpu_clients {
+                // One that wasn't there before did all its work since.
+                let was = before.gpu_clients.get(id).map_or(0, |b| b.busy_ns);
+                on_gpu.entry(client.pid).or_insert((0, &client.name)).0 += advance(client.busy_ns, was);
+            }
+        }
+        let gpu = |pid| on_gpu.get(&pid).map_or(f32::NAN, |&(ns, _)| percent(ns, span));
+        let mut ranked: Vec<Task> = tasks
             .iter()
             .map(|t| {
                 let before = self.tasks.as_ref().and_then(|b| b.seen.get(&t.pid).copied());
@@ -458,6 +495,7 @@ impl Ledger {
                 Task {
                     pid: t.pid,
                     cpu: r.cpu,
+                    gpu: gpu(t.pid),
                     memory: t.memory,
                     disk_read: r.disk_read,
                     disk_write: r.disk_write,
@@ -468,8 +506,20 @@ impl Ledger {
             })
             .collect();
         s.rank(&ranked);
-        let seen = tasks.into_iter().map(|t| (t.pid, t.counters)).collect();
-        self.tasks = Some(TasksBefore { now_ns, seen });
+        let seen: HashMap<_, _> = tasks.into_iter().map(|t| (t.pid, t.counters)).collect();
+        ranked.extend(on_gpu.iter().filter(|(pid, _)| !seen.contains_key(pid)).map(|(&pid, &(_, name))| Task {
+            pid,
+            cpu: f32::NAN,
+            gpu: gpu(pid),
+            memory: 0,
+            disk_read: f32::NAN,
+            disk_write: f32::NAN,
+            net_down: f32::NAN,
+            net_up: f32::NAN,
+            name: name.to_owned(),
+        }));
+        s.top_gpu = top(&ranked, |t| f64::from(t.gpu));
+        self.tasks = Some(TasksBefore { now_ns, seen, gpu_clients });
     }
 }
 
@@ -552,6 +602,7 @@ mod tests {
             gpu: None,
             battery: None,
             tasks: None,
+            gpu_clients: HashMap::new(),
             task_total: 0,
         }
     }
@@ -664,6 +715,26 @@ mod tests {
         assert!(no_net.top_network.is_empty());
         assert_eq!(no_net.top_disk[0].disk_read, 2000.0);
         assert!(no_net.top_disk[0].net_down.is_nan() && no_net.top_disk[0].net_up.is_nan());
+    }
+
+    #[test]
+    fn gpu_time_adds_up_by_process_even_for_one_only_the_gpu_driver_knows() {
+        let mut mac = two_cores();
+        let sample = |at, clients: &[(u64, i32, u64)]| Raw {
+            tasks: Some(vec![RawTask { pid: 7, memory: 100, counters: ProcessCounters::default() }]),
+            gpu_clients: clients.iter().map(|&(id, pid, busy_ns)| (id, GpuClient { pid, name: format!("app {pid}"), busy_ns })).collect(),
+            ..raw(at)
+        };
+        let first = mac.take(sample(1, &[(1, 7, seconds(50)), (2, 7, 0), (3, 90, seconds(9))]));
+        assert!(first.top_gpu.is_empty() && first.top_memory[0].gpu.is_nan());
+
+        // Pid 7 has two clients. Pid 90 belongs to another user. Pid 91's client is new, and pid 92 is idle.
+        let half = seconds(1) / 2;
+        let clients = [(1, 7, seconds(50) + half), (2, 7, half), (3, 90, seconds(9) + 3 * half), (4, 91, half / 2), (5, 92, 0)];
+        let second = mac.take(sample(3, &clients));
+        assert_eq!(second.top_gpu.iter().map(|t| (t.pid, t.gpu)).collect::<Vec<_>>(), [(90, 75.0), (7, 50.0), (91, 12.5)]);
+        assert!(second.top_gpu[0].cpu.is_nan() && second.top_gpu[0].memory == 0 && second.top_gpu[0].name == "app 90");
+        assert_eq!((second.top_memory.len(), second.top_memory[0].gpu, second.task_memory), (1, 50.0, 100));
     }
 
     #[test]

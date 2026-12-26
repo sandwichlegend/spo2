@@ -249,6 +249,7 @@ impl Sampler {
                 Task {
                     pid: p.pid,
                     cpu: r.cpu,
+                    gpu: f32::NAN,
                     memory: p.memory,
                     disk_read: r.disk_read,
                     disk_write: r.disk_write,
