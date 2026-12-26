@@ -274,16 +274,30 @@ fn bounds(ui: &Ui, series: &[Series]) -> (f32, f32) {
     scale(series, shown)
 }
 
+pub(crate) struct DaySpec {
+    pub plotted: &'static [Series],
+    pub title: String,
+    pub label: String,
+    pub point_color: Option<fn(&Skin, &Minute) -> Color>,
+}
+
 /// The saved history of a page's metric. Its heading tells the peak, or the minute under the pointer.
 pub(crate) fn day(ui: &Ui, skin: &Skin, page: Page, frame: &Frame) -> El {
-    let (plotted, length) = (series(page), ui.config.history_hours);
+    let title = format!("Last {}", hours(ui.config.history_hours));
+    let label = format!("{}, {}", page.name(), title.to_lowercase());
+    day_for(ui, skin, page, frame, DaySpec { plotted: series(page), title, label, point_color: None })
+}
+
+pub(crate) fn day_for(ui: &Ui, skin: &Skin, page: Page, frame: &Frame, spec: DaySpec) -> El {
+    let DaySpec { plotted, title, label, point_color } = spec;
+    let length = ui.config.history_hours;
     let end = minute_of(std::time::SystemTime::now());
     let points = points(&frame.day, end, length, plotted[0]);
     let read = |m: &Minute| plotted.iter().map(|&s| s.words(m.read(s))).collect::<Vec<_>>().join(", ");
     let picked = ui.day_back.and_then(|back| points.len().checked_sub(back + 1)).and_then(|at| points[at]);
     let peak = points.iter().flatten().filter(|m| m.read(plotted[0]).is_finite()).max_by(|a, b| a.read(plotted[0]).total_cmp(&b.read(plotted[0])));
     let words = match ui.day_back.and_then(|back| points.len().checked_sub(back + 1)) {
-        Some(_) => picked.map_or("Nothing was recorded then".into(), |m| {
+        Some(_) => picked.filter(|m| plotted.iter().any(|&s| m.read(s).is_finite())).map_or("Nothing was recorded then".into(), |m| {
             let who = m.busiest.iter().filter(|_| page == Page::Cpu).map(|name| format!(" · {name}")).collect::<String>();
             format!("{} · {}{who}", short_time(time_of(m.at)), read(m))
         }),
@@ -291,8 +305,8 @@ pub(crate) fn day(ui: &Ui, skin: &Skin, page: Page, frame: &Frame) -> El {
     };
     let shown = points.iter().flatten().flat_map(|m| plotted.iter().map(|&s| m.read(s)));
     let bounds = scale(plotted, shown);
-    let title = format!("Last {}", hours(length));
-    let graph = day_graph(ui, skin, plotted, &points, format!("{}, {}", page.name(), title.to_lowercase()));
+    let colors = point_color.map(|color_of| points.iter().map(|m| m.map_or(skin.series[0], |m| color_of(skin, m))).collect());
+    let graph = day_graph(ui, skin, plotted, &points, label, colors);
     let mut body = vec![framed(skin, 56.0, graph, bounds, plotted[0], hours_foot(skin, end, length))];
     // The line stays while the pointer moves, so the page below keeps still.
     if page == Page::Network && points.iter().flatten().any(|m| !m.apps.is_empty()) {

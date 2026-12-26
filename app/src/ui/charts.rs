@@ -28,7 +28,8 @@ pub fn graph(ui: &Ui, skin: &Skin, key: &'static str, series: &'static [Series],
     let bounds = scale(series, lines.iter().flatten().copied());
     let back = ui.back_pos();
     let name = series.iter().map(|s| s.name()).collect::<Vec<_>>().join(" and ");
-    plot(skin, key, lines, bounds, HISTORY, back, fit)
+    let data = PlotData { lines, colors: None, bounds, span: HISTORY };
+    plot(skin, key, data, back, fit)
         .role("img")
         .label(format!("{name} over the last {HISTORY} readings"))
         .on_pointer_move_local(move |ui: &mut Ui, at, _: &mut Tx| {
@@ -44,13 +45,21 @@ pub fn graph(ui: &Ui, skin: &Skin, key: &'static str, series: &'static [Series],
 }
 
 /// The saved history. Pointing at it picks the minute the page describes.
-pub fn day_graph(ui: &Ui, skin: &Skin, series: &[Series], points: &[Option<&Minute>], label: String) -> El {
+pub fn day_graph(
+    ui: &Ui,
+    skin: &Skin,
+    series: &[Series],
+    points: &[Option<&Minute>],
+    label: String,
+    colors: Option<Vec<Color>>,
+) -> El {
     // Minutes with no reading stay gaps.
     let lines: Vec<Vec<f32>> =
         series.iter().map(|&s| points.iter().map(|m| m.map_or(f32::NAN, |m| m.read(s))).collect()).collect();
     let bounds = scale(series, lines.iter().flatten().copied());
     let count = points.len();
-    plot(skin, "day-graph", lines, bounds, count, ui.day_back, Fit::Page)
+    let data = PlotData { lines, colors, bounds, span: count };
+    plot(skin, "day-graph", data, ui.day_back, Fit::Page)
         .role("img")
         .label(label)
         .on_pointer_move_local(move |ui: &mut Ui, at, _: &mut Tx| ui.rewind_day(Some(points_back(at.x, at.w, count))))
@@ -61,16 +70,30 @@ pub fn day_graph(ui: &Ui, skin: &Skin, series: &[Series], points: &[Option<&Minu
         })
 }
 
+struct PlotData {
+    lines: Vec<Vec<f32>>,
+    colors: Option<Vec<Color>>,
+    bounds: (f32, f32),
+    span: usize,
+}
+
 /// How many points back from the newest `x` is, on a graph `width` wide that has `count` of them.
 fn points_back(x: f32, width: f32, count: usize) -> usize {
     ((1.0 - x / width.max(1.0)).clamp(0.0, 1.0) * (count - 1) as f32).round() as usize
 }
 
-fn plot(skin: &Skin, key: &'static str, lines: Vec<Vec<f32>>, bounds: (f32, f32), span: usize, back: Option<usize>, fit: Fit) -> El {
+fn plot(skin: &Skin, key: &'static str, data: PlotData, back: Option<usize>, fit: Fit) -> El {
     let look = *skin;
     let drawn = move |[w, h]: [f32; 2], _: _| match look.theme {
-        Theme::Classic => stepped(well(Shape::new(), [0.0, 0.0, w, h]), [2.0, 2.0, w - 4.0, h - 4.0], &lines, bounds, span, back),
-        _ => smooth(&look, [w, h], &lines, bounds, span, back, fit),
+        Theme::Classic => stepped(
+            well(Shape::new(), [0.0, 0.0, w, h]),
+            [2.0, 2.0, w - 4.0, h - 4.0],
+            &data.lines,
+            data.bounds,
+            data.span,
+            back,
+        ),
+        _ => smooth(&look, [w, h], &data, back, fit),
     };
     if skin.aqua_look() {
         return aqua::pane(el().key("lines").shape_with(drawn)).key(key).w_full();
@@ -78,8 +101,23 @@ fn plot(skin: &Skin, key: &'static str, lines: Vec<Vec<f32>>, bounds: (f32, f32)
     el().key(key).w_full().shape_with(drawn)
 }
 
+/// Splits a contiguous run of colored points into same-color polylines sharing boundary vertices,
+/// so color changes leave no gap.
+pub(crate) fn color_runs(points: &[([f32; 2], Color)]) -> Vec<(Color, Vec<[f32; 2]>)> {
+    let mut out: Vec<(Color, Vec<[f32; 2]>)> = Vec::new();
+    for pair in points.windows(2) {
+        let (a, (b, color)) = (pair[0].0, pair[1]);
+        match out.last_mut() {
+            Some((c, seg)) if *c == color => seg.push(b),
+            _ => out.push((color, vec![a, b])),
+        }
+    }
+    out
+}
+
 /// Instrument's graph, and Aqua's: a line over a wash that fades towards the floor.
-fn smooth(skin: &Skin, [w, h]: [f32; 2], lines: &[Vec<f32>], (low, high): (f32, f32), span: usize, back: Option<usize>, fit: Fit) -> Shape {
+fn smooth(skin: &Skin, [w, h]: [f32; 2], data: &PlotData, back: Option<usize>, fit: Fit) -> Shape {
+    let (lines, colors, (low, high), span) = (&data.lines, data.colors.as_deref(), data.bounds, data.span);
     let x = |back: usize| w - back as f32 * w / (span - 1) as f32;
     let y = |v: f32| h - 1.0 - ((v - low) / (high - low)).clamp(0.0, 1.0) * (h - 4.0);
     let mut shape = Shape::new();
@@ -88,17 +126,26 @@ fn smooth(skin: &Skin, [w, h]: [f32; 2], lines: &[Vec<f32>], (low, high): (f32, 
     }
     let width = if fit == Fit::Page { 1.75 } else { 1.5 };
     for (n, line) in lines.iter().enumerate().rev() {
-        let color = skin.series[n];
+        let point_colors = (n == 0).then_some(colors).flatten();
+        let fallback = skin.series[n];
         for run in runs(line) {
-            let points: Vec<[f32; 2]> = run.iter().map(|&(i, v)| [x(line.len() - 1 - i), y(v)]).collect();
-            if n == 0 && points.len() > 1 {
-                let mut area = points.clone();
-                area.extend([[points[points.len() - 1][0], h], [points[0][0], h]]);
-                // From the top of the line, so a low line has as strong a wash as a high one.
-                let top = points.iter().map(|p| p[1]).fold(h, f32::min);
-                shape = shape.fill_gradient(area, ShapeGradient::linear([0.0, top], [0.0, h], [(0.0, color.alpha(0.3)), (1.0, color.alpha(0.03))]));
+            let colored: Vec<([f32; 2], Color)> = run
+                .iter()
+                .map(|&(i, v)| ([x(line.len() - 1 - i), y(v)], point_colors.and_then(|c| c.get(i).copied()).unwrap_or(fallback)))
+                .collect();
+            // From the top of the line, so a low line has as strong a wash as a high one.
+            let top = colored.iter().map(|(p, _)| p[1]).fold(h, f32::min);
+            for (color, points) in color_runs(&colored) {
+                if n == 0 && points.len() > 1 {
+                    let mut area = points.clone();
+                    area.extend([[points[points.len() - 1][0], h], [points[0][0], h]]);
+                    shape = shape.fill_gradient(
+                        area,
+                        ShapeGradient::linear([0.0, top], [0.0, h], [(0.0, color.alpha(0.3)), (1.0, color.alpha(0.03))]),
+                    );
+                }
+                shape = shape.stroke(points, width, color);
             }
-            shape = shape.stroke(points, width, color);
         }
     }
     let Some(back) = back else { return shape };
@@ -108,7 +155,12 @@ fn smooth(skin: &Skin, [w, h]: [f32; 2], lines: &[Vec<f32>], (low, high): (f32, 
     let paper = if skin.dark { hex(0x1e1e1e) } else { Color::WHITE };
     for (n, v) in then(lines, back) {
         let top = y(v) - 4.0;
-        shape = shape.rounded_rect([at - 3.5, top, 8.0, 8.0], 4.0, paper).rounded_rect([at - 2.0, top + 1.5, 5.0, 5.0], 2.5, skin.series[n]);
+        let color = if n == 0 {
+            colors.and_then(|c| lines[0].len().checked_sub(back + 1).and_then(|i| c.get(i).copied())).unwrap_or(skin.series[0])
+        } else {
+            skin.series[n]
+        };
+        shape = shape.rounded_rect([at - 3.5, top, 8.0, 8.0], 4.0, paper).rounded_rect([at - 2.0, top + 1.5, 5.0, 5.0], 2.5, color);
     }
     shape
 }
