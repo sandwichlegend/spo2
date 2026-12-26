@@ -5,8 +5,7 @@
 use rune::tok::Family;
 use rune::{Color, TextStyle};
 
-use super::plastic::{DIM, Plastic};
-use crate::config::{Config, Theme};
+use crate::config::Theme;
 
 /// San Francisco, by the name inside its font file. It falls back to Rune's own sans.
 const SYSTEM: Family = Family::Named(".SF NS, System Font");
@@ -20,8 +19,6 @@ pub struct Skin {
     pub theme: Theme,
     /// Whether the text is light.
     pub dark: bool,
-    /// What the window is made of, when that isn't a plain colour.
-    pub plastic: Option<Plastic>,
     /// Whether the window is the one in use. The themes go quiet when it isn't.
     pub active: bool,
     /// Behind everything.
@@ -48,90 +45,62 @@ pub struct Skin {
 pub fn hex(rgb: u32) -> Color { Color::srgb(rgb) }
 
 impl Skin {
-    /// `config` has the options of the theme, whether or not it is the chosen one. `accent` is the
-    /// colour chosen in System Settings, which the macOS theme follows.
-    pub fn new(theme: Theme, config: &Config, dark: bool, accent: Color) -> Self {
+    /// `accent` is the colour chosen in System Settings, which the Instrument theme follows.
+    pub fn new(theme: Theme, dark: bool, accent: Color) -> Self {
         match theme {
-            Theme::Native if dark => Self::native_dark(accent),
-            Theme::Native => Self::native_light(accent),
-            Theme::Bondi => Self::bondi(Plastic::new(config.flavor, dark, config.translucency)),
+            Theme::Instrument if dark => Self::instrument_dark(accent),
+            Theme::Instrument => Self::instrument_light(accent),
             Theme::Aqua => Self::aqua(),
             Theme::Classic => Self::classic(),
         }
     }
 
-    /// The popover's version. In the macOS theme it lies on a system material, not on a window.
+    /// The popover's version. In the Instrument theme it lies on a system material, not on a window.
     pub fn floating(self) -> Self {
         if self.framed() { self } else { Self { window: Color::TRANSPARENT, active: true, ..self } }
     }
 
-    fn native_light(accent: Color) -> Self {
+    fn instrument_light(accent: Color) -> Self {
         Self {
-            theme: Theme::Native,
+            theme: Theme::Instrument,
             dark: false,
-            plastic: None,
             active: true,
-            window: hex(0xf5f5f7),
+            window: hex(0xf6f6f8),
             card: Color::WHITE,
-            hairline: Color::BLACK.alpha(0.1),
-            text: Color::BLACK.alpha(0.88),
-            dim: Color::BLACK.alpha(0.6),
-            track: Color::BLACK.alpha(0.07),
-            hover: Color::BLACK.alpha(0.04),
+            hairline: hex(0x161625).alpha(0.11),
+            text: hex(0x1d1d21),
+            dim: hex(0x62636b),
+            track: Color::BLACK.alpha(0.055),
+            hover: Color::BLACK.alpha(0.045),
             raised: Color::WHITE,
-            series: [hex(0x257de0), hex(0xf47230), hex(0x00b894)],
+            series: [hex(0x127aed), hex(0xcb7332), hex(0x079981)],
             accent,
             on_accent: Color::WHITE,
-            good: hex(0x008a17),
-            warn: hex(0xb86e00),
+            good: hex(0x138451),
+            warn: hex(0xae5108),
             bad: hex(0xd92d2e),
         }
     }
 
-    fn native_dark(accent: Color) -> Self {
+    fn instrument_dark(accent: Color) -> Self {
         Self {
-            theme: Theme::Native,
+            theme: Theme::Instrument,
             dark: true,
-            plastic: None,
             active: true,
-            window: hex(0x1e1e1e),
-            card: Color::WHITE.alpha(0.055),
-            hairline: Color::WHITE.alpha(0.1),
-            text: Color::WHITE.alpha(0.92),
-            dim: Color::WHITE.alpha(0.6),
-            track: Color::WHITE.alpha(0.1),
-            hover: Color::WHITE.alpha(0.06),
-            raised: Color::WHITE.alpha(0.22),
-            series: [hex(0x338ced), hex(0xe76624), hex(0x00a888)],
+            window: hex(0x1e1e20),
+            card: hex(0x202023),
+            hairline: hex(0xfffeff).alpha(0.133),
+            text: hex(0xf2f2f5),
+            dim: hex(0xb3b3ba),
+            track: Color::WHITE.alpha(0.07),
+            hover: Color::WHITE.alpha(0.055),
+            raised: hex(0x636368),
+            series: [hex(0x51a5ff), hex(0xefaa68), hex(0x46d3b4)],
             accent,
             on_accent: Color::WHITE,
-            good: hex(0x0aac23),
-            warn: hex(0xd28e05),
+            good: hex(0x51d996),
+            warn: hex(0xffb256),
             bad: hex(0xeb6263),
-        }
-    }
-
-    fn bondi(plastic: Plastic) -> Self {
-        Self {
-            theme: Theme::Bondi,
-            dark: true,
-            plastic: Some(plastic),
-            active: true,
-            window: Color::TRANSPARENT,
-            card: Color::TRANSPARENT,
-            hairline: Color::WHITE.alpha(0.2),
-            text: Color::WHITE,
-            dim: Color::WHITE.alpha(DIM),
-            // On the light plastic it is darker, as lighter would take contrast from the text on it.
-            track: if plastic.lit { Color::WHITE.alpha(0.12) } else { Color::BLACK.alpha(0.16) },
-            hover: if plastic.lit { Color::WHITE.alpha(0.08) } else { Color::BLACK.alpha(0.1) },
-            raised: Color::WHITE,
-            series: [Color::WHITE, hex(0xffc78f), hex(0xa8f0c0)],
-            accent: Color::WHITE,
-            on_accent: plastic.solid(),
-            good: hex(0xb0ffc6),
-            warn: hex(0xffd479),
-            bad: hex(0xffc7b5),
         }
     }
 
@@ -140,7 +109,6 @@ impl Skin {
         Self {
             theme: Theme::Aqua,
             dark: false,
-            plastic: None,
             active: true,
             window: hex(0xeeeeee),
             card: hex(0xe6e6e6),
@@ -164,7 +132,6 @@ impl Skin {
         Self {
             theme: Theme::Classic,
             dark: false,
-            plastic: None,
             active: true,
             window: hex(0xdddddd),
             card: Color::TRANSPARENT,
@@ -187,15 +154,12 @@ impl Skin {
     pub fn aqua_look(&self) -> bool { self.theme == Theme::Aqua }
     pub fn framed(&self) -> bool { self.theme.framed() }
 
-    /// What a graph draws its series in, for the legends beside one.
-    pub fn plotted(&self) -> [Color; 3] { if self.aqua_look() { super::aqua::INKS.map(hex) } else { self.series } }
-
     pub fn font(&self, size: f32, weight: f32) -> TextStyle {
         match self.theme {
             // Geneva has one weight, and a made-up bold would smear it.
             Theme::Classic => TextStyle::new(size, 400.0).family(GENEVA),
             Theme::Aqua => TextStyle::new(size, if weight < 600.0 { 400.0 } else { 700.0 }).family(LUCIDA_GRANDE),
-            Theme::Native | Theme::Bondi => TextStyle::new(size, weight).family(SYSTEM).features("'tnum' 1"),
+            Theme::Instrument => TextStyle::new(size, weight).family(SYSTEM).features("'tnum' 1"),
         }
     }
 
@@ -205,20 +169,20 @@ impl Skin {
             Theme::Classic => TextStyle::new(size, 400.0).family(CHICAGO),
             // Tiger set its headings and buttons in the plain weight.
             Theme::Aqua => self.font(size, 400.0),
-            Theme::Native | Theme::Bondi => self.font(size, weight).tracking(if size > 20.0 { -0.3 } else { 0.0 }),
+            Theme::Instrument => self.font(size, weight).tracking(if size > 20.0 { -0.3 } else { 0.0 }),
         }
     }
 
-    pub fn body(&self) -> TextStyle { self.font(if self.framed() { 11.0 } else { 12.0 }, 400.0) }
+    pub fn body(&self) -> TextStyle { self.font(if self.framed() { 11.0 } else { 13.0 }, 400.0) }
     pub fn strong(&self) -> TextStyle {
-        if self.classic_look() { self.display(12.0, 400.0) } else { self.font(if self.aqua_look() { 11.0 } else { 12.0 }, 600.0) }
+        if self.classic_look() { self.display(12.0, 400.0) } else { self.font(if self.aqua_look() { 11.0 } else { 13.0 }, 600.0) }
     }
     pub fn small(&self) -> TextStyle { self.font(if self.framed() { 10.0 } else { 11.0 }, 400.0) }
 
     /// The corner of a surface. Classic is square.
     pub fn corner(&self) -> f32 {
         match self.theme {
-            Theme::Native | Theme::Bondi => 12.0,
+            Theme::Instrument => 13.0,
             Theme::Aqua => 5.0,
             Theme::Classic => 0.0,
         }
@@ -231,8 +195,13 @@ impl Skin {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::config::Flavor;
-    use crate::ui::plastic::{WHITE_PAGE, luminance};
+    use crate::ui::aqua_lcd;
+
+    /// WCAG's relative luminance of an encoded sRGB colour.
+    fn luminance(rgb: [f32; 3]) -> f32 {
+        let [r, g, b] = rgb.map(|v| if v <= 0.040_45 { v / 12.92 } else { ((v + 0.055) / 1.055).powf(2.4) });
+        0.2126 * r + 0.7152 * g + 0.0722 * b
+    }
 
     /// One colour over another in encoded sRGB, which is how the screen blends them.
     fn over(top: Color, under: [f32; 3]) -> [f32; 3] {
@@ -247,8 +216,8 @@ mod tests {
 
     #[test]
     fn text_keeps_its_contrast_on_every_surface() {
-        for (theme, dark) in [(Theme::Native, false), (Theme::Native, true), (Theme::Aqua, false), (Theme::Classic, false)] {
-            let skin = Skin::new(theme, &Config::default(), dark, hex(0x257de0));
+        for (theme, dark) in [(Theme::Instrument, false), (Theme::Instrument, true), (Theme::Aqua, false), (Theme::Classic, false)] {
+            let skin = Skin::new(theme, dark, hex(0x0072ed));
             for floating in [false, true] {
                 let skin = if floating { skin.floating() } else { skin };
                 // The popover's material is close to the window's own colour.
@@ -261,25 +230,27 @@ mod tests {
                 }
             }
         }
-    }
-
-    /// Bondi has the desktop behind it, which may be a white page or a black one.
-    #[test]
-    fn plastic_keeps_text_readable_over_anything() {
-        for flavor in Flavor::ALL {
-            for (dark, translucency) in [(false, 0), (false, 45), (false, 100), (true, 0), (true, 45), (true, 100)] {
-                let skin = Skin::new(Theme::Bondi, &Config { flavor, translucency, ..Config::default() }, dark, Color::WHITE);
-                let plastic = skin.plastic.expect("Bondi is made of plastic");
-                for behind in [0.0, WHITE_PAGE] {
-                    let tints = plastic.tint().map(|tint| over(tint, [behind; 3]));
-                    for surface in tints.into_iter().chain([over(plastic.light(), [0.0; 3])]) {
-                        for (name, ink, least) in [("text", skin.text, 4.5), ("dim", skin.dim, 4.4), ("good", skin.good, 4.0), ("bad", skin.bad, 3.0)] {
-                            let ratio = contrast(over(ink, surface), surface);
-                            assert!(ratio >= least, "{flavor:?} dark={dark} at {translucency}% over {behind}, {name}: {ratio:.2}");
-                        }
-                    }
-                }
+        // The Instrument display is dark in both light and dark modes.
+        for screen in [hex(0x122329), hex(0x081217)] {
+            let surface = over(screen, [0.0; 3]);
+            for (name, ink) in [("display text", hex(0xeef9ff)), ("display muted", hex(0xa2b6bf))] {
+                let ratio = contrast(over(ink, surface), surface);
+                assert!(ratio >= 4.5, "{name} on display: {ratio:.2}");
             }
+        }
+        // Aqua's display is pale, and its ends are a little darker than its middle.
+        for glass in aqua_lcd::GLASS.map(|(_, color)| over(hex(color), [0.0; 3])) {
+            for (name, ink) in [("text", aqua_lcd::INK), ("muted", aqua_lcd::MUTED)] {
+                let ratio = contrast(over(hex(ink), glass), glass);
+                assert!(ratio >= 4.5, "{name} on Aqua's display: {ratio:.2}");
+            }
+        }
+        // Inactive switcher segments sit on a tinted track in both the window and the popover.
+        for (dark, base, track_a) in [(false, hex(0xf6f6f8), 0.12), (false, hex(0xf2f2f4), 0.12), (true, hex(0x1e1e20), 0.24), (true, hex(0x28282b), 0.24)] {
+            let skin = Skin::new(Theme::Instrument, dark, hex(0x0072ed));
+            let track = over(hex(0x767680).alpha(track_a), over(base, [0.0; 3]));
+            let ratio = contrast(over(skin.dim, track), track);
+            assert!(ratio >= 4.5, "Instrument dark={dark} dim on switcher track: {ratio:.2}");
         }
     }
 }

@@ -248,7 +248,7 @@ impl Pen<'_> {
 
     fn face(&self) -> Face {
         match self.theme {
-            Theme::Native | Theme::Bondi => Face::System,
+            Theme::Instrument => Face::System,
             Theme::Aqua => Face::LucidaGrande,
             Theme::Classic => Face::Geneva,
         }

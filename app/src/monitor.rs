@@ -1,7 +1,7 @@
 //! The client thread: connects to the `spo2` server, builds frames, draws the menu bar strip,
 //! and writes `config.json`.
 
-use std::collections::VecDeque;
+use std::collections::{HashSet, VecDeque};
 use std::io::{self, BufRead, BufReader, Write};
 use std::mem;
 use std::net::Shutdown;
@@ -33,11 +33,19 @@ const QUIT_WAIT: Duration = Duration::from_secs(2);
 /// How often to look after the servers' connections, and for changes to `config.json`.
 const TICK: Duration = Duration::from_secs(1);
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Surface {
+    Window,
+    Popover,
+}
+
 pub enum Command {
     /// The user turned `before` into `after`.
     Configure { before: Config, after: Config },
     /// A window or the popover appeared and needs the latest frame.
     Shown,
+    /// Which server a surface has on show (`None` is this Mac).
+    View { surface: Surface, server: Option<String> },
     /// Starts or stops measuring a run.
     Measure(bool),
     /// The Network page is on screen for this period, or has left the screen.
@@ -56,9 +64,11 @@ pub enum Command {
 /// Where frames go.
 pub trait Surfaces: Send + 'static {
     /// Whether anything besides the menu bar is on screen.
-    fn watched(&self) -> bool;
+    fn watched(&self) -> bool { self.window_visible() || self.popover_visible() }
     /// Whether the main window is on screen.
-    fn window_visible(&self) -> bool { self.watched() }
+    fn window_visible(&self) -> bool { false }
+    /// Whether the menu bar popover is open.
+    fn popover_visible(&self) -> bool { false }
     fn show(&self, frame: &Arc<Frame>);
     fn show_fleet(&self, _fleet: &Arc<FleetSnapshot>) {}
     /// Passes on new settings, to the window only if it doesn't have them yet.
@@ -214,6 +224,8 @@ fn run_with(
     let home = path.ancestors().nth(4).map_or_else(PathBuf::new, Path::to_owned);
     let mut fleet = Fleet::new(home, helper.clone(), events.clone(), &config);
     let mut servers: Arc<FleetSnapshot> = Arc::default();
+    let mut viewed_window: Option<String> = None;
+    let mut viewed_popover: Option<String> = None;
     let mut config_mtime = file_mtime(&path);
     let (mut last_loop, mut last_wall) = (Instant::now(), SystemTime::now());
     let mut next_tick = last_loop + TICK;
@@ -242,6 +254,16 @@ fn run_with(
             false
         }
     };
+    let sync_viewed = |fleet: &mut Fleet, config: &Config, surfaces: &dyn Surfaces, win: &Option<String>, pop: &Option<String>| {
+        let mut active = HashSet::new();
+        if surfaces.window_visible() && let Some(name) = win {
+            active.insert(name.clone());
+        }
+        if surfaces.popover_visible() && let Some(name) = pop {
+            active.insert(name.clone());
+        }
+        fleet.set_viewed(config, active);
+    };
 
     loop {
         reap(&mut children);
@@ -254,6 +276,7 @@ fn run_with(
         (last_loop, last_wall) = (now, wall);
         if now >= next_tick {
             next_tick = now + TICK;
+            sync_viewed(&mut fleet, &config, &surfaces, &viewed_window, &viewed_popover);
             fleet.tick(now);
             let mtime = file_mtime(&path);
             if mtime.is_some() && mtime != config_mtime {
@@ -375,8 +398,16 @@ fn run_with(
                 if let Some(frame) = &frame {
                     surfaces.show(frame);
                 }
+                sync_viewed(&mut fleet, &config, &surfaces, &viewed_window, &viewed_popover);
                 surfaces.show_fleet(&servers);
                 sent_watch = sent_watch || link.watch(true);
+            }
+            Event::Command(Command::View { surface, server }) => {
+                match surface {
+                    Surface::Window => viewed_window = server,
+                    Surface::Popover => viewed_popover = server,
+                }
+                sync_viewed(&mut fleet, &config, &surfaces, &viewed_window, &viewed_popover);
             }
             Event::Command(Command::Measure(on)) => {
                 link.measure(on);
@@ -642,7 +673,7 @@ mod tests {
     }
 
     impl Surfaces for Spy {
-        fn watched(&self) -> bool { self.watched.load(Ordering::Relaxed) }
+        fn window_visible(&self) -> bool { self.watched.load(Ordering::Relaxed) }
         fn show(&self, frame: &Arc<Frame>) { let _ = self.frames.send(frame.clone()); }
         fn show_fleet(&self, fleet: &Arc<FleetSnapshot>) {
             if let Some(fleets) = &self.fleets {

@@ -4,7 +4,7 @@ An open-source system monitor for the Mac with menu bar and desktop apps. Built 
 
 ## Key features
 
-- Customize your menu bar layout and choose from four themes.
+- Customize your menu bar layout and choose from three themes.
 - Save activity history to investigate slowdowns and spot patterns over time.
 - Use the [CLI](#command-line-and-coding-agents) to check live readings and review saved history.
 - Monitor Macs and [Linux machines](#on-linux) from one menu bar. Use the CLI to check live readings across your fleet and review each machine's history.
@@ -15,21 +15,19 @@ The app requires a Mac with Apple silicon. Testing so far covers one M6 desktop 
 
 ## Themes
 
-**macOS** supports light and dark mode. **Classic** takes its look from Mac OS 8 and **Aqua** from Mac OS X 10.4 Tiger. **Bondi** uses the translucent colors of the first iMacs.
+**Instrument** shows your readings on a dark display inside a Mac window that follows light and dark mode. Switch between your Mac and your servers at the top. **Aqua** has the same layout in the brushed metal of Mac OS X 10.4 Tiger, with a pale display like the one in iTunes. **Classic** has it again in Mac OS 8, with memory and GPU as bars like the ones in About This Computer.
 
-| macOS | Classic |
-| --- | --- |
-| ![SpO2 in the macOS theme](docs/macos.png) | ![SpO2 in the Classic theme](docs/classic.png) |
+![SpO2 in the Instrument theme](docs/instrument.png)
 
-| Aqua | Bondi |
+| Aqua | Classic |
 | --- | --- |
-| ![SpO2 in the Aqua theme](docs/aqua.png) | ![SpO2 in the Bondi theme](docs/bondi.png) |
+| ![SpO2 in the Aqua theme](docs/aqua.png) | ![SpO2 in the Classic theme](docs/classic.png) |
 
 | Popover | Each app's connections |
 | --- | --- |
 | ![The menu bar popover](docs/popover.png) | ![The Network page with an app's servers open](docs/network.png) |
 
-SpO2 drew these screenshots from sample data, except for Bondi. The Bondi photo shows SpO2 in a virtual machine without GPU or sensor readings.
+SpO2 drew these screenshots from sample data.
 
 ## Install
 

@@ -42,6 +42,16 @@ impl Frame {
     /// The sample taken `back` samples ago, or the oldest there is.
     pub fn back(&self, back: usize) -> &Snapshot { &self.past[self.past.len().saturating_sub(back + 1)] }
 
+    /// The shared handle to the sample taken `back` samples ago, or the oldest there is.
+    pub fn back_arc(&self, back: usize) -> Arc<Snapshot> {
+        self.past[self.past.len().saturating_sub(back + 1)].clone()
+    }
+
+    /// How many samples back `sample` is in this frame, by pointer identity.
+    pub fn position(&self, sample: &Arc<Snapshot>) -> Option<usize> {
+        self.past.iter().rev().position(|s| Arc::ptr_eq(s, sample))
+    }
+
     /// The newest `count` readings, oldest first. A gap is NaN.
     pub fn line(&self, series: Series, count: usize) -> Vec<f32> {
         self.past.iter().skip(self.past.len().saturating_sub(count)).map(|s| series.read(s)).collect()

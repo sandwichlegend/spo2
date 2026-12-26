@@ -12,7 +12,7 @@ use std::ptr::null_mut;
 use std::sync::Arc;
 use std::sync::mpsc::Sender;
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use crate::config::{Config, Item};
 use crate::engine::Snapshot;
@@ -54,6 +54,8 @@ pub struct ServerSnapshot {
     pub state: ServerState,
     /// Present only while `Online`, so no old number is ever shown as live.
     pub frame: Option<Arc<Frame>>,
+    /// Wall-clock time of the last reading received from this server, if any.
+    pub last_reading: Option<SystemTime>,
     pub power_step: Option<String>,
     pub note: Option<String>,
     pub update: Option<ssh::System>,
@@ -104,6 +106,7 @@ struct Server {
     /// Since when that `ssh` has had no answer.
     waiting: Option<Instant>,
     read_at: Option<Instant>,
+    last_reading: Option<SystemTime>,
     retry_at: Option<Instant>,
     retries: u32,
     past: VecDeque<Arc<Snapshot>>,
@@ -205,6 +208,7 @@ impl Server {
         }
         self.past.push_back(Arc::from(sample));
         self.read_at = Some(Instant::now());
+        self.last_reading = Some(SystemTime::now());
         self.state = ServerState::Online;
     }
 
@@ -213,6 +217,7 @@ impl Server {
         ServerSnapshot {
             state: self.state.clone(),
             frame: (self.state == ServerState::Online).then(frame),
+            last_reading: self.last_reading,
             power_step: self.power_step.clone(),
             note: self.note.clone().or_else(|| self.update.as_ref().map(|(_, note)| note.clone())),
             update: self.update.as_ref().map(|(system, _)| system.clone()),
@@ -222,6 +227,8 @@ impl Server {
 
 pub struct Fleet {
     servers: BTreeMap<String, Server>,
+    /// Servers currently on show in a visible window or popover.
+    viewed: HashSet<String>,
     suggestions: Vec<String>,
     starter: Starter,
     /// The `spo2` that comes with the app.
@@ -236,6 +243,7 @@ impl Fleet {
     pub fn new(home: PathBuf, helper: Option<PathBuf>, events: Sender<Event>, config: &Config) -> Self {
         let mut fleet = Self {
             servers: BTreeMap::new(),
+            viewed: HashSet::new(),
             suggestions: Vec::new(),
             starter: Starter { home, events, interval_secs: config.interval_secs, last_epoch: 0 },
             helper,
@@ -262,7 +270,15 @@ impl Fleet {
         self.suggestions = names;
     }
 
-    /// Connects to the servers that the menu bar reads now, and disconnects the others.
+    /// Updates which servers are currently viewed in a visible surface.
+    pub fn set_viewed(&mut self, config: &Config, viewed: HashSet<String>) {
+        if self.viewed != viewed {
+            self.viewed = viewed;
+            self.reconcile(config);
+        }
+    }
+
+    /// Connects to the servers that the menu bar or a visible surface reads now, and disconnects the others.
     pub fn reconcile(&mut self, config: &Config) {
         let new_interval = self.starter.interval_secs != config.interval_secs;
         self.starter.interval_secs = config.interval_secs;
@@ -274,7 +290,8 @@ impl Fleet {
             }
             stays
         });
-        let watched: HashSet<&str> = config.items.iter().filter_map(|i| i.server.as_deref()).collect();
+        let mut watched: HashSet<&str> = config.items.iter().filter_map(|i| i.server.as_deref()).collect();
+        watched.extend(self.viewed.iter().map(String::as_str));
         for name in config.servers.iter().map(|s| &s.name) {
             self.changed |= !self.servers.contains_key(name);
             let server = self.servers.entry(name.clone()).or_default();
@@ -732,5 +749,44 @@ mod tests {
             assert_ne!(unsafe { libc::kill(ssh, 0) }, 0, "{way}");
             fs::remove_dir_all(&home).unwrap();
         }
+    }
+
+    #[test]
+    fn a_viewed_server_streams_and_stops_when_unviewed() {
+        let (mut fleet, config) = one_server(false);
+        assert_eq!(state(&fleet), &ServerState::Idle);
+        fleet.news();
+
+        fleet.set_viewed(&config, HashSet::from([BOX.to_owned()]));
+        assert_eq!(state(&fleet), &ServerState::Connecting);
+        assert!(fleet.news().is_some());
+
+        answer(&mut fleet, News::Line(StreamLine::Sample(Box::default())));
+        assert!(is_live(&fleet));
+        assert!(fleet.servers[BOX].snapshot().last_reading.is_some());
+
+        fleet.set_viewed(&config, HashSet::new());
+        assert_eq!(state(&fleet), &ServerState::Idle);
+        assert!(!is_live(&fleet));
+        assert!(fleet.servers[BOX].snapshot().last_reading.is_some());
+    }
+
+    #[test]
+    fn viewing_a_menu_bar_server_leaves_its_stream_untouched() {
+        let (mut fleet, config) = one_server(true);
+        answer(&mut fleet, News::Line(StreamLine::Sample(Box::default())));
+        assert!(is_live(&fleet));
+        let epoch = fleet.servers[BOX].epoch;
+        fleet.news();
+
+        fleet.set_viewed(&config, HashSet::from([BOX.to_owned()]));
+        assert_eq!(fleet.servers[BOX].epoch, epoch);
+        assert!(is_live(&fleet));
+        assert!(fleet.news().is_none());
+
+        fleet.set_viewed(&config, HashSet::new());
+        assert_eq!(fleet.servers[BOX].epoch, epoch);
+        assert!(is_live(&fleet));
+        assert!(fleet.news().is_none());
     }
 }

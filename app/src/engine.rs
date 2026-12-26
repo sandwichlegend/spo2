@@ -203,7 +203,6 @@ impl Task {
 
 impl Snapshot {
     pub fn cores(&self) -> &[Core] { &self.cores }
-    pub fn temps(&self) -> &[Temp] { &self.temps }
     pub fn fans(&self) -> &[f32] { &self.fans }
     pub fn interfaces(&self) -> &[Interface] { &self.interfaces }
     pub fn top_cpu(&self) -> &[Task] { &self.top_cpu }
@@ -277,7 +276,7 @@ mod tests {
             r#"{"cpu_temp":51.0,"gpu_temp":46.0,"top_cpu":[{"pid":4,"cpu":12.0,"memory":512,"name":"clang"}]}"#,
         )
         .unwrap();
-        assert!(older.temps().is_empty());
+        assert!(older.temps.is_empty());
         assert!(older.interfaces().is_empty());
         assert!(older.top_disk().is_empty());
         assert!(older.top_network().is_empty());
@@ -297,9 +296,9 @@ mod tests {
             }"#,
         )
         .unwrap();
-        assert_eq!(newer.temps().len(), 2);
-        assert_eq!((newer.temps()[0].name.as_str(), newer.temps()[0].celsius), ("P cores", 54.5));
-        assert!(newer.temps()[1].celsius.is_nan());
+        assert_eq!(newer.temps.len(), 2);
+        assert_eq!((newer.temps[0].name.as_str(), newer.temps[0].celsius), ("P cores", 54.5));
+        assert!(newer.temps[1].celsius.is_nan());
         assert_eq!(newer.interfaces().len(), 2);
         assert_eq!(newer.interfaces()[0].name, "en0");
         assert_eq!(newer.interfaces()[0].addresses, ["192.168.1.5", "2001:db8::5"]);

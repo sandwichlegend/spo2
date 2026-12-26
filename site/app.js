@@ -49,7 +49,7 @@ const ruler = document.createElement("canvas").getContext("2d");
 const root = document.documentElement;
 const themed = name => root.dataset.theme === name;
 // The bar's lettering in each theme, and the weight of its plain text.
-const FACES = { macos: ["system-ui, sans-serif", 500], bondi: ["system-ui, sans-serif", 500], aqua: ["'Lucida Grande', 'Lucida Sans Unicode', Verdana, sans-serif", 400], classic: ["Geneva, Verdana, sans-serif", 400] };
+const FACES = { instrument: ["system-ui, sans-serif", 500], aqua: ["'Lucida Grande', 'Lucida Sans Unicode', Verdana, sans-serif", 400], classic: ["Geneva, Verdana, sans-serif", 400] };
 let [family, plain] = FACES[root.dataset.theme];
 const widths = new Map();
 function width(text, size, weight) {
@@ -385,7 +385,7 @@ function wear(theme) {
   document.querySelector(`[name=theme][value=${theme}]`).checked = true;
   for (const picture of document.querySelectorAll("[data-shot]")) {
     const shot = name => `assets/shots/${name}-${picture.dataset.shot}.png`;
-    picture.querySelector("source").srcset = shot(theme === "macos" ? "macos-dark" : theme);
+    picture.querySelector("source").srcset = shot(theme === "instrument" ? "instrument-dark" : theme);
     picture.querySelector("img").src = shot(theme);
   }
   document.querySelector("[name=theme-color]").content = getComputedStyle(root).backgroundColor;

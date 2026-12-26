@@ -3,7 +3,7 @@
 use rune::{Color, El, Shape, Tx, col, el, row, text};
 
 use super::{Ui, aqua};
-use super::platinum::{at_once, default_ring, face, group_box, shade, tick, trough};
+use super::platinum::{face, group_box, push, shade, tick, trough};
 use super::skin::{Skin, hex};
 use crate::config::Theme;
 
@@ -16,21 +16,18 @@ pub fn section(skin: &Skin, key: impl Into<String>, title: &str, value: impl Int
     let said = (!value.is_empty()).then(|| text(value).key("value").truncate().font(skin.small()).color(skin.dim));
     if skin.classic_look() {
         let said = said.map(|said| row().key("said").w_full().justify_end().child(said));
-        return group_box(skin, Some(name), block.children(said).children(body));
+        return group_box(skin, (!title.is_empty()).then_some(name), block.children(said).children(body));
     }
     if skin.aqua_look() {
         let name = name.font(skin.font(13.0, 400.0)).color(hex(0x262626));
         return aqua::group_box(&key, name, said, block.children(body));
     }
     let head = row().key("head").w_full().center_y().gap(12.0).child(name).child(el().key("space").grow(1.0)).children(said);
-    card(skin, block.px(if skin.plastic.is_some() { 0.0 } else { 16.0 }).pt(12.0).pb(14.0)).children((!title.is_empty()).then_some(head)).children(body)
+    card(skin, block.px(16.0).pt(12.0).pb(14.0)).children((!title.is_empty()).then_some(head)).children(body)
 }
 
-/// The macOS theme's surface. On plastic a line over the block is enough.
+/// The Instrument theme's surface.
 pub fn card(skin: &Skin, block: El) -> El {
-    if skin.plastic.is_some() {
-        return block.border_sides([0.5, 0.0, 0.0, 0.0], skin.hairline);
-    }
     block.radius(skin.corner()).continuous_corners().fill(skin.card).border(0.5, skin.hairline)
 }
 
@@ -88,7 +85,6 @@ pub fn figure(skin: &Skin, size: f32, value: &str, about: [String; 2]) -> El {
 pub enum Mark {
     Dot,
     Alert,
-    Rewind,
 }
 
 /// A small sign beside words that say the same thing.
@@ -96,9 +92,6 @@ pub fn mark(kind: Mark, color: Color) -> El {
     el().key("mark").size(10.0, 10.0).a11y_hidden().shape(match kind {
         Mark::Dot => Shape::new().rounded_rect([1.0, 1.0, 8.0, 8.0], 4.0, color),
         Mark::Alert => Shape::new().fill(vec![[5.0, 0.5], [9.8, 9.0], [0.2, 9.0]], color),
-        Mark::Rewind => Shape::new()
-            .fill(vec![[5.0, 1.0], [5.0, 9.0], [0.0, 5.0]], color)
-            .fill(vec![[10.0, 1.0], [10.0, 9.0], [5.0, 5.0]], color),
     })
 }
 
@@ -117,15 +110,7 @@ fn control(skin: &Skin, key: String, words: &str, weight: Weight, grouped: bool)
     let label = |style, ink| text(words.to_owned()).key("words").font(style).color(ink).a11y_hidden();
     let base = row().key(key).focusable(true).center();
     if skin.classic_look() {
-        let rest = if weight == Weight::Chosen { [0xc4c4c4, 0x7c7c7c, 0xb0b0b0, 0x8c8c8c, 0x9e9e9e] } else { [0x969696, 0xe7e7e7, 0xc0c0c0, 0xffffff, 0xe7e7e7] };
-        return at_once(base.press_group().press_color(Color::WHITE))
-            .h(20.0)
-            .px(12.0)
-            .radius(3.0)
-            .border(1.0, Color::BLACK)
-            .shape_with(move |size, _| if main { default_ring(Shape::new(), size).rounded_rect([0.0, 0.0, size[0], size[1]], 3.0, Color::BLACK) } else { Shape::new() })
-            .child(face(2.0, &rest, &[0xa5a5a5, 0x666666, 0x969696, 0x777777, 0x878787]))
-            .child(label(skin.display(12.0, 400.0), skin.text));
+        return push(base, weight == Weight::Chosen, main).child(label(skin.display(12.0, 400.0), skin.text));
     }
     if skin.aqua_look() {
         // Its joined buttons are `aqua::segments`.
@@ -135,7 +120,7 @@ fn control(skin: &Skin, key: String, words: &str, weight: Weight, grouped: bool)
     let style = skin.font(12.0, if weight == Weight::Plain { 400.0 } else { 500.0 });
     match weight {
         Weight::Main => base.fill(skin.accent).hover(Color::WHITE.alpha(0.12)).press(Color::BLACK.alpha(0.12)).child(label(style, skin.on_accent)),
-        Weight::Chosen => base.fill(skin.raised).shadow(1.0, 2.5, Color::BLACK.alpha(0.16)).child(label(style, if skin.plastic.is_some() { skin.on_accent } else { skin.text })),
+        Weight::Chosen => base.fill(skin.raised).shadow(1.0, 2.5, Color::BLACK.alpha(0.16)).child(label(style, skin.text)),
         Weight::Plain if grouped => base.hover(skin.hover).child(label(style, skin.text)),
         Weight::Plain => base.fill(skin.track).hover(skin.hover).press(skin.track).child(label(style, skin.text)),
     }
@@ -152,30 +137,13 @@ pub fn main_button(skin: &Skin, key: impl Into<String>, words: &str, act: impl F
     if skin.framed() { made.default_button() } else { made }
 }
 
-/// A pill in the macOS window's header.
-pub fn pill(skin: &Skin, key: &'static str, sign: El, words: String) -> El {
-    let face = if skin.plastic.is_some() { skin.track } else if skin.dark { Color::WHITE.alpha(0.09) } else { Color::WHITE };
-    row()
-        .key(key)
-        .h(28.0)
-        .px(12.0)
-        .center()
-        .gap(6.0)
-        .radius(14.0)
-        .fill(face)
-        .border(0.5, skin.hairline)
-        .shadow(1.0, 3.0, Color::BLACK.alpha(if skin.dark { 0.0 } else { 0.07 }))
-        .child(sign)
-        .child(text(words).key("words").font(skin.font(12.0, 500.0)).color(skin.text).a11y_hidden())
-}
-
-/// Holds [`choice`]s: one track in the macOS theme, `aqua::segments` in Aqua, a row of buttons in Classic.
+/// Holds [`choice`]s: one track in the Instrument theme, `aqua::segments` in Aqua, a row of buttons in Classic.
 pub fn choices(skin: &Skin, key: &'static str, label: &str) -> El {
     let group = row().key(key).role("radiogroup").label(label).center_y();
     match skin.theme {
         Theme::Classic => group.gap(4.0),
         Theme::Aqua => group,
-        Theme::Native | Theme::Bondi => group.padding(2.0).radius(7.0).fill(skin.track),
+        Theme::Instrument => group.padding(2.0).radius(7.0).fill(skin.track),
     }
 }
 
@@ -185,11 +153,11 @@ pub fn choice(skin: &Skin, key: impl Into<String>, words: &str, on: bool, act: i
     control(skin, key.into(), words, weight, true).role("radio").label(words).checked(on).on_press(act)
 }
 
-/// On or off: a switch in the macOS theme, a checkbox in the old ones.
+/// On or off: a switch in the Instrument theme, a checkbox in the old ones.
 pub fn toggle(skin: &Skin, key: impl Into<String>, label: &str, on: bool, act: impl Fn(&mut Ui, &mut Tx) + 'static) -> El {
     let base = row().key(key.into()).role("switch").label(label).checked(on).focusable(true).on_press(act);
     match skin.theme {
-        Theme::Native | Theme::Bondi => {
+        Theme::Instrument => {
             let knob = el().key("knob").size(14.0, 14.0).radius(7.0).fill(if on { skin.on_accent } else { Color::WHITE }).shadow(1.0, 2.0, Color::BLACK.alpha(0.25));
             let base = base.size(30.0, 18.0).padding(2.0).radius(9.0).fill(if on { skin.accent } else { skin.dim.alpha(0.35) });
             (if on { base.justify_end() } else { base.justify_start() }).child(knob)
@@ -206,7 +174,7 @@ pub fn meter(skin: &Skin, key: &'static str, parts: Vec<(f32, Color)>) -> El {
     match skin.theme {
         Theme::Aqua => return place.shape_with(move |size, _| aqua::progress(Shape::new(), size, &parts)),
         Theme::Classic => return place.shape_with(move |size, _| trough(Shape::new(), size, &parts)),
-        Theme::Native | Theme::Bondi => {}
+        Theme::Instrument => {}
     }
     // Its parts are elements, so that each glides to a new reading.
     let parts = parts.into_iter().enumerate().map(|(i, (share, color))| el().key(format!("part{i}")).h_full().w_frac(share.clamp(0.0, 1.0)).pr(1.5).child(el().key("fill").w_full().h_full().fill(color)));

@@ -120,6 +120,26 @@ pub fn face(round: f32, rest: &[u32], held: &[u32]) -> El {
     el().key("face").pin(Some(1.0), Some(1.0), Some(1.0), Some(1.0)).clip_rounded(round).children(boxes)
 }
 
+/// Makes `body` a push button. The `chosen` one of a group is held in, and Return presses the `main` one.
+pub fn push(body: El, chosen: bool, main: bool) -> El {
+    let rest = if chosen { [0xc4c4c4, 0x7c7c7c, 0xb0b0b0, 0x8c8c8c, 0x9e9e9e] } else { [0x969696, 0xe7e7e7, 0xc0c0c0, 0xffffff, 0xe7e7e7] };
+    at_once(body.press_group().press_color(Color::WHITE))
+        .h(20.0)
+        .px(12.0)
+        .radius(3.0)
+        .border(1.0, Color::BLACK)
+        .shape_with(move |size, _| if main { default_ring(Shape::new(), size).rounded_rect([0.0, 0.0, size[0], size[1]], 3.0, Color::BLACK) } else { Shape::new() })
+        .child(face(2.0, &rest, &[0xa5a5a5, 0x666666, 0x969696, 0x777777, 0x878787]))
+}
+
+/// The top of a list's column, darker where the rows are sorted by it.
+pub fn list_head(skin: &Skin, name: &'static str, right: bool, sorted: bool) -> El {
+    let cell = row().key(name).h_full().px(7.0).center_y().child(text(name).key("words").font(skin.small()).color(skin.text));
+    let cell = if right { cell.justify_end() } else { cell };
+    cell.fill(if sorted { hex(0xbbbbbb) } else { hex(0xdddddd) })
+        .shape_with(|[w, h], _| bevel(Shape::new(), [0.0, 0.0, w - 1.0, h], Color::WHITE, hex(0xaaaaaa)).rect([w - 1.0, 0.0, 1.0, h], Color::BLACK))
+}
+
 /// The mark in a checkbox, and its shadow, as runs of dots from Mac OS 8.1's own.
 pub fn tick() -> El {
     const TICK: [[f32; 3]; 10] = [[11.0, 1.0, 2.0], [10.0, 2.0, 1.0], [9.0, 3.0, 2.0], [8.0, 4.0, 2.0], [2.0, 5.0, 2.0], [7.0, 5.0, 2.0], [3.0, 6.0, 2.0], [6.0, 6.0, 2.0], [4.0, 7.0, 3.0], [5.0, 8.0, 1.0]];
@@ -144,7 +164,7 @@ pub fn triangle(open: bool) -> El {
 }
 
 /// The second outline of the button that Return would press.
-pub fn default_ring(shape: Shape, [w, h]: [f32; 2]) -> Shape {
+fn default_ring(shape: Shape, [w, h]: [f32; 2]) -> Shape {
     shape
         .rounded_rect([-3.0, -3.0, w + 6.0, h + 6.0], 6.0, Color::BLACK)
         .rounded_rect([-2.0, -2.0, w + 4.0, h + 4.0], 5.0, hex(0x969696))
@@ -222,7 +242,7 @@ pub fn window(ui: &Ui, skin: &Skin, title: &str, inside: El) -> El {
         return frame.child(bar);
     }
     let content = col().key("content-frame").w_full().grow(1.0).min_h(0.0).px(BODY).pb(BODY).child(
-        inside.w_full().grow(1.0).min_h(0.0).fill(skin.window).border(1.0, Color::BLACK).shape_with(|[w, h], _| {
+        inside.w_full().grow(1.0).min_h(0.0).padding(1.0).fill(skin.window).border(1.0, Color::BLACK).shape_with(|[w, h], _| {
             Shape::new().rect([1.0, 1.0, w - 2.0, 1.0], Color::WHITE).rect([1.0, 1.0, 1.0, h - 2.0], Color::WHITE)
         }),
     );

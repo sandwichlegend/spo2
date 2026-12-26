@@ -1,16 +1,19 @@
 //! What the popover and the window share: their state, theme and building blocks.
 
 mod aqua;
+mod aqua_lcd;
 mod aqua_pages;
 mod charts;
 mod general;
 mod icons;
+pub mod instrument;
 mod menu_bar;
 pub mod panel;
 mod pages;
 mod parts;
-mod plastic;
 mod platinum;
+mod platinum_pages;
+mod readout;
 mod recorder;
 mod servers;
 mod skin;
@@ -27,11 +30,11 @@ use rune_kit::SortableState;
 
 use crate::config::{Config, Item, Look, MarkerShow, Metric, Theme};
 use crate::connections::Period;
-use crate::engine::Snapshot;
-use crate::fleet::FleetSnapshot;
+use crate::engine::{Snapshot, known};
+use crate::fleet::{FleetSnapshot, ServerState};
 use crate::frame::Frame;
 use crate::mac;
-use crate::monitor::Command;
+use crate::monitor::{Command, Surface};
 use crate::server_list::{ServerEntry, check_name};
 use crate::recorder::Run;
 use crate::strip::{self, Strip};
@@ -59,9 +62,6 @@ impl Page {
         Page::Overview, Page::Cpu, Page::Gpu, Page::Memory, Page::Sensors, Page::Network, Page::Disk, Page::Battery,
         Page::Recorder, Page::Servers, Page::MenuBar, Page::General,
     ];
-    /// Those that are about something this Mac measures.
-    const METRICS: [Page; 7] =
-        [Page::Cpu, Page::Gpu, Page::Memory, Page::Sensors, Page::Network, Page::Disk, Page::Battery];
 
     pub fn name(self) -> &'static str {
         match self {
@@ -102,6 +102,16 @@ impl Page {
     fn present(self, s: &Snapshot) -> bool { self != Page::Battery || Metric::Battery.present(s) }
 }
 
+/// The channels shown on the display.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Channel {
+    #[default]
+    Cpu,
+    Memory,
+    Gpu,
+    Heat,
+}
+
 /// A strip rendered for the settings page, with its size in points.
 struct Preview {
     pixels: Pixels,
@@ -120,6 +130,13 @@ pub struct Ui {
     pub notify_permission: mac::NotificationPermission,
     pub request_notifications: fn(),
     commands: Sender<Command>,
+    surface: Surface,
+    /// The server on show in this surface. `None` is this Mac.
+    pub viewed: Option<String>,
+    /// The enlarged channel on the display.
+    pub lead: Channel,
+    /// A past sample held on screen (by clicking the graph or reviewing an incident).
+    pub held: Option<Arc<Snapshot>>,
     /// How many samples back the pointer is, while it is on a graph.
     back: Option<usize>,
     /// How many points back the pointer is, while it is on a graph of the saved history.
@@ -151,18 +168,12 @@ pub struct Ui {
     with_history: HashSet<String>,
     /// How far each of Aqua's scroll bars is down, how far it can go, and how much is in view.
     scrolls: HashMap<&'static str, [f32; 3]>,
-    /// The tab in front on Aqua's overview, and whether the window's toolbar is put away.
-    tab: Page,
-    side_hidden: bool,
     /// How far back the Network page's Apps section looks, and which apps are opened.
     pub connections_period: Period,
     pub open_apps: HashSet<String>,
-    pub open_window: fn(Page),
-    /// The reading that is open in the popover, and the graph under the pointer.
-    opened: Option<Page>,
+    pub open_window: fn(Page, Option<String>),
+    /// The graph under the pointer.
     pointed: Option<&'static [crate::frame::Series]>,
-    /// The item of Aqua's menu that is blinking.
-    picked_item: Option<aqua_pages::Picked>,
 }
 
 impl Preview {
@@ -179,15 +190,14 @@ impl Theme {
     /// needs dark glass behind it.
     pub fn scheme(self) -> ColorScheme {
         match self {
-            Theme::Native => ColorScheme::System,
-            Theme::Bondi => ColorScheme::Dark,
+            Theme::Instrument => ColorScheme::System,
             Theme::Aqua | Theme::Classic => ColorScheme::Light,
         }
     }
 }
 
 impl Ui {
-    pub fn new(config: Config, commands: Sender<Command>, open_window: fn(Page)) -> Self {
+    pub fn new(config: Config, commands: Sender<Command>, open_window: fn(Page, Option<String>)) -> Self {
         Self {
             frame: None,
             fleet: Arc::default(),
@@ -198,6 +208,10 @@ impl Ui {
             notify_permission: mac::NotificationPermission::Unknown,
             request_notifications: || {},
             commands,
+            surface: Surface::Window,
+            viewed: None,
+            lead: Channel::Cpu,
+            held: None,
             back: None,
             day_back: None,
             by_memory: false,
@@ -216,41 +230,98 @@ impl Ui {
             label_edits: HashMap::new(),
             with_history: HashSet::new(),
             scrolls: HashMap::new(),
-            tab: Page::Cpu,
-            side_hidden: false,
             connections_period: Period::default(),
             open_apps: HashSet::new(),
             open_window,
-            opened: None,
             pointed: None,
-            picked_item: None,
         }
+    }
+
+    pub fn for_surface(mut self, surface: Surface) -> Self {
+        self.surface = surface;
+        self
     }
 
     pub fn receive(&mut self, frame: Arc<Frame>) {
         self.frame = Some(frame);
+        self.prune_held();
         self.refresh_previews();
     }
 
     pub fn receive_fleet(&mut self, fleet: Arc<FleetSnapshot>) {
         self.fleet = fleet;
+        self.prune_held();
         self.refresh_previews();
     }
 
-    fn skin(&self, cx: &Cx<Ui>) -> Skin { Skin::new(self.config.theme, &self.config, cx.system_dark(), cx.accent()) }
+    fn skin(&self, cx: &Cx<Ui>) -> Skin { Skin::new(self.config.theme, cx.system_dark(), cx.accent()) }
 
-    /// The sample on show: the latest, or the one the pointer has gone back to.
-    fn shown(&self) -> Option<&Snapshot> { Some(self.frame.as_ref()?.back(self.back.unwrap_or(0))) }
-
-    /// The CPU's load now, from 0 to 1.
-    fn load(&self) -> f32 {
-        let load = self.frame.as_ref().map_or(0.0, |f| f.now().cpu_usage / 100.0);
-        if load.is_finite() { load.clamp(0.0, 1.0) } else { 0.0 }
+    /// The frame of the computer currently on show: the viewed server while online, or this Mac.
+    pub fn source(&self) -> Option<&Arc<Frame>> {
+        match &self.viewed {
+            Some(name) => self.fleet.servers.get(name).filter(|s| s.state == ServerState::Online)?.frame.as_ref(),
+            None => self.frame.as_ref(),
+        }
     }
 
-    /// Goes back `back` samples, as pointing at a graph does. `None` returns to now.
+    /// Switches which computer is on show (`None` is this Mac).
+    pub fn view(&mut self, server: Option<String>) {
+        let server = server.filter(|name| self.config.server(name).is_some());
+        if self.viewed != server {
+            self.viewed = server;
+            self.back = None;
+            self.held = None;
+            self.day_back = None;
+            self.open_apps.clear();
+            self.commands.send(Command::View { surface: self.surface, server: self.viewed.clone() }).ok();
+            let missing = self.source().is_some_and(|f| match self.page {
+                Page::Gpu => known(f.now().gpu_usage).is_none(),
+                page => !page.present(f.now()),
+            });
+            if missing {
+                self.go(Page::Overview);
+            }
+        }
+    }
+
+    /// Releases a held moment once it falls off the end of the source frame.
+    fn prune_held(&mut self) {
+        if let Some(held) = &self.held
+            && self.source().and_then(|f| f.position(held)).is_none()
+        {
+            self.held = None;
+        }
+    }
+
+    /// How many samples back from newest the reading on show is: pointer hover, else held sample.
+    pub fn back_pos(&self) -> Option<usize> {
+        if let Some(back) = self.back {
+            return Some(back);
+        }
+        let held = self.held.as_ref()?;
+        self.source()?.position(held)
+    }
+
+    /// Holds the sample `back` samples ago in the source frame. `None` returns to live.
+    pub fn hold(&mut self, back: Option<usize>) {
+        self.held = back.and_then(|b| Some(self.source()?.back_arc(b)));
+    }
+
+    /// Sets which channel leads the display and syncs process sorting.
+    pub fn set_lead(&mut self, channel: Channel) {
+        self.lead = channel;
+        self.by_memory = channel == Channel::Memory;
+    }
+
+    /// Opens `page` in the desktop window, carrying the viewed computer along.
+    pub fn open_in_window(&self, page: Page) { (self.open_window)(page, self.viewed.clone()); }
+
+    /// The sample on show: the latest, or the one pointed at or held.
+    fn shown(&self) -> Option<&Snapshot> { Some(self.source()?.back(self.back_pos().unwrap_or(0))) }
+
+    /// Goes back `back` samples, as pointing at a graph does. `None` returns to live (or held).
     pub fn rewind(&mut self, back: Option<usize>) {
-        let oldest = self.frame.as_ref().map_or(0, |f| f.samples() - 1);
+        let oldest = self.source().map_or(0, |f| f.samples() - 1);
         self.back = back.map(|b| b.min(oldest));
     }
 
@@ -258,7 +329,7 @@ impl Ui {
 
     /// How long ago the sample on show was taken, when it isn't the latest.
     fn ago_secs(&self) -> Option<u32> {
-        self.back.filter(|&b| b > 0).map(|b| b as u32 * self.config.interval_secs)
+        self.back_pos().filter(|&b| b > 0).map(|b| b as u32 * self.config.interval_secs)
     }
 
     fn measure(&self, on: bool) { self.commands.send(Command::Measure(on)).ok(); }
@@ -291,10 +362,6 @@ impl Ui {
     pub fn configure(&mut self, config: Config) {
         // A label field nobody has typed in follows its label.
         self.label_edits.retain(|name, edit| self.config.server(name).is_some_and(|s| edit.text != s.marker.label));
-        // Not every theme can open the same readings.
-        if config.theme != self.config.theme {
-            self.opened = None;
-        }
         self.config = config;
         self.forget_servers();
         self.refresh_previews();
@@ -306,6 +373,9 @@ impl Ui {
         self.label_edits.retain(|name, _| stays(name));
         self.with_history.retain(stays);
         self.add_target = self.add_target.take().filter(stays);
+        if self.viewed.as_ref().is_some_and(|name| !stays(name)) {
+            self.view(None);
+        }
     }
 
     fn add_server(&mut self, name: &str) {
@@ -369,15 +439,21 @@ impl Ui {
         }
     }
 
-    /// Brings one of the tabs on Aqua's overview to the front.
-    pub fn show_tab(&mut self, page: Page) { self.tab = page; }
+    /// Whether a text field currently has focus.
+    pub fn typing(&self) -> bool {
+        self.server_draft.focused || self.label_edits.values().any(|e| e.focused)
+    }
 
     pub fn go(&mut self, page: Page) {
         let was_network = self.page == Page::Network;
         self.page = page;
         self.back = None;
         self.day_back = None;
-        self.by_memory = page == Page::Memory;
+        self.by_memory = match page {
+            Page::Overview => self.lead == Channel::Memory,
+            Page::Memory => true,
+            _ => false,
+        };
         if page != Page::Network {
             self.open_apps.clear();
         }
@@ -437,6 +513,7 @@ impl Ui {
                 tx.resize_window_instant((size.0, title_bar));
             }
         }
+        mac::roll_up_window(self.rolled_up.is_some());
     }
 
     /// Changes the config here at once, then hands it to the monitor to save and apply.
@@ -448,9 +525,8 @@ impl Ui {
         self.commands.send(Command::Configure { before, after: self.config.clone() }).ok();
     }
 
-    fn set_theme(&mut self, theme: Theme, tx: &mut Tx) {
+    fn set_theme(&mut self, theme: Theme) {
         self.edit(|config| config.theme = theme);
-        tx.set_color_scheme(theme.scheme());
         mac::square_window(theme.framed());
     }
 

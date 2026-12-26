@@ -1,5 +1,5 @@
-/* The page wears the app's four themes. Shared layout comes first, and each theme's skin after it.
-   The colors are the app's own, from app/src/ui/skin.rs. */
+/* The page wears the app's three themes. Shared layout comes first, and each theme's skin after it.
+   The colors are the app's own, from app/src/ui/skin.rs and app/src/ui/instrument/. */
 @font-face { font-family: Chicago; src: url(assets/ChicagoFLF.ttf) format("truetype"); font-display: swap; }
 
 :root {
@@ -28,7 +28,7 @@ button { font: inherit; color: inherit; background: none; border: 0; padding: 0;
 
 /* What only some themes show */
 [class^=for-] { display: none; }
-[data-theme=macos] .for-macos, [data-theme=bondi] .for-bondi, [data-theme=aqua] .for-aqua, [data-theme=classic] .for-classic, :root:not([data-theme=classic]) .for-others { display: block; }
+[data-theme=instrument] .for-instrument, [data-theme=aqua] .for-aqua, [data-theme=classic] .for-classic, :root:not([data-theme=classic]) .for-others { display: block; }
 
 /* Icons. Classic has pixels, only ever scaled by whole numbers. The others have lines. */
 .icon { --by: 1; flex: none; display: block; width: calc(16px * var(--by)); height: calc(16px * var(--by)); background: var(--glyph); mask: var(--lines) calc(var(--at) * -16px * var(--by)) 0 / calc(176px * var(--by)) auto; }
@@ -187,59 +187,45 @@ pre { padding: 20px; overflow-x: auto; font: 14px/1.7 ui-monospace, Monaco, mono
 footer { display: flex; flex-wrap: wrap; gap: 8px 24px; justify-content: space-between; font-size: 13px; }
 footer p { padding: 4px 10px; background: var(--note); border-radius: min(var(--round), 8px); }
 
-/* Today's shapes, which macOS and Bondi share */
-:root:is([data-theme=macos], [data-theme=bondi]) {
+/* Instrument: a Mac app of today around a dark display */
+:root[data-theme=instrument] {
+  color-scheme: light dark;
   --font: system-ui, sans-serif; --display: system-ui, sans-serif;
   --round: 14px; --pill: 17px;
   --stop: #ff5f57; --slow: #febc2e; --go: #28c840;
+  --face: light-dark(#f6f6f8, #1e1e20); --card: light-dark(#fff, #28282b); --note: light-dark(#fff, #28282b); --menu: light-dark(#fff, #28282b);
+  --control: light-dark(#fff, #39393d); --track: light-dark(#e8e8eb, #3d3d41);
+  --ink: light-dark(#1d1d21, #f2f2f5); --dim: light-dark(#62636b, #b3b3ba); --faint: light-dark(#6f7078, #94949c); --line: light-dark(#1616251c, #fffeff22);
+  --select: #0a6ae0; --on-select: #fff; --link: light-dark(#0058c7, #6cb0ff); --glyph: light-dark(#0a6ae0, #4a9dff);
+  --picked: light-dark(#d9e8fc, #1f3c60); --held: light-dark(#b5d3fa, #2b5488);
+  --one: light-dark(#127aed, #51a5ff); --two: light-dark(#cb7332, #efaa68); --three: light-dark(#079981, #46d3b4);
+  --unlit: light-dark(#cfcfd2, #4a4a4a);
+  --lift: 0 0 0 1px light-dark(#00000014, #ffffff1c), 0 24px 60px -24px light-dark(#0a254a80, #000c);
+  --ground: light-dark(#cfdfe4, #101b20);
+  --desk: radial-gradient(90% 70% at 85% 0, light-dark(#f3fbfb, #1f4650), #0000), linear-gradient(170deg, light-dark(#b4cfd8, #0f1d23), light-dark(#dbe8eb, #16282f) 60%, light-dark(#9dbdc9, #091317));
+  --logo: url(assets/icon-macos.png);
   h1 { font-weight: 700; letter-spacing: -.02em; }
   .big .actions { justify-content: flex-start; padding: 0; }
-  .menubar { font-weight: 500; font-size: 13.5px; backdrop-filter: blur(24px) saturate(1.6); -webkit-backdrop-filter: blur(24px) saturate(1.6); }
+  .menubar { font-weight: 500; font-size: 13.5px; background: light-dark(#f6f9fdd9, #1a2226d9); box-shadow: 0 1px light-dark(#0000001a, #ffffff1a); backdrop-filter: blur(24px) saturate(1.6); -webkit-backdrop-filter: blur(24px) saturate(1.6); }
   .window, .windoid { background: var(--face); box-shadow: var(--lift); }
   .windoid { --round: 20px; }
   .phone { --round: 22px; }
-  /* The popover's gauges are rings, with the reading inside. */
-  .gauges { grid-template-columns: repeat(auto-fit, minmax(60px, 1fr)); }
-  .gauge { grid-template: 60px auto / 60px; justify-content: center; justify-items: center; gap: 6px; color: var(--dim); font-size: 12px; }
-  .gauge .icon { display: none; }
-  .gauge > .trough { grid-area: 1 / 1; width: 60px; height: 60px; border-radius: 50%; mask: radial-gradient(closest-side, #0000 calc(100% - 6.5px), #000 calc(100% - 6px)); background: conic-gradient(var(--one) var(--end0), var(--two) 0 var(--end1, var(--end0)), var(--three) 0 var(--end2, var(--end0)), var(--track) 0); }
-  .gauge > .trough i { display: none; }
-  .gauge b { grid-area: 1 / 1; color: var(--ink); }
-  .gauge span { grid-area: 2 / 1; }
   .windoid .well { border: 0; background: none; border-radius: 0; padding: 0; }
   .windoid .list { padding-top: 10px; border-top: 1px solid var(--line); }
-}
-
-:root[data-theme=macos] {
-  color-scheme: light dark;
-  --face: light-dark(#f5f5f7, #1e1e1e); --card: light-dark(#fff, #2a2a2a); --note: light-dark(#fff, #2a2a2a); --menu: light-dark(#fff, #2a2a2a);
-  --control: light-dark(#fff, #3a3a3a); --track: light-dark(#ededed, #3d3d3d);
-  --ink: light-dark(#1e1e1e, #ececec); --dim: light-dark(#666, #a6a6a6); --faint: light-dark(#767676, #8c8c8c); --line: light-dark(#00000024, #ffffff24);
-  --select: #0a6ae0; --on-select: #fff; --link: light-dark(#0058c7, #6cb0ff); --glyph: light-dark(#0a6ae0, #4a9dff);
-  --picked: light-dark(#d9e8fc, #1f3c60); --held: light-dark(#b5d3fa, #2b5488);
-  --one: light-dark(#257de0, #338ced); --two: light-dark(#f47230, #e76624); --three: light-dark(#00b894, #00a888);
-  --unlit: light-dark(#cfcfd2, #4a4a4a);
-  --lift: 0 0 0 1px light-dark(#00000014, #ffffff1c), 0 24px 60px -24px light-dark(#0a254a80, #000c);
-  --ground: light-dark(#c4daf5, #111c2e);
-  --desk: radial-gradient(90% 70% at 85% 0, light-dark(#f2f8ff, #234a7a), #0000), linear-gradient(170deg, light-dark(#a9cbf2, #0f1c30), light-dark(#d5e5f8, #16263d) 60%, light-dark(#8fb7e8, #0a1424));
-  --logo: url(assets/icon-macos.png);
-  .menubar { background: light-dark(#f6f9fdd9, #1c222cd9); box-shadow: 0 1px light-dark(#0000001a, #ffffff1a); }
-}
-
-/* Bondi: tinted plastic, lit from one corner */
-:root[data-theme=bondi] {
-  color-scheme: dark;
-  --face: radial-gradient(120% 130% at 100% 100%, #00586df0, #003947ee 45%, #002a35ee); --card: #ffffff12; --note: #00404fe8; --menu: #00303c;
-  --control: #ffffff1f; --track: #ffffff24;
-  --ink: #fff; --dim: #ffffffeb; --faint: #ffffffa8; --line: #ffffff3d;
-  --select: #fff; --on-select: #004453; --link: #a9ecff; --glyph: #fff;
-  --picked: #ffffff33; --held: #ffffff52;
-  --one: #fff; --two: #ffc78f; --three: #a8f0c0; --unlit: #ffffff40;
-  --lift: inset 0 1px #ffffff40, 0 0 0 1px #00202a80, 0 24px 60px -20px #001820cc;
-  --ground: #007c99;
-  --desk: radial-gradient(70% 60% at 15% 10%, #7fe0ea, #0000), radial-gradient(80% 70% at 95% 90%, #f3e3b8, #0000 70%), linear-gradient(160deg, #1fa6b8, #007c99 55%, #2c98a0);
-  --logo: url(assets/icon-bondi.png);
-  .menubar { background: #00303ce0; }
+  /* The display: the graph and, under it, the four readings. It stays dark in light mode. */
+  .verdict { order: -3; }
+  #scrub { --one: #55efd0; --ink: #eef9ff; order: -2; height: 116px; margin-bottom: -14px; padding: 14px 14px 10px; background: linear-gradient(#122329, #0d1a20); border-radius: 14px 14px 0 0; }
+  #scrub .grid { stroke: #96bac324; }
+  .gauges { order: -1; grid-template-columns: repeat(4, 1fr); gap: 12px; padding: 12px 14px 14px; background: linear-gradient(#0d1a20, #081217); border-radius: 0 0 14px 14px; box-shadow: inset 0 1px #b0d4dc24; }
+  .gauge { grid-template: auto auto 6px / 1fr; gap: 6px; color: var(--one); font-size: 11px; }
+  .gauge:nth-child(1) { --one: #55efd0; }
+  .gauge:nth-child(2) { --one: #72c0ff; }
+  .gauge:nth-child(3) { --one: #e3acff; }
+  .gauge:nth-child(4) { --one: #ffc27a; }
+  .gauge .icon { display: none; }
+  .gauge span { font: 600 10px/1 ui-monospace, Monaco, monospace; text-transform: uppercase; }
+  .gauge b { grid-row: 2; font-size: 21px; font-weight: 600; text-align: left; }
+  .gauge .trough { --two: var(--one); --three: var(--one); --track: #c1dce524; grid-row: 3; gap: 0; height: 6px; border-radius: 0; mask: repeating-linear-gradient(90deg, #000 0 2px, #0000 2px 4px); }
 }
 
 /* Aqua: brushed metal, gel and pinstripes */
@@ -280,12 +266,18 @@ footer p { padding: 4px 10px; background: var(--note); border-radius: min(var(--
   .trough .tone1 { background: linear-gradient(#fffb, #fff3 48%, #0001 52%, #fff9), var(--two); }
   .trough .tone2 { background: linear-gradient(#fffb, #fff3 48%, #0001 52%, #fff9), var(--three); }
   .bar::before { background: radial-gradient(circle at 7px 4px, #fffb 1.5px, #0000 3px), radial-gradient(circle at 27px 4px, #fffb 1.5px, #0000 3px), radial-gradient(circle at 47px 4px, #fffb 1.5px, #0000 3px), radial-gradient(circle at 7px 7px, var(--stop) 5px, #0006 5.5px 6px, #0000 6.5px), radial-gradient(circle at 27px 7px, var(--slow) 5px, #0006 5.5px 6px, #0000 6.5px), radial-gradient(circle at 47px 7px, var(--go) 5px, #0006 5.5px 6px, #0000 6.5px); }
-  /* The popover is a menu, with Activity Monitor's green lights for a graph. */
+  /* The popover is a menu, with the pale display of iTunes in it. */
   .windoid { padding: 0; border-radius: 0 0 7px 7px; overflow: hidden; }
   .windoid .pane { background: var(--stripes); border: 0; }
-  .windoid .graph { --one: #00f000; --two: #ff4a2e; --ink: #fff; background: #000; border-color: #797979; }
-  .windoid .graph .area { opacity: .85; }
-  .windoid .graph::after { content: ""; position: absolute; inset: 0; pointer-events: none; background: repeating-linear-gradient(#0000 0 3px, #000 3px 4px), repeating-linear-gradient(90deg, #0000 0 5px, #000 5px 6px); }
+  .verdict { order: -3; }
+  #scrub, .gauges { --one: #4d543a; --two: var(--one); --three: var(--one); --ink: #2b2f1e; --dim: #5c6349; --glass: #eaefd3; color: var(--ink); background: var(--glass); border: 1px solid #6f7263; }
+  #scrub { order: -2; height: 116px; margin-bottom: -14px; padding: 14px 14px 10px; background: linear-gradient(#dfe5c4, var(--glass) 24%); border-bottom: 0; border-radius: 7px 7px 0 0; box-shadow: inset 0 3px 5px -2px #0006; }
+  #scrub .area { opacity: 1; }
+  #scrub .grid { stroke: #5a61403d; }
+  #scrub::after { content: ""; position: absolute; inset: 14px 14px 10px; pointer-events: none; background: repeating-linear-gradient(#0000 0 3px, var(--glass) 3px 4px), repeating-linear-gradient(90deg, #0000 0 3px, var(--glass) 3px 4px); }
+  .gauges { order: -1; padding: 12px 14px 14px; border-top: 0; border-radius: 0 0 7px 7px; box-shadow: 0 1px #fffc; }
+  .gauges .trough { height: 9px; padding: 1px; border-color: var(--ink); background: none; }
+  .gauges .trough i { background: var(--ink); }
   .windoid .list { background: none; border-width: 1px 0 0; border-color: #ccc; padding: 10px 0 0; }
   .shot img { border-radius: 7px; }
   .sticky { border-color: #0003; border-radius: 0; box-shadow: 0 8px 18px -6px #0008; }
@@ -343,6 +335,11 @@ footer p { padding: 4px 10px; background: var(--note); border-radius: min(var(--
   .windoid .bar { display: flex; height: 13px; }
   .windoid .bar::before { height: 6px; }
   .windoid .pane { gap: 11px; padding: 14px; }
+  /* The graph and the bars share a white box, like About This Computer's. */
+  .verdict { order: -3; }
+  #scrub, .gauges { background: #fff; border: 1px solid #000; }
+  #scrub { order: -2; height: 116px; margin-bottom: -11px; padding: 12px 12px 10px; border-bottom: 0; box-shadow: -1px -1px var(--shadow), 1px 0 #fff; }
+  .gauges { order: -1; gap: 12px; padding: 12px; border-top-color: #999; box-shadow: -1px 0 var(--shadow), 1px 1px #fff; }
   .graph svg { shape-rendering: crispEdges; }
   .graph .grid { stroke: #ddd; }
   .graph .area { fill: #ccccff; opacity: 1; }
