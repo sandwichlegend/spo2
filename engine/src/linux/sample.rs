@@ -181,6 +181,7 @@ impl Sampler {
         };
         let kind = |id| if hw.efficiency_cores.contains(id) { 'E' } else { 'P' };
         let memory = parse::memory(&text("/proc/meminfo"));
+        let pressure = text("/proc/pressure/memory");
         let [disk_total, disk_free] = space();
         let celsius = |path: &PathBuf| value::<i64>(path).map(|v| v as f32 / 1000.0);
         let mut s = Snapshot {
@@ -192,7 +193,8 @@ impl Sampler {
             memory_app: memory.app,
             memory_wired: memory.wired,
             memory_cached: memory.cached,
-            memory_pressure: parse::memory_pressure(&text("/proc/pressure/memory")),
+            memory_pressure: parse::memory_pressure(&pressure),
+            memory_pressure_percent: parse::memory_pressure_percent(&pressure),
             swap_total: memory.swap_total,
             swap_used: memory.swap_used,
             disk_total,

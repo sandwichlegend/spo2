@@ -55,6 +55,7 @@ A `sample` has the fields of `Snapshot` in `engine/src/snapshot.rs`, by the same
 - `fans` is a list of rpm.
 - `temps` is a list of `{"name":"P cores","celsius":44.2}`, one for each kind of temperature the computer reports, in the order below. A kind with several sensors gives their mean, as `cpu_temp` does. A kind with no working sensor is left out.
 - `interfaces` is a list of `{"name":"en0","addresses":["192.168.1.5"],"down":1200.0,"up":80.0}`, sorted by name: every interface that is up and has an address that isn't link-local, but not the loopback. `addresses` leaves out the link-local ones, and IPv4 comes first. `down` and `up` are bytes per second, and `null` in the first sample.
+- `memory_pressure_percent` is numeric memory pressure on a 0–100 scale, or `null` when the system doesn't report it. On macOS it is `100 - kern.memorystatus_level` (clamped to 0–100), where `kern.memorystatus_level` is the percent of memory available without compressing. On Linux it is `avg10` from the `some` line of `/proc/pressure/memory`. `memory_pressure` keeps the coarse level (1 normal, 2 warning, 4 critical, 0 unknown).
 - `task_memory` is the sum of `memory` across all processes read in that sample, or 0 when processes weren't read. A sample that didn't rank processes repeats the last `task_memory`.
 - `top_cpu`, `top_memory`, `top_disk` and `top_network` are lists of `{"pid","cpu","memory","disk_read","disk_write","net_down","net_up","name"}`, twelve at most. The four rates are bytes per second, and `null` for a process first seen in this sample or one the system doesn't count. `top_disk` ranks by `disk_read` plus `disk_write`, and `top_network` by `net_down` plus `net_up`. A process without a name is called `pid N`. A sample that didn't rank processes repeats the last ranking.
 
@@ -82,6 +83,8 @@ On macOS one `nettop` runs for as long as the server does, whether or not anythi
 `nettop` gives totals for each process, which include connections that opened and closed between two reports, and for each connection open at the time of a report. Bytes a process moved that no open connection explains go to its row with `remote` `""`, port 0 and protocol `""`. So no bytes are lost, but a server an app spoke to for less than two seconds may not be named.
 
 An app's name is that of the outermost `.app` its program is in, without the ending: a browser's helpers count as the browser. What is under an app's `Contents/Developer`, such as Xcode's `git`, goes by its own name. WebKit's processes count as the app they work for. Any other process goes by its own name. `top_network` still ranks processes.
+
+Each `minute` in `history.jsonl` and in `minutes`/`minute` messages also holds `pressure` (the time-weighted mean of `memory_pressure_percent`, rounded to one decimal) and `pressure_level` (the worst `memory_pressure` level seen in that minute, or `null` when it was 0/unknown all minute). Old lines without them still load with both as `null`.
 
 Each `minute` has `apps`: a list of `{"name":"Dropbox","down":1200.0,"up":80.0}`, the five that moved the most in that minute, most first. The rates are bytes per second over the whole minute, rounded to a tenth. One that moved less than 1 KB is left out. The field is left out when the list is empty, and a reader takes a missing one as empty.
 
@@ -146,4 +149,4 @@ Background processes that keep SSH output open get 2 seconds to finish. The serv
 - `gpu_usage` is there for AMD only. Clocks and the battery aren't read.
 - `temps` has one entry for each temperature under `/sys/class/hwmon`, named by its label, or by its chip when it has none.
 - A process's disk rates come from `/proc/PID/io`, which only the user's own processes show. Its network rates are always `null`, and `top_network` is empty. It follows no connections: `apps` is left out and `connections` is empty.
-- `memory_pressure` comes from `/proc/pressure/memory`: 2 when some work waited for memory in 10% of the last ten seconds, and 4 when all of it did.
+- `memory_pressure` comes from `/proc/pressure/memory`: 2 when some work waited for memory in 10% of the last ten seconds, and 4 when all of it did. `memory_pressure_percent` is `avg10` from the `some` line of the same file.

@@ -115,20 +115,26 @@ pub fn memory(text: &str) -> Memory {
     }
 }
 
+fn psi_avg10(text: &str, who: &str) -> Option<f64> {
+    let mut words = text.lines().map(str::split_whitespace).find_map(|mut l| (l.next() == Some(who)).then_some(l))?;
+    words.find_map(|w| w.strip_prefix("avg10="))?.parse().ok()
+}
+
 /// `/proc/pressure/memory`, on macOS's scale: 4 when all work waited for memory in 10% of the last
 /// ten seconds, 2 when some did, 1 when neither, and 0 when it doesn't say.
 pub fn memory_pressure(text: &str) -> u32 {
-    let waited = |who: &str| -> Option<f64> {
-        let mut words = text.lines().map(str::split_whitespace).find_map(|mut l| (l.next() == Some(who)).then_some(l))?;
-        words.find_map(|w| w.strip_prefix("avg10="))?.parse().ok()
-    };
-    let (some, full) = (waited("some"), waited("full"));
+    let (some, full) = (psi_avg10(text, "some"), psi_avg10(text, "full"));
     match (some.unwrap_or(0.0), full.unwrap_or(0.0)) {
         _ if some.is_none() && full.is_none() => 0,
         (_, full) if full >= 10.0 => 4,
         (some, _) if some >= 10.0 => 2,
         _ => 1,
     }
+}
+
+/// The `avg10` percentage from the `some` line of `/proc/pressure/memory`, or NaN when absent.
+pub fn memory_pressure_percent(text: &str) -> f32 {
+    psi_avg10(text, "some").map_or(f32::NAN, |v| (v as f32).clamp(0.0, 100.0))
 }
 
 /// `/proc/net/dev`, by interface name.
@@ -262,6 +268,18 @@ mod tests {
         let level = |some, full| memory_pressure(&format!("some avg10={some} avg60=0.00\nfull avg10={full} avg60=0.00\n"));
         assert_eq!([level("1.50", "0.00"), level("10.00", "9.99"), level("50.00", "10.00")], [1, 2, 4]);
         assert_eq!(memory_pressure("some avg10=1.50 avg60=0.00\n"), 1);
+    }
+
+    #[test]
+    fn memory_pressure_percent_reads_some_avg10() {
+        assert!(memory_pressure_percent("").is_nan());
+        assert!(memory_pressure_percent("full avg10=12.50 avg60=0.00\n").is_nan());
+        assert_eq!(
+            memory_pressure_percent("some avg10=14.25 avg60=8.00 avg300=2.00 total=12345\nfull avg10=1.00 avg60=0.00\n"),
+            14.25
+        );
+        assert_eq!(memory_pressure_percent("some avg10=0.00 avg60=0.00\n"), 0.0);
+        assert_eq!(memory_pressure_percent("some avg10=150.00 avg60=0.00\n"), 100.0);
     }
 
     #[test]

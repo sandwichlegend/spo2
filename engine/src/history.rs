@@ -25,6 +25,8 @@ pub struct Minute {
     pub cpu_peak: Option<f32>,
     pub gpu: Option<f32>,
     pub memory: Option<f32>,
+    pub pressure: Option<f32>,
+    pub pressure_level: Option<u32>,
     pub temperature: Option<f32>,
     pub watts: Option<f32>,
     /// Bytes per second, like the three after it.
@@ -56,32 +58,40 @@ impl Mean {
 
 struct OpenMinute {
     at: u64,
-    means: [Mean; 9],
+    means: [Mean; 10],
+    pressure_level: u32,
     cpu_peak: f32,
     tally: Tally,
 }
 
 impl OpenMinute {
-    fn new(at: u64) -> Self { Self { at, means: [Mean::default(); 9], cpu_peak: f32::NAN, tally: Tally::default() } }
+    fn new(at: u64) -> Self {
+        Self { at, means: [Mean::default(); 10], pressure_level: 0, cpu_peak: f32::NAN, tally: Tally::default() }
+    }
 
     fn add(&mut self, s: &Snapshot, secs: f32) {
         let readings = [
-            s.cpu_usage, s.gpu_usage, s.memory_percent(), s.cpu_temp, s.system_watts, s.net_down, s.net_up, s.disk_read,
-            s.disk_write,
+            s.cpu_usage, s.gpu_usage, s.memory_percent(), s.memory_pressure_percent, s.cpu_temp, s.system_watts, s.net_down, s.net_up,
+            s.disk_read, s.disk_write,
         ];
         for (mean, v) in self.means.iter_mut().zip(readings).filter(|(_, v)| v.is_finite()) {
             mean.sum += v * secs;
             mean.secs += secs;
         }
+        self.pressure_level = self.pressure_level.max(s.memory_pressure);
         self.cpu_peak = self.cpu_peak.max(s.cpu_usage);
         self.tally.add_cpu(s, secs);
     }
 
     fn close(self, apps: Vec<AppTraffic>) -> Minute {
-        let [cpu, gpu, memory, temperature, watts, net_down, net_up, disk_read, disk_write] = self.means.map(Mean::value);
+        let [cpu, gpu, memory, pressure, temperature, watts, net_down, net_up, disk_read, disk_write] = self.means.map(Mean::value);
+        let pressure_level = (self.pressure_level > 0).then_some(self.pressure_level);
         let cpu_peak = Some(self.cpu_peak).filter(|v| v.is_finite()).map(tenth);
         let busiest = self.tally.top();
-        Minute { at: self.at, cpu, cpu_peak, gpu, memory, temperature, watts, net_down, net_up, disk_read, disk_write, busiest, apps }
+        Minute {
+            at: self.at, cpu, cpu_peak, gpu, memory, pressure, pressure_level, temperature, watts, net_down, net_up, disk_read,
+            disk_write, busiest, apps,
+        }
     }
 }
 
@@ -302,6 +312,7 @@ mod tests {
         let (mut loaded, _) = store.load(24, START + 60);
         assert_eq!(loaded.minutes.len(), 1);
         assert!(loaded.minutes[0].apps.is_empty());
+        assert_eq!((loaded.minutes[0].pressure, loaded.minutes[0].pressure_level), (None, None));
         // Empty `apps` is left out when serialized.
         assert!(!serde_json::to_string(&loaded.minutes[0]).unwrap().contains("\"apps\""));
 
@@ -316,6 +327,26 @@ mod tests {
         assert!(reloaded.minutes[0].apps.is_empty());
         assert_eq!(reloaded.minutes[1].apps, [AppTraffic { name: "Dropbox".into(), down: 1200.0, up: 80.0 }]);
         fs::remove_dir_all(folder).unwrap();
+    }
+
+    #[test]
+    fn minute_records_time_weighted_pressure_mean_and_worst_level() {
+        let mut h = History::new(24);
+        let with = |pct, level| Snapshot { memory_pressure_percent: pct, memory_pressure: level, ..Snapshot::default() };
+        // Minute 0: weighted mean of (40 for 2s, 70 for 6s, NaN for 2s) = (80 + 420) / 8 = 62.5; worst level = 4.
+        h.add(&with(40.0, 1), 2.0, START, |_| Vec::new());
+        h.add(&with(70.0, 4), 6.0, START + 2, |_| Vec::new());
+        h.add(&with(f32::NAN, 2), 2.0, START + 8, |_| Vec::new());
+        // Minute 1: all unknown (0 / NaN).
+        h.add(&with(f32::NAN, 0), 2.0, START + 60, |_| Vec::new());
+        // Minute 2 triggers closing minute 1.
+        h.add(&with(20.0, 1), 2.0, START + 120, |_| Vec::new());
+
+        assert_eq!(h.minutes.len(), 2);
+        assert_eq!((h.minutes[0].pressure, h.minutes[0].pressure_level), (Some(62.5), Some(4)));
+        assert_eq!((h.minutes[1].pressure, h.minutes[1].pressure_level), (None, None));
+        let json = serde_json::to_string(&h.minutes[1]).unwrap();
+        assert!(json.contains(r#""pressure":null,"pressure_level":null"#), "{json}");
     }
 
     #[test]
