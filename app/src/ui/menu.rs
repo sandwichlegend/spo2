@@ -81,8 +81,16 @@ fn key(ui: &mut Ui, event: &KeyEvent, tx: &mut Tx) -> bool {
     true
 }
 
-/// The open menu, over everything else in its window.
-pub fn view(ui: &Ui, skin: &Skin) -> Option<El> {
+/// A window's `root` with the open menu over it. The menu goes when the window loses focus, which only a root hears of.
+pub fn over(ui: &Ui, skin: &Skin, root: El) -> El {
+    root.children(view(ui, skin)).on_window_focus(|ui: &mut Ui, focused, _: &mut Tx| {
+        if !focused {
+            ui.menu = None;
+        }
+    })
+}
+
+fn view(ui: &Ui, skin: &Skin) -> Option<El> {
     let menu = ui.menu.as_ref()?;
     let classic = skin.classic_look();
     let items = menu.items.iter().enumerate().map(|(at, name)| {
@@ -126,11 +134,6 @@ pub fn view(ui: &Ui, skin: &Skin) -> Option<El> {
     Some(
         list.modal(true, |ui: &mut Ui| ui.menu = None)
             .key_layer(key)
-            .on_window_focus(|ui: &mut Ui, focused, _: &mut Tx| {
-                if !focused {
-                    ui.menu = None;
-                }
-            })
             .hit(),
     )
 }

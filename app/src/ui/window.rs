@@ -43,7 +43,7 @@ pub fn view(ui: &Ui, cx: &mut Cx<Ui>) -> El {
             },
         };
         let page = col().key("page-cell").pr(if aqua::bar_room(ui, ui.page.name()) > 0.0 { aqua::BAR_AIR[1] } else { 0.0 }).child(aqua::scrolled(ui, ui.page.name(), page));
-        return aqua::window(&skin, aqua_pages::header(ui, &skin, cx), page).children(menu::view(ui, &skin));
+        return menu::over(ui, &skin, aqua::window(&skin, aqua_pages::header(ui, &skin, cx), page));
     }
     if framed {
         let page = match (ui.page, &ui.frame) {
@@ -58,7 +58,7 @@ pub fn view(ui: &Ui, cx: &mut Cx<Ui>) -> El {
             },
         };
         let page = scroller(ui.page.name(), platinum_pages::EDGE).pt(platinum_pages::TOP).child(page);
-        return platinum::window(ui, &skin, "SpO2", col().key("content").child(platinum_pages::header(ui, &skin, cx)).child(page)).children(menu::view(ui, &skin));
+        return menu::over(ui, &skin, platinum::window(ui, &skin, "SpO2", col().key("content").child(platinum_pages::header(ui, &skin, cx)).child(page)));
     }
     let content = match ui.page {
         Page::Overview => scroller("Overview", 0.0).child(instrument::overview(ui, &skin, cx)),
@@ -623,6 +623,11 @@ mod tests {
             settle(&mut rt);
             assert!(rt.find("menu/item0").is_none(), "{theme:?}");
             assert_eq!(rt.state.page, Page::Overview);
+
+            click(&mut rt, "settings");
+            rt.window_focus(false);
+            settle(&mut rt);
+            assert!(rt.find("menu/item0").is_none(), "{theme:?}");
 
             // A shortcut can leave the page whose control let the menu down.
             click(&mut rt, "settings");

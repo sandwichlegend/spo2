@@ -16,7 +16,7 @@ pub fn view(ui: &Ui, cx: &mut Cx<Ui>) -> El {
     // Aqua's hangs from the menu bar as a menu does. The others float a little under it.
     let gap = if skin.aqua_look() { 0.0 } else { 6.0 };
     // Only the popover itself takes clicks. The space round it lets them through.
-    el().key("room").w_full().px(ROOM).pt(gap).pb(ROOM).child(surface(ui, &skin, cx).hit()).children(menu::view(ui, &skin))
+    menu::over(ui, &skin, el().key("room").w_full().px(ROOM).pt(gap).pb(ROOM).child(surface(ui, &skin, cx).hit()))
 }
 
 fn surface(ui: &Ui, skin: &Skin, cx: &mut Cx<Ui>) -> El {
