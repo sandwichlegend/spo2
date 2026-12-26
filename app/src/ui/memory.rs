@@ -1,17 +1,18 @@
-//! The Instrument theme's Memory page: Display map, Color blocks, and Process tiles.
+//! The Memory page: Display map, Color blocks, and Process tiles, in the shape each theme gives them.
 
-use rune::{Color, El, Shape, ShapeGradient, Tx, col, el, row, text};
+use rune::{Color, El, Shape, ShapeGradient, TextStyle, Tx, col, el, row, text};
 
-use super::display::{SCREEN_INK, SCREEN_MUT, Trace, cursor, figure, mono, over, scope_panel, scope_panel_colored, screen_box, screen_header};
-use super::{link_ink, process_icon, server_history_note};
-use crate::config::{MemoryGraph, MemoryView};
+use super::instrument::display::{SCREEN_INK, SCREEN_MUT, Trace, cursor, figure, mono, over, pressure_inks, scope_panel, scope_panel_colored, screen_box, screen_header};
+use super::instrument::{link_ink, process_icon, server_history_note};
+use crate::config::{MemoryGraph, MemoryView, Theme};
 use crate::engine::{Snapshot, Task, known};
 use crate::frame::{Frame, HISTORY, Series, hours, memory, memory_percent, percent, scale};
-use crate::ui::pages::{self, by_cpu};
-use crate::ui::parts::{card, choice, choices, keyed, meter, note};
-use crate::ui::readout::{self, viewed_label};
-use crate::ui::skin::{Skin, hex};
-use crate::ui::{Channel, Page, Ui};
+use super::pages::{self, by_cpu};
+use super::parts::{boxed, button, card, choice, choices, keyed, meter, note};
+use super::platinum::{bevel, column, sunken, trough};
+use super::readout::{self, viewed_label};
+use super::skin::{Skin, hex};
+use super::{Channel, Page, Ui, aqua, aqua_lcd, aqua_pages, icons, platinum_pages};
 
 const SWAP_GAP: f32 = 16.0;
 const GAP: f32 = 4.0;
@@ -19,6 +20,7 @@ const TILE_GAP: f32 = 3.0;
 const MAP_A_H: f32 = 290.0;
 const MAP_B_H: f32 = 330.0;
 const MAP_C_H: f32 = 300.0;
+const SWAP_PLATINUM: u32 = 0x884488;
 
 #[derive(Clone, Copy, Debug)]
 struct Rect {
@@ -26,6 +28,14 @@ struct Rect {
     y: f32,
     w: f32,
     h: f32,
+}
+
+impl Rect {
+    /// The same box with its edges on whole points, which the old themes' outlines need. Neighbours stay as far apart.
+    fn whole(self) -> Rect {
+        let (x, y) = (self.x.round(), self.y.round());
+        Rect { x, y, w: (self.x + self.w).round() - x, h: (self.y + self.h).round() - y }
+    }
 }
 
 /// Boxes keep a gap of `gap` between them, so the layout runs that much past the right and bottom edges.
@@ -260,12 +270,19 @@ fn pct_size(pct: &str, wanted: f32, max: f32, width: f32) -> Option<f32> {
     (size >= 11.0).then_some(size)
 }
 
+/// A large percentage, in the type the theme has its readings in.
+fn pct_font(skin: &Skin, size: f32) -> TextStyle { if skin.classic_look() { skin.display(size * 0.86, 400.0) } else { skin.font(size, 600.0) } }
+
 fn swap_color(skin: &Skin) -> Color {
-    hex(if skin.dark { 0xb9a3ff } else { 0x7a5bc7 })
+    hex(match skin.theme {
+        Theme::Classic => SWAP_PLATINUM,
+        _ if skin.dark => 0xb9a3ff,
+        _ => 0x7a5bc7,
+    })
 }
 
 /// Alpha-over in encoded sRGB, matching screen blending rather than linear interpolation.
-fn srgb_over(top: Color, alpha: f32, under: Color) -> Color {
+pub(super) fn srgb_over(top: Color, alpha: f32, under: Color) -> Color {
     let [tr, tg, tb, _] = top.premul_srgb(1.0);
     let [ur, ug, ub, _] = under.premul_srgb(1.0);
     let chan = |t: f32, u: f32| ((t * alpha + u * (1.0 - alpha)).clamp(0.0, 1.0) * 255.0).round() as u8;
@@ -273,7 +290,7 @@ fn srgb_over(top: Color, alpha: f32, under: Color) -> Color {
 }
 
 /// Colour for a memory pressure level on dark glass / dark cards, or on a white light-mode card.
-fn pressure_color(level: u32, dark_bg: bool) -> Color {
+pub(super) fn pressure_color(level: u32, dark_bg: bool) -> Color {
     match (level, dark_bg) {
         (2, true) => hex(0xffb256),
         (4, true) => hex(0xf0605f),
@@ -284,6 +301,16 @@ fn pressure_color(level: u32, dark_bg: bool) -> Color {
     }
 }
 
+/// Colour for a memory pressure level on the theme's own white or dark surfaces.
+pub(super) fn pressure_ink(skin: &Skin, level: u32) -> Color {
+    match (skin.theme, level) {
+        (Theme::Classic, 2) => hex(0xcc6600),
+        (Theme::Classic, 4) => hex(0xb00000),
+        (Theme::Classic, _) => hex(0x118888),
+        _ => pressure_color(level, skin.dark),
+    }
+}
+
 fn pressure_meter(skin: &Skin, pressure: u32, pct: f32) -> Option<El> {
     let (word, lit) = match pressure {
         1 => ("Normal", 1usize),
@@ -291,7 +318,6 @@ fn pressure_meter(skin: &Skin, pressure: u32, pct: f32) -> Option<El> {
         4 => ("Critical", 3usize),
         _ => return None,
     };
-    let color = pressure_color(pressure, true);
     let (title, label) = match known(pct) {
         Some(v) => {
             let p = percent(v);
@@ -299,30 +325,37 @@ fn pressure_meter(skin: &Skin, pressure: u32, pct: f32) -> Option<El> {
         }
         None => ("Pressure".to_owned(), format!("Memory pressure {word}")),
     };
-    let unlit = Color::WHITE.alpha(31.0 / 255.0);
-    let bars = (0..3).map(|i| {
-        el().key(format!("seg{i}")).size(46.0, 8.0).radius(3.0).fill(if i < lit { color } else { unlit }).a11y_hidden()
-    });
-    Some(
-        col()
-            .key("pressure")
-            .role("img")
-            .label(label)
-            .w(144.0)
-            .gap(6.0)
-            .child(
-                row()
-                    .key("head")
-                    .w_full()
-                    .justify_between()
-                    .child(text(title).key("lbl").font(skin.font(12.0, 400.0)).color(hex(SCREEN_MUT)))
-                    .child(text(word).key("level").font(skin.font(12.0, 600.0)).color(color)),
-            )
-            .child(row().key("bars").gap(3.0).children(bars)),
-    )
+    let (size, dim) = match skin.theme {
+        Theme::Instrument => (12.0, hex(SCREEN_MUT)),
+        Theme::Aqua => (11.0, hex(aqua_lcd::MUTED)),
+        Theme::Classic => (12.0, skin.dim),
+    };
+    let level = text(word).key("level").font(skin.font(size, 600.0));
+    let (level, bars) = match skin.theme {
+        Theme::Instrument => {
+            let color = pressure_color(pressure, true);
+            let unlit = Color::WHITE.alpha(31.0 / 255.0);
+            let bars = (0..3).map(|i| el().key(format!("seg{i}")).size(46.0, 8.0).radius(3.0).fill(if i < lit { color } else { unlit }).a11y_hidden());
+            (level.color(color), row().key("bars").gap(3.0).children(bars))
+        }
+        // One ink, so the worst level is the other way round.
+        Theme::Aqua if lit == 3 => (level.color(hex(aqua_lcd::GLASS[1].1)).px(4.0).fill(hex(aqua_lcd::INK)), aqua_lcd::boxes(lit)),
+        Theme::Aqua => (level.color(hex(aqua_lcd::INK)), aqua_lcd::boxes(lit)),
+        Theme::Classic => {
+            let color = pressure_ink(skin, pressure);
+            let bars = (0..3).map(|i| {
+                let parts = if i < lit { vec![(1.0, color)] } else { vec![] };
+                el().key(format!("seg{i}")).size(46.0, 11.0).a11y_hidden().shape_with(move |size, _| trough(Shape::new(), size, &parts))
+            });
+            (level.color(if lit == 1 { skin.text } else { color.mix(Color::BLACK, 0.2) }), row().key("bars").gap(3.0).children(bars))
+        }
+    };
+    let head = row().key("head").w_full().justify_between().child(text(title).key("lbl").font(skin.font(size, 400.0)).color(dim)).child(level);
+    Some(col().key("pressure").role("img").label(label).w(144.0).gap(if skin.framed() { 5.0 } else { 6.0 }).child(head).child(bars))
 }
 
-fn memory_glass(ui: &Ui, skin: &Skin, s: &Snapshot, right_extra: Option<El>, body: El) -> El {
+/// The screen at the top, with a `body` that is `tall` points high in the old themes.
+fn memory_glass(ui: &Ui, skin: &Skin, s: &Snapshot, right_extra: Option<El>, body: El, tall: f32) -> El {
     let color = Channel::Memory.color();
     let (num, unit) = readout::split(percent(memory_percent(s)));
     let about = format!("{} of {}", memory(s.memory_used), memory(s.memory_total));
@@ -334,6 +367,13 @@ fn memory_glass(ui: &Ui, skin: &Skin, s: &Snapshot, right_extra: Option<El>, bod
     }
     if let Some(extra) = right_extra {
         right = right.child(extra);
+    }
+
+    let value = || percent(memory_percent(s));
+    match skin.theme {
+        Theme::Aqua => return aqua_lcd::readings(ui, skin, "Memory", [value(), about], right, body, tall),
+        Theme::Classic => return platinum_pages::readings(ui, skin, "Memory", [value(), about], right, body, tall),
+        Theme::Instrument => {}
     }
 
     let headline = row()
@@ -376,6 +416,24 @@ struct SwitchOption {
     press: fn(&mut Ui, &mut Tx),
 }
 
+/// A choice on the screen, in the shape the theme gives those.
+fn screen_switch(skin: &Skin, label: &'static str, options: &[SwitchOption]) -> El {
+    if !skin.framed() {
+        return glass_switch(skin, label, options);
+    }
+    let all = options.iter().enumerate().map(|(at, opt)| {
+        let body = row().key(opt.key);
+        let made = if skin.aqua_look() {
+            aqua_lcd::segment(skin, body, opt.words, at == 0, opt.on)
+        } else {
+            platinum_pages::segment(body.h(20.0).px(8.0), at == 0, opt.on)
+                .child(text(opt.words).key("words").font(skin.font(11.0, 400.0)).color(platinum_pages::segment_ink(opt.on)).a11y_hidden())
+        };
+        made.role("radio").label(opt.words).checked(opt.on).focusable(true).on_press(opt.press)
+    });
+    row().key("view-switch").role("radiogroup").label(label).center_y().children(all)
+}
+
 fn glass_switch(skin: &Skin, label: &'static str, options: &[SwitchOption]) -> El {
     let pad_x = if options.len() > 2 { 9.0 } else { 11.0 };
     let mut group = row()
@@ -410,17 +468,18 @@ fn glass_switch(skin: &Skin, label: &'static str, options: &[SwitchOption]) -> E
     group
 }
 
-fn sparkline(ui: &Ui, show_pressure: bool, width: f32) -> El {
-    let (series, color, colors) = if show_pressure {
-        let palette = ui
-            .source()
-            .map(|f| f.pressure_levels(HISTORY).into_iter().map(|l| pressure_color(l, true)).collect());
-        (Series::Pressure, pressure_color(1, true), palette)
-    } else {
-        (Series::Memory, Channel::Memory.color(), None)
-    };
-    let line: Vec<f32> = ui.source().map(|f| f.line(series, HISTORY)).unwrap_or_default();
-    let bounds = scale(&[series], line.iter().copied());
+fn plotted(show_pressure: bool) -> &'static [Series] { if show_pressure { &[Series::Pressure] } else { &[Series::Memory] } }
+
+fn sparkline(ui: &Ui, skin: &Skin, show_pressure: bool, width: f32) -> El {
+    let series = plotted(show_pressure);
+    match skin.theme {
+        Theme::Aqua => return aqua_lcd::sparkline(ui, series[0], width),
+        Theme::Classic => return platinum_pages::sparkline(ui, skin, series, width),
+        Theme::Instrument => {}
+    }
+    let (color, colors) = if show_pressure { (pressure_color(1, true), Some(pressure_inks(ui))) } else { (Channel::Memory.color(), None) };
+    let line: Vec<f32> = ui.source().map(|f| f.line(series[0], HISTORY)).unwrap_or_default();
+    let bounds = scale(series, line.iter().copied());
     let trace = Trace { line, bounds, color, colors, width: 2.0, fill: 0.095 };
     let end = trace.clone();
     let back = ui.back_pos();
@@ -431,15 +490,22 @@ fn sparkline(ui: &Ui, show_pressure: bool, width: f32) -> El {
         .child(over("dot").shape_with(move |size, _| end.dot(back.unwrap_or(0), size, 3.5)))
 }
 
-fn memory_scope(ui: &Ui, show_pressure: bool, height: f32) -> El {
-    if show_pressure {
-        let point_colors = ui
-            .source()
-            .map(|f| f.pressure_levels(HISTORY).into_iter().map(|l| pressure_color(l, true)).collect());
-        scope_panel_colored(ui, &[Series::Pressure], vec![pressure_color(1, true)], point_colors, false, height, None).pb(14.0)
-    } else {
-        scope_panel(ui, &[Series::Memory], vec![Channel::Memory.color()], false, height, None).pb(14.0)
-    }
+/// The screen with its graph, `height` points high in the Instrument theme and near that in the others.
+fn graph_glass(ui: &Ui, skin: &Skin, s: &Snapshot, right: Option<El>, show_pressure: bool, (room, height): (f32, f32)) -> El {
+    let series = plotted(show_pressure);
+    let (scope, tall) = match skin.theme {
+        Theme::Aqua => {
+            // A whole number of its cells.
+            let plot = (height / 4.5).round() * 4.5 - 1.0;
+            (aqua_lcd::share_scope(ui, skin, series, room, plot), plot + 34.0)
+        }
+        Theme::Classic => (platinum_pages::share_scope(ui, skin, series, room, height), height + 27.0),
+        Theme::Instrument if show_pressure => {
+            (scope_panel_colored(ui, series, vec![pressure_color(1, true)], Some(pressure_inks(ui)), false, height, None).pb(14.0), 0.0)
+        }
+        Theme::Instrument => (scope_panel(ui, series, vec![Channel::Memory.color()], false, height, None).pb(14.0), 0.0),
+    };
+    memory_glass(ui, skin, s, right, scope, tall)
 }
 
 /// Splits width into RAM map width and swap slot width so both share the same px² per GB.
@@ -456,9 +522,8 @@ fn split_swap_width(total_w: f32, ram_ref: f64, b: &Breakdown) -> (f32, Option<(
 }
 
 /// Dashed rounded rectangle border + 14 px background grid for the Free block in View A.
-fn free_grid_shape([w, h]: [f32; 2], border_color: Color) -> Shape {
+fn free_grid_shape([w, h]: [f32; 2], border_color: Color, grid: Color, round: f32) -> Shape {
     let mut shape = Shape::new();
-    let grid = Color::WHITE.alpha(0.043);
     let mut y = 14.0;
     while y < h - 1.0 {
         shape = shape.rect([1.0, y, (w - 2.0).max(0.0), 1.0], grid);
@@ -470,7 +535,7 @@ fn free_grid_shape([w, h]: [f32; 2], border_color: Color) -> Shape {
         x += 14.0;
     }
     // Sample the rounded perimeter and emit dash segments (4 px on, 3 px off).
-    let r = 6.5f32.min((w - 1.0) * 0.5).min((h - 1.0) * 0.5).max(0.0);
+    let r = round.min((w - 1.0) * 0.5).min((h - 1.0) * 0.5).max(0.0);
     let (x0, y0, x1, y1) = (0.5, 0.5, (w - 0.5).max(0.5), (h - 0.5).max(0.5));
     let mut pts = Vec::with_capacity(48);
     let arc = |pts: &mut Vec<[f32; 2]>, cx: f32, cy: f32, start: f32, end: f32| {
@@ -531,22 +596,79 @@ struct Group {
     name: &'static str,
     bytes: u64,
     note: String,
-    glass: u32,
-    frame: u32,
-    inner: u32,
+}
+
+impl GroupKind {
+    /// Its colour in words on the theme's screen.
+    fn ink(self, skin: &Skin) -> Color {
+        hex(match (skin.theme, self) {
+            (Theme::Instrument, GroupKind::Proc) => 0x72c0ff,
+            (Theme::Instrument, GroupKind::Cached) => 0xa2b6bf,
+            (Theme::Instrument, GroupKind::Wired) => 0xffc27a,
+            (Theme::Instrument, GroupKind::Free) => 0x7f939c,
+            (Theme::Aqua, GroupKind::Free) => aqua_lcd::MUTED,
+            (Theme::Aqua, _) => aqua_lcd::INK,
+            (Theme::Classic, GroupKind::Proc) => 0x333399,
+            (Theme::Classic, GroupKind::Wired) => 0x994400,
+            (Theme::Classic, _) => 0x444444,
+        })
+    }
+
+    /// The colours of its block, and of the box inside that.
+    fn block(self, skin: &Skin) -> [Color; 2] {
+        let old = skin.classic_look();
+        match self {
+            GroupKind::Proc if old => [0x333399, 0x6666cc],
+            GroupKind::Wired if old => [0x884400, 0xb85c00],
+            GroupKind::Cached | GroupKind::Free if old => [0x555555, 0x777777],
+            GroupKind::Proc => [0x1a56a3, 0x336eb8],
+            GroupKind::Cached | GroupKind::Free => [0x4b4d57, 0x666873],
+            GroupKind::Wired => [0x7c3d10, 0x9c582a],
+        }
+        .map(hex)
+    }
 }
 
 fn memory_groups(b: &Breakdown, include_free: bool) -> Vec<Group> {
     let proc_note = if b.compressed > 0 { format!("{} of it compressed", memory(b.compressed)) } else { String::new() };
     let mut list = vec![
-        Group { kind: GroupKind::Proc, name: "Apps and processes", bytes: b.held, note: proc_note, glass: 0x72c0ff, frame: 0x1a56a3, inner: 0x336eb8 },
-        Group { kind: GroupKind::Cached, name: "Cached files", bytes: b.cached, note: "given back when apps need it".into(), glass: 0xa2b6bf, frame: 0x4b4d57, inner: 0x666873 },
-        Group { kind: GroupKind::Wired, name: "Wired", bytes: b.wired, note: "the system itself".into(), glass: 0xffc27a, frame: 0x7c3d10, inner: 0x9c582a },
+        Group { kind: GroupKind::Proc, name: "Apps and processes", bytes: b.held, note: proc_note },
+        Group { kind: GroupKind::Cached, name: "Cached files", bytes: b.cached, note: "given back when apps need it".into() },
+        Group { kind: GroupKind::Wired, name: "Wired", bytes: b.wired, note: "the system itself".into() },
     ];
     if include_free {
-        list.push(Group { kind: GroupKind::Free, name: "Free", bytes: b.free, note: String::new(), glass: 0x7f939c, frame: 0, inner: 0 });
+        list.push(Group { kind: GroupKind::Free, name: "Free", bytes: b.free, note: String::new() });
     }
     list
+}
+
+/// Fills a box with `color` the way the theme's surfaces are: flat, glossy, or a raised slab.
+fn faced(skin: &Skin, body: El, color: Color, radius: f32) -> El {
+    match skin.theme {
+        Theme::Instrument => body.radius(radius).clip_rounded(radius).fill(color),
+        Theme::Aqua => body.radius(radius.min(4.0)).clip_rounded(radius.min(4.0)).shape_with(move |[w, h], _| {
+            let (outer, inner) = (radius.min(4.0), (radius.min(4.0) - 1.0).max(0.0));
+            let gloss = (h - 2.0).min(34.0);
+            Shape::new()
+                .rounded_rect([0.0, 0.0, w, h], outer, color.mix(Color::BLACK, 0.4))
+                .rounded_rect([1.0, 1.0, w - 2.0, h - 2.0], inner, color)
+                .rounded_rect_gradient([1.0, 1.0, w - 2.0, gloss], inner, ShapeGradient::linear([0.0, 1.0], [0.0, gloss], [(0.0, color.mix(Color::WHITE, 0.3)), (1.0, color)]))
+        }),
+        Theme::Classic => body.shape_with(move |[w, h], _| {
+            let inside = [1.0, 1.0, w - 2.0, h - 2.0];
+            bevel(Shape::new().rect([0.0, 0.0, w, h], Color::BLACK).rect(inside, color), inside, color.mix(Color::WHITE, 0.55), color.mix(Color::BLACK, 0.35))
+        }),
+    }
+}
+
+/// The icon on a process's tile, where the theme has room for one.
+fn tile_icon(skin: &Skin, task: &Task, remote: bool, size: f32) -> Option<El> {
+    match skin.theme {
+        Theme::Instrument => Some(process_icon(task, remote, size)),
+        // Only this Mac can say what a process looks like.
+        Theme::Aqua if !remote => icons::app(task, size),
+        _ => None,
+    }
 }
 
 /// Lays out "Apps and processes" on the left and squarifies the remaining non-zero groups on the right.
@@ -577,8 +699,9 @@ fn layout_groups(groups: Vec<Group>, Rect { w, h, .. }: Rect) -> Vec<(Group, Rec
 /// One process tile inside "Apps and processes", shared by View A and View B.
 fn process_tile(skin: &Skin, tile: &PlacedTile<'_>, total: u64, remote: bool, glass: bool) -> El {
     let inset = 1.0f32;
-    let tw = (tile.rect.w - inset * 2.0).max(0.0);
-    let th = (tile.rect.h - inset * 2.0).max(0.0);
+    let rect = tile.rect.whole();
+    let tw = (rect.w - inset * 2.0).max(0.0);
+    let th = (rect.h - inset * 2.0).max(0.0);
     let sm = tw < 74.0 || th < 44.0;
     let one = th < 40.0;
     let big = if glass { 28.0f32 } else { 34.0f32 };
@@ -589,7 +712,7 @@ fn process_tile(skin: &Skin, tile: &PlacedTile<'_>, total: u64, remote: bool, gl
         TileKind::Task(t) => {
             let name = t.name();
             let help = format!("{name} — {} (~{pct} of RAM)", memory(t.memory));
-            let icon = (tw > 95.0 && !sm).then(|| process_icon(t, remote, 14.0));
+            let icon = (tw > 95.0 && !sm && !(glass && skin.framed())).then(|| tile_icon(skin, t, remote, 14.0)).flatten();
             (format!("tile-{}", t.pid), name, help, icon)
         }
         TileKind::Rest => {
@@ -599,23 +722,23 @@ fn process_tile(skin: &Skin, tile: &PlacedTile<'_>, total: u64, remote: bool, gl
         }
     };
 
-    let (bg, hover_bg, text_col, pct_col, radius) = if glass {
-        let c = hex(0x72c0ff);
-        (c.alpha(0.17), c.alpha(0.36), hex(SCREEN_INK), c, 3.0)
-    } else {
-        let c = hex(0x336eb8);
-        (c, c.brightness(1.18), Color::WHITE, Color::WHITE, 4.0)
+    let box_el = el().key(key).absolute(rect.x + inset, rect.y + inset).size(tw, th).help(help);
+    let (mut box_el, text_col, pct_col) = match skin.theme {
+        Theme::Instrument if glass => {
+            let c = hex(0x72c0ff);
+            (faced(skin, box_el, c.alpha(0.17), 3.0).hover(c.alpha(0.36)), hex(SCREEN_INK), c)
+        }
+        Theme::Aqua if glass => {
+            let ink = hex(aqua_lcd::INK);
+            (box_el.radius(2.0).clip_rounded(2.0).fill(ink.alpha(0.13)).hover(ink.alpha(0.1)), ink, ink)
+        }
+        Theme::Classic if glass => (faced(skin, box_el, hex(0xccccff), 0.0), Color::BLACK, GroupKind::Proc.ink(skin)),
+        _ => {
+            let c = GroupKind::Proc.block(skin)[1];
+            let made = faced(skin, box_el, c, 4.0);
+            (if skin.framed() { made } else { made.hover(c.brightness(1.18)) }, Color::WHITE, Color::WHITE)
+        }
     };
-
-    let mut box_el = el()
-        .key(key)
-        .absolute(tile.rect.x + inset, tile.rect.y + inset)
-        .size(tw, th)
-        .radius(radius)
-        .clip_rounded(radius)
-        .fill(bg)
-        .hover(hover_bg)
-        .help(help);
 
     if matches!(tile.kind, TileKind::Rest) {
         box_el = box_el.opacity(0.8);
@@ -634,8 +757,8 @@ fn process_tile(skin: &Skin, tile: &PlacedTile<'_>, total: u64, remote: bool, gl
         );
     }
     if !one && let Some(fs) = fs {
-        let mut val = text(pct).key("pct").font(skin.font(fs, 600.0)).color(pct_col);
-        if glass {
+        let mut val = text(pct).key("pct").font(pct_font(skin, fs)).color(pct_col);
+        if glass && !skin.framed() {
             val = val.text_shadow(0.0, 0.0, 12.0, pct_col.alpha(0.5));
         }
         box_el = box_el.child(
@@ -649,17 +772,61 @@ fn process_tile(skin: &Skin, tile: &PlacedTile<'_>, total: u64, remote: bool, gl
     box_el
 }
 
+/// Words on a patch of their own, so that they read as well over a full column as over an empty one.
+fn patched(words: El, paper: Color) -> El {
+    row().key("patch").pin(Some(2.0), Some(4.0), Some(4.0), None).child(words.min_w(0.0).px(6.0).py(2.0).fill(paper))
+}
+
+/// The small type on the Display map's blocks.
+fn tag(skin: &Skin, name: bool, wide: bool) -> TextStyle {
+    match (skin.theme, name) {
+        (Theme::Instrument, true) => mono(10.5, 500.0).tracking(if wide { 0.8 } else { 0.0 }),
+        (Theme::Instrument, false) => mono(10.5, 400.0),
+        _ => skin.font(10.0, if name { 700.0 } else { 400.0 }),
+    }
+}
+
+/// A block of the Display map: free memory is only dashes round a grid.
+fn screen_block(skin: &Skin, body: El, kind: GroupKind) -> El {
+    let c = kind.ink(skin);
+    let free = kind == GroupKind::Free;
+    match skin.theme {
+        Theme::Instrument => {
+            let body = body.radius(7.0).clip_rounded(7.0);
+            if free { body.shape_with(move |size, _| free_grid_shape(size, c.alpha(0.38), Color::WHITE.alpha(0.043), 6.5)) } else { body.fill(c.alpha(0.06)).border(1.0, c.alpha(0.38)) }
+        }
+        Theme::Aqua if free => body.shape_with(move |size, _| free_grid_shape(size, c.alpha(0.7), c.alpha(0.1), 3.0)),
+        Theme::Aqua => {
+            // One ink, so what can't be given back is darker.
+            let shade = match kind { GroupKind::Wired => 0.2, GroupKind::Cached => 0.07, _ => 0.02 };
+            body.radius(3.0).clip_rounded(3.0).fill(c.alpha(shade)).border(1.0, c)
+        }
+        Theme::Classic if free => body.shape_with(|size, _| free_grid_shape(size, hex(0x777777), hex(0xeeeeee), 0.0)),
+        Theme::Classic => {
+            let paper = hex(match kind { GroupKind::Wired => 0xffddbb, GroupKind::Cached => 0xeeeeee, _ => 0xffffff });
+            body.fill(paper).border(1.0, Color::BLACK)
+        }
+    }
+}
+
 fn map_a(ui: &Ui, skin: &Skin, s: &Snapshot, b: &Breakdown, total_w: f32) -> El {
     let remote = ui.viewed.is_some();
     let ram_ref = b.held.saturating_add(b.wired).saturating_add(b.cached).saturating_add(b.free).max(1) as f64;
     let (ram_w, swap_info) = split_swap_width(total_w, ram_ref, b);
     let placed = layout_groups(memory_groups(b, true), past_edges(ram_w, MAP_A_H, GAP));
 
+    let quiet = match skin.theme {
+        Theme::Instrument => hex(SCREEN_MUT),
+        Theme::Aqua => hex(aqua_lcd::MUTED),
+        Theme::Classic => skin.dim,
+    };
+
     let mut ram = el().key("ram-map").size(ram_w, MAP_A_H);
     for (g, r) in placed {
+        let r = r.whole();
         let gw = (r.w - GAP).max(0.0);
         let gh = (r.h - GAP).max(0.0);
-        let c = hex(g.glass);
+        let c = g.kind.ink(skin);
         let pct = pct_words(g.bytes as f64, b.total);
         let help = if g.note.is_empty() {
             format!("{} — {} ({pct})", g.name, memory(g.bytes))
@@ -667,23 +834,10 @@ fn map_a(ui: &Ui, skin: &Skin, s: &Snapshot, b: &Breakdown, total_w: f32) -> El 
             format!("{} — {} ({pct}) · {}", g.name, memory(g.bytes), g.note)
         };
 
-        let mut box_el = el()
-            .key(g.name)
-            .absolute(r.x, r.y)
-            .size(gw, gh)
-            .radius(7.0)
-            .clip_rounded(7.0)
-            .help(help);
-
-        if g.kind == GroupKind::Free {
-            let bc = c.alpha(0.38);
-            box_el = box_el.shape_with(move |size, _| free_grid_shape(size, bc));
-        } else {
-            box_el = box_el.fill(c.alpha(0.06)).border(1.0, c.alpha(0.38));
-        }
+        let mut box_el = screen_block(skin, el().key(g.name).absolute(r.x, r.y).size(gw, gh).help(help), g.kind);
 
         if gw > 40.0 && gh > 20.0 {
-            let label = if gw > 75.0 { g.name.to_ascii_uppercase() } else { g.name.to_owned() };
+            let label = if gw > 75.0 && !skin.framed() { g.name.to_ascii_uppercase() } else { g.name.to_owned() };
             let show_size = g.kind == GroupKind::Proc || gw > 145.0;
             let px = if gw > 56.0 { 9.0 } else { 4.0 };
             let mut hdr = row()
@@ -691,9 +845,9 @@ fn map_a(ui: &Ui, skin: &Skin, s: &Snapshot, b: &Breakdown, total_w: f32) -> El 
                 .pin(Some(px), Some(6.0), Some(px), None)
                 .center_y()
                 .gap(8.0)
-                .child(text(label).key("title").truncate().font(mono(10.5, 500.0).tracking(if gw > 75.0 { 0.8 } else { 0.0 })).color(c));
+                .child(text(label).key("title").truncate().font(tag(skin, true, gw > 75.0)).color(c));
             if show_size && gw > 95.0 {
-                hdr = hdr.child(text(memory(g.bytes)).key("size").truncate().font(mono(10.5, 400.0)).color(hex(SCREEN_MUT)));
+                hdr = hdr.child(text(memory(g.bytes)).key("size").truncate().font(tag(skin, false, false)).color(quiet));
             }
             box_el = box_el.child(hdr);
         }
@@ -709,7 +863,7 @@ fn map_a(ui: &Ui, skin: &Skin, s: &Snapshot, b: &Breakdown, total_w: f32) -> El 
                     .key("solo")
                     .pin(Some(0.0), Some(18.0), Some(0.0), Some(0.0))
                     .center()
-                    .child(text(pct).key("pct").font(skin.font(fs, 600.0)).color(c)),
+                    .child(text(pct).key("pct").font(pct_font(skin, fs)).color(c)),
             );
         }
         ram = ram.child(box_el);
@@ -717,32 +871,27 @@ fn map_a(ui: &Ui, skin: &Skin, s: &Snapshot, b: &Breakdown, total_w: f32) -> El 
 
     let mut strip = row().key("display-map").w_full().gap(SWAP_GAP).pb(16.0).child(ram);
     if let Some((swap_w, fill_frac)) = swap_info {
-        let c = hex(0xb9a3ff);
-        let fill_h = (fill_frac * MAP_A_H).round();
-        let swap_box = el()
-            .key("swap-slot")
-            .size(swap_w, MAP_A_H)
-            .radius(7.0)
-            .clip_rounded(7.0)
-            .fill(c.alpha(0.06))
-            .border(1.0, c.alpha(0.38))
-            .help(format!("Swap — {}", memory(b.swap)))
-            .child(
-                el().key("fill")
-                    .pin(Some(0.0), None, Some(0.0), Some(0.0))
-                    .h(fill_h)
-                    .fill(c.alpha(0.30))
-                    .a11y_hidden(),
-            )
-            .child(
-                row()
-                    .key("lbl")
-                    .pin(Some(9.0), Some(6.0), Some(6.0), None)
-                    .center_y()
-                    .gap(6.0)
-                    .child(text("SWAP").key("title").font(mono(10.5, 500.0).tracking(0.8)).color(c))
-                    .child(text(memory(b.swap)).key("val").truncate().font(mono(10.5, 400.0)).color(c.alpha(0.85))),
-            );
+        let slot = el().key("swap-slot").size(swap_w.floor(), MAP_A_H).help(format!("Swap — {}", memory(b.swap)));
+        let (slot, c, value) = match skin.theme {
+            Theme::Instrument => {
+                let c = hex(0xb9a3ff);
+                let fill = el().key("fill").pin(Some(0.0), None, Some(0.0), Some(0.0)).h((fill_frac * MAP_A_H).round()).fill(c.alpha(0.30)).a11y_hidden();
+                (slot.radius(7.0).clip_rounded(7.0).fill(c.alpha(0.06)).border(1.0, c.alpha(0.38)).child(fill), c, c.alpha(0.85))
+            }
+            Theme::Aqua => (slot.shape_with(move |size, _| aqua_lcd::filled(Shape::new(), size, fill_frac)), hex(aqua_lcd::INK), quiet),
+            Theme::Classic => (slot.shape_with(move |size, _| column(Shape::new(), size, fill_frac, hex(SWAP_PLATINUM))), hex(0x660066), quiet),
+        };
+        let words = row()
+            .key("lbl")
+            .center_y()
+            .gap(6.0)
+            .child(text(if skin.framed() { "Swap" } else { "SWAP" }).key("title").font(tag(skin, true, true)).color(c))
+            .child(text(memory(b.swap)).key("val").truncate().font(tag(skin, false, false)).color(value));
+        let swap_box = slot.child(match skin.theme {
+            Theme::Instrument => words.pin(Some(9.0), Some(6.0), Some(6.0), None),
+            Theme::Aqua => patched(words, hex(aqua_lcd::GLASS[1].1)),
+            Theme::Classic => patched(words, Color::WHITE),
+        });
         strip = strip.child(swap_box);
     }
     strip
@@ -764,8 +913,11 @@ fn map_b(ui: &Ui, skin: &Skin, s: &Snapshot, b: &Breakdown, total_w: f32) -> El 
         layout_groups(memory_groups(b, false), past_edges(ram_w, MAP_B_H, GAP))
     };
 
+    let head_font = if skin.framed() { skin.strong() } else { skin.font(14.0, 600.0) };
+
     let mut ram = el().key("ram-map").size(ram_w, MAP_B_H);
     for (g, r) in placed {
+        let r = r.whole();
         let gw = (r.w - GAP).max(0.0);
         let gh = (r.h - GAP).max(0.0);
         let pct = pct_words(g.bytes as f64, b.total);
@@ -775,14 +927,8 @@ fn map_b(ui: &Ui, skin: &Skin, s: &Snapshot, b: &Breakdown, total_w: f32) -> El 
             format!("{} — {} ({pct}) · {}", g.name, memory(g.bytes), g.note)
         };
 
-        let mut box_el = el()
-            .key(g.name)
-            .absolute(r.x, r.y)
-            .size(gw, gh)
-            .radius(8.0)
-            .clip_rounded(8.0)
-            .fill(hex(g.frame))
-            .help(help);
+        let [frame, inside] = g.kind.block(skin);
+        let mut box_el = faced(skin, el().key(g.name).absolute(r.x, r.y).size(gw, gh).help(help), frame, 8.0);
 
         if gw > 64.0 && gh > 26.0 {
             let mut hdr = row()
@@ -794,11 +940,11 @@ fn map_b(ui: &Ui, skin: &Skin, s: &Snapshot, b: &Breakdown, total_w: f32) -> El 
                 let title = format!("{}  {pct}", g.name);
                 let sub = if g.note.is_empty() || gw < 360.0 { memory(g.bytes) } else { format!("{}, {}", memory(g.bytes), g.note) };
                 hdr = hdr
-                    .child(text(title).key("title").truncate().font(skin.font(14.0, 600.0)).color(Color::WHITE))
+                    .child(text(title).key("title").truncate().font(head_font).color(Color::WHITE))
                     .child(text(sub).key("sub").grow(1.0).flex_basis(0.0).min_w(0.0).truncate().font(skin.font(11.0, 400.0)).color(Color::WHITE.alpha(0.85)));
             } else {
                 let title = if gw > 150.0 { format!("{}  {}", g.name, memory(g.bytes)) } else { g.name.to_owned() };
-                hdr = hdr.child(text(title).key("title").truncate().font(skin.font(14.0, 600.0)).color(Color::WHITE));
+                hdr = hdr.child(text(title).key("title").truncate().font(head_font).color(Color::WHITE));
             }
             box_el = box_el.child(hdr);
         }
@@ -812,14 +958,9 @@ fn map_b(ui: &Ui, skin: &Skin, s: &Snapshot, b: &Breakdown, total_w: f32) -> El 
             let iw = (gw - 20.0).max(0.0);
             let ih = (gh - 45.0).max(0.0);
             if iw > 8.0 && ih > 8.0 {
-                let mut inner = el()
-                    .key("inner")
-                    .absolute(10.0, 35.0)
-                    .size(iw, ih)
-                    .radius(4.0)
-                    .fill(hex(g.inner));
+                let mut inner = faced(skin, el().key("inner").absolute(10.0, 35.0).size(iw, ih), inside, 4.0);
                 if let Some(fs) = pct_size(&pct, ih / 2.4, 34.0, iw) {
-                    inner = inner.child(row().key("val").pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0)).center().child(text(pct).key("pct").font(skin.font(fs, 600.0)).color(Color::WHITE)));
+                    inner = inner.child(row().key("val").pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0)).center().child(text(pct).key("pct").font(pct_font(skin, fs)).color(Color::WHITE)));
                 }
                 box_el = box_el.child(inner);
             }
@@ -830,31 +971,26 @@ fn map_b(ui: &Ui, skin: &Skin, s: &Snapshot, b: &Breakdown, total_w: f32) -> El 
     let mut strip = row().key("color-blocks").w_full().gap(SWAP_GAP).child(ram);
     if let Some((swap_w, fill_frac)) = swap_info {
         let fill_h = (fill_frac * MAP_B_H).round();
-        let ink = if fill_h > MAP_B_H - 8.0 { Color::WHITE } else { skin.text };
-        let swap_box = el()
-            .key("swap-slot")
-            .size(swap_w, MAP_B_H)
-            .radius(8.0)
-            .clip_rounded(8.0)
-            .fill(skin.track)
-            .border(1.0, skin.hairline)
-            .help(format!("Swap — {}", memory(b.swap)))
-            .child(
-                el().key("fill")
-                    .pin(Some(0.0), None, Some(0.0), Some(0.0))
-                    .h(fill_h)
-                    .fill(hex(0x755bb3))
-                    .a11y_hidden(),
-            )
-            .child(
-                row()
-                    .key("lbl")
-                    .pin(Some(12.0), Some(8.0), Some(8.0), None)
-                    .items_baseline()
-                    .gap(6.0)
-                    .child(text("Swap").key("title").font(skin.font(14.0, 600.0)).color(ink))
-                    .child(text(memory(b.swap)).key("val").truncate().font(skin.font(14.0, 400.0)).color(ink.alpha(0.85))),
-            );
+        let ink = if fill_h > MAP_B_H - 8.0 && !skin.framed() { Color::WHITE } else { skin.text };
+        let slot = el().key("swap-slot").size(swap_w.floor(), MAP_B_H).help(format!("Swap — {}", memory(b.swap)));
+        let slot = match skin.theme {
+            Theme::Instrument => {
+                let fill = el().key("fill").pin(Some(0.0), None, Some(0.0), Some(0.0)).h(fill_h).fill(hex(0x755bb3)).a11y_hidden();
+                slot.radius(8.0).clip_rounded(8.0).fill(skin.track).border(1.0, skin.hairline).child(fill)
+            }
+            Theme::Aqua => {
+                let fill = el().key("fill").pin(Some(1.0), None, Some(1.0), Some(1.0)).h((fill_h - 2.0).max(0.0)).a11y_hidden();
+                aqua::list_box(slot).child(faced(skin, fill, hex(0x755bb3), 0.0))
+            }
+            Theme::Classic => slot.shape_with(move |size, _| column(Shape::new(), size, fill_frac, hex(SWAP_PLATINUM))),
+        };
+        let words = row()
+            .key("lbl")
+            .items_baseline()
+            .gap(6.0)
+            .child(text("Swap").key("title").font(head_font).color(ink))
+            .child(text(memory(b.swap)).key("val").truncate().font(if skin.framed() { skin.body() } else { skin.font(14.0, 400.0) }).color(ink.alpha(0.85)));
+        let swap_box = slot.child(if skin.framed() { patched(words, Color::WHITE) } else { words.pin(Some(12.0), Some(8.0), Some(8.0), None) });
         strip = strip.child(swap_box);
     }
     strip
@@ -869,22 +1005,7 @@ fn holds_c(skin: &Skin, s: &Snapshot, b: &Breakdown) -> El {
         .child(el().key("ram-bar").grow(b.total as f32).flex_basis(0.0).min_w(0.0).child(meter(skin, "parts", pages::memory_parts(skin, s))));
     if b.has_swap {
         let fill = (b.swap as f64 / b.swap_cap.max(1.0)).min(1.0) as f32;
-        let swap_bar = el()
-            .key("swap-bar")
-            .w_full()
-            .h(10.0)
-            .radius(5.0)
-            .clip_rounded(5.0)
-            .fill(skin.track)
-            .a11y_hidden()
-            .child(el().key("fill").h_full().w_frac(fill).fill(swap_c));
-        bars = bars.child(
-            el().key("swap-bar-wrap")
-                .grow(b.swap_cap as f32)
-                .flex_basis(0.0)
-                .min_w(0.0)
-                .child(swap_bar),
-        );
+        bars = bars.child(el().key("swap-bar-wrap").grow(b.swap_cap as f32).flex_basis(0.0).min_w(0.0).child(meter(skin, "swap-bar", vec![(fill, swap_c)])));
     }
     let parts = [("App", s.memory_app), ("Wired", s.memory_wired), ("Compressed", s.memory_compressed)];
     let legend_top = parts.iter().zip(skin.series).map(|(&(name, bytes), color)| {
@@ -897,28 +1018,161 @@ fn holds_c(skin: &Skin, s: &Snapshot, b: &Breakdown) -> El {
         .child(el().key("cached").grow(1.0).flex_basis(0.0).min_w(0.0).child(keyed(skin, "part", None, "Cached files", memory(s.memory_cached))))
         .child(el().key("swap").grow(1.0).flex_basis(0.0).min_w(0.0).child(keyed(skin, "part", Some(swap_c), "Swap", memory(s.swap_used))));
 
-    let block = col()
-        .key("details")
-        .role("group")
-        .label("What it holds")
+    boxed(skin, "details", "What it holds", None, vec![bars, row().key("legend").w_full().gap(32.0).children(legend_top), legend_bot])
+}
+
+fn no_processes(ui: &Ui) -> String { if ui.viewed.is_some() { format!("{} doesn’t send its processes", viewed_label(ui)) } else { "No process readings yet.".into() } }
+
+/// The biggest processes in the old themes: a white pane under a heading in Aqua, a box with a well in Classic.
+fn old_processes(ui: &Ui, skin: &Skin, s: &Snapshot, card_inner_w: f32, switch: El) -> El {
+    let aqua = skin.aqua_look();
+    let pane = |inside: El| if aqua { aqua::list_box(inside) } else { sunken(inside) };
+    let mut body = Vec::new();
+    if s.top_memory().is_empty() {
+        body.push(note(skin, "empty", no_processes(ui)));
+    } else if ui.memory_alt {
+        let tasks = s.top_memory();
+        body.push(if aqua {
+            aqua_pages::task_table(skin, ["CPU", "Memory"], &tasks[..tasks.len().min(12)], |task| [by_cpu(task), memory(task.memory)])
+        } else {
+            sunken(pages::process_table(ui, skin, s, 12, "Name"))
+        });
+    } else {
+        // Aqua's pane is as wide as the page. Both have air between their edge and the tiles.
+        let room = if aqua { aqua_pages::page_width(ui) - 2.0 } else { card_inner_w - 4.0 };
+        body.extend(tile_map(ui, skin, s, room - 2.0 * TILE_GAP).map(|map| pane(el().key("tiles").w_full().child(el().key("air").w_full().padding(TILE_GAP).child(map)))));
+        body.push(tile_key(skin));
+    }
+    if !aqua {
+        return boxed(skin, "biggest-processes", "Biggest processes", Some(switch), body);
+    }
+    let title = text("Biggest processes").key("title").font(skin.font(13.0, 400.0)).color(hex(0x262626));
+    let head = row().key("head").w_full().center_y().child(title).child(el().key("space").grow(1.0)).child(switch);
+    col().key("biggest-processes").role("group").label("Biggest processes").w_full().gap(6.0).child(head).children(body)
+}
+
+/// A process's tile when it is idle, and the colour it takes on with use of the CPU.
+fn tile_ramp(skin: &Skin) -> [Color; 2] {
+    let base = match skin.theme {
+        Theme::Classic => 0xeeeeee,
+        Theme::Aqua => 0xf4f6fa,
+        Theme::Instrument if skin.dark => 0x2b2b2f,
+        Theme::Instrument => 0xf1f2f5,
+    };
+    [hex(base), skin.series[0]]
+}
+
+/// The biggest processes as tiles in `width`, or none when there are none to show.
+fn tile_map(ui: &Ui, skin: &Skin, s: &Snapshot, width: f32) -> Option<El> {
+    let remote = ui.viewed.is_some();
+    let tasks = stable_tasks(s.top_memory());
+    if tasks.is_empty() {
+        return None;
+    }
+    let [tile_base, heat] = tile_ramp(skin);
+    let items: Vec<(&Task, f64)> = tasks.into_iter().map(|t| (t, t.memory as f64)).collect();
+    let placed = squarify(items, past_edges(width, MAP_C_H, TILE_GAP));
+
+    let mut map = el().key("process-tiles").w_full().h(MAP_C_H);
+    for (task, r) in placed {
+        let r = r.whole();
+        let tw = (r.w - TILE_GAP).max(0.0);
+        let th = (r.h - TILE_GAP).max(0.0);
+        let cpu = known(task.cpu).unwrap_or(0.0).max(0.0);
+        let alpha = 0.03 + 0.47 * (cpu / 100.0).sqrt().min(1.0);
+        let fill = srgb_over(heat, alpha, tile_base);
+        let name = task.name();
+        let size_str = memory(task.memory);
+        let help = format!("{name} — {size_str} · {} CPU", by_cpu(task));
+        let icon_sz = ((r.w * r.h).sqrt() / 6.0).clamp(15.0, 34.0);
+
+        let tile = faced(skin, el().key(format!("tile-{}", task.pid)).absolute(r.x, r.y).size(tw, th).help(help), fill, 7.0);
+        let mut tile = if skin.framed() { tile } else { tile.border(1.0, skin.hairline).hover_border(skin.dim) };
+
+        if r.h < 66.0 && r.w > 74.0 {
+            tile = tile.child(
+                row()
+                    .key("compact")
+                    .pin(Some(9.0), Some(0.0), Some(6.0), Some(0.0))
+                    .center_y()
+                    .gap(5.0)
+                    .children(tile_icon(skin, task, remote, 15.0))
+                    .child(text(name).key("name").grow(1.0).flex_basis(0.0).min_w(0.0).truncate().font(skin.font(11.5, 600.0)).color(skin.text)),
+            );
+        } else if r.h > 22.0 && tw > 22.0 {
+            let s_fit = icon_sz.min((tw - 8.0).max(14.0)).min((th - 8.0).max(14.0));
+            let narrow = tw < 72.0;
+            let left = if tw < 42.0 { ((tw - s_fit) * 0.5).max(4.0) } else if narrow { 6.0 } else { 10.0 };
+            let top = if th < 36.0 { ((th - s_fit) * 0.5).max(3.0) } else { 9.0 };
+            let right = if narrow { 4.0 } else { 6.0 };
+            let mut stack = col().key("content").pin(Some(left), Some(top), Some(right), None);
+            let icon = tile_icon(skin, task, remote, s_fit);
+            let s_fit = if icon.is_some() { s_fit } else { 0.0 };
+            stack = stack.children(icon);
+            if r.h > s_fit + 36.0 && r.w > 48.0 {
+                stack = stack.child(
+                    text(name)
+                        .key("name")
+                        .w_full()
+                        .truncate()
+                        .mt(if s_fit > 0.0 { 5.0 } else { 0.0 })
+                        .font(skin.font(if r.w > 150.0 { 14.0 } else { 11.5 }, 600.0))
+                        .color(skin.text),
+                );
+            }
+            if r.h > s_fit + 52.0 && r.w > 66.0 {
+                stack = stack.child(text(size_str).key("mem").w_full().truncate().mt(1.0).font(skin.font(12.0, 400.0)).color(skin.text));
+            }
+            tile = tile.child(stack);
+        }
+        map = map.child(tile);
+    }
+    Some(map)
+}
+
+/// What the tiles' sizes and colours say.
+fn tile_key(skin: &Skin) -> El {
+    let [tile_base, heat] = tile_ramp(skin);
+    let small = if skin.framed() { skin.small() } else { skin.font(11.5, 400.0) };
+    let ramp_low = srgb_over(heat, 0.03, tile_base);
+    let ramp_mid = srgb_over(heat, 0.265, tile_base);
+    let ramp_high = srgb_over(heat, 0.50, tile_base);
+    let ramp = el()
+        .key("ramp")
+        .size(90.0, 8.0)
+        .radius(if skin.classic_look() { 0.0 } else { 4.0 })
+        .clip_rounded(if skin.classic_look() { 0.0 } else { 4.0 })
+        .a11y_hidden()
+        .shape_with(move |[w, h], _| {
+            Shape::new().fill_gradient(
+                vec![[0.0, 0.0], [w, 0.0], [w, h], [0.0, h]],
+                ShapeGradient::linear([0.0, 0.0], [w, 0.0], [(0.0, ramp_low), (0.5, ramp_mid), (1.0, ramp_high)]),
+            )
+        });
+    row()
+        .key("foot")
         .w_full()
+        .center_y()
         .gap(8.0)
-        .px(16.0)
-        .pt(12.0)
-        .pb(14.0)
-        .child(text("What it holds").key("title").font(skin.strong()).color(skin.text))
-        .child(bars)
-        .child(row().key("legend").w_full().gap(32.0).children(legend_top))
-        .child(legend_bot);
-    card(skin, block)
+        .child(text("Size is memory. Tint is CPU:").key("lbl").font(small).color(skin.dim))
+        .child(text("idle").key("idle").font(small).color(skin.dim))
+        .child(ramp)
+        .child(text("busy").key("busy").font(small).color(skin.dim))
 }
 
 fn processes_c(ui: &Ui, skin: &Skin, s: &Snapshot, card_inner_w: f32) -> El {
     let remote = ui.viewed.is_some();
     let list_on = ui.memory_alt;
-    let switch = choices(skin, "proc-mode", "View")
-        .child(choice(skin, "map", "Map", !list_on, |ui: &mut Ui, _: &mut Tx| ui.memory_alt = false))
-        .child(choice(skin, "list", "List", list_on, |ui: &mut Ui, _: &mut Tx| ui.memory_alt = true));
+    let switch = if skin.aqua_look() {
+        aqua::segments(skin, "proc-mode", "View", &["Map", "List"], usize::from(list_on), |ui, at, _| ui.memory_alt = at == 1)
+    } else {
+        choices(skin, "proc-mode", "View")
+            .child(choice(skin, "map", "Map", !list_on, |ui: &mut Ui, _: &mut Tx| ui.memory_alt = false))
+            .child(choice(skin, "list", "List", list_on, |ui: &mut Ui, _: &mut Tx| ui.memory_alt = true))
+    };
+    if skin.framed() {
+        return old_processes(ui, skin, s, card_inner_w, switch);
+    }
     let head = row()
         .key("head")
         .w_full()
@@ -941,121 +1195,32 @@ fn processes_c(ui: &Ui, skin: &Skin, s: &Snapshot, card_inner_w: f32) -> El {
         return card(skin, block);
     }
 
-    let tasks = stable_tasks(s.top_memory());
-    let body = if tasks.is_empty() {
-        let msg = if remote { format!("{} doesn’t send its processes", viewed_label(ui)) } else { "No process readings yet.".into() };
-        vec![note(skin, "empty", msg).px(16.0).pb(14.0)]
-    } else {
-        let tile_base = hex(if skin.dark { 0x2b2b2f } else { 0xf1f2f5 });
-        let heat = skin.series[0];
-        let items: Vec<(&Task, f64)> = tasks.into_iter().map(|t| (t, t.memory as f64)).collect();
-        let placed = squarify(items, past_edges(card_inner_w, MAP_C_H, TILE_GAP));
-
-        let mut map = el().key("process-tiles").w_full().h(MAP_C_H);
-        for (task, r) in placed {
-            let tw = (r.w - TILE_GAP).max(0.0);
-            let th = (r.h - TILE_GAP).max(0.0);
-            let cpu = known(task.cpu).unwrap_or(0.0).max(0.0);
-            let alpha = 0.03 + 0.47 * (cpu / 100.0).sqrt().min(1.0);
-            let fill = srgb_over(heat, alpha, tile_base);
-            let name = task.name();
-            let size_str = memory(task.memory);
-            let help = format!("{name} — {size_str} · {} CPU", by_cpu(task));
-            let icon_sz = ((r.w * r.h).sqrt() / 6.0).clamp(15.0, 34.0);
-
-            let mut tile = el()
-                .key(format!("tile-{}", task.pid))
-                .absolute(r.x, r.y)
-                .size(tw, th)
-                .radius(7.0)
-                .clip_rounded(7.0)
-                .fill(fill)
-                .border(1.0, skin.hairline)
-                .hover_border(skin.dim)
-                .help(help);
-
-            if r.h < 66.0 && r.w > 74.0 {
-                tile = tile.child(
-                    row()
-                        .key("compact")
-                        .pin(Some(9.0), Some(0.0), Some(6.0), Some(0.0))
-                        .center_y()
-                        .gap(5.0)
-                        .child(process_icon(task, remote, 15.0))
-                        .child(text(name).key("name").grow(1.0).flex_basis(0.0).min_w(0.0).truncate().font(skin.font(11.5, 600.0)).color(skin.text)),
-                );
-            } else if r.h > 22.0 && tw > 22.0 {
-                let s_fit = icon_sz.min((tw - 8.0).max(14.0)).min((th - 8.0).max(14.0));
-                let narrow = tw < 72.0;
-                let left = if tw < 42.0 { ((tw - s_fit) * 0.5).max(4.0) } else if narrow { 6.0 } else { 10.0 };
-                let top = if th < 36.0 { ((th - s_fit) * 0.5).max(3.0) } else { 9.0 };
-                let right = if narrow { 4.0 } else { 6.0 };
-                let mut stack = col().key("content").pin(Some(left), Some(top), Some(right), None);
-                stack = stack.child(process_icon(task, remote, s_fit));
-                if r.h > s_fit + 36.0 && r.w > 48.0 {
-                    stack = stack.child(
-                        text(name)
-                            .key("name")
-                            .w_full()
-                            .truncate()
-                            .mt(5.0)
-                            .font(skin.font(if r.w > 150.0 { 14.0 } else { 11.5 }, 600.0))
-                            .color(skin.text),
-                    );
-                }
-                if r.h > s_fit + 52.0 && r.w > 66.0 {
-                    stack = stack.child(text(size_str).key("mem").w_full().truncate().mt(1.0).font(skin.font(12.0, 400.0)).color(skin.text));
-                }
-                tile = tile.child(stack);
-            }
-            map = map.child(tile);
-        }
-
-        let ramp_low = srgb_over(heat, 0.03, tile_base);
-        let ramp_mid = srgb_over(heat, 0.265, tile_base);
-        let ramp_high = srgb_over(heat, 0.50, tile_base);
-        let ramp = el()
-            .key("ramp")
-            .size(90.0, 8.0)
-            .radius(4.0)
-            .clip_rounded(4.0)
-            .a11y_hidden()
-            .shape_with(move |[w, h], _| {
-                Shape::new().fill_gradient(
-                    vec![[0.0, 0.0], [w, 0.0], [w, h], [0.0, h]],
-                    ShapeGradient::linear([0.0, 0.0], [w, 0.0], [(0.0, ramp_low), (0.5, ramp_mid), (1.0, ramp_high)]),
-                )
-            });
-        let foot = row()
-            .key("foot")
-            .w_full()
-            .center_y()
-            .gap(8.0)
-            .child(text("Size is memory. Tint is CPU:").key("lbl").font(skin.font(11.5, 400.0)).color(skin.dim))
-            .child(text("idle").key("idle").font(skin.font(11.5, 400.0)).color(skin.dim))
-            .child(ramp)
-            .child(text("busy").key("busy").font(skin.font(11.5, 400.0)).color(skin.dim));
-
-        vec![col().key("map-wrap").w_full().px(16.0).pb(14.0).gap(9.0).child(map).child(foot)]
+    let body = match tile_map(ui, skin, s, card_inner_w) {
+        None => note(skin, "empty", no_processes(ui)).px(16.0).pb(14.0),
+        Some(map) => col().key("map-wrap").w_full().px(16.0).pb(14.0).gap(9.0).child(map).child(tile_key(skin)),
     };
 
-    let block = col().key("biggest-processes").role("group").label("Biggest processes").w_full().gap(8.0).child(head).children(body);
+    let block = col().key("biggest-processes").role("group").label("Biggest processes").w_full().gap(8.0).child(head).child(body);
     card(skin, block)
 }
 
-/// The Instrument theme's Memory drill-down page.
+/// The Memory page, in the view the user chose.
 pub fn page(ui: &Ui, skin: &Skin, frame: &Frame, s: &Snapshot) -> El {
     let remote = ui.viewed.is_some();
     let b = Breakdown::of(s);
-    let page_w = (ui.size.get().0 - 32.0).max(200.0);
-    let glass_inner_w = (page_w - 42.0).max(200.0);
-    let card_inner_w = (page_w - 32.0).max(200.0);
+    // What the screen and a card leave for what is in them.
+    let (glass_inner_w, card_inner_w) = match skin.theme {
+        Theme::Instrument => (ui.size.get().0 - 74.0, ui.size.get().0 - 64.0),
+        Theme::Aqua => (aqua_lcd::inner(aqua_pages::page_width(ui)), aqua_pages::page_width(ui) - 28.0),
+        Theme::Classic => (platinum_pages::inner(platinum_pages::page_width(ui)), platinum_pages::page_width(ui) - 24.0),
+    };
+    let (glass_inner_w, card_inner_w) = (glass_inner_w.max(200.0), card_inner_w.max(200.0));
 
     let has_pressure = frame.has_pressure_percent();
     let show_pressure = has_pressure && ui.config.memory_graph == MemoryGraph::Pressure;
 
     let history = if remote {
-        server_history_note(ui, skin, false)
+        if skin.framed() { aqua_pages::server_history(ui, skin) } else { server_history_note(ui, skin, false) }
     } else if show_pressure {
         let title = format!("Memory pressure, last {}", hours(ui.config.history_hours));
         pages::day_for(
@@ -1067,7 +1232,7 @@ pub fn page(ui: &Ui, skin: &Skin, frame: &Frame, s: &Snapshot) -> El {
                 plotted: &[Series::Pressure],
                 label: title.clone(),
                 title,
-                point_color: Some(|skin, m| pressure_color(m.pressure_level.unwrap_or(0), skin.dark)),
+                point_color: Some(|skin, m| pressure_ink(skin, m.pressure_level.unwrap_or(0))),
             },
         )
     } else {
@@ -1083,7 +1248,7 @@ pub fn page(ui: &Ui, skin: &Skin, frame: &Frame, s: &Snapshot) -> El {
     let proc_table = || (!s.top_memory().is_empty() || !remote).then(|| pages::processes(ui, skin, s, 12));
     let normal_glass = || {
         let switch = has_pressure.then(|| {
-            glass_switch(
+            screen_switch(
                 skin,
                 "Graph",
                 &[
@@ -1102,7 +1267,7 @@ pub fn page(ui: &Ui, skin: &Skin, frame: &Frame, s: &Snapshot) -> El {
                 ],
             )
         });
-        memory_glass(ui, skin, s, switch, memory_scope(ui, show_pressure, 118.0))
+        graph_glass(ui, skin, s, switch, show_pressure, (glass_inner_w, 118.0))
     };
 
     let mut body = Vec::new();
@@ -1111,10 +1276,10 @@ pub fn page(ui: &Ui, skin: &Skin, frame: &Frame, s: &Snapshot) -> El {
             let graph_on = ui.memory_alt;
             let mut controls = row().key("a-controls").center_y().gap(if has_pressure { 12.0 } else { 16.0 });
             if !graph_on {
-                controls = controls.child(sparkline(ui, show_pressure, if has_pressure { 96.0 } else { 120.0 }));
+                controls = controls.child(sparkline(ui, skin, show_pressure, if has_pressure { 96.0 } else { 120.0 }));
             }
             let switch = if has_pressure {
-                glass_switch(
+                screen_switch(
                     skin,
                     "Display mode",
                     &[
@@ -1140,7 +1305,7 @@ pub fn page(ui: &Ui, skin: &Skin, frame: &Frame, s: &Snapshot) -> El {
                     ],
                 )
             } else {
-                glass_switch(
+                screen_switch(
                     skin,
                     "Display mode",
                     &[
@@ -1150,8 +1315,11 @@ pub fn page(ui: &Ui, skin: &Skin, frame: &Frame, s: &Snapshot) -> El {
                 )
             };
             controls = controls.child(switch);
-            let glass_body = if graph_on { memory_scope(ui, show_pressure, 266.0) } else { map_a(ui, skin, s, &b, glass_inner_w) };
-            body.push(memory_glass(ui, skin, s, Some(controls), glass_body));
+            body.push(if graph_on {
+                graph_glass(ui, skin, s, Some(controls), show_pressure, (glass_inner_w, 266.0))
+            } else {
+                memory_glass(ui, skin, s, Some(controls), map_a(ui, skin, s, &b, glass_inner_w), MAP_A_H + 16.0)
+            });
             body.push(history);
             body.extend(proc_table());
         }
@@ -1160,6 +1328,10 @@ pub fn page(ui: &Ui, skin: &Skin, frame: &Frame, s: &Snapshot) -> El {
             let can_zoom = s.task_memory > 0 && !s.top_memory().is_empty();
             let zoom = ui.memory_alt && can_zoom;
             let toggle_btn = can_zoom.then(|| {
+                let act = move |ui: &mut Ui, _: &mut Tx| ui.memory_alt = !zoom;
+                if skin.framed() {
+                    return button(skin, "zoom-toggle", if zoom { "All memory" } else { "Open processes" }, act);
+                }
                 let words = if zoom { "‹ All memory" } else { "Open processes" };
                 row()
                     .key("zoom-toggle")
@@ -1171,27 +1343,20 @@ pub fn page(ui: &Ui, skin: &Skin, frame: &Frame, s: &Snapshot) -> El {
                     .center()
                     .radius(6.0)
                     .hover(skin.hover)
-                    .on_press(move |ui: &mut Ui, _: &mut Tx| ui.memory_alt = !zoom)
+                    .on_press(act)
                     .child(text(words).key("words").font(skin.font(12.5, 500.0)).color(link_ink(skin)).a11y_hidden())
             });
-            let head = row()
-                .key("head")
-                .w_full()
-                .center_y()
-                .gap(12.0)
-                .child(text("What it holds").key("title").font(skin.strong()).color(skin.text))
-                .child(el().key("space").grow(1.0))
-                .children(toggle_btn);
+            let small = if skin.framed() { skin.small() } else { skin.font(11.5, 400.0) };
             let mut foot = row()
                 .key("foot")
                 .w_full()
                 .center_y()
                 .gap(8.0)
-                .child(text(format!("Free {}", memory(b.free))).key("free").font(skin.font(11.5, 400.0)).color(skin.dim));
+                .child(text(format!("Free {}", memory(b.free))).key("free").font(small).color(skin.dim));
             if zoom && b.has_swap {
                 foot = foot
-                    .child(text("·").key("dot").font(skin.font(11.5, 400.0)).color(skin.dim))
-                    .child(text(format!("Swap {}", memory(b.swap))).key("swap").font(skin.font(11.5, 400.0)).color(skin.dim));
+                    .child(text("·").key("dot").font(small).color(skin.dim))
+                    .child(text(format!("Swap {}", memory(b.swap))).key("swap").font(small).color(skin.dim));
             }
             foot = foot
                 .child(el().key("space").grow(1.0))
@@ -1199,25 +1364,10 @@ pub fn page(ui: &Ui, skin: &Skin, frame: &Frame, s: &Snapshot) -> El {
                     text(format!("Percent of all {}. Process shares are estimates.", memory(b.total)))
                         .key("est")
                         .truncate()
-                        .font(skin.font(11.5, 400.0))
+                        .font(small)
                         .color(skin.dim),
                 );
-            let holds_card = card(
-                skin,
-                col()
-                    .key("details")
-                    .role("group")
-                    .label("What it holds")
-                    .w_full()
-                    .gap(8.0)
-                    .px(16.0)
-                    .pt(12.0)
-                    .pb(14.0)
-                    .child(head)
-                    .child(map_b(ui, skin, s, &b, card_inner_w))
-                    .child(foot),
-            );
-            body.push(holds_card);
+            body.push(boxed(skin, "details", "What it holds", toggle_btn, vec![map_b(ui, skin, s, &b, card_inner_w), foot]));
             body.push(history);
             body.extend(proc_table());
         }
@@ -1229,7 +1379,7 @@ pub fn page(ui: &Ui, skin: &Skin, frame: &Frame, s: &Snapshot) -> El {
         }
     }
 
-    col().key(Page::Memory.name()).w_full().gap(skin.gap()).children(body)
+    col().key(Page::Memory.name()).w_full().gap(if skin.classic_look() { 6.0 } else { skin.gap() }).children(body)
 }
 
 #[cfg(test)]

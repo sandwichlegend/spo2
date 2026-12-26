@@ -160,16 +160,13 @@ pub fn page(ui: &Ui, skin: &Skin, dark: bool, accent: Color) -> El {
     });
     history.push(setting(skin, "length", "Keep history for", keeps));
     history.push(note(skin, "length-about", "A shorter time forgets what is older right away."));
-    let mut theme_body = vec![theme_samples(ui, skin, dark, accent)];
-    if ui.config.theme == Theme::Instrument {
-        let views = MemoryView::ALL.into_iter().fold(choices(skin, "memory-views", "Memory page"), |group, view| {
-            let name = view.name();
-            group.child(choice(skin, name, name, ui.config.memory_view == view, move |ui: &mut Ui, _: &mut Tx| {
-                ui.edit(|c| c.memory_view = view);
-            }))
-        });
-        theme_body.push(setting(skin, "memory-view", "Memory page", views));
-    }
+    let views = MemoryView::ALL.into_iter().fold(choices(skin, "memory-views", "Memory page"), |group, view| {
+        let name = view.name();
+        group.child(choice(skin, name, name, ui.config.memory_view == view, move |ui: &mut Ui, _: &mut Tx| {
+            ui.edit(|c| c.memory_view = view);
+        }))
+    });
+    let theme_body = vec![theme_samples(ui, skin, dark, accent), setting(skin, "memory-view", "Memory page", views)];
     col()
         .key("general")
         .w_full()

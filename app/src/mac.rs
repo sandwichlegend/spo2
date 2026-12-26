@@ -33,34 +33,20 @@ use objc2_user_notifications::{
     UNUserNotificationCenter, UNUserNotificationCenterDelegate,
 };
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub enum Face {
-    System,
-    Geneva,
-    LucidaGrande,
-}
-
+/// The system font, as the rest of the menu bar is written.
 #[derive(Clone, Copy)]
 pub struct Font {
     pub size: f32,
     pub bold: bool,
-    pub face: Face,
 }
 
 impl Font {
     fn line(self, text: &str) -> Option<CFRetained<CTLine>> {
-        let size = self.size.into();
-        let named = |name| NSFont::fontWithName_size(&NSString::from_str(name), size);
-        let font = match self.face {
-            Face::System => None,
-            Face::Geneva => named("Geneva"),
-            Face::LucidaGrande => named(if self.bold { "LucidaGrande-Bold" } else { "LucidaGrande" }),
-        };
         // SAFETY: AppKit's constants and Core Text's keys never change. An `NSFont` is a `CTFont` and
         // an `NSNumber` is a `CFNumber`, so both may be read as a `CFType`.
         unsafe {
             let weight = if self.bold { NSFontWeightSemibold } else { NSFontWeightMedium };
-            let font = font.unwrap_or_else(|| NSFont::monospacedDigitSystemFontOfSize_weight(size, weight));
+            let font = NSFont::monospacedDigitSystemFontOfSize_weight(self.size.into(), weight);
             let yes = NSNumber::new_bool(true);
             let attributes = CFDictionary::<CFString, CFType>::from_slices(
                 &[kCTFontAttributeName, kCTForegroundColorFromContextAttributeName],

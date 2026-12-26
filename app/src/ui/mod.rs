@@ -7,6 +7,8 @@ mod charts;
 mod general;
 mod icons;
 pub mod instrument;
+mod memory;
+mod menu;
 mod menu_bar;
 pub mod panel;
 mod pages;
@@ -108,6 +110,8 @@ pub enum Channel {
     #[default]
     Cpu,
     Memory,
+    /// Stands in for `Memory` where the user chose so.
+    Pressure,
     Gpu,
     Heat,
 }
@@ -174,6 +178,8 @@ pub struct Ui {
     pub connections_period: Period,
     pub open_apps: HashSet<String>,
     pub open_window: fn(Page, Option<String>),
+    /// The menu an old theme has let down.
+    pub menu: Option<menu::Menu>,
     /// The graph under the pointer.
     pointed: Option<&'static [crate::frame::Series]>,
 }
@@ -236,6 +242,7 @@ impl Ui {
             connections_period: Period::default(),
             open_apps: HashSet::new(),
             open_window,
+            menu: None,
             pointed: None,
         }
     }
@@ -322,8 +329,8 @@ impl Ui {
 
     /// Sets which channel leads the display and syncs process sorting.
     pub fn set_lead(&mut self, channel: Channel) {
-        self.lead = channel;
-        self.by_memory = channel == Channel::Memory;
+        self.lead = if channel == Channel::Pressure { Channel::Memory } else { channel };
+        self.by_memory = self.lead == Channel::Memory;
     }
 
     /// Opens `page` in the desktop window, carrying the viewed computer along.
@@ -379,6 +386,7 @@ impl Ui {
             self.memory_alt = false;
         }
         self.config = config;
+        self.menu = None;
         self.forget_servers();
         self.refresh_previews();
     }
@@ -463,6 +471,7 @@ impl Ui {
     pub fn go(&mut self, page: Page) {
         let was_network = self.page == Page::Network;
         self.page = page;
+        self.menu = None;
         self.back = None;
         self.day_back = None;
         self.memory_alt = false;

@@ -3,11 +3,11 @@
 
 use std::ops::Range;
 
-use crate::config::{Config, Item, Look, MarkerShow, Metric, Theme};
+use crate::config::{Config, Item, Look, MarkerShow, Metric};
 use crate::engine::{Core, Snapshot, known};
 use crate::fleet::FleetSnapshot;
 use crate::frame::{Frame, Series, rate, scale};
-use crate::mac::{self, Face, Font};
+use crate::mac::{self, Font};
 use crate::server_list::{Marker, MarkerColor, MarkerIcon};
 
 pub const HEIGHT: f32 = 22.0;
@@ -65,7 +65,6 @@ struct Group<'a> {
 struct Pen<'a> {
     strip: Option<&'a mut Strip>,
     x: f32,
-    theme: Theme,
     opacity: f32,
 }
 
@@ -82,12 +81,12 @@ pub fn render(config: &Config, mac: &Frame, fleet: &FleetSnapshot) -> Strip {
         (groups, items) = (vec![vec![0]], &fallback);
     }
     let groups = groups.iter().map(|group| made(config, group.iter().map(|&at| &items[at]).collect(), mac, fleet));
-    draw(config.theme, &groups.collect::<Vec<_>>())
+    draw(&groups.collect::<Vec<_>>())
 }
 
 /// One item by itself, for the Menu Bar page.
 pub fn render_item(config: &Config, item: &Item, mac: &Frame, fleet: &FleetSnapshot) -> Strip {
-    draw(config.theme, &[made(config, vec![item], mac, fleet)])
+    draw(&[made(config, vec![item], mac, fleet)])
 }
 
 /// Puts each server's items together, where its first one is, and splits them where the marker they
@@ -115,12 +114,14 @@ fn made<'a>(config: &Config, items: Vec<&'a Item>, mac: &'a Frame, fleet: &'a Fl
     Group { marker, show: items[0].marker, frame: fleet.frame_for(items[0], Some(mac)), items }
 }
 
-fn draw(theme: Theme, groups: &[Group]) -> Strip {
-    let mut measure = Pen { strip: None, x: 0.0, theme, opacity: 1.0 };
+fn system(size: f32, bold: bool) -> Font { Font { size, bold } }
+
+fn draw(groups: &[Group]) -> Strip {
+    let mut measure = Pen { strip: None, x: 0.0, opacity: 1.0 };
     measure.groups(groups);
     let width = (measure.x * SCALE).ceil().max(2.0) as usize;
     let mut strip = Strip { width, coverage: vec![0; width * (HEIGHT * SCALE) as usize], colors: Vec::new() };
-    Pen { strip: Some(&mut strip), x: 0.0, theme, opacity: 1.0 }.groups(groups);
+    Pen { strip: Some(&mut strip), x: 0.0, opacity: 1.0 }.groups(groups);
     strip
 }
 
@@ -165,7 +166,7 @@ impl Pen<'_> {
             self.x += MARKER_ICON + if show.label { 2.5 } else { 0.0 };
         }
         if show.label {
-            self.text(self.font(10.5, true), 14.8, &marker.label, if color.is_some() { 1.0 } else { 0.9 });
+            self.text(system(10.5, true), 14.8, &marker.label, if color.is_some() { 1.0 } else { 0.9 });
         }
         self.x += MARKER_GAP;
         if let (Some(strip), Some(color)) = (&mut self.strip, color) {
@@ -178,8 +179,8 @@ impl Pen<'_> {
         match item.look {
             Look::Value => self.value("–", "–"),
             Look::Labelled => self.labelled(item.metric, "–", "–"),
-            Look::Stacked => self.stacked(item.metric, self.font(10.5, true), "–", "–", 0.0),
-            _ => self.stacked(item.metric, self.font(11.0, false), "–", "–", 18.0),
+            Look::Stacked => self.stacked(item.metric, system(10.5, true), "–", "–", 0.0),
+            _ => self.stacked(item.metric, system(11.0, false), "–", "–", 18.0),
         }
     }
 
@@ -192,10 +193,10 @@ impl Pen<'_> {
             Look::Stacked => match metric {
                 Metric::Network => self.pair(["↑", "↓"], [s.net_up, s.net_down]),
                 Metric::Disk => self.pair(["R", "W"], [s.disk_read, s.disk_write]),
-                _ => self.stacked(metric, self.font(10.5, true), &value, widest, 0.0),
+                _ => self.stacked(metric, system(10.5, true), &value, widest, 0.0),
             },
             Look::Bar => {
-                let small = self.font(7.5, true);
+                let small = system(7.5, true);
                 let caption = self.caption(metric);
                 let width = small.width(&caption).max(26.0);
                 self.centred(small, 9.6, &caption, 0.6, width);
@@ -244,16 +245,6 @@ impl Pen<'_> {
         }
     }
 
-    fn font(&self, size: f32, bold: bool) -> Font { Font { size, bold, face: self.face() } }
-
-    fn face(&self) -> Face {
-        match self.theme {
-            Theme::Instrument => Face::System,
-            Theme::Aqua => Face::LucidaGrande,
-            Theme::Classic => Face::Geneva,
-        }
-    }
-
     fn caption(&self, metric: Metric) -> String {
         metric.short().to_owned()
     }
@@ -265,21 +256,21 @@ impl Pen<'_> {
 
     /// Right-aligned in room for the widest value, so the bar doesn't shuffle as digits change.
     fn value(&mut self, value: &str, widest: &str) {
-        let font = self.font(12.0, false);
+        let font = system(12.0, false);
         let width = font.width(widest).max(font.width(value));
         self.draw(font, self.x + width - font.width(value), 15.2, value, 1.0);
         self.x += width;
     }
 
     fn labelled(&mut self, metric: Metric, value: &str, widest: &str) {
-        self.text(self.font(12.0, false), 15.2, &self.caption(metric), 0.6);
+        self.text(system(12.0, false), 15.2, &self.caption(metric), 0.6);
         self.x += 4.0;
         self.value(value, widest);
     }
 
     /// The caption over the value, at least `room` wide.
     fn stacked(&mut self, metric: Metric, font: Font, value: &str, widest: &str, room: f32) {
-        let (small, caption) = (self.font(7.5, true), self.caption(metric));
+        let (small, caption) = (system(7.5, true), self.caption(metric));
         let width = small.width(&caption).max(font.width(widest)).max(room);
         self.centred(small, 8.6, &caption, 0.6, width);
         self.centred(font, 18.4, value, 1.0, width);
@@ -287,7 +278,7 @@ impl Pen<'_> {
     }
 
     fn pair(&mut self, marks: [&str; 2], rates: [f32; 2]) {
-        let font = self.font(9.0, false);
+        let font = system(9.0, false);
         let mark = font.width(marks[0]).max(font.width(marks[1])) + 3.0;
         let width = mark + font.width("888 MB");
         for ((sign, v), baseline) in marks.into_iter().zip(rates).zip([9.4, 18.8]) {
@@ -332,7 +323,7 @@ impl Pen<'_> {
     /// The metric's first letter, inside a ring.
     fn initial(&mut self, metric: Metric) {
         let letter = &self.caption(metric)[..1];
-        self.centred(self.font(7.5, true), 13.7, letter, 0.9, DIAL * 2.0);
+        self.centred(system(7.5, true), 13.7, letter, 0.9, DIAL * 2.0);
     }
 
     /// The used part of a ring or pie. Memory shows what it is made of: apps, wired, compressed.

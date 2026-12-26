@@ -1,15 +1,16 @@
 //! The pages in Mac OS 8's windows: the box of About This Computer over the lists, with its white
 //! page, its bars and its plain figures.
 
-use rune::{Align, Color, Cx, El, PopupItem, PopupMenu, Shape, Tx, col, el, row, text};
+use rune::{Align, Color, Cx, El, Shape, Tx, col, el, row, text};
 
 use super::charts::{self, Fit};
+use super::memory::pressure_ink;
 use super::pages::{glance, series, waiting};
 use super::parts::{Mark, button, main_button, mark, meter};
 use super::platinum::{BODY, TITLE, bevel, dent, group_box, list_head, push, sunken, windoid};
 use super::readout::{self, APP_PAGES, DISK, Kind, Leads, Line, Moment, NET, Reach, Seat, Sign, Silence, chooses, lets_down, moment, sample_time, seats, silence, that_fit, tracked, viewed_label};
 use super::skin::{Skin, hex};
-use super::{Channel, Page, Ui, icons};
+use super::{Channel, Page, Ui, icons, menu};
 use crate::engine::{Snapshot, known};
 use crate::frame::{Frame, HISTORY, Series, duration, memory, per_second, scale};
 use crate::mac::clock_time;
@@ -47,7 +48,7 @@ fn lamp(color: Option<Color>) -> El {
 }
 
 /// One of a row of joined buttons. The chosen one is held in.
-fn segment(body: El, first: bool, on: bool) -> El {
+pub fn segment(body: El, first: bool, on: bool) -> El {
     dent(body, [0.0; 4], 0.27).center().ml(if first { 0.0 } else { -1.0 }).shape_with(move |[w, h], _| {
         // Words end between points, and the outline must not. The next one covers what this leaves.
         let w = w.floor();
@@ -57,7 +58,7 @@ fn segment(body: El, first: bool, on: bool) -> El {
     })
 }
 
-fn segment_ink(on: bool) -> Color { if on { Color::WHITE } else { Color::BLACK } }
+pub fn segment_ink(on: bool) -> Color { if on { Color::WHITE } else { Color::BLACK } }
 
 /// The computers to choose from, or this Mac's name when it is the only one.
 fn switcher(ui: &Ui, skin: &Skin, compact: bool, room: f32) -> El {
@@ -145,13 +146,8 @@ fn settings(compact: bool) -> El {
         .help("Settings")
         .focusable(true)
         .child(icons::art(Page::General, 16.0))
-        .on_press(move |_: &mut Ui, tx: &mut Tx| {
-            let menu = PopupMenu::new().items(APP_PAGES.map(|page| PopupItem::new(page.name(), page.name())));
-            tx.popup_menu(menu, "settings", move |ui: &mut Ui, picked, _| {
-                if let Some(page) = APP_PAGES.into_iter().find(|page| picked == Some(page.name())) {
-                    go(ui, page, compact);
-                }
-            });
+        .on_press(move |ui: &mut Ui, tx: &mut Tx| {
+            menu::open(ui, tx, "settings", APP_PAGES.map(|page| page.name().to_owned()).into(), None, move |ui, at, _| go(ui, APP_PAGES[at], compact));
         })
 }
 
@@ -213,6 +209,7 @@ fn scope(ui: &Ui, skin: &Skin, all: &'static [Series], [w, h]: [f32; 2], gutter:
     let lines: Vec<Vec<f32>> = ui.source().into_iter().flat_map(|f| all.iter().map(|&s| f.line(s, HISTORY))).collect();
     let bounds = scale(all, lines.iter().flatten().copied());
     let back = ui.back_pos();
+    let colors = pressure_inks(ui, skin, all);
     // Each number is centred on its line, so the first and last reach past the graph.
     let marks = col()
         .key("scale")
@@ -222,7 +219,7 @@ fn scope(ui: &Ui, skin: &Skin, all: &'static [Series], [w, h]: [f32; 2], gutter:
         .items_end()
         .children(readout::marks(all[0], bounds).into_iter().enumerate().map(|(i, words)| quieter(skin, size, words).key(format!("y{i}"))));
     let plot = el().key("scope").size(w, h).child(marks).shape_with(move |[w, h], _| {
-        charts::stepped(Shape::new(), [1.0, 0.0, w - 1.0, h], &lines, bounds, HISTORY, back).rect([0.0, 0.0, 1.0, h], Color::BLACK)
+        charts::stepped(Shape::new(), [1.0, 0.0, w - 1.0, h], &lines, colors.as_deref(), bounds, HISTORY, back).rect([0.0, 0.0, 1.0, h], Color::BLACK)
     });
     let times = readout::times(ui, compact).into_iter().enumerate().map(|(i, words)| quieter(skin, size, words).key(format!("t{i}")));
     col().key("scope-cell").pl(gutter).gap(if compact { 3.0 } else { 5.0 }).child(tracked(plot, all, opens)).child(row().key("times").w(w).justify_between().children(times))
@@ -248,11 +245,11 @@ fn overview_box(ui: &Ui, skin: &Skin, s: &Snapshot, wide: f32, compact: bool) ->
         (false, true) => [72.0, 92.0, 24.0, 6.0],
         (false, false) => [84.0, 92.0, 36.0, 8.0],
     };
-    let bar_of = |key: &'static str, channel: Channel, tall: f32| meter(skin, key, vec![(channel.fraction(s), skin.series[0])]).h(tall);
+    let bar_of = |key: &'static str, channel: Channel, tall: f32| meter(skin, key, vec![(channel.fraction(s), if channel == Channel::Pressure { pressure_ink(skin, s.memory_pressure) } else { skin.series[0] })]).h(tall);
     let read = col()
         .key("lead-figure")
         .role("button")
-        .label(format!("Open {} page, {}", lead.name(), lead.value(s)))
+        .label(format!("Open {} page, {} {}", lead.page().name(), lead.name(), lead.value(s)))
         .focusable(true)
         .w(reading)
         .on_press(opens(page, compact))
@@ -268,16 +265,16 @@ fn overview_box(ui: &Ui, skin: &Skin, s: &Snapshot, wide: f32, compact: bool) ->
         .pt(if compact { 10.0 } else { 11.0 })
         .items_start()
         .justify_between()
-        .child(scope(ui, skin, series(page), [inner - gutter - reading - air, graph], gutter, compact, compact.then_some(page)))
+        .child(scope(ui, skin, lead.plotted(), [inner - gutter - reading - air, graph], gutter, compact, compact.then_some(page)))
         .child(read);
 
     let [name, value, gap, side] = if compact { [54.0, 34.0, 7.0, 16.0] } else { [200.0, 60.0, 10.0, 16.0] };
-    let others = Channel::available(s).into_iter().filter(|&c| c != lead).enumerate().map(|(n, channel)| {
+    let others = Channel::available(ui, s).into_iter().filter(|&c| c != lead).enumerate().map(|(n, channel)| {
         // The name and its number open the page. The bar makes this the one that leads.
         let open = row()
             .key("readout")
             .role("button")
-            .label(format!("Open {} page", channel.name()))
+            .label(format!("Open {} page", channel.page().name()))
             .focusable(true)
             .h_full()
             .center_y()
@@ -357,6 +354,38 @@ fn quiet(ui: &Ui, skin: &Skin, tall: f32, compact: bool) -> El {
         .children(action.map(|remedy| button(skin, "remedy", remedy.words(), move |ui: &mut Ui, _: &mut Tx| remedy.act(ui, compact)).mt(10.0)))
         .children(last.map(|words| said("last-reading", words).mt(10.0)));
     screen(tall, col().children((!compact).then(|| cap(ui, skin, false))).child(middle))
+}
+
+/// The room inside a page's box that is `wide` points across.
+pub fn inner(wide: f32) -> f32 { wide - 4.0 - 2.0 * SIDE[0] }
+
+/// A page's box with `right` beside its reading, and a `body` that is `tall` points high under them.
+pub fn readings(ui: &Ui, skin: &Skin, name: &str, [value, about]: [String; 2], right: El, body: El, tall: f32) -> El {
+    const HEAD: f32 = 82.0;
+    let (number, unit) = readout::split(value);
+    let about = quieter(skin, 12.0, about).key("about").truncate().grow(1.0).flex_basis(0.0).min_w(0.0);
+    let line = row().key("line").w_full().items_baseline().gap(14.0).child(figure(skin, (number, &unit), [36.0, 42.0, 18.0, 5.0])).child(about);
+    let reading = col().key("reading").grow(1.0).flex_basis(0.0).min_w(0.0).gap(2.0).child(title(skin, name).key("caption")).child(line);
+    let head = row().key("metric-headline").w_full().h(HEAD).px(SIDE[0]).pt(10.0).gap(14.0).child(reading).child(right.h_full().items_end().pb(17.0));
+    screen(4.0 + CAP + HEAD + tall, col().child(cap(ui, skin, true)).child(head).child(el().key("body-cell").w_full().px(SIDE[0]).child(body)))
+}
+
+/// One share's graph for the body of [`readings`], in `room` points across.
+pub fn share_scope(ui: &Ui, skin: &Skin, one: &'static [Series], room: f32, plot: f32) -> El { scope(ui, skin, one, [room - 34.0, plot], 34.0, false, None) }
+
+/// The last minutes in small, for beside a reading.
+pub fn sparkline(ui: &Ui, skin: &Skin, one: &'static [Series], wide: f32) -> El {
+    let line = ui.source().map(|f| f.line(one[0], HISTORY)).unwrap_or_default();
+    let bounds = scale(one, line.iter().copied());
+    let (lines, colors, back) = ([line], pressure_inks(ui, skin, one), ui.back_pos());
+    el().key("sparkline").size(wide, 28.0).a11y_hidden().shape_with(move |[w, h], _| {
+        charts::stepped(Shape::new(), [1.0, 0.0, w - 1.0, h - 1.0], &lines, colors.as_deref(), bounds, HISTORY, back).rect([0.0, 0.0, 1.0, h], Color::BLACK).rect([0.0, h - 1.0, w, 1.0], Color::BLACK)
+    })
+}
+
+/// The colour of each reading on a graph of pressure, by its level.
+fn pressure_inks(ui: &Ui, skin: &Skin, all: &[Series]) -> Option<Vec<Color>> {
+    (all == [Series::Pressure]).then(|| ui.source().map(|f| f.pressure_levels(HISTORY).into_iter().map(|level| pressure_ink(skin, level)).collect()).unwrap_or_default())
 }
 
 /// The box at the top of a metric's page. Two rates share a graph, and each figure has its line's colour.
@@ -444,7 +473,7 @@ fn traffic_part(ui: &Ui, skin: &Skin, page: Page, plotted: &'static [Series], [a
 
 /// The busiest processes, as many as there is room for.
 fn busiest(ui: &Ui, skin: &Skin, s: &Snapshot, tall: f32) -> El {
-    let by_memory = readout::lead(ui, s) == Channel::Memory;
+    let by_memory = readout::lead(ui, s).page() == Page::Memory;
     let remote = ui.viewed.is_some();
     let tasks = if by_memory { s.top_memory() } else { s.top_cpu() };
     let (name, wide) = if by_memory { ("Memory", 84.0) } else { ("CPU", 72.0) };
@@ -502,7 +531,7 @@ pub fn overview(ui: &Ui, skin: &Skin, cx: &Cx<Ui>) -> El {
 }
 
 /// The width of a page's content.
-fn page_width(ui: &Ui) -> f32 { ui.size.get().0 - 2.0 * (BODY + 1.0 + EDGE) }
+pub fn page_width(ui: &Ui) -> f32 { ui.size.get().0 - 2.0 * (BODY + 1.0 + EDGE) }
 
 /// The popover: a floating window with the overview in it.
 pub fn popover(ui: &Ui, skin: &Skin, wide: f32) -> El {

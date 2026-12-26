@@ -3,10 +3,12 @@
 use rune::{Align, Color, El, Shadow, Shape, TextStyle, Tx, col, el, row, text};
 
 use super::glyphs::{self, glyph};
+use crate::config::MemoryGraph;
 use crate::engine::{Snapshot, known};
 use crate::frame::{HISTORY, Series, scale};
 use crate::mac::clock_time;
 use crate::ui::charts::color_runs;
+use crate::ui::memory::pressure_color;
 use crate::ui::pages::{self, heat_ink};
 use crate::ui::readout::{self, DISK, Kind, NET, Silence, sample_time, silence, tracked};
 use crate::ui::skin::{Skin, hex};
@@ -14,14 +16,14 @@ use crate::ui::{Channel, Page, Ui};
 
 const SCREEN_TOP: u32 = 0x122329;
 const SCREEN_BOT: u32 = 0x081217;
-pub(super) const SCREEN_INK: u32 = 0xeef9ff;
+pub(in crate::ui) const SCREEN_INK: u32 = 0xeef9ff;
 const SCREEN_BRAND: u32 = 0xd9ebef;
-pub(super) const SCREEN_MUT: u32 = 0xa2b6bf;
+pub(in crate::ui) const SCREEN_MUT: u32 = 0xa2b6bf;
 
 struct ChannelSpec {
     caption: &'static str,
     name: &'static str,
-    series: Series,
+    series: &'static [Series],
     page: Page,
     color: u32,
 }
@@ -29,21 +31,31 @@ struct ChannelSpec {
 impl Channel {
     fn spec(self) -> ChannelSpec {
         match self {
-            Channel::Cpu => ChannelSpec { caption: "CPU", name: "CPU", series: Series::Cpu, page: Page::Cpu, color: 0x55efd0 },
-            Channel::Memory => ChannelSpec { caption: "MEMORY", name: "Memory", series: Series::Memory, page: Page::Memory, color: 0x72c0ff },
-            Channel::Gpu => ChannelSpec { caption: "GPU", name: "GPU", series: Series::Gpu, page: Page::Gpu, color: 0xe3acff },
-            Channel::Heat => ChannelSpec { caption: "HEAT", name: "Heat", series: Series::Temperature, page: Page::Sensors, color: 0xffc27a },
+            Channel::Cpu => ChannelSpec { caption: "CPU", name: "CPU", series: &[Series::Cpu], page: Page::Cpu, color: 0x55efd0 },
+            Channel::Memory => ChannelSpec { caption: "MEMORY", name: "Memory", series: &[Series::Memory], page: Page::Memory, color: 0x72c0ff },
+            Channel::Pressure => ChannelSpec { caption: "PRESSURE", name: "Pressure", series: &[Series::Pressure], page: Page::Memory, color: 0x46c39a },
+            Channel::Gpu => ChannelSpec { caption: "GPU", name: "GPU", series: &[Series::Gpu], page: Page::Gpu, color: 0xe3acff },
+            Channel::Heat => ChannelSpec { caption: "HEAT", name: "Heat", series: &[Series::Temperature], page: Page::Sensors, color: 0xffc27a },
         }
     }
 
     pub fn name(self) -> &'static str { self.spec().name }
-    pub fn series(self) -> Series { self.spec().series }
+    pub fn series(self) -> Series { self.spec().series[0] }
+    pub fn plotted(self) -> &'static [Series] { self.spec().series }
     pub fn page(self) -> Page { self.spec().page }
     pub fn color(self) -> Color { hex(self.spec().color) }
 
+    /// Its colour for this sample. Pressure has one for each level.
+    fn ink(self, s: &Snapshot) -> Color { if self == Channel::Pressure { pressure_color(s.memory_pressure, true) } else { self.color() } }
+
+    /// A colour for each reading on its graph, where they differ.
+    fn inks(self, ui: &Ui) -> Option<Vec<Color>> { (self == Channel::Pressure).then(|| pressure_inks(ui)) }
+
     /// The channels available for this sample: CPU, Memory, plus GPU, else Heat, else just two.
-    pub fn available(s: &Snapshot) -> Vec<Channel> {
-        let mut list = vec![Channel::Cpu, Channel::Memory];
+    pub fn available(ui: &Ui, s: &Snapshot) -> Vec<Channel> {
+        // Servers tell no share, only a level at most.
+        let pressed = ui.config.memory_glance == MemoryGraph::Pressure && ui.source().is_some_and(|f| f.has_pressure_percent());
+        let mut list = vec![Channel::Cpu, if pressed { Channel::Pressure } else { Channel::Memory }];
         if known(s.gpu_usage).is_some() {
             list.push(Channel::Gpu);
         } else if known(s.cpu_temp).is_some() {
@@ -76,15 +88,20 @@ impl Channel {
     }
 }
 
+/// The colour of each of the last minutes' pressure levels, on the glass.
+pub(in crate::ui) fn pressure_inks(ui: &Ui) -> Vec<Color> {
+    ui.source().map(|f| f.pressure_levels(HISTORY).into_iter().map(|level| pressure_color(level, true)).collect()).unwrap_or_default()
+}
+
 fn grid_ink() -> Color { hex(0x96bac3).alpha(0.08) }
 fn inner_rule() -> Color { hex(0xb0d4dc).alpha(0.14) }
 fn gauge_bg() -> Color { hex(0xc1dce5).alpha(0.14) }
-pub(super) fn mono(size: f32, weight: f32) -> TextStyle { TextStyle::new(size, weight).mono().lh(size * 1.3).features("'tnum' 1") }
+pub(in crate::ui) fn mono(size: f32, weight: f32) -> TextStyle { TextStyle::new(size, weight).mono().lh(size * 1.3).features("'tnum' 1") }
 /// Laid over the whole of its parent.
-pub(super) fn over(key: &'static str) -> El { el().key(key).pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0)).a11y_hidden() }
+pub(in crate::ui) fn over(key: &'static str) -> El { el().key(key).pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0)).a11y_hidden() }
 
 /// The glass: sunk into the window by a dark rim and an inner shadow, with light on its lower edge.
-pub(super) fn screen_box(skin: &Skin, key: &'static str, radius: f32, inner: El) -> El {
+pub(in crate::ui) fn screen_box(skin: &Skin, key: &'static str, radius: f32, inner: El) -> El {
     let rim = if skin.dark { Color::WHITE.alpha(0.11) } else { Color::BLACK.alpha(0.11) };
     let shadow = |y: f32, blur: f32, spread: f32, inset: bool, color: Color| Shadow { x: 0.0, y, blur, spread, color, inset };
     inner
@@ -101,7 +118,7 @@ pub(super) fn screen_box(skin: &Skin, key: &'static str, radius: f32, inner: El)
 
 /// One line of readings, filled down to the foot of its box.
 #[derive(Clone)]
-pub(super) struct Trace {
+pub(in crate::ui) struct Trace {
     pub line: Vec<f32>,
     pub bounds: (f32, f32),
     pub color: Color,
@@ -118,7 +135,7 @@ impl Trace {
         Some([x_at(back, w), h * (1.0 - ((v - low) / (high - low).max(1e-6)).clamp(0.0, 1.0))])
     }
 
-    pub(super) fn color_at(&self, back: usize) -> Color {
+    pub(in crate::ui) fn color_at(&self, back: usize) -> Color {
         self.colors
             .as_deref()
             .and_then(|c| self.line.len().checked_sub(back + 1).and_then(|i| c.get(i).copied()))
@@ -127,7 +144,7 @@ impl Trace {
 
     pub fn draw(&self, shape: Shape, size: [f32; 2]) -> Shape { self.draw_only(shape, size, None) }
 
-    pub(super) fn draw_only(&self, mut shape: Shape, size: [f32; 2], only: Option<Color>) -> Shape {
+    pub(in crate::ui) fn draw_only(&self, mut shape: Shape, size: [f32; 2], only: Option<Color>) -> Shape {
         let points: Vec<_> = (0..self.line.len())
             .rev()
             .map(|back| self.point(back, size).map(|p| (p, self.color_at(back))))
@@ -149,7 +166,7 @@ impl Trace {
         shape
     }
 
-    pub(super) fn dot(&self, back: usize, size: [f32; 2], r: f32) -> Shape {
+    pub(in crate::ui) fn dot(&self, back: usize, size: [f32; 2], r: f32) -> Shape {
         match self.point(back, size) {
             Some([x, y]) => Shape::new().rounded_rect([x - r, y - r, r * 2.0, r * 2.0], r, self.color_at(back)),
             None => Shape::new(),
@@ -160,7 +177,7 @@ impl Trace {
 fn x_at(back: usize, w: f32) -> f32 { w - back as f32 * w / (HISTORY - 1) as f32 }
 
 /// The upright line at the moment on show.
-pub(super) fn cursor(shape: Shape, back: Option<usize>, [w, h]: [f32; 2]) -> Shape {
+pub(in crate::ui) fn cursor(shape: Shape, back: Option<usize>, [w, h]: [f32; 2]) -> Shape {
     match back {
         Some(back) => shape.rect([x_at(back, w).round().clamp(0.0, w - 1.0), 0.0, 1.0, h], hex(SCREEN_MUT).alpha(0.45)),
         None => shape,
@@ -192,7 +209,7 @@ fn gauge(fraction: f32, color: Color, height: f32) -> El {
 }
 
 /// A reading in large figures, glowing a little.
-pub(super) fn figure(skin: &Skin, (num, unit): (String, &str), [size, tight, tracking, gap]: [f32; 4], color: Color) -> El {
+pub(in crate::ui) fn figure(skin: &Skin, (num, unit): (String, &str), [size, tight, tracking, gap]: [f32; 4], color: Color) -> El {
     let lit = |words: El| words.color(color).text_shadow(0.0, 0.0, 26.0, color.alpha(0.18)).a11y_hidden();
     row()
         .key("value")
@@ -211,7 +228,7 @@ fn caption(words: &'static str, size: f32, tracking: f32, color: Color) -> El {
         .child(glyph(&glyphs::RIGHT, size, color).group_opacity(0.0, 0.8))
 }
 
-pub(super) fn screen_header(ui: &Ui, color: Color, show_meta: bool) -> El {
+pub(in crate::ui) fn screen_header(ui: &Ui, color: Color, show_meta: bool) -> El {
     let meta = |key: &'static str, words: String| text(words).key(key).font(mono(11.0, 400.0)).color(hex(SCREEN_MUT));
     row()
         .key("screen-head")
@@ -226,11 +243,11 @@ pub(super) fn screen_header(ui: &Ui, color: Color, show_meta: bool) -> El {
         .children(show_meta.then(|| meta("time", clock_time(sample_time(ui, ui.back_pos().unwrap_or(0)), true))))
 }
 
-pub(super) fn scope_panel(ui: &Ui, series: &'static [Series], colors: Vec<Color>, compact: bool, height: f32, open_on_press: Option<Page>) -> El {
+pub(in crate::ui) fn scope_panel(ui: &Ui, series: &'static [Series], colors: Vec<Color>, compact: bool, height: f32, open_on_press: Option<Page>) -> El {
     scope_panel_colored(ui, series, colors, None, compact, height, open_on_press)
 }
 
-pub(super) fn scope_panel_colored(
+pub(in crate::ui) fn scope_panel_colored(
     ui: &Ui,
     series: &'static [Series],
     colors: Vec<Color>,
@@ -380,9 +397,9 @@ pub fn offline_display(ui: &Ui, skin: &Skin, compact: bool, fill_height: f32) ->
 
 /// Overview dark display: primary wave + readout, secondary channels, sensor strip.
 pub fn overview_display(ui: &Ui, skin: &Skin, s: &Snapshot, compact: bool) -> El {
-    let available = Channel::available(s);
+    let available = Channel::available(ui, s);
     let lead = readout::lead(ui, s);
-    let lead_color = lead.color();
+    let lead_color = lead.ink(s);
     let long = lead.parts(s).0.len() >= 3;
     let (big, tracking) = match (compact, long) {
         (true, true) => (34.0, -1.5),
@@ -396,7 +413,7 @@ pub fn overview_display(ui: &Ui, skin: &Skin, s: &Snapshot, compact: bool) -> El
     let big_figure = col()
         .key("lead-figure")
         .role("button")
-        .label(format!("Open {} page, {}", lead.name(), lead.value(s)))
+        .label(format!("Open {} page, {} {}", lead.page().name(), lead.name(), lead.value(s)))
         .focusable(true)
         .hover_group()
         .w(if compact { 79.0 } else { 202.0 })
@@ -413,7 +430,7 @@ pub fn overview_display(ui: &Ui, skin: &Skin, s: &Snapshot, compact: bool) -> El
         .pt(if compact { 4.0 } else { 0.0 })
         .center_y()
         .gap(if compact { 12.0 } else { 34.0 })
-        .child(scope_panel(ui, pages::series(lead_page), vec![lead_color], compact, if compact { 63.0 } else { 117.0 }, compact.then_some(lead_page)))
+        .child(scope_panel_colored(ui, lead.plotted(), vec![lead_color], lead.inks(ui), compact, if compact { 63.0 } else { 117.0 }, compact.then_some(lead_page)))
         .child(big_figure);
 
     let others: Vec<Channel> = available.iter().copied().filter(|&c| c != lead).collect();
@@ -430,10 +447,10 @@ pub fn overview_display(ui: &Ui, skin: &Skin, s: &Snapshot, compact: bool) -> El
         .border_sides([1.0, 0.0, 0.0, 0.0], inner_rule());
 
     for (idx, ch) in others.iter().copied().enumerate() {
-        let color = ch.color();
+        let color = ch.ink(s);
         let line: Vec<f32> = ui.source().map(|f| f.line(ch.series(), HISTORY)).unwrap_or_default();
         let bounds = scale(&[ch.series()], line.iter().copied());
-        let trace = Trace { line, bounds, color, colors: None, width: if compact { 1.2 } else { 1.65 }, fill: 0.04 };
+        let trace = Trace { line, bounds, color, colors: ch.inks(ui), width: if compact { 1.2 } else { 1.65 }, fill: 0.04 };
         let end = trace.clone();
         let spark = el()
             .key("spark")
@@ -448,7 +465,7 @@ pub fn overview_display(ui: &Ui, skin: &Skin, s: &Snapshot, compact: bool) -> El
         let opens = row()
             .key("open-channel")
             .role("button")
-            .label(format!("Open {} page", ch.name()))
+            .label(format!("Open {} page", ch.page().name()))
             .focusable(true)
             .self_start()
             .hover_group()

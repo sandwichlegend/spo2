@@ -9,11 +9,16 @@ use crate::config::Theme;
 
 /// A titled block of readings: a card, or Classic's etched box. `value` stands at the title's far end.
 pub fn section(skin: &Skin, key: impl Into<String>, title: &str, value: impl Into<String>, body: Vec<El>) -> El {
-    let key = key.into();
     let value = value.into();
+    let said = (!value.is_empty()).then(|| text(value).key("value").truncate().font(skin.small()).color(skin.dim));
+    boxed(skin, key, title, said, body)
+}
+
+/// A [`section`] with anything at its title's far end, such as a control. Classic has it on a line of its own.
+pub fn boxed(skin: &Skin, key: impl Into<String>, title: &str, said: Option<El>, body: Vec<El>) -> El {
+    let key = key.into();
     let block = col().key(key.clone()).role("group").label(title).w_full().gap(8.0);
     let name = text(title.to_owned()).key("title").font(skin.strong()).color(skin.text);
-    let said = (!value.is_empty()).then(|| text(value).key("value").truncate().font(skin.small()).color(skin.dim));
     if skin.classic_look() {
         let said = said.map(|said| row().key("said").w_full().justify_end().child(said));
         return group_box(skin, (!title.is_empty()).then_some(name), block.children(said).children(body));

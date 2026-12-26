@@ -1,12 +1,13 @@
 //! The Menu bar page: the components in order, and the server, marker and looks of the one that is picked.
 
-use rune::{Color, El, LineCap, Pixels, PopupItem, PopupMenu, Shape, Tx, col, el, row, text};
+use rune::{Color, El, LineCap, Pixels, Shape, Tx, col, el, row, text};
 use rune_kit::{Kit, SortableItem, SortableList};
 
+use super::general::setting;
 use super::parts::{button, choice, choices, note, section, toggle};
 use super::skin::{Skin, hex};
-use super::{Preview, Ui, aqua, aqua_pages};
-use crate::config::{Item, Look, MarkerShow, Metric, Theme};
+use super::{Preview, Ui, aqua, aqua_pages, menu};
+use crate::config::{Item, Look, MarkerShow, MemoryGraph, Metric, Theme};
 
 /// The room a row keeps for its quiet switch, whichever theme draws it.
 const QUIET: f32 = 46.0;
@@ -27,6 +28,22 @@ pub fn page(ui: &Ui, skin: &Skin) -> El {
                 .child(half("components-half", 0.92, components(ui, skin)).min_w(258.0).children((!skin.aqua_look()).then(|| adding(ui, skin))))
                 .children(ui.config.items.get(ui.picked).map(|item| half("looks-half", 1.0, looks(ui, skin, item)))),
         )
+        .child(glance(ui, skin))
+}
+
+/// Which reading of memory the popover and the overview show.
+fn glance(ui: &Ui, skin: &Skin) -> El {
+    const SHOWS: [(MemoryGraph, &str); 2] = [(MemoryGraph::Memory, "Memory used"), (MemoryGraph::Pressure, "Pressure")];
+    let set = |ui: &mut Ui, at: usize| ui.edit(|c| c.memory_glance = SHOWS[at].0);
+    let on = SHOWS.iter().position(|(show, _)| *show == ui.config.memory_glance).unwrap_or(0);
+    let control = if skin.aqua_look() {
+        aqua::segments(skin, "glances", "Memory shows", &SHOWS.map(|(_, name)| name), on, move |ui, at, _| set(ui, at))
+    } else {
+        SHOWS.iter().enumerate().fold(choices(skin, "glances", "Memory shows"), |group, (at, (_, name))| {
+            group.child(choice(skin, *name, name, at == on, move |ui: &mut Ui, _: &mut Tx| set(ui, at)))
+        })
+    };
+    section(skin, "glance", "Popover and overview", String::new(), vec![setting(skin, "memory-glance", "Memory shows", control).min_h(24.0)])
 }
 
 fn picture(skin: &Skin, preview: &Preview) -> El { inked(preview, skin.text) }
@@ -217,14 +234,9 @@ const COMPONENT: f32 = 28.0;
 /// Aqua's plus opens a menu of what there is to add, and its minus removes the picked one.
 fn add_button(ui: &Ui) -> El {
     let there: Vec<Metric> = Metric::ALL.into_iter().filter(|m| on_offer(ui, m)).collect();
-    aqua::square("add", "Add an item", true).on_press(move |_: &mut Ui, tx: &mut Tx| {
-        let menu = PopupMenu::new().items(there.iter().map(|m| PopupItem::new(m.name(), m.name())));
+    aqua::square("add", "Add an item", true).on_press(move |ui: &mut Ui, tx: &mut Tx| {
         let there = there.clone();
-        tx.popup_menu(menu, "add", move |ui: &mut Ui, picked, _| {
-            if let Some(&metric) = there.iter().find(|m| Some(m.name()) == picked) {
-                add(ui, metric);
-            }
-        });
+        menu::open(ui, tx, "add", there.iter().map(|m| m.name().to_owned()).collect(), None, move |ui, at, _| add(ui, there[at]));
     })
 }
 

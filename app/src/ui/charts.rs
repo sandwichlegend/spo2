@@ -3,6 +3,7 @@
 use rune::{Color, El, Shape, ShapeGradient, Tx, col, el, row, text};
 
 use super::{Ui, aqua, aqua_lcd};
+use super::memory::srgb_over;
 use super::platinum::{column, well};
 use super::skin::{Skin, hex};
 use crate::config::Theme;
@@ -89,6 +90,7 @@ fn plot(skin: &Skin, key: &'static str, data: PlotData, back: Option<usize>, fit
             well(Shape::new(), [0.0, 0.0, w, h]),
             [2.0, 2.0, w - 4.0, h - 4.0],
             &data.lines,
+            data.colors.as_deref(),
             data.bounds,
             data.span,
             back,
@@ -165,38 +167,38 @@ fn smooth(skin: &Skin, [w, h]: [f32; 2], data: &PlotData, back: Option<usize>, f
     shape
 }
 
-/// Classic's graph: whole-point columns on white, with nothing smoothed.
-pub fn stepped(shape: Shape, [left, top, w, h]: [f32; 4], lines: &[Vec<f32>], (low, high): (f32, f32), span: usize, back: Option<usize>) -> Shape {
+/// Classic's graph: whole-point columns on white, with nothing smoothed. `colors` are the first line's, a reading each.
+pub fn stepped(shape: Shape, [left, top, w, h]: [f32; 4], lines: &[Vec<f32>], colors: Option<&[Color]>, (low, high): (f32, f32), span: usize, back: Option<usize>) -> Shape {
     const INKS: [u32; 3] = [0x333399, 0xcc5500, 0x118888];
     let (wide, tall) = (w.floor().max(1.0), h.floor().max(1.0));
     let mut shape = (1..4).fold(shape, |shape, i| shape.rect([left, top + (tall * i as f32 / 4.0).round(), wide, 1.0], hex(0xdddddd)));
     let level = |v: f32| ((v - low) / (high - low)).clamp(0.0, 1.0);
     let row = |v: f32| top + tall - 1.0 - (level(v) * (tall - 3.0)).round();
-    // The columns that share a height, as (first, past the last, row). Few rectangles say it all.
-    let steps = |line: &[f32]| {
-        let mut steps: Vec<(f32, f32, f32)> = Vec::new();
+    let ink = |n: usize, i: usize| colors.filter(|_| n == 0).and_then(|c| c.get(i).copied()).unwrap_or(hex(INKS[n]));
+    // The columns that share a height and a colour, as (first, past the last, row, colour). Few rectangles say it all.
+    let steps = |n: usize, line: &[f32]| {
+        let mut steps: Vec<(f32, f32, f32, Color)> = Vec::new();
         for column in 0..wide as usize {
             let point = (column as f32 * span as f32 / wide) as usize;
-            let v = (point + line.len()).checked_sub(span).and_then(|i| line.get(i)).copied().unwrap_or(f32::NAN);
-            if !v.is_finite() {
-                continue;
-            }
-            let (at, y) = (left + column as f32, row(v));
+            let Some(i) = (point + line.len()).checked_sub(span).filter(|&i| line.get(i).is_some_and(|v| v.is_finite())) else { continue };
+            let (at, y, ink) = (left + column as f32, row(line[i]), ink(n, i));
             match steps.last_mut() {
-                Some(last) if last.1 == at && last.2 == y => last.1 = at + 1.0,
-                _ => steps.push((at, at + 1.0, y)),
+                Some(last) if last.1 == at && last.2 == y && last.3 == ink => last.1 = at + 1.0,
+                _ => steps.push((at, at + 1.0, y, ink)),
             }
         }
         steps
     };
     let floor = top + tall;
     for (n, line) in lines.iter().enumerate() {
-        let (steps, ink) = (steps(line), hex(INKS[n]));
+        let steps = steps(n, line);
         if n == 0 {
-            shape = steps.iter().fold(shape, |shape, &(from, to, y)| shape.rect([from, y, to - from, floor - y], hex(0xccccff)));
+            shape = steps.iter().fold(shape, |shape, &(from, to, y, ink)| {
+                shape.rect([from, y, to - from, floor - y], if colors.is_some() { srgb_over(ink, 0.25, Color::WHITE) } else { hex(0xccccff) })
+            });
         }
         let mut before: Option<(f32, f32)> = None;
-        for &(from, to, y) in &steps {
+        for &(from, to, y, ink) in &steps {
             shape = shape.rect([from, y, to - from, 1.0], ink);
             if let Some((_, was)) = before.filter(|&(end, _)| end == from) {
                 shape = shape.rect([from, y.min(was), 1.0, (y - was).abs() + 1.0], ink);
@@ -208,7 +210,8 @@ pub fn stepped(shape: Shape, [left, top, w, h]: [f32; 4], lines: &[Vec<f32>], (l
     let at = (left + wide - 1.0 - back as f32 * (wide - 1.0) / (span - 1) as f32).round();
     shape = shape.rect([at, top, 1.0, tall], Color::BLACK);
     then(lines, back).into_iter().fold(shape, |shape, (n, v)| {
-        shape.rect([at - 2.0, row(v) - 2.0, 5.0, 5.0], Color::BLACK).rect([at - 1.0, row(v) - 1.0, 3.0, 3.0], hex(INKS[n]))
+        let i = lines[n].len() - 1 - back;
+        shape.rect([at - 2.0, row(v) - 2.0, 5.0, 5.0], Color::BLACK).rect([at - 1.0, row(v) - 1.0, 3.0, 3.0], ink(n, i))
     })
 }
 

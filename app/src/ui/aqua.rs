@@ -4,9 +4,9 @@
 
 use std::f32::consts::TAU;
 
-use rune::{Color, El, ImageFilter, Phase, Pixels, PopupMenu, ScrollSpec, Shape, ShapeGradient, Tx, col, el, row, text};
+use rune::{Color, El, ImageFilter, Phase, Pixels, ScrollSpec, Shape, ShapeGradient, Tx, col, el, row, text};
 
-use super::{Page, Ui, icons};
+use super::{Page, Ui, icons, menu};
 use super::platinum::{dent, resize_edges, turns};
 use super::skin::{Skin, hex};
 
@@ -494,15 +494,20 @@ pub fn box_face(rect: [f32; 4]) -> Shape {
     round(round(shape, [x + 0.5, y + 1.5, w - 1.0, h - 1.0], Color::WHITE.alpha(0.5)), [x + 0.5, y + 0.5, w - 1.0, h - 1.0], Color::BLACK.alpha(0.3))
 }
 
+/// A pop-up button's size, where its words start, and how far its menu reaches out to the left of it.
+pub const POPUP: [f32; 2] = [170.0, 22.0];
+pub const POPUP_WORDS: f32 = 9.0;
+pub const POPUP_REACH: f32 = 12.0;
+
 /// A button that opens a menu of `options`, with arrows both ways at its end. `pick` gets the place of the one picked.
-pub fn popup(skin: &Skin, key: &'static str, label: &str, options: Vec<String>, chosen: usize, wide: f32, pick: impl Fn(&mut Ui, usize, &mut Tx) + Clone + 'static) -> El {
+pub fn popup(skin: &Skin, key: &'static str, label: &str, options: Vec<String>, chosen: usize, pick: impl Fn(&mut Ui, usize, &mut Tx) + Clone + 'static) -> El {
     let shown = options.get(chosen).cloned().unwrap_or_default();
     dent(row().key(key), [4.0; 4], DENT)
         .role("button")
         .label(format!("{label}: {shown}"))
         .focusable(true)
-        .size(wide, 22.0)
-        .pl(9.0)
+        .size(POPUP[0], POPUP[1])
+        .pl(POPUP_WORDS)
         .pr(22.0)
         .center_y()
         .radius(4.0)
@@ -514,16 +519,9 @@ pub fn popup(skin: &Skin, key: &'static str, label: &str, options: Vec<String>, 
             }
             shape
         })
+        .child(el().key(format!("{key}-reach")).absolute(-POPUP_REACH, 0.0).size(1.0, POPUP[1]).a11y_hidden())
         .child(text(shown).key("shown").truncate().font(skin.font(13.0, 400.0)).color(Color::BLACK).a11y_hidden())
-        .on_press(move |_: &mut Ui, tx: &mut Tx| {
-            let items = options.iter().enumerate().map(|(at, name)| (at.to_string(), name.clone()));
-            let pick = pick.clone();
-            tx.popup_menu(PopupMenu::picker(items, &chosen.to_string()), key, move |ui: &mut Ui, picked, tx| {
-                if let Some(at) = picked.and_then(|id| id.parse().ok()) {
-                    pick(ui, at, tx);
-                }
-            });
-        })
+        .on_press(move |ui: &mut Ui, tx: &mut Tx| menu::open(ui, tx, key, options.clone(), Some(chosen), pick.clone()))
 }
 
 /// The width of a scroll bar.
@@ -646,12 +644,14 @@ pub fn head(skin: &Skin, name: &str, sorted: bool) -> El {
     row().key(name.to_owned()).h(17.0).px(8.0).center_y().child(words).shape_with(move |size, _| heading(Shape::new(), size, sorted))
 }
 
-/// What hangs from the menu bar: a menu, square where it meets it.
-pub fn menu(inside: El) -> El {
-    inside.py(4.0).radius(CORNER).shadow(5.0, 18.0, Color::BLACK.alpha(0.4)).shape_with(|[w, h], _| {
-        let round = |by: f32| [0.0, 0.0, CORNER - by, CORNER - by];
+/// A menu, or the popover that hangs from the menu bar as one. It is square where it meets what let
+/// it down, unless it `floats`.
+pub fn menu(inside: El, floats: bool) -> El {
+    inside.py(4.0).radius(CORNER).shadow(5.0, 18.0, Color::BLACK.alpha(0.4)).shape_with(move |[w, h], _| {
+        let round = |by: f32| if floats { [CORNER - by; 4] } else { [0.0, 0.0, CORNER - by, CORNER - by] };
+        let top = if floats { CORNER } else { 0.0 };
         let shape = Shape::new().rounded_rect_corners([0.0, 0.0, w, h], round(0.0), hex(0xb4b4b4)).rounded_rect_corners([0.5, 0.0, w - 1.0, h - 0.5], round(0.5), hex(0xfafafa));
-        pinstripes(shape, [0.5, 0.0, w - 1.0, h - CORNER], hex(0xfafafa), hex(0xf5f5f5))
+        pinstripes(shape, [0.5, top, w - 1.0, h - CORNER - top], hex(0xfafafa), hex(0xf5f5f5))
     })
 }
 

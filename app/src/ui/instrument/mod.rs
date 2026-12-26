@@ -1,11 +1,9 @@
 //! The Instrument theme: switcher, window header, incident line, popover and overview.
 
-mod display;
+pub(super) mod display;
 mod glyphs;
-mod memory;
 
 pub use display::{metric_display, offline_display};
-pub use memory::page as memory_page;
 
 use rune::{Color, Cx, El, Icon, LineCap, Shape, Tx, col, el, row, text};
 
@@ -13,7 +11,7 @@ use super::pages::by_cpu;
 use super::parts::{Mark, mark};
 use super::readout::{self, APP_PAGES, DISK, Leads, Line, Moment, NET, Reach, Seat, Sign, chooses, lets_down, moment, seats, server_history, that_fit, viewed_label};
 use super::skin::{Skin, hex};
-use super::{Channel, Page, Ui, icons};
+use super::{Page, Ui, icons};
 use crate::engine::{Snapshot, Task};
 use crate::frame::{Frame, HISTORY, Series, duration, memory, per_second, scale};
 use crate::mac::clock_time;
@@ -33,7 +31,7 @@ fn ctrl_shadow(skin: &Skin) -> Color { Color::BLACK.alpha(if skin.dark { 0.16 } 
 fn faint(skin: &Skin) -> Color { hex(if skin.dark { 0xa1a1ab } else { 0x777881 }) }
 
 /// The blue of links, a little lighter in dark mode than the accent colour.
-fn link_ink(skin: &Skin) -> Color { hex(if skin.dark { 0x50a5ff } else { 0x0072ed }) }
+pub(super) fn link_ink(skin: &Skin) -> Color { hex(if skin.dark { 0x50a5ff } else { 0x0072ed }) }
 
 /// An app's own icon, or a terminal badge for plain programs and everything on a server.
 pub fn process_icon(task: &Task, remote: bool, size: f32) -> El {
@@ -299,7 +297,7 @@ fn tracer(ui: &Ui, skin: &Skin, key: &'static str, series: &'static [Series], he
 }
 
 fn busiest_rows(ui: &Ui, skin: &Skin, s: &Snapshot, compact: bool, max: usize) -> El {
-    let by_mem = readout::lead(ui, s) == Channel::Memory;
+    let by_mem = readout::lead(ui, s).page() == Page::Memory;
     let remote = ui.viewed.is_some();
     let tasks = if by_mem { s.top_memory() } else { s.top_cpu() };
     let (row_h, icon_sz) = if compact { (24.0, 16.0) } else { (32.0, 18.0) };

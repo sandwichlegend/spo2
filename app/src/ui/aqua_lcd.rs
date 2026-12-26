@@ -201,7 +201,7 @@ pub fn overview(ui: &Ui, skin: &Skin, s: &Snapshot, wide: f32, compact: bool) ->
     let read = col()
         .key("lead-figure")
         .role("button")
-        .label(format!("Open {} page, {}", lead.name(), lead.value(s)))
+        .label(format!("Open {} page, {} {}", lead.page().name(), lead.name(), lead.value(s)))
         .focusable(true)
         .w(reading)
         .on_press(opens(page, compact))
@@ -219,10 +219,10 @@ pub fn overview(ui: &Ui, skin: &Skin, s: &Snapshot, wide: f32, compact: bool) ->
         .pt(plot_top)
         .items_start()
         .justify_between()
-        .child(scope(ui, skin, lead.series(), series(page), bounds, [graph_wide, plot_tall], rise, place, gutter, compact, compact.then_some(page)))
+        .child(scope(ui, skin, lead.series(), lead.plotted(), bounds, [graph_wide, plot_tall], rise, place, gutter, compact, compact.then_some(page)))
         .child(read);
 
-    let others: Vec<Channel> = Channel::available(s).into_iter().filter(|&c| c != lead).collect();
+    let others: Vec<Channel> = Channel::available(ui, s).into_iter().filter(|&c| c != lead).collect();
     let under = if compact { 60.0 } else { 88.0 };
     let cell_tall = if compact { 29.0 } else { 44.0 };
     let place = Place { top: top + band + (under - cell_tall) / 2.0, tall };
@@ -233,7 +233,7 @@ pub fn overview(ui: &Ui, skin: &Skin, s: &Snapshot, wide: f32, compact: bool) ->
         let open = col()
             .key("readout")
             .role("button")
-            .label(format!("Open {} page", channel.name()))
+            .label(format!("Open {} page", channel.page().name()))
             .focusable(true)
             .on_press(opens(channel.page(), compact))
             .child(caption(skin, channel.name(), if compact { 10.0 } else { 11.0 }))
@@ -317,19 +317,81 @@ pub fn quiet(ui: &Ui, skin: &Skin, tall: f32, compact: bool) -> El {
     screen(tall, if compact { 7.0 } else { 8.0 }, inside)
 }
 
+/// The band of figures over a page's graph, under the top line.
+const HEAD: f32 = 74.0;
+
+/// A reading with its name over it, and what it is made of beside it.
+fn reading(skin: &Skin, name: &str, value: String, about: String) -> El {
+    let (number, unit) = readout::split(value);
+    let said = small(skin, 11.0, about).key("about").truncate().grow(1.0).flex_basis(0.0).min_w(0.0);
+    let line = row().key("line").w_full().items_baseline().gap(12.0).child(figure(skin, (number, &unit), [42.0, 48.0, -2.0, 20.0, 5.0])).child(said);
+    col().key("reading").w_full().h(HEAD).gap(1.0).child(caption(skin, name, 11.0)).child(line)
+}
+
+/// The room inside a page's screen that is `wide` points across.
+pub fn inner(wide: f32) -> f32 { wide - 2.0 * SIDE }
+
+/// A page's screen with `right` beside its reading, and a `body` that is `tall` points high under them.
+pub fn readings(ui: &Ui, skin: &Skin, name: &str, [value, about]: [String; 2], right: El, body: El, tall: f32) -> El {
+    let head = row()
+        .key("metric-headline")
+        .w_full()
+        .h(HEAD)
+        .gap(14.0)
+        .child(el().key("reading-cell").grow(1.0).flex_basis(0.0).min_w(0.0).child(reading(skin, name, value, about)))
+        .child(right.h_full().items_end().pb(16.0));
+    screen(36.0 + HEAD + tall, 8.0, col().key("inside").w_full().h_full().px(SIDE).child(top_line(ui, skin, true)).child(head).child(body))
+}
+
+/// One share's graph for the body of [`readings`], in `room` points across. `plot` is a point less than a whole number of its cells.
+pub fn share_scope(ui: &Ui, skin: &Skin, one: &'static [Series], room: f32, plot: f32) -> El {
+    let bounds = scale(one, ui.source().into_iter().flat_map(|f| f.line(one[0], HISTORY)));
+    let place = Place { top: 36.0 + HEAD, tall: 36.0 + HEAD + plot + 34.0 };
+    scope(ui, skin, one[0], one, bounds, [width_in(room - 34.0), plot], 4.5, place, 34.0, false, None)
+}
+
+/// The last minutes in small, for beside a reading.
+pub fn sparkline(ui: &Ui, one: Series, wide: f32) -> El { graph(ui, "sparkline", one, None, [width_in(wide), 23.0], 3.0, Place { top: 68.0, tall: 420.0 }).a11y_hidden() }
+
+/// Joined buttons of ink on the glass. The one that is on is the other way round.
+pub fn segment(skin: &Skin, body: El, words: &'static str, first: bool, on: bool) -> El {
+    let ink = if on { hex(GLASS[1].1) } else { hex(INK) };
+    let body = body.h(19.0).px(9.0).center().ml(if first { 0.0 } else { -1.0 }).border(1.0, hex(INK));
+    let body = if on { body.fill(hex(INK)) } else { body.hover(hex(INK).alpha(0.08)) };
+    body.child(text(words).key("words").font(skin.font(10.0, 400.0)).color(ink).a11y_hidden())
+}
+
+/// Three boxes of ink, `lit` of them full.
+pub fn boxes(lit: usize) -> El {
+    el().key("bars").w_full().h(9.0).a11y_hidden().shape_with(move |[w, h], _| {
+        let wide = ((w - 6.0) / 3.0).floor();
+        (0..3).fold(Shape::new(), |shape, i| {
+            let (x, ink) = (i as f32 * (wide + 3.0), hex(INK));
+            let shape = shape.rect([x, 0.0, wide, 1.0], ink).rect([x, h - 1.0, wide, 1.0], ink).rect([x, 0.0, 1.0, h], ink).rect([x + wide - 1.0, 0.0, 1.0, h], ink);
+            if i < lit { shape.rect([x + 2.0, 2.0, wide - 4.0, h - 4.0], ink) } else { shape }
+        })
+    })
+}
+
+/// An outlined column of cells, lit up to `share` of its height.
+pub fn filled(shape: Shape, [w, h]: [f32; 2], share: f32) -> Shape {
+    const RISE: f32 = 4.0;
+    let (ink, foot) = (hex(INK), h - 3.0);
+    let rows = ((h - 5.0) / RISE).floor();
+    let lit = (share.clamp(0.0, 1.0) * rows).round() as usize;
+    let shape = shape.rect([0.0, 0.0, w, 1.0], ink).rect([0.0, h - 1.0, w, 1.0], ink).rect([0.0, 0.0, 1.0, h], ink).rect([w - 1.0, 0.0, 1.0, h], ink);
+    (0..rows as usize).fold(shape, |shape, i| {
+        shape.rect([3.0, foot - RISE * (i + 1) as f32 + 1.0, w - 6.0, RISE - 1.0], hex(LIT).alpha(if i < lit { 1.0 } else { UNLIT }))
+    })
+}
+
 /// The screen at the top of a metric's page. Two rates have a graph each, on one scale.
 pub fn metric(ui: &Ui, skin: &Skin, page: Page, s: &Snapshot, wide: f32) -> El {
-    const HEAD: f32 = 74.0;
     let (value, _) = glance(page, s);
     let [a, b] = readout::about(page, s);
     let plotted = series(page);
-    let head = |name: &str, value: String, about: String| {
-        let (number, unit) = readout::split(value);
-        let said = small(skin, 11.0, about).key("about").truncate().grow(1.0).flex_basis(0.0).min_w(0.0);
-        let line = row().key("line").w_full().items_baseline().gap(12.0).child(figure(skin, (number, &unit), [42.0, 48.0, -2.0, 20.0, 5.0])).child(said);
-        col().key("reading").w_full().h(HEAD).gap(1.0).child(caption(skin, name, 11.0)).child(line)
-    };
-    let inner = wide - 2.0 * SIDE;
+    let head = |name: &str, value: String, about: String| reading(skin, name, value, about);
+    let inner = inner(wide);
     let inside = col().key("inside").w_full().h_full().px(SIDE).child(top_line(ui, skin, true));
     if plotted.is_empty() {
         let about = [a, b].into_iter().filter(|w| !w.is_empty()).collect::<Vec<_>>().join(" · ");

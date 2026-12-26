@@ -2,11 +2,11 @@
 
 use std::time::{Duration, SystemTime};
 
-use rune::{Color, El, PopupItem, PopupMenu, Tx};
+use rune::{Color, El, Tx};
 
 use super::pages::{glance, pressure, verdict};
 use super::servers::trouble_reason;
-use super::{Channel, Page, Ui};
+use super::{Channel, Page, Ui, menu};
 use crate::engine::{Snapshot, known};
 use crate::fleet::ServerState;
 use crate::frame::{Frame, HISTORY, Series, degrees, duration, memory, percent, rpm, uptime, watts};
@@ -46,7 +46,7 @@ pub fn sample_time(ui: &Ui, back: usize) -> SystemTime {
 }
 
 /// The channel on the display: the chosen one, if this computer has it.
-pub fn lead(ui: &Ui, s: &Snapshot) -> Channel { if Channel::available(s).contains(&ui.lead) { ui.lead } else { Channel::Cpu } }
+pub fn lead(ui: &Ui, s: &Snapshot) -> Channel { Channel::available(ui, s).into_iter().find(|c| c.page() == ui.lead.page()).unwrap_or(Channel::Cpu) }
 
 /// The times along the foot of a graph, from its left.
 pub fn times(ui: &Ui, compact: bool) -> Vec<String> {
@@ -190,14 +190,9 @@ pub fn chooses(segment: El, server: Option<String>, on: bool, help: String) -> E
 
 /// Makes the segment keyed `seg-more` let down the servers that had no room.
 pub fn lets_down(segment: El, rest: Vec<(String, String)>) -> El {
-    segment.role("button").label("More servers").focusable(true).on_press(move |_: &mut Ui, tx: &mut Tx| {
-        let menu = PopupMenu::new().items(rest.iter().map(|(id, title)| PopupItem::new(id, title)));
-        let names: Vec<String> = rest.iter().map(|(id, _)| id.clone()).collect();
-        tx.popup_menu(menu, "seg-more", move |ui: &mut Ui, picked, _| {
-            if let Some(id) = picked && names.iter().any(|n| n == id) {
-                ui.view(Some(id.to_owned()));
-            }
-        });
+    segment.role("button").label("More servers").focusable(true).on_press(move |ui: &mut Ui, tx: &mut Tx| {
+        let (names, titles): (Vec<_>, Vec<_>) = rest.iter().cloned().unzip();
+        menu::open(ui, tx, "seg-more", titles, None, move |ui, at, _| ui.view(Some(names[at].clone())));
     })
 }
 
@@ -383,7 +378,7 @@ pub fn sensors(ui: &Ui, s: &Snapshot, compact: bool) -> Vec<Sensor> {
         return all;
     }
     // Where heat has a channel of its own it needs no saying twice.
-    let heat = heat().filter(|_| !Channel::available(s).contains(&Channel::Heat));
+    let heat = heat().filter(|_| !Channel::available(ui, s).contains(&Channel::Heat));
     if power.is_some() || fan.is_some() {
         return [heat, power, fan, used(compact)].into_iter().flatten().collect();
     }
