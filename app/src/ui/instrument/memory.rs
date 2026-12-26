@@ -254,6 +254,12 @@ fn pct_words(bytes: f64, total: u64) -> String {
     if pct < 1.0 { "<1%".into() } else { format!("{}%", pct.round() as u32) }
 }
 
+/// The size a percentage is drawn at, or none when it can't fit in `width`.
+fn pct_size(pct: &str, wanted: f32, max: f32, width: f32) -> Option<f32> {
+    let size = wanted.clamp(11.0, max).min(width / ((pct.len() + 1) as f32 * 0.6));
+    (size >= 11.0).then_some(size)
+}
+
 fn swap_color(skin: &Skin) -> Color {
     hex(if skin.dark { 0xb9a3ff } else { 0x7a5bc7 })
 }
@@ -445,11 +451,7 @@ fn split_swap_width(total_w: f32, ram_ref: f64, b: &Breakdown) -> (f32, Option<(
     let ratio = b.swap_cap / ram_ref;
     let ram_w = (avail / (1.0 + ratio) as f32).floor();
     let swap_w = (avail - ram_w).max(0.0);
-    let fill_frac = if swap_w > 0.0 {
-        (b.swap as f64 * (f64::from(ram_w) / ram_ref) / f64::from(swap_w)).min(1.0) as f32
-    } else {
-        0.0
-    };
+    let fill_frac = (b.swap as f64 / b.swap_cap.max(1.0)) as f32;
     (ram_w, Some((swap_w, fill_frac)))
 }
 
@@ -580,8 +582,8 @@ fn process_tile(skin: &Skin, tile: &PlacedTile<'_>, total: u64, remote: bool, gl
     let sm = tw < 74.0 || th < 44.0;
     let one = th < 40.0;
     let big = if glass { 28.0f32 } else { 34.0f32 };
-    let fs = ((tw * th).sqrt() / 5.2).clamp(11.0, big);
     let pct = pct_words(tile.share_bytes, total);
+    let fs = pct_size(&pct, (tw * th).sqrt() / 5.2, big, tw);
 
     let (key, name, help, icon) = match tile.kind {
         TileKind::Task(t) => {
@@ -631,7 +633,7 @@ fn process_tile(skin: &Skin, tile: &PlacedTile<'_>, total: u64, remote: bool, gl
                 .child(text(name).key("words").grow(1.0).flex_basis(0.0).min_w(0.0).truncate().font(skin.font(nsz, 400.0)).color(text_col)),
         );
     }
-    if !one && tw > 30.0 {
+    if !one && let Some(fs) = fs {
         let mut val = text(pct).key("pct").font(skin.font(fs, 600.0)).color(pct_col);
         if glass {
             val = val.text_shadow(0.0, 0.0, 12.0, pct_col.alpha(0.5));
@@ -701,8 +703,7 @@ fn map_a(ui: &Ui, skin: &Skin, s: &Snapshot, b: &Breakdown, total_w: f32) -> El 
             for tile in pack_tasks(s, b.held, inner) {
                 box_el = box_el.child(process_tile(skin, &tile, b.total, remote, true));
             }
-        } else if gh > 44.0 && gw > 28.0 {
-            let fs = ((gw * gh).sqrt() / 6.0).clamp(11.0, 28.0);
+        } else if gh > 44.0 && let Some(fs) = pct_size(&pct, (gw * gh).sqrt() / 6.0, 28.0, gw) {
             box_el = box_el.child(
                 row()
                     .key("solo")
@@ -811,14 +812,13 @@ fn map_b(ui: &Ui, skin: &Skin, s: &Snapshot, b: &Breakdown, total_w: f32) -> El 
             let iw = (gw - 20.0).max(0.0);
             let ih = (gh - 45.0).max(0.0);
             if iw > 8.0 && ih > 8.0 {
-                let fs = (ih / 2.4).min(iw / 2.4).min(34.0);
                 let mut inner = el()
                     .key("inner")
                     .absolute(10.0, 35.0)
                     .size(iw, ih)
                     .radius(4.0)
                     .fill(hex(g.inner));
-                if fs >= 11.0 {
+                if let Some(fs) = pct_size(&pct, ih / 2.4, 34.0, iw) {
                     inner = inner.child(row().key("val").pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0)).center().child(text(pct).key("pct").font(skin.font(fs, 600.0)).color(Color::WHITE)));
                 }
                 box_el = box_el.child(inner);
@@ -830,7 +830,7 @@ fn map_b(ui: &Ui, skin: &Skin, s: &Snapshot, b: &Breakdown, total_w: f32) -> El 
     let mut strip = row().key("color-blocks").w_full().gap(SWAP_GAP).child(ram);
     if let Some((swap_w, fill_frac)) = swap_info {
         let fill_h = (fill_frac * MAP_B_H).round();
-        let ink = if fill_h > MAP_B_H - 30.0 { Color::WHITE } else { skin.text };
+        let ink = if fill_h > MAP_B_H - 8.0 { Color::WHITE } else { skin.text };
         let swap_box = el()
             .key("swap-slot")
             .size(swap_w, MAP_B_H)
