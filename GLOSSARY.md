@@ -16,6 +16,18 @@ _Avoid_: Viewer, controller
 A **Server**'s record of its own computer's past readings. Only that **Server** keeps it.
 _Avoid_: Log, archive
 
+**Pairing**:
+Letting one **Client** connect to a **Server** without SSH, by giving it a **Pairing code** once. The **Server** remembers that **Client** until someone removes it.
+_Avoid_: Login, enrolling, registering
+
+**Pairing code**:
+A line that a **Server** makes for one **Pairing**. It works once, for ten minutes, for whoever has it, unless it was made for one **Client**.
+_Avoid_: Password, token, invite
+
+**Direct**:
+Said of a connection between a paired **Client** and a **Server** that doesn't go through SSH.
+_Avoid_: Native, peer-to-peer
+
 **Marker**:
 The label, icon and optional color that tell one **Server**'s readings from another's.
 _Avoid_: Badge, tag
