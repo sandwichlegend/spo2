@@ -124,7 +124,7 @@ pub fn heat_ink(skin: &Skin, temp: f32, cool: Color) -> Color {
 }
 
 /// What fills the memory, as shares of all of it.
-fn memory_parts(skin: &Skin, s: &Snapshot) -> Vec<(f32, Color)> {
+pub(crate) fn memory_parts(skin: &Skin, s: &Snapshot) -> Vec<(f32, Color)> {
     let share = |bytes: u64| bytes as f32 / s.memory_total.max(1) as f32;
     [s.memory_app, s.memory_wired, s.memory_compressed].map(share).into_iter().zip(skin.series).collect()
 }
@@ -155,6 +155,9 @@ fn facts(skin: &Skin, facts: Vec<(String, String)>) -> El {
 
 /// A metric's own page.
 pub fn metric(ui: &Ui, skin: &Skin, page: Page, frame: &Frame, s: &Snapshot) -> El {
+    if skin.theme == Theme::Instrument && page == Page::Memory && s.memory_total > 0 {
+        return instrument::memory_page(ui, skin, frame, s);
+    }
     let remote = ui.viewed.is_some();
     let top = match skin.theme {
         Theme::Instrument => instrument::metric_display(ui, skin, page, s),
@@ -272,7 +275,7 @@ fn bounds(ui: &Ui, series: &[Series]) -> (f32, f32) {
 }
 
 /// The saved history of a page's metric. Its heading tells the peak, or the minute under the pointer.
-fn day(ui: &Ui, skin: &Skin, page: Page, frame: &Frame) -> El {
+pub(crate) fn day(ui: &Ui, skin: &Skin, page: Page, frame: &Frame) -> El {
     let (plotted, length) = (series(page), ui.config.history_hours);
     let end = minute_of(std::time::SystemTime::now());
     let points = points(&frame.day, end, length, plotted[0]);
@@ -767,13 +770,19 @@ fn wrap_table(skin: &Skin, table: El) -> El {
 
 /// The busiest processes. A press on a column's name sorts by it.
 pub fn processes(ui: &Ui, skin: &Skin, s: &Snapshot, most: usize) -> El {
+    if skin.aqua_look() {
+        let tasks = if ui.by_memory { s.top_memory() } else { s.top_cpu() };
+        return aqua_pages::tasks(skin, "processes", ["CPU", "Memory"], &tasks[..tasks.len().min(most)], |task| [by_cpu(task), memory(task.memory)]);
+    }
+    wrap_table(skin, process_table(ui, skin, s, most, if skin.classic_look() { "Name" } else { "Busiest processes" }))
+}
+
+/// Process table rows and sortable header, without an outer card frame.
+pub(crate) fn process_table(ui: &Ui, skin: &Skin, s: &Snapshot, most: usize, title: &'static str) -> El {
     let by_memory = ui.by_memory;
     let remote = ui.viewed.is_some();
     let tasks = if by_memory { s.top_memory() } else { s.top_cpu() };
     let tasks = &tasks[..tasks.len().min(most)];
-    if skin.aqua_look() {
-        return aqua_pages::tasks(skin, "processes", ["CPU", "Memory"], tasks, |task| [by_cpu(task), memory(task.memory)]);
-    }
     let old = skin.classic_look();
     let (cpu, memory_wide, pad) = (90.0, 100.0, if old { 7.0 } else { 14.0 });
     let head = |key: &'static str, sorts: Option<bool>| {
@@ -794,7 +803,7 @@ pub fn processes(ui: &Ui, skin: &Skin, s: &Snapshot, most: usize) -> El {
         .w_full()
         .h(if old { 18.0 } else { 28.0 })
         .border_sides([0.0, 0.0, if skin.classic_look() { 1.0 } else { 0.5 }, 0.0], if skin.classic_look() { Color::BLACK } else { skin.hairline })
-        .child(head(if old { "Name" } else { "Busiest processes" }, None).grow(1.0).flex_basis(0.0).min_w(0.0))
+        .child(head(title, None).grow(1.0).flex_basis(0.0).min_w(0.0))
         .child(head("CPU", Some(false)).w(cpu))
         .child(head("Memory", Some(true)).w(memory_wide));
     let number = |key: &'static str, words: String, wide: f32, on: bool| {
@@ -814,8 +823,7 @@ pub fn processes(ui: &Ui, skin: &Skin, s: &Snapshot, most: usize) -> El {
             .child(number("cpu", by_cpu(task), cpu, !by_memory))
             .child(number("memory", memory(task.memory), memory_wide, by_memory))
     });
-    let table = col().key("processes").role("table").label("Busiest processes").w_full().child(header).children(lines);
-    wrap_table(skin, table)
+    col().key("processes").role("table").label("Busiest processes").w_full().child(header).children(lines)
 }
 
 /// A process by its icon and name. Mac OS 8's lists had no room for a modern icon.
