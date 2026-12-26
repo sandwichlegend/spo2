@@ -61,6 +61,7 @@ pub fn main(args: &[String]) -> Result<u8, Failure> {
 }
 
 /// Passes on all that the server on this computer says, its history first. Starts it if none runs.
+/// Fails with 2, as an older `spo2` does here, so that the app asks for readings only.
 fn relay() -> Result<u8, Failure> {
     let path = data_dir(&home_dir()).join("server.sock");
     let mut server = UnixStream::connect(&path);
@@ -69,14 +70,14 @@ fn relay() -> Result<u8, Failure> {
         let started = std::env::current_exe().and_then(|spo2| {
             Command::new(spo2).arg("serve").stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).process_group(0).spawn()
         });
-        started.map_err(|e| Failure::nothing(format!("can't start the server: {e}")))?;
+        started.map_err(|e| Failure::misuse(format!("can't start the server: {e}")))?;
         let deadline = Instant::now() + START_WAIT;
         while server.is_err() && Instant::now() < deadline {
             sleep(Duration::from_millis(50));
             server = UnixStream::connect(&path);
         }
     }
-    let mut server = server.map_err(|e| Failure::nothing(format!("can't reach the server: {e}")))?;
+    let mut server = server.map_err(|e| Failure::misuse(format!("can't reach the server: {e}")))?;
     io::copy(&mut server, &mut io::stdout()).ok();
     Ok(0)
 }
