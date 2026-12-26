@@ -174,6 +174,31 @@ pub fn stream(home: &Path, target: &str, args: &[&str]) -> Command {
     remote(home, target, &format!("printf '{SYSTEM}%s\\t%s\\n' \"$(uname -s)\" \"$(uname -m)\"; {spo2}"))
 }
 
+/// `ssh`, to run `spo2 stream --history` with stdin piped for `watch` and `connections`.
+#[allow(dead_code)]
+pub fn stream_history(home: &Path, target: &str, args: &[&str]) -> Command {
+    let mut ssh = stream(home, target, args);
+    ssh.stdin(Stdio::piped());
+    ssh
+}
+
+/// One decoded message from a remote stream.
+pub enum FollowItem<M> {
+    Hello(Hello),
+    Message(M),
+}
+
+/// Why a followed stream ended.
+#[derive(Debug, PartialEq, Eq)]
+pub enum FollowEnd {
+    /// The server's key isn't trusted yet.
+    Untrusted,
+    /// An older `spo2 stream` rejected `--history`.
+    UnsupportedHistory,
+    /// Another error or disconnect.
+    Trouble(Trouble),
+}
+
 /// A line that `spo2 stream` prints.
 #[derive(Deserialize)]
 #[serde(tag = "type", rename_all = "lowercase")]
@@ -182,12 +207,23 @@ pub enum StreamLine<S> {
     Sample(S),
 }
 
-#[derive(Deserialize)]
+#[derive(Clone, Debug, Deserialize)]
+#[allow(dead_code)]
 pub struct Hello {
     protocol: u32,
     #[serde(default)]
     pub version: String,
+    #[serde(default)]
+    pub os: String,
     pub power_step: Option<String>,
+    #[serde(default)]
+    pub interval_secs: Option<u32>,
+    #[serde(default)]
+    pub history: Option<bool>,
+    #[serde(default)]
+    pub history_hours: Option<u32>,
+    #[serde(default)]
+    pub history_id: Option<String>,
     #[serde(skip)]
     pub system: System,
 }
@@ -202,14 +238,20 @@ fn is_older(version: &str, than: &str) -> bool {
     numbers(version).zip(numbers(than)).is_some_and(|(a, b)| a < b)
 }
 
-/// Passes on each line of `spo2 stream` until `ssh` ends, then says why it did. That is `None` when the
-/// server's key isn't trusted yet. `once` is for a `spo2` that should stop after one reading.
-pub fn follow<S: DeserializeOwned>(
+#[derive(Deserialize)]
+struct Kind<'a> {
+    #[serde(rename = "type")]
+    kind: &'a str,
+}
+
+/// Passes on each line of `spo2 stream` until `ssh` ends, then says why it did.
+pub fn follow_messages<M: DeserializeOwned>(
     target: &str,
     mut ssh: Child,
     once: bool,
-    mut each: impl FnMut(StreamLine<S>),
-) -> Option<Trouble> {
+    history: bool,
+    mut each: impl FnMut(FollowItem<M>),
+) -> FollowEnd {
     let (stdout, stderr) = (ssh.stdout.take().expect("piped"), ssh.stderr.take().expect("piped"));
     let stderr = thread::spawn(move || {
         let mut said = Vec::new();
@@ -223,42 +265,66 @@ pub fn follow<S: DeserializeOwned>(
             system = Some(System { os: os.trim().to_owned(), arch: arch.trim().to_owned() });
             continue;
         }
-        match serde_json::from_str(&line) {
-            Ok(StreamLine::Hello(mut hello)) => {
-                hello.system = system.clone().unwrap_or_default();
-                let (protocol, update_remote) = (hello.protocol, hello.protocol < PROTOCOL);
-                if protocol == PROTOCOL {
-                    greeted = true;
-                    each(StreamLine::Hello(hello));
-                    continue;
-                }
-                let reason = if update_remote {
-                    format!("{target} has an older spo2 (protocol {protocol}, this client needs {PROTOCOL}). Update spo2 on {target}.")
-                } else {
-                    format!("{target} has a newer spo2 (protocol {protocol}, this client knows {PROTOCOL}). Update SpO2 on this computer.")
-                };
-                mismatch = Some(Trouble::VersionMismatch { system: hello.system, update_remote, reason });
-                // SAFETY: it is our own child, not yet waited for.
-                unsafe { libc::kill(ssh.id() as i32, libc::SIGTERM) };
-                break;
+        if serde_json::from_str::<Kind<'_>>(&line).is_ok_and(|k| k.kind == "hello") {
+            let Ok(mut hello) = serde_json::from_str::<Hello>(&line) else { continue };
+            hello.system = system.clone().unwrap_or_default();
+            let (protocol, update_remote) = (hello.protocol, hello.protocol < PROTOCOL);
+            if protocol == PROTOCOL {
+                greeted = true;
+                each(FollowItem::Hello(hello));
+                continue;
             }
-            Ok(sample) => each(sample),
-            Err(_) => {}
+            let reason = if update_remote {
+                format!("{target} has an older spo2 (protocol {protocol}, this client needs {PROTOCOL}). Update spo2 on {target}.")
+            } else {
+                format!("{target} has a newer spo2 (protocol {protocol}, this client knows {PROTOCOL}). Update SpO2 on this computer.")
+            };
+            mismatch = Some(Trouble::VersionMismatch { system: hello.system, update_remote, reason });
+            // SAFETY: it is our own child, not yet waited for.
+            unsafe { libc::kill(ssh.id() as i32, libc::SIGTERM) };
+            break;
+        }
+        if let Ok(message) = serde_json::from_str::<M>(&line) {
+            each(FollowItem::Message(message));
         }
     }
     let code = ssh.wait().ok().and_then(|status| status.code());
     let said = stderr.join().unwrap_or_default();
-    let lost = |fallback| Some(Trouble::Unreachable(short_reason(&said, fallback)));
+    let lost = |fallback| FollowEnd::Trouble(Trouble::Unreachable(short_reason(&said, fallback)));
     match system {
-        _ if mismatch.is_some() => mismatch,
+        _ if let Some(trouble) = mismatch => FollowEnd::Trouble(trouble),
         _ if greeted => lost("Disconnected"),
-        Some(system) if said.contains(MISSING) => Some(Trouble::MissingSpo2(system)),
-        _ if code == Some(255) => classify_ssh_error(&said),
+        Some(system) if said.contains(MISSING) => FollowEnd::Trouble(Trouble::MissingSpo2(system)),
+        _ if code == Some(255) => classify_ssh_error(&said).map_or(FollowEnd::Untrusted, FollowEnd::Trouble),
+        Some(_) if history && code == Some(2) && said.contains("--history") => FollowEnd::UnsupportedHistory,
         Some(system) if once || said.contains("no command \"stream\"") => {
             let reason = format!("{target} has an older spo2 that doesn't support streaming. Update spo2 on {target}.");
-            Some(Trouble::VersionMismatch { system, update_remote: true, reason })
+            FollowEnd::Trouble(Trouble::VersionMismatch { system, update_remote: true, reason })
         }
         _ => lost(if once { "remote check failed" } else { "Disconnected" }),
+    }
+}
+
+/// Passes on each line of `spo2 stream` until `ssh` ends, then says why it did. That is `None` when the
+/// server's key isn't trusted yet. `once` is for a `spo2` that should stop after one reading.
+pub fn follow<S: DeserializeOwned>(
+    target: &str,
+    ssh: Child,
+    once: bool,
+    mut each: impl FnMut(StreamLine<S>),
+) -> Option<Trouble> {
+    #[derive(Deserialize)]
+    #[serde(tag = "type", rename_all = "lowercase")]
+    enum SampleOnly<S> {
+        Sample(S),
+    }
+    match follow_messages::<SampleOnly<S>>(target, ssh, once, false, |item| match item {
+        FollowItem::Hello(hello) => each(StreamLine::Hello(hello)),
+        FollowItem::Message(SampleOnly::Sample(sample)) => each(StreamLine::Sample(sample)),
+    }) {
+        FollowEnd::Untrusted => None,
+        FollowEnd::UnsupportedHistory => Some(Trouble::Unreachable("Disconnected".into())),
+        FollowEnd::Trouble(trouble) => Some(trouble),
     }
 }
 

@@ -1,6 +1,7 @@
 use std::fs::{self, File};
-use std::io::{Read, Write};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
+use std::os::unix::net::UnixListener;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output, Stdio};
 use std::sync::Arc;
@@ -468,4 +469,234 @@ fn remote_run_ends_a_background_child_only_if_it_holds_the_connection_open() {
     assert!(all_end(&pids[..1], Duration::ZERO), "the child that held the connection open survived");
     assert!(err.contains(&format!("sleep ({})", pids[0])), "stderr: {err}");
     assert!(detached_lives, "a child that sent its output elsewhere was stopped");
+}
+
+struct KillOnDrop(Child);
+
+impl Drop for KillOnDrop {
+    fn drop(&mut self) {
+        self.0.kill().ok();
+        self.0.wait().ok();
+    }
+}
+
+fn start_remote_serve(remote_home: &Path) -> KillOnDrop {
+    let sock = remote_home.join(DATA_REL).join("server.sock");
+    let child = Command::new(program("SPO2_SERVER"))
+        .arg("serve")
+        .env("HOME", remote_home)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let mut guard = KillOnDrop(child);
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !sock.exists() {
+        assert!(guard.0.try_wait().unwrap().is_none(), "spo2 serve exited early");
+        assert!(Instant::now() < deadline, "server.sock never appeared");
+        thread::sleep(Duration::from_millis(25));
+    }
+    guard
+}
+
+fn ssh_stream(fx: &Sshd, args: &[&str]) -> (Child, std::process::ChildStdin, BufReader<std::process::ChildStdout>) {
+    let mut cmd = Command::new("ssh");
+    cmd.args([
+        "-T",
+        "-oBatchMode=yes",
+        "-oStrictHostKeyChecking=yes",
+        "-F",
+        fx.client.join(".ssh/config").to_str().unwrap(),
+        &format!("-oUserKnownHostsFile={}", fx.client.join(".ssh/known_hosts").display()),
+        "-oGlobalKnownHostsFile=/dev/null",
+        "--",
+        "box",
+        &format!("exec \"$HOME/.local/bin/spo2\" stream {}", args.join(" ")),
+    ])
+    .stdin(Stdio::piped())
+    .stdout(Stdio::piped())
+    .stderr(Stdio::piped());
+    let mut child = cmd.spawn().unwrap();
+    let stdin = child.stdin.take().unwrap();
+    let stdout = BufReader::new(child.stdout.take().unwrap());
+    (child, stdin, stdout)
+}
+
+fn next_json(reader: &mut BufReader<std::process::ChildStdout>, kind: &str) -> Value {
+    let mut line = String::new();
+    loop {
+        line.clear();
+        assert!(reader.read_line(&mut line).unwrap() > 0, "stream ended before {kind}");
+        let v: Value = serde_json::from_str(&line).unwrap();
+        if v["type"] == kind {
+            return v;
+        }
+    }
+}
+
+#[test]
+fn history_stream_relays_serve_resumes_gap_filters_requests_and_cleans_up() {
+    let Some(fx) = added_server("history-stream") else { return };
+
+    let remote_data = fx.remote.join(DATA_REL);
+    fs::create_dir_all(&remote_data).unwrap();
+    let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs() / 60 * 60;
+    let m1 = now - 180;
+    let m2 = now - 120;
+    let m3 = now - 60;
+    fs::write(remote_data.join("config.json"), r#"{"save_history":true,"history_hours":48,"interval_secs":1}"#).unwrap();
+    fs::write(
+        remote_data.join("history.jsonl"),
+        format!(
+            "{{\"at\":{m1},\"cpu\":11.0,\"busiest\":\"cc\"}}\n\
+             {{\"at\":{m2},\"cpu\":22.0,\"busiest\":\"ld\"}}\n\
+             {{\"at\":{m3},\"cpu\":33.0,\"busiest\":\"rustc\"}}\n"
+        ),
+    )
+    .unwrap();
+    fs::write(
+        remote_data.join("events.json"),
+        format!(r#"{{"incidents":[{{"trouble":"cpu","began":{m2},"secs":15.0,"peak":91.0,"culprit":"ld"}}],"runs":[]}}"#),
+    )
+    .unwrap();
+
+    let mut serve = start_remote_serve(&fx.remote);
+
+    // 1. Initial connect: receives remote hello (no exe/built), all 3 minutes, record, sample.
+    let (mut ssh1, mut stdin1, mut out1) = ssh_stream(&fx, &["--history"]);
+    let hello1 = next_json(&mut out1, "hello");
+    assert_eq!(hello1["protocol"], 1);
+    assert_eq!(hello1["interval_secs"], 1);
+    assert_eq!(hello1["history"], true);
+    assert_eq!(hello1["history_hours"], 48);
+    assert!(hello1.get("exe").is_none() && hello1.get("built").is_none());
+    let history_id = hello1["history_id"].as_str().expect("history_id").to_owned();
+    assert!(!history_id.is_empty());
+
+    let mins1 = next_json(&mut out1, "minutes");
+    assert!(mins1.get("since").is_none());
+    let ats1: Vec<u64> = mins1["minutes"].as_array().unwrap().iter().map(|m| m["at"].as_u64().unwrap()).collect();
+    assert_eq!(ats1, [m1, m2, m3]);
+
+    let rec1 = next_json(&mut out1, "record");
+    assert_eq!(rec1["incidents"].as_array().unwrap().len(), 1);
+    let _sample1 = next_json(&mut out1, "sample");
+
+    // Allowed requests (`watch`, `connections`) work; forbidden ones (`measure`, `quit`, `forget`, `reload`) are ignored.
+    writeln!(stdin1, r#"{{"type":"quit"}}"#).unwrap();
+    writeln!(stdin1, r#"{{"type":"forget"}}"#).unwrap();
+    writeln!(stdin1, r#"{{"type":"measure","on":true}}"#).unwrap();
+    writeln!(stdin1, r#"{{"type":"watch","on":true}}"#).unwrap();
+    writeln!(stdin1, r#"{{"type":"connections","since":0}}"#).unwrap();
+    stdin1.flush().unwrap();
+    let conns = next_json(&mut out1, "connections");
+    assert_eq!(conns["since"], 0);
+    // Wait for a watched sample carrying processes.
+    let watched_sample = loop {
+        let s = next_json(&mut out1, "sample");
+        if s["top_cpu"].as_array().is_some_and(|t| !t.is_empty()) {
+            break s;
+        }
+    };
+    assert!(!watched_sample["top_cpu"].as_array().unwrap().is_empty());
+    // Closing stdin ends `spo2 stream` promptly while `spo2 serve` stays alive.
+    drop(stdin1);
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while ssh1.try_wait().unwrap().is_none() {
+        assert!(Instant::now() < deadline, "ssh stream did not exit after stdin closed");
+        thread::sleep(Duration::from_millis(25));
+    }
+    assert!(serve.0.try_wait().unwrap().is_none(), "forbidden quit stopped spo2 serve");
+    // Killing ssh abruptly (like app disconnect) must also leave no stream process under sshd.
+    let (mut ssh_kill, _stdin_kill, mut out_kill) = ssh_stream(&fx, &["--history"]);
+    let _ = next_json(&mut out_kill, "hello");
+    ssh_kill.kill().unwrap();
+    ssh_kill.wait().unwrap();
+    let clean_deadline = Instant::now() + Duration::from_secs(5);
+    while !children(fx.process.id()).is_empty() {
+        assert!(Instant::now() < clean_deadline, "remote stream process survived ssh kill: {:?}", children(fx.process.id()));
+        thread::sleep(Duration::from_millis(25));
+    }
+
+    // 2. Resume with matching history_id and --since m2: only the gap [m2, m3] arrives, with `since`.
+    let (mut ssh2, stdin2, mut out2) = ssh_stream(&fx, &["--history", "--since", &m2.to_string(), "--history-id", &history_id]);
+    let hello2 = next_json(&mut out2, "hello");
+    assert_eq!(hello2["history_id"], history_id);
+    let mins2 = next_json(&mut out2, "minutes");
+    assert_eq!(mins2["since"], m2);
+    let ats2: Vec<u64> = mins2["minutes"].as_array().unwrap().iter().map(|m| m["at"].as_u64().unwrap()).collect();
+    assert_eq!(ats2, [m2, m3]);
+    drop(stdin2);
+    assert!(ssh2.wait().unwrap().success());
+
+    // 3. Restart serve (simulating server restart / cleared or replaced history -> new history_id).
+    drop(serve);
+    fs::write(remote_data.join("history.jsonl"), format!("{{\"at\":{m3},\"cpu\":99.0,\"busiest\":\"new\"}}\n")).unwrap();
+    let _serve2 = start_remote_serve(&fx.remote);
+    let (mut ssh3, stdin3, mut out3) = ssh_stream(&fx, &["--history", "--since", &m2.to_string(), "--history-id", &history_id]);
+    let hello3 = next_json(&mut out3, "hello");
+    assert_ne!(hello3["history_id"], history_id);
+    let mins3 = next_json(&mut out3, "minutes");
+    assert!(mins3.get("since").is_none());
+    let ats3: Vec<u64> = mins3["minutes"].as_array().unwrap().iter().map(|m| m["at"].as_u64().unwrap()).collect();
+    assert_eq!(ats3, [m3]);
+    drop(stdin3);
+    assert!(ssh3.wait().unwrap().success());
+    drop(_serve2);
+
+    // 4. Older `spo2 serve` without history_id behind newer `spo2 stream --history` relays in full.
+    let sock_path = remote_data.join("server.sock");
+    let _ = fs::remove_file(&sock_path);
+    let listener = UnixListener::bind(&sock_path).unwrap();
+    let old_serve = thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        stream
+            .write_all(
+                format!(
+                    "{{\"type\":\"hello\",\"protocol\":1,\"exe\":\"/old\",\"built\":1}}\n\
+                     {{\"type\":\"minutes\",\"minutes\":[{{\"at\":{m1},\"cpu\":10.0}},{{\"at\":{m2},\"cpu\":20.0}}]}}\n\
+                     {{\"type\":\"record\",\"incidents\":[],\"runs\":[],\"run\":null}}\n"
+                )
+                .as_bytes(),
+            )
+            .unwrap();
+        let mut buf = [0u8; 64];
+        while stream.read(&mut buf).unwrap_or(0) > 0 {}
+    });
+    let (mut ssh4, stdin4, mut out4) = ssh_stream(&fx, &["--history", "--since", &m2.to_string(), "--history-id", &history_id]);
+    let hello4 = next_json(&mut out4, "hello");
+    assert!(hello4.get("history_id").is_none());
+    let mins4 = next_json(&mut out4, "minutes");
+    assert!(mins4.get("since").is_none());
+    assert_eq!(mins4["minutes"].as_array().unwrap().len(), 2);
+    drop(stdin4);
+    assert!(ssh4.wait().unwrap().success());
+    old_serve.join().unwrap();
+    let _ = fs::remove_file(&sock_path);
+
+    // 5. No `spo2 serve` running: falls back to direct sampling with watch on stdin.
+    let (mut ssh5, mut stdin5, mut out5) = ssh_stream(&fx, &["--history", "--interval", "1"]);
+    let hello5 = next_json(&mut out5, "hello");
+    assert_eq!(hello5["history"], false);
+    assert!(hello5.get("history_id").is_none());
+    let unwatched = next_json(&mut out5, "sample");
+    assert!(unwatched["top_cpu"].as_array().unwrap().is_empty());
+    writeln!(stdin5, r#"{{"type":"watch","on":true}}"#).unwrap();
+    stdin5.flush().unwrap();
+    let watched = loop {
+        let s = next_json(&mut out5, "sample");
+        if s["top_cpu"].as_array().is_some_and(|t| !t.is_empty()) {
+            break s;
+        }
+    };
+    assert!(!watched["top_cpu"].as_array().unwrap().is_empty());
+    drop(stdin5);
+    assert!(ssh5.wait().unwrap().success());
+
+    // Client never saved remote history to disk.
+    let client_data = fx.client.join(DATA_REL);
+    assert!(!client_data.join("history.jsonl").exists());
+    assert!(!client_data.join("events.json").exists());
+    assert!(!client_data.join("connections.jsonl").exists());
 }

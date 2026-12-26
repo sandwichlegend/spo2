@@ -18,6 +18,7 @@ mod message;
 mod now;
 mod processes;
 mod recorder;
+mod remote;
 mod run;
 mod serve;
 mod server_list;
