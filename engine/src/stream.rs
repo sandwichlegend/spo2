@@ -64,7 +64,7 @@ pub fn main(args: &[String]) -> Result<u8, Failure> {
     let settings = Settings::load(&config);
     let socket = machine::data_dir(&home).join("server.sock");
     if let Ok(sock) = UnixStream::connect(&socket)
-        && greets(&sock, HELLO_WAIT) != Some(false)
+        && greets(&sock, HELLO_WAIT) == Some(true)
     {
         let info = relay_info(&settings, linux_power_step(None));
         relay_server(sock, Relay::new(info, Resume { since, history_id }), &config, info.power_step, once, false);
@@ -308,17 +308,18 @@ fn relay_server(
                     Err(_) => return,
                 }
             }
-            let mut whole = false;
+            // Before the samples it applies to, as the client clears its readings when the pace changes.
+            if from_sock[new..].contains(&b'\n')
+                && let Some(hello) = relay.update(relay_info(&Settings::load(config), power_step))
+            {
+                to_stdout.extend_from_slice(hello.as_bytes());
+            }
             drain_lines(&mut from_sock, new, |line| {
-                whole = true;
                 if let Some(out) = relay.translate(line).filter(|_| !done) {
                     to_stdout.extend_from_slice(out.as_bytes());
                     done = once && out.starts_with(r#"{"type":"sample""#);
                 }
             });
-            if whole && !done && let Some(hello) = relay.update(relay_info(&Settings::load(config), power_step)) {
-                to_stdout.extend_from_slice(hello.as_bytes());
-            }
             if !to_stdout.is_empty() && !flush_stdout(&mut to_stdout) {
                 return;
             }

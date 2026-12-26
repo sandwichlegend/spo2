@@ -115,7 +115,8 @@ impl Client {
                 Ok(n) => sent += n,
                 Err(e) if e.kind() == ErrorKind::Interrupted => {}
                 Err(e) if e.kind() == ErrorKind::WouldBlock => break,
-                Err(_) => self.gone = true,
+                // It hung up. `receive` still reads what it said before that, then finds the end.
+                Err(_) => sent = self.unsent.len(),
             }
         }
         self.unsent.drain(..sent);
@@ -723,6 +724,7 @@ mod tests {
         // A client may quit right after asking for something, such as to forget the saved history.
         peer.write_all(b"{\"type\":\"forget\"}\n").unwrap();
         drop(peer);
+        server.clients[0].send("a sample it won't read\n");
         assert!(matches!(server.clients[0].receive()[..], [ClientMessage::Forget]));
         assert!(server.clients[0].gone);
         fs::remove_dir_all(home).ok();
