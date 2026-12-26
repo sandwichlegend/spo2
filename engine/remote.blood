@@ -14,6 +14,9 @@ pub fn remote_request(line: str) -> Option<ClientCmd> {
 pub struct Relay {
     /// The remote hello. It says nothing of where `spo2` is, which can name a home folder.
     hello: StreamHelloMsg
+    settings: Settings
+    /// The client has had a hello.
+    greeted: bool = false
     /// From when on the client lacks minutes, until those have been sent.
     since: Option<u64>
     /// The history that the client's own minutes came from.
@@ -35,13 +38,26 @@ priv struct SomeMinutes {
     minutes: Vec<std.json.Value> = []
 }
 
+/// Takes in the server's current settings. The hello that tells the client, if they changed.
+pub fn Relay.update(mut r: Relay, settings: Settings) -> Option<str> {
+    if r.settings == settings { return .None }
+    r.settings = settings
+    if r.greeted { .Some(r.hello_line()) } else { .None }
+}
+
+priv fn Relay.hello_line(mut r: Relay) -> str {
+    r.hello.describe(r.settings)
+    r.hello.line()
+}
+
 /// The kind of message in `line`, and the line to send for it.
 pub fn Relay.translate(mut r: Relay, line: str) -> Option<(str, str)> {
     let said = std.json.decode<Envelope>(line) catch { std.json.Bad { .. } => return .None }
     if said.kind == "hello" {
         if !(r.history_id is .Some(_)) || r.history_id != said.history_id { r.since = .None }
         r.hello.history_id = said.history_id.clone()
-        return .Some((said.kind.clone(), r.hello.line()))
+        r.greeted = true
+        return .Some((said.kind.clone(), r.hello_line()))
     }
     if said.kind == "minutes" && std.mem.replace(mut r.since, .None) is .Some(since) {
         let some = std.json.decode<SomeMinutes>(line) catch { std.json.Bad { .. } => return .None }
@@ -57,9 +73,8 @@ pub fn Relay.translate(mut r: Relay, line: str) -> Option<(str, str)> {
 
 test "a remote client gets the minutes it lacks, and never where spo2 is" {
     let minutes = r#"{"type":"minutes","minutes":[{"at":60,"cpu":10.5,"new":[1]},{"at":120,"cpu":20.0},{"at":180}]}"#
-    let hello = stream_hello(.None)
-    hello.describe(Settings { interval_secs: 5, save_history: true, history_hours: 72 })
-    let relay = Relay { hello, since: .Some(120), history_id: .Some("a") }
+    let settings = Settings { interval_secs: 5, save_history: true, history_hours: 72 }
+    let relay = Relay { hello: stream_hello(.None), settings, since: .Some(120), history_id: .Some("a") }
     let told = relay.translate(r#"{"type":"hello","protocol":1,"exe":"/somewhere/spo2","built":123,"history_id":"a"}"#)
     assert told is .Some((_, line)) && line.ends_with(",\"interval_secs\":5,\"history\":true,\"history_hours\":72,\"history_id\":\"a\"}\n")
         && !line.contains("somewhere") && !line.contains("built")
@@ -70,11 +85,15 @@ test "a remote client gets the minutes it lacks, and never where spo2 is" {
     // Another history, or a server from before there were ids.
     for answer in [r#"{"type":"hello","protocol":1,"history_id":"b"}"#, r#"{"type":"hello","protocol":1}"#] {
         for held in [Option.Some("a"), .None] {
-            let other = Relay { hello: stream_hello(.None), since: .Some(120), history_id: held.clone() }
+            let other = Relay { hello: stream_hello(.None), settings, since: .Some(120), history_id: held.clone() }
             assert other.translate(answer) is .Some((_, line)) && line.contains("history_id") == answer.contains("history_id")
             assert other.translate(minutes) == .Some(("minutes", "$minutes\n"))
         }
     }
+    // Changed settings go out in another hello, with the same id.
+    assert relay.update(settings) is .None
+    settings.interval_secs = 6
+    assert relay.update(settings) is .Some(line) && line.contains("\"interval_secs\":6,") && line.contains("\"history_id\":\"a\"")
     assert relay.translate(r#"{"type":"future"}"#) is .None && relay.translate("not json") is .None
 }
 

@@ -5,6 +5,8 @@ namespace engine
 priv const STREAM_PRIMING_DELAY_NS: u64 = 500_000_000
 priv const STREAM_DEFAULT_INTERVAL_SECS: u32 = 2
 priv const STREAM_POLL_STEP_MS: i32 = 200
+/// How long a server gets to say hello before this samples instead, as one that hangs would.
+priv const HELLO_WAIT_MS: i32 = 2000
 /// With this much waiting for a slow client, the relay stops reading the server.
 priv const RELAY_PAUSE: u64 = 1024 * 1024
 
@@ -158,23 +160,40 @@ priv fn stream_history(interval_secs: u32, once: bool, since: Option<u64>, histo
     let watching = false
     let resume_from = since
     let server = connect(socket)
+    let greeted = greets(mut server, server_events(server, signals))
     // Only Linux learns something from it that a relay needs.
-    if server < 0 || std.os.target() is .Linux { Machine.sample(mut st, mut primed, false) }
+    if !greeted || std.os.target() is .Linux { Machine.sample(mut st, mut primed, false) }
     let hello = stream_hello(stream_power_step(primed))
-    if server < 0 {
+    if !greeted {
         let own = hello.clone()
         own.describe(Settings { interval_secs, save_history: false, history_hours: load_settings(config).history_hours })
-        if !write_line_ok(own.line()) { return }
-        server = sample_until_served(mut st, interval_secs, once, socket, mut watching, signals)
-        if server < 0 { return }
+        if !write_line_ok(own.line()) || !sample_until_served(mut st, interval_secs, once, socket, mut server, mut watching, signals) { return }
         // The client dropped its minutes at the first hello, so it needs them all.
         resume_from = .None
     }
     let sock = std.os.from_raw(server)
     defer std.os.close_quiet(move sock)
-    hello.describe(load_settings(config))
-    let relay = Relay { hello, since: resume_from, history_id: history_id.clone() }
-    relay_server(server, mut relay, once, watching, signals)
+    let relay = Relay { hello, settings: load_settings(config), since: resume_from, history_id: history_id.clone() }
+    relay_server(server, mut relay, config, once, watching, signals)
+}
+
+/// What poll says of `server` once it speaks or hangs up, or 0 if it does neither in time.
+priv fn server_events(server: i32, signals: std.sys.SignalWatcher) -> i16 needs { std.sys.Signals, std.os.Libc } {
+    if server < 0 { return 0 }
+    let batch = std.os.poll_batch(server, std.os.POLLIN)
+    batch.items[1] = std.os.PollFd { fd: if std.sys.Signals.poll_fd(signals) is .Some(fd) { fd.raw_fd() } else { -1 }, events: std.os.POLLIN, revents: 0 }
+    let _ = std.os.Libc.poll(mut batch, std.ffi.CNfds.from_u64(2), HELLO_WAIT_MS) catch { std.os.Errno { .. } => 0 }
+    batch.items[0].revents
+}
+
+/// Whether `server` said something, given its poll `events`. One that hung up is let go.
+priv fn greets(mut server: i32, events: i16) -> bool needs { std.os.Libc } {
+    if (events & (std.os.POLLHUP | std.os.POLLERR | POLLNVAL)) != 0 {
+        std.os.close_quiet(std.os.from_raw(server))
+        server = -1
+        return false
+    }
+    events != 0
 }
 
 /// The server's socket, or -1 when none answers.
@@ -207,9 +226,9 @@ priv fn read_requests(mut heard: std.bytes.Bytes) -> Option<Vec<ClientCmd>> need
     .Some(asked)
 }
 
-/// Samples while no server answers, as after a reboot. Returns the socket of one that does, or -1 when
-/// it is time to end.
-priv fn sample_until_served(mut st: State, interval_secs: u32, once: bool, socket: str, mut watching: bool, signals: std.sys.SignalWatcher) -> i32 needs { std.sys.Host, std.os.Libc, Machine } {
+/// Samples until a server speaks, as one does some time after a reboot. `server` is then its socket, and
+/// may be one that hangs until then: more connections would fill its queue. False when it is time to end.
+priv fn sample_until_served(mut st: State, interval_secs: u32, once: bool, socket: str, mut server: i32, mut watching: bool, signals: std.sys.SignalWatcher) -> bool needs { std.sys.Host, std.os.Libc, Machine } {
     let interval_ns = interval_secs.to_u64() * 1_000_000_000
     let heard = std.bytes.Bytes.new()
     let sampled_ns: Option<u64> = .None
@@ -217,29 +236,27 @@ priv fn sample_until_served(mut st: State, interval_secs: u32, once: bool, socke
     while true {
         let left_ns = advance(due_ns, std.sys.Clock.now())
         let batch = std.os.poll_batch(0, 0)
-        batch.items[1].fd = -1
+        batch.items[1] = std.os.PollFd { fd: server, events: std.os.POLLIN, revents: 0 }
         batch.items[2].fd = -1
-        if !wait_for(mut batch, signals, std.num.min((left_ns + 999_999) / 1_000_000, 1000).to_i32()) { return -1 }
+        if !wait_for(mut batch, signals, std.num.min((left_ns + 999_999) / 1_000_000, 1000).to_i32()) { return false }
         if batch.items[0].revents != 0 {
-            let .Some(asked) = read_requests(mut heard) else { return -1 }
+            let .Some(asked) = read_requests(mut heard) else { return false }
             let before = watching
             for cmd in asked { if cmd is .Watch { on } { watching = on } }
             // The first ranking shouldn't take a whole interval to come.
             if watching && !before && sampled_ns is .Some(at) { due_ns = std.num.min(due_ns, at + STREAM_PRIMING_DELAY_NS) }
         }
+        if greets(mut server, batch.items[1].revents) { return true }
         if std.sys.Clock.now() < due_ns { continue }
-        if !once {
-            let server = connect(socket)
-            if server >= 0 { return server }
-        }
+        if !once && server < 0 { server = connect(socket) }
         let snap = empty_snapshot()
         Machine.sample(mut st, mut snap, watching)
-        if !write_line_ok(encode_sample_msg(snap)) || once { return -1 }
+        if !write_line_ok(encode_sample_msg(snap)) || once { return false }
         let now_ns = std.sys.Clock.now()
         sampled_ns = .Some(now_ns)
         due_ns = std.num.max(due_ns + interval_ns, now_ns + interval_ns / 2)
     }
-    -1
+    false
 }
 
 /// Sends as much of `waiting` as `fd` takes now. False when nothing reads it any more.
@@ -258,7 +275,7 @@ priv fn send_some(fd: i32, mut waiting: std.bytes.Bytes) -> bool needs { std.os.
 }
 
 /// Passes on what the server says, and what the client may ask, until either goes.
-priv fn relay_server(server: i32, mut relay: Relay, once: bool, watching: bool, signals: std.sys.SignalWatcher) needs { std.sys.Signals, std.os.Libc } {
+priv fn relay_server(server: i32, mut relay: Relay, config: str, once: bool, watching: bool, signals: std.sys.SignalWatcher) needs { std.sys.Fs, std.sys.Signals, std.os.Libc } {
     let ready = try { std.os.fcntl_nonblocking(server, true)?; std.os.fcntl_nonblocking(1, true)?; true } catch { std.os.Errno { .. } => false }
     if !ready { return }
     // A terminal shares this with the shell that takes over.
@@ -283,7 +300,8 @@ priv fn relay_server(server: i32, mut relay: Relay, once: bool, watching: bool, 
         if batch.items[1].revents != 0 {
             let seen = from_server.len()
             ending = !send_some(server, mut to_server) || !fill(server, mut from_server, MAX_CLIENT_WRITE_BUF)
-            for line in take_lines(mut from_server, seen) {
+            let lines = take_lines(mut from_server, seen)
+            for line in lines {
                 let .Some((kind, said)) = relay.translate(line) else { continue }
                 to_client.push_str(said)
                 if once && kind == "sample" {
@@ -291,6 +309,7 @@ priv fn relay_server(server: i32, mut relay: Relay, once: bool, watching: bool, 
                     break
                 }
             }
+            if !ending && !lines.is_empty() && relay.update(load_settings(config)) is .Some(hello) { to_client.push_str(hello) }
         }
         if !send_some(1, mut to_client) { return }
     }
