@@ -271,12 +271,10 @@ impl Ui {
 
     fn skin(&self, cx: &Cx<Ui>) -> Skin { Skin::new(self.config.theme, cx.system_dark(), cx.accent()) }
 
-    /// The snapshot of the viewed server, if viewing an added server.
     pub fn viewed_server(&self) -> Option<&ServerSnapshot> {
         self.viewed.as_deref().and_then(|name| self.fleet.servers.get(name))
     }
 
-    /// Sampling interval in seconds for the computer currently on show.
     pub fn active_interval_secs(&self) -> u32 {
         match &self.viewed {
             Some(_) => self.viewed_server().map_or(self.config.interval_secs, |s| s.interval_secs).max(1),
@@ -284,7 +282,6 @@ impl Ui {
         }
     }
 
-    /// History retention in hours for the computer currently on show.
     pub fn active_history_hours(&self) -> u32 {
         match &self.viewed {
             Some(_) => self.viewed_server().map_or(24, |s| s.history_hours).max(1),
@@ -292,7 +289,6 @@ impl Ui {
         }
     }
 
-    /// Whether the computer currently on show saves history.
     pub fn active_saves_history(&self) -> bool {
         match &self.viewed {
             Some(_) => self.viewed_server().is_some_and(|s| s.saves_history == Some(true)),

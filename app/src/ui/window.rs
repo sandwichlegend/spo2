@@ -750,23 +750,19 @@ mod tests {
             let has_text = |rt: &Runtime<Ui>, needle: &str| {
                 rt.elements().iter().any(|e| e.text.as_deref().is_some_and(|t| t.contains(needle)))
             };
-            // Uses server's own interval_secs (5s) and history_hours (3 days), not Mac's (2s / 24h).
             assert!(has_text(&rt, "5 s / sample"), "{theme:?}");
             assert!(has_text(&rt, "Last 3 days"), "{theme:?}");
             assert!(rt.find("day").is_some(), "{theme:?}");
 
-            // Network page shows server's Apps connections.
             rt.update(|ui, _| ui.go(Page::Network));
             settle(&mut rt);
             assert!(rt.find("app-Safari").is_some(), "{theme:?}");
 
-            // Recorder page shows server's incidents.
             rt.update(|ui, _| ui.go(Page::Recorder));
             settle(&mut rt);
             assert!(has_text(&rt, "Incidents on prod"), "{theme:?}");
             assert!(has_text(&rt, "postgres"), "{theme:?}");
 
-            // Server with history off tells how to turn it on.
             rt.update(|ui, _| {
                 ui.view(Some("bare".into()));
                 ui.go(Page::Cpu);

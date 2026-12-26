@@ -27,24 +27,10 @@ pub fn viewed_label(ui: &Ui) -> String {
     }
 }
 
-/// Live window span in plain words ("4 minutes", "2 minutes", "60 seconds").
-#[allow(dead_code)]
-pub fn span_words(ui: &Ui) -> String {
-    let secs = (HISTORY - 1) as u32 * ui.active_interval_secs();
-    if secs < 90 {
-        format!("{secs} seconds")
-    } else {
-        let mins = (secs as f32 / 60.0).round() as u32;
-        if mins == 1 { "1 minute".into() } else { format!("{mins} minutes") }
-    }
-}
-
-/// Whether the computer on show has saved history to draw charts from.
 pub fn shows_server_history(ui: &Ui, frame: &Frame) -> bool {
     ui.viewed.is_none() || ui.active_saves_history() || !frame.day.is_empty()
 }
 
-/// Shown when an added server isn't saving history or needs an update to send it.
 pub fn server_history(ui: &Ui) -> String {
     let label = viewed_label(ui);
     if ui.viewed_server().is_some_and(|s| s.legacy) {
@@ -57,7 +43,6 @@ pub fn server_history(ui: &Ui) -> String {
     }
 }
 
-/// Shown in place of an empty process list.
 pub fn no_processes(ui: &Ui) -> String {
     if ui.viewed.is_some() && ui.viewed_server().is_some_and(|s| s.legacy) {
         format!("Update spo2 on {} to see its processes", viewed_label(ui))

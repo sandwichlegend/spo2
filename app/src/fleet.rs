@@ -205,13 +205,11 @@ impl Server {
         self.retry_at = again.then(Instant::now);
     }
 
-    /// Writes a client request line to the stream's non-blocking stdin pipe.
     fn send_line(&mut self, line: &str) -> bool {
         let Some(stdin) = self.stdin.as_mut() else { return false };
         stdin.write_all(line.as_bytes()).is_ok()
     }
 
-    /// Keeps the server's `watch` state aligned with whether this server is currently on show.
     fn sync_watch(&mut self) {
         if self.greeted && self.stdin.is_some() && self.viewed != self.sent_watch && self.send_line(remote::watch_line(self.viewed)) {
             self.sent_watch = self.viewed;
@@ -1229,7 +1227,6 @@ done
             }
         };
 
-        // 1. Menu-bar-only connect: receives saved history + record, sends NO `watch`.
         wait_until(&mut fleet, &|f| f.servers["box"].snapshot().frame.is_some());
         let snap1 = fleet.servers["box"].snapshot();
         assert_eq!((snap1.interval_secs, snap1.saves_history, snap1.history_hours), (3, Some(true), 48));
@@ -1239,14 +1236,12 @@ done
         assert!(frame1.now().top_cpu().is_empty());
         assert!(fs::read_to_string(&stdin_log).unwrap_or_default().is_empty());
 
-        // 2. Viewing the server sends `watch: true` and brings back processes without restarting.
         let epoch1 = fleet.servers["box"].epoch;
         fleet.set_viewed(&config, HashSet::from(["box".to_owned()]));
         assert_eq!(fleet.servers["box"].epoch, epoch1);
         wait_until(&mut fleet, &|f| {
             f.servers["box"].snapshot().frame.as_ref().is_some_and(|fr| !fr.now().top_cpu().is_empty())
         });
-        // Stopping view sends `watch: false`.
         fleet.set_viewed(&config, HashSet::new());
         let deadline = Instant::now() + Duration::from_secs(5);
         while !fs::read_to_string(&stdin_log).unwrap_or_default().contains(r#""watch","on":false"#) {
@@ -1254,7 +1249,6 @@ done
             thread::sleep(Duration::from_millis(25));
         }
 
-        // 3. Sleep clears live samples while keeping minutes; wake resumes with --since & --history-id.
         fleet.on_sleep();
         assert!(fleet.servers["box"].snapshot().frame.is_none());
         fs::write(&phase_file, "2").unwrap();
@@ -1265,7 +1259,6 @@ done
         let args = fs::read_to_string(&args_log).unwrap();
         assert!(args.contains("--since 1800000120 --history-id hid-1"), "args: {args}");
 
-        // 4. Server restarts with new history_id: full minutes replaces local minutes.
         fleet.on_sleep();
         fs::write(&phase_file, "3").unwrap();
         fleet.on_wake();
@@ -1273,7 +1266,6 @@ done
         let ats: Vec<u64> = fleet.servers["box"].snapshot().frame.unwrap().day.iter().map(|m| m.at).collect();
         assert_eq!(ats, [1_800_000_180]);
 
-        // 5. Older spo2 rejecting --history falls back to plain stream and offers update.
         fleet.on_sleep();
         fs::write(&phase_file, "old").unwrap();
         fleet.on_wake();
@@ -1284,7 +1276,6 @@ done
         assert_eq!(old_snap.frame.unwrap().now().cpu_usage, 15.0);
 
         fleet.shutdown();
-        // Client never writes remote readings or history to disk.
         let client_data = fx.client.join("Library/Application Support/SpO2");
         assert!(!client_data.join("history.jsonl").exists());
         assert!(!client_data.join("events.json").exists());
