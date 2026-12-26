@@ -67,6 +67,18 @@ fn adding(ui: &Ui, skin: &Skin) -> El {
     section(skin, "add-server-section", "Add a server", "", rows)
 }
 
+/// Human-readable reason for a server's trouble, shared with the Instrument offline screen.
+pub fn trouble_reason(trouble: &Trouble) -> String {
+    match trouble {
+        Trouble::Untrusted(_) => "First contact: verify host key fingerprint".to_owned(),
+        Trouble::MissingSpo2(system) => format!("spo2 is not installed on this server ({system})"),
+        Trouble::AuthFailed(reason) => format!("{reason} (paused)"),
+        Trouble::HostKeyChanged(reason) | Trouble::Unreachable(reason) | Trouble::VersionMismatch { reason, .. } => {
+            reason.clone()
+        }
+    }
+}
+
 fn card(ui: &Ui, skin: &Skin, server: &ServerEntry) -> El {
     let name = &server.name;
     let live = ui.fleet.servers.get(name).cloned().unwrap_or_default();
@@ -81,14 +93,13 @@ fn card(ui: &Ui, skin: &Skin, server: &ServerEntry) -> El {
             });
             (skin.good, readings.unwrap_or_default())
         }
-        ServerState::Down(trouble) => match trouble {
-            Trouble::Untrusted(_) => (skin.warn, "First contact: verify host key fingerprint".to_owned()),
-            Trouble::MissingSpo2(system) => (skin.warn, format!("spo2 is not installed on this server ({system})")),
-            Trouble::AuthFailed(reason) => (skin.bad, format!("{reason} (paused)")),
-            Trouble::HostKeyChanged(reason) | Trouble::Unreachable(reason) | Trouble::VersionMismatch { reason, .. } => {
-                (skin.bad, reason.clone())
-            }
-        },
+        ServerState::Down(trouble) => {
+            let dot = match trouble {
+                Trouble::Untrusted(_) | Trouble::MissingSpo2(_) => skin.warn,
+                _ => skin.bad,
+            };
+            (dot, trouble_reason(trouble))
+        }
     };
     let ink = server.marker.color.map_or(skin.text, |color| Color::srgb(color.hex()));
     let marker = row()

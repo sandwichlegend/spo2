@@ -45,8 +45,7 @@ fn picked(skin: &Skin, on: bool) -> Color {
     match skin.theme {
         _ if !on => Color::TRANSPARENT,
         Theme::Classic => Color::srgb(0xccccff),
-        Theme::Native => skin.accent.alpha(0.16),
-        Theme::Bondi => skin.track,
+        Theme::Instrument => skin.accent.alpha(0.16),
         Theme::Aqua => hex(aqua::CHOSEN),
     }
 }

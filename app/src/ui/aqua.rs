@@ -1,20 +1,17 @@
 //! What Mac OS X 10.4 drew: a window of brushed metal with white panes let into it, as the Finder's
-//! and iTunes' were, its buttons of the same metal, blue gel, scroll bars, Activity Monitor's graph
-//! of small blocks, and a striped menu. The colours were measured from its own windows.
+//! and iTunes' were, its buttons of the same metal, blue gel, scroll bars, and a striped menu. The
+//! colours were measured from its own windows. The screen is in `aqua_lcd`.
 
 use std::f32::consts::TAU;
 
 use rune::{Color, El, ImageFilter, Phase, Pixels, PopupMenu, ScrollSpec, Shape, ShapeGradient, Tx, col, el, row, text};
 
 use super::{Page, Ui, icons};
-use super::charts::{arc, then};
-use super::platinum::{TITLE, dent, resize_edges, turns};
+use super::platinum::{dent, resize_edges, turns};
 use super::skin::{Skin, hex};
 
 /// The round corners of a window, and of the menu that hangs from the menu bar.
 const CORNER: f32 = 6.0;
-/// What a graph draws its series in, on black.
-pub const INKS: [u32; 3] = [0x00f000, 0xff4a2e, 0x5b8cff];
 
 fn down([_, y, _, h]: [f32; 4], stops: &[(f32, Color)]) -> ShapeGradient { ShapeGradient::linear([0.0, y], [0.0, y + h], stops) }
 
@@ -257,64 +254,6 @@ pub fn heading(shape: Shape, [w, h]: [f32; 2], on: bool) -> Shape {
     shape.rect_gradient(face, white).rect([0.0, h - 1.0, w, 1.0], hex(0xb2b2b2)).rect([w - 1.0, 0.0, 1.0, h], hex(0xc4c4c4))
 }
 
-/// A block and the gap after it, across and up.
-const PITCH: [f32; 2] = [4.0, 3.0];
-
-/// A black screen, and how many rows of blocks it has.
-fn screen(shape: Shape, [w, h]: [f32; 2]) -> (Shape, f32) {
-    let shape = well(shape, [0.0, 0.0, w, h]).rect([1.0, 1.0, w - 2.0, h - 2.0], Color::BLACK);
-    (shape, ((h - 3.0) / PITCH[1]).floor().max(1.0))
-}
-
-/// Cuts whole columns into blocks.
-fn cut(shape: Shape, [w, h]: [f32; 2], rows: f32) -> Shape {
-    (1..=rows as usize).fold(shape, |shape, i| shape.rect([1.0, h - 1.0 - PITCH[1] * i as f32, w - 2.0, 1.0], Color::BLACK))
-}
-
-/// How many blocks a reading lights. Even the lowest lights one, as a gap means no reading.
-fn lit(share: f32, rows: f32) -> f32 { (share.clamp(0.0, 1.0) * rows).round().max(1.0) }
-
-/// Activity Monitor's graph. The first series fills its columns. Another is a block each, or when
-/// `stacked` the part of the first it accounts for, filling them from below.
-pub fn blocks(size: [f32; 2], lines: &[Vec<f32>], (low, high): (f32, f32), span: usize, back: Option<usize>, stacked: bool) -> Shape {
-    let [w, h] = size;
-    let (mut shape, rows) = screen(Shape::new(), size);
-    let count = ((w - 2.0) / PITCH[0]).floor().max(1.0) as usize;
-    // Flush right, where the newest reading is.
-    let left = w - 1.0 - count as f32 * PITCH[0];
-    let tall = |v: f32| lit((v - low) / (high - low), rows) * PITCH[1];
-    for (n, line) in lines.iter().enumerate() {
-        for column in 0..count {
-            let first = column * span / count;
-            let past = ((column + 1) * span / count).max(first + 1);
-            // The highest of the readings that share a column, so no spike is lost.
-            let shared = (first..past).filter_map(|i| line.get((i + line.len()).checked_sub(span)?).copied());
-            let Some(v) = shared.filter(|v| v.is_finite()).reduce(f32::max) else { continue };
-            let (tall, deep) = (tall(v), if n == 0 || stacked { tall(v) } else { PITCH[1] });
-            // At rest the others leave the first one's lowest blocks in sight.
-            if n == 0 || tall > PITCH[1] {
-                shape = shape.rect([left + 1.0 + column as f32 * PITCH[0], h - 1.0 - tall, PITCH[0] - 1.0, deep], hex(INKS[n]));
-            }
-        }
-    }
-    shape = cut(shape, size, rows);
-    let Some(back) = back else { return shape };
-    let at = (w - 2.0 - back as f32 * (w - 3.0) / (span - 1) as f32).round();
-    shape = shape.rect([at, 1.0, 1.0, h - 2.0], Color::WHITE);
-    then(lines, back).into_iter().fold(shape, |shape, (n, v)| {
-        let y = h - 1.0 - tall(v);
-        shape.rect([at - 3.0, y - 2.0, 7.0, 6.0], Color::WHITE).rect([at - 2.0, y - 1.0, 5.0, 4.0], hex(INKS[n]).mix(Color::BLACK, 0.3))
-    })
-}
-
-/// One reading as a column of blocks.
-pub fn column(size: [f32; 2], share: f32) -> Shape {
-    let [w, h] = size;
-    let (shape, rows) = screen(Shape::new(), size);
-    let tall = lit(share, rows) * PITCH[1];
-    cut(shape.rect([3.0, h - 1.0 - tall, w - 6.0, tall], hex(INKS[0])), size, rows)
-}
-
 #[derive(Clone, Copy)]
 enum Light {
     Close,
@@ -352,48 +291,21 @@ fn light(kind: Light, live: bool, act: impl Fn(&mut Ui, &mut Tx) + 'static) -> E
         .child(el().key("sign").size(14.0, 14.0).a11y_hidden().shape(sign).group_opacity(0.0, 1.0))
 }
 
+/// The band along the top of a window that its buttons stand in.
+pub const HEAD: f32 = 54.0;
+
 /// A Tiger window of brushed metal. One not in use is paler, and its buttons lose their colour.
-/// `side` is its list of pages, which the pill at the end of the title bar puts away as the
-/// Finder's did, and `said` is the line along its foot.
-pub fn window(ui: &Ui, skin: &Skin, title: &str, side: Option<El>, said: String, inside: El) -> El {
+/// `head` goes in the band beside them.
+pub fn window(skin: &Skin, head: El, inside: El) -> El {
     let live = skin.active;
     let lights = row()
         .key("lights")
         .hover_group_pointer()
-        .absolute(8.0, 4.0)
+        .absolute(14.0, 20.0)
         .gap(7.0)
         .child(light(Light::Close, live, |_, tx| tx.close_window()))
         .child(light(Light::Minimize, live, |_, tx| tx.minimize()))
         .child(light(Light::Zoom, live, |_, tx| tx.toggle_maximized()));
-    let lozenge = side.is_some().then(|| {
-        let face = Shape::new()
-            .rounded_rect([0.0, 1.0, 26.0, 11.0], 5.5, Color::WHITE.alpha(0.7))
-            .rounded_rect([0.0, 0.0, 26.0, 11.0], 5.5, hex(if live { 0x3a3a3a } else { 0xa0a0a0 }))
-            .rounded_rect_gradient([1.0, 1.0, 24.0, 9.0], 4.5, down([0.0, 1.0, 0.0, 9.0], &[(0.0, hex(0xc0c0c0)), (0.15, hex(0xe9e9e9)), (0.45, hex(0xcacaca)), (0.85, hex(0xfcfcfc)), (1.0, hex(0xdcdcdc))]));
-        dent(el().key("lozenge"), [5.5; 4], DENT)
-            .role("button")
-            .label("Show or hide the list of pages")
-            .size(26.0, 11.0)
-            .radius(5.5)
-            .pin(None, Some(5.0), Some(8.0), None)
-            .shape(face)
-            .on_press(|ui: &mut Ui, _: &mut Tx| ui.side_hidden = !ui.side_hidden)
-    });
-    let ink = if live { Color::BLACK } else { hex(0x6e6e6e) };
-    let bar = row()
-        .key("title-bar")
-        .w_full()
-        .h(TITLE)
-        .center()
-        .window_drag_only()
-        .on_double_press(|_: &mut Ui, tx: &mut Tx| tx.minimize())
-        .child(text(title.to_owned()).key("name").font(skin.font(13.0, 400.0)).color(ink))
-        .child(lights)
-        .children(lozenge);
-    let side = side.filter(|_| !ui.side_hidden);
-    let body = row().key("body").w_full().grow(1.0).min_h(0.0).px(6.0).pt(2.0).gap(7.0).children(side).child(inside.h_full().grow(1.0).flex_basis(0.0).min_w(0.0));
-    let said = text(said).key("words").truncate().font(skin.small()).color(ink);
-    let foot = row().key("status").w_full().h(FOOT).px(22.0).center().window_drag_only().child(said);
     // Three scores across the corner, each lit from the right.
     let grip = el().key("grip").size(13.0, 13.0).pin(None, None, Some(3.0), Some(4.0)).a11y_hidden().shape([0.0, 4.0, 8.0].into_iter().fold(Shape::new(), |shape, at| {
         shape.stroke(vec![[at + 0.5, 12.5], [12.5, at + 0.5]], 1.0, hex(0x404040)).stroke(vec![[at + 1.5, 12.5], [12.5, at + 1.5]], 1.0, hex(0xf0f0f0))
@@ -404,28 +316,47 @@ pub fn window(ui: &Ui, skin: &Skin, title: &str, side: Option<El>, said: String,
         .h_full()
         .shape_with(|size, _| rim(size))
         .children(sheet(live))
-        .child(bar)
-        .child(body)
-        .child(foot)
+        .child(head.w_full().h(HEAD).center_y().window_drag())
+        .child(inside.w_full().grow(1.0).flex_basis(0.0).min_h(0.0))
+        .child(lights)
         .child(grip)
         .children(resize_edges())
 }
 
-/// The strip of metal along a window's foot.
-const FOOT: f32 = 22.0;
-
-/// A row of a window's list of pages, and the picture in it.
-pub const SOURCE: [f32; 2] = [34.0, 32.0];
-
-/// What fills the page that is open in a window's list: the Finder's blue, or grey when the window is not in use.
-pub fn chosen_source(shape: Shape, [w, h]: [f32; 2], live: bool) -> Shape {
-    let [line, top, bottom] = if live { [0x0b7dd8, 0x409ae3, 0x005fcd] } else { [0x8f8f8f, 0xb5b5b5, 0x8a8a8a] }.map(hex);
-    shape.rect_gradient([0.0, 1.0, w, h - 1.0], ShapeGradient::linear([0.0, 1.0], [0.0, h], [(0.0, top), (1.0, bottom)])).rect([0.0, 0.0, w, 1.0], line)
+/// One of a pill of joined segments, square but where it is the `first` or the `last`. The chosen one is blue.
+pub fn segment(body: El, [first, last]: [bool; 2], on: bool) -> El {
+    let (left, right) = (if first { 11.5 } else { 0.0 }, if last { 11.5 } else { 0.0 });
+    let round = [left, right, right, left];
+    dent(body, round, DENT).h(23.0).center().ml(if first { 0.0 } else { -1.0 }).shape_with(move |[w, h], _| {
+        // Words end between points, and the outline must not. The next one covers what this leaves.
+        let w = w.floor();
+        let face = [1.0, 1.0, w - 2.0, h - 2.0];
+        plate(Shape::new(), [0.0, 0.0, w, h], round).rounded_rect_corners_gradient(face, round.map(|r: f32| (r - 1.0).max(0.0)), if on { blue_gel(face) } else { white_gel(face) })
+    })
 }
 
-/// The line between the groups of a window's list.
-pub fn source_line(key: String) -> El {
-    el().key(key).w_full().h(9.0).a11y_hidden().shape_with(|[w, _], _| Shape::new().rect([5.0, 4.0, w - 10.0, 1.0], hex(0xb3b3b3)))
+/// A ball of glass, `side` points across. One that is `None` is only a ring.
+pub fn orb(side: f32, color: Option<Color>) -> El {
+    let ball = [0.0, 0.0, side, side];
+    let r = side / 2.0;
+    let shape = Shape::new().rounded_rect([0.0, 1.0, side, side], r, Color::WHITE.alpha(0.6));
+    let shape = match color {
+        None => shape.rounded_rect(ball, r, hex(0x8c8c8c)).rounded_rect(inset(ball, 1.25), r - 1.25, hex(0xeeeeee)),
+        Some(color) => shape
+            .rounded_rect(ball, r, color.mix(Color::BLACK, 0.55))
+            .rounded_rect_gradient(inset(ball, 0.75), r - 0.75, down(ball, &[(0.0, color.mix(Color::BLACK, 0.12)), (0.4, color), (1.0, color.mix(Color::WHITE, 0.6))]))
+            .rounded_rect_gradient([side * 0.24, 1.0, side * 0.52, side * 0.34], side * 0.17, ShapeGradient::vertical(Color::WHITE.alpha(0.95), Color::WHITE.alpha(0.1))),
+    };
+    el().key("orb").size(side, side).a11y_hidden().shape(shape)
+}
+
+/// The small sign for something that lets a menu down.
+pub fn lets_down() -> El { el().key("down").size(7.0, 5.0).a11y_hidden().shape(Shape::new().fill(vec![[0.0, 0.0], [7.0, 0.0], [3.5, 5.0]], hex(0x444444))) }
+
+/// A white pane let into the metal, for a graph.
+pub fn pane(inside: El) -> El {
+    let inside = inside.pin(Some(1.0), Some(1.0), Some(1.0), Some(1.0));
+    el().shape_with(|[w, h], _| well(Shape::new(), [0.0, 0.0, w, h]).rect([1.0, 1.0, w - 2.0, h - 2.0], Color::WHITE)).child(inside)
 }
 
 /// A line scored across the metal.
@@ -548,14 +479,8 @@ fn menu_bar_art(k: f32) -> Shape {
     shape
 }
 
-/// A row of tabs that overlaps the top of the box under it, as a tab view's does.
-pub fn tab_view(tabs: El, inside: El) -> El {
-    let body = inside.w_full().px(20.0).pt(24.0).pb(14.0).shape_with(|[w, h], _| box_face([0.0, 0.0, w, h]));
-    col().key("tab-view").w_full().pt(11.0).child(body).child(row().key("tab-row").w_full().absolute(0.0, 0.0).justify_center().child(tabs))
-}
-
 /// A group box's surface: the metal a shade darker, ruled round, with light caught under it.
-fn box_face(rect: [f32; 4]) -> Shape {
+pub fn box_face(rect: [f32; 4]) -> Shape {
     let [x, y, w, h] = rect;
     let round = |shape: Shape, [x, y, w, h]: [f32; 4], color| {
         let (r, right, foot) = (4.5, x + w, y + h);
@@ -603,6 +528,8 @@ pub fn popup(skin: &Skin, key: &'static str, label: &str, options: Vec<String>, 
 
 /// The width of a scroll bar.
 const BAR: f32 = 15.0;
+/// Between the page and its scroll bar, and between that and the edge of the window.
+pub const BAR_AIR: [f32; 2] = [6.0, 5.0];
 /// The length its two arrows take, both at the bottom.
 const ARROWS: f32 = 34.0;
 
@@ -613,15 +540,15 @@ fn thumb([offset, max, view]: [f32; 3], h: f32) -> [f32; 2] {
     [(track - long) * (offset / max.max(1.0)).clamp(0.0, 1.0), long]
 }
 
-/// How far a list has scrolled, and the room its bar takes, if it has one.
-pub fn scrolling(ui: &Ui, key: &str) -> [f32; 2] {
-    let [offset, max, _] = ui.scrolls.get(key).copied().unwrap_or_default();
-    [offset, if max > 0.5 { BAR } else { 0.0 }]
+/// The room a page's scroll bar takes from it, if it has one: the bar in its pane, and the air on both sides.
+pub fn bar_room(ui: &Ui, key: &str) -> f32 {
+    let [_, max, _] = ui.scrolls.get(key).copied().unwrap_or_default();
+    if max > 0.5 { BAR + 2.0 + BAR_AIR[0] + BAR_AIR[1] } else { 0.0 }
 }
 
-/// Content that scrolls, beside a bar of blue gel when there is more than fits. A bar that is not
-/// in a pane already is `let_in` to the metal in one of its own.
-pub fn scrolled(ui: &Ui, key: &'static str, let_in: bool, inside: El) -> El {
+/// Content that scrolls, beside a bar of blue gel let into the metal when there is more
+/// than fits.
+pub fn scrolled(ui: &Ui, key: &'static str, inside: El) -> El {
     let at = ui.scrolls.get(key).copied().unwrap_or_default();
     let view = col()
         .key(key)
@@ -651,7 +578,7 @@ pub fn scrolled(ui: &Ui, key: &'static str, let_in: bool, inside: El) -> El {
             };
             tx.scroll_to_instant(key, 0.0, to.clamp(0.0, at[1]));
         });
-        if let_in { el().key("bar-pane").h_full().padding(1.0).ml(6.0).shape_with(|[w, h], _| well(Shape::new(), [0.0, 0.0, w, h])).child(bar) } else { bar }
+        el().key("bar-pane").h_full().padding(1.0).ml(BAR_AIR[0]).shape_with(|[w, h], _| well(Shape::new(), [0.0, 0.0, w, h])).child(bar)
     });
     row().key("scrolled").w_full().grow(1.0).flex_basis(0.0).min_h(0.0).child(view).children(bar)
 }
@@ -719,28 +646,6 @@ pub fn head(skin: &Skin, name: &str, sorted: bool) -> El {
     row().key(name.to_owned()).h(17.0).px(8.0).center_y().child(words).shape_with(move |size, _| heading(Shape::new(), size, sorted))
 }
 
-/// Shares of a whole as slices of a disc. What is left over is pale.
-pub fn pie(size: f32, parts: Vec<(f32, Color)>) -> El {
-    el().key("pie").size(size, size).a11y_hidden().shape_with(move |[w, h], _| {
-        let (middle, r) = ([w / 2.0, h / 2.0], w / 2.0 - 1.0);
-        let mut from = 0.0_f32;
-        let shape = Shape::new().rounded_rect([0.0, 0.0, w, h], w / 2.0, hex(0x6a6a6a)).rounded_rect([1.0, 1.0, w - 2.0, h - 2.0], r, hex(0xf4f4f4));
-        let shape = parts.iter().fold(shape, |shape, &(share, color)| {
-            let to = (from + share).min(1.0);
-            // In halves, as a slice past half a turn is no simple outline.
-            let half = (from + to) / 2.0;
-            let shape = [(from, half + 0.002), (half, to)].into_iter().fold(shape, |shape, (a, b)| {
-                let mut points = arc(middle, r, (a - 0.25) * TAU, (b - 0.25) * TAU);
-                points.push(middle);
-                shape.fill(points, color)
-            });
-            from = to;
-            shape
-        });
-        shape.rounded_rect_gradient([w * 0.14, h * 0.05, w * 0.72, h * 0.42], h * 0.21, ShapeGradient::vertical(Color::WHITE.alpha(0.4), Color::WHITE.alpha(0.0)))
-    })
-}
-
 /// What hangs from the menu bar: a menu, square where it meets it.
 pub fn menu(inside: El) -> El {
     inside.py(4.0).radius(CORNER).shadow(5.0, 18.0, Color::BLACK.alpha(0.4)).shape_with(|[w, h], _| {
@@ -755,11 +660,6 @@ pub fn menu_bar([w, h]: [f32; 2]) -> Shape {
     pinstripes(Shape::new().rect([0.0, 0.0, w, h], hex(0x8e8e8e)), [1.0, 1.0, w - 2.0, h - 2.0], Color::WHITE, hex(0xf2f2f2))
 }
 
-/// The line between a menu's groups.
-pub fn menu_line(key: &'static str) -> El {
-    el().key(key).w_full().h(12.0).shape_with(|[w, _], _| Shape::new().rect([1.0, 5.0, w - 2.0, 1.0], hex(0xd6d6d6)))
-}
-
 /// The window in miniature, for choosing a theme by its looks.
 pub fn thumbnail([w, h]: [f32; 2], line: &[f32]) -> Shape {
     let whole = [0.0, 0.0, w, h];
@@ -768,41 +668,46 @@ pub fn thumbnail([w, h]: [f32; 2], line: &[f32]) -> Shape {
     for y in (0..h as usize).step_by(3) {
         shape = shape.rect([0.0, y as f32, w, 1.0], Color::BLACK.alpha(if y % 2 == 0 { 0.05 } else { 0.02 }));
     }
-    shape = shape.rect([0.0, 0.0, w, 1.0], hex(0xf8f8f8)).rounded_rect([w / 2.0 - 12.0, 4.5, 24.0, 3.0], 1.5, hex(0x333333));
+    shape = shape.rect([0.0, 0.0, w, 1.0], hex(0xf8f8f8));
     for (i, [dark, glow]) in [[0xc34a43, 0xf9b5aa], [0xe89e28, 0xfdfd91], [0x75b12d, 0xdbfd95]].into_iter().enumerate() {
-        let at = [4.0 + 9.0 * i as f32, 2.5, 7.0, 7.0];
+        let at = [4.0 + 9.0 * i as f32, 3.5, 7.0, 7.0];
         shape = shape.rounded_rect(at, 3.5, hex(dark).mix(Color::BLACK, 0.6)).rounded_rect_gradient(inset(at, 1.0), 2.5, ShapeGradient::vertical(hex(dark), hex(glow)));
     }
-    let pane = |shape: Shape, rect: [f32; 4]| shape.rect(rect, hex(0x6e6e6e)).rect(inset(rect, 1.0), Color::WHITE);
-    let (side, table) = ([4.0, 13.0, 34.0, h - 22.0], [42.0, 13.0, w - 46.0, 52.0]);
-    shape = pane(pane(shape, side), table).rect_gradient([5.0, 14.0, 32.0, 10.0], ShapeGradient::vertical(hex(0x409ae3), hex(0x005fcd)));
-    for (i, color) in [0x3f7fd0, 0xa9b1ba, 0x2f8a48, 0xd2382a, 0x2b63b8, 0x8d949c].into_iter().enumerate() {
-        let y = 16.0 + 10.0 * i as f32;
-        let at = [8.0, y, 6.0, 6.0];
-        shape = shape.rounded_rect_gradient(at, 1.5, gel(at, hex(color))).rect([17.0, y + 2.0, 15.0, 2.0], if i == 0 { Color::WHITE } else { hex(0x555555) });
+    let pill = [35.0, 3.0, 44.0, 8.0];
+    shape = shape.rounded_rect(pill, 4.0, hex(0x6c6c6c)).rounded_rect_gradient(inset(pill, 1.0), 3.0, white_gel(pill)).rounded_rect_corners_gradient([36.0, 4.0, 18.0, 6.0], [3.0, 0.0, 0.0, 3.0], blue_gel([36.0, 4.0, 18.0, 6.0]));
+    let screen = [5.0, 15.0, w - 10.0, 46.0];
+    shape = shape.rounded_rect(screen, 2.5, hex(0x6f7263)).rounded_rect_gradient(inset(screen, 1.0), 1.5, ShapeGradient::vertical(hex(0xdfe5c4), hex(0xf4f7e4)));
+    let ink = hex(super::aqua_lcd::INK);
+    let count = ((w - 56.0) / 3.0) as usize;
+    for column in 0..count {
+        let tall = (line[column * line.len() / count] * 11.0).round().max(1.0) as usize;
+        for cell in 0..tall {
+            shape = shape.rect([10.0 + 3.0 * column as f32, 54.0 - 3.0 * cell as f32, 2.0, 2.0], ink.alpha(0.85));
+        }
     }
-    let (head, sorted) = ([43.0, 14.0, w - 48.0, 6.0], [w - 38.0, 14.0, 16.0, 6.0]);
-    shape = shape.rect_gradient(head, white_gel(head)).rect_gradient(sorted, blue_gel(sorted));
-    for i in 0..6 {
-        let y = 20.0 + 7.0 * i as f32;
+    let big = w - 38.0;
+    // "22"
+    for x in [big, big + 12.0] {
+        for bar in [[0.0, 0.0, 9.0, 2.0], [7.0, 0.0, 2.0, 9.0], [0.0, 8.0, 9.0, 2.0], [0.0, 8.0, 2.0, 9.0], [0.0, 16.0, 9.0, 2.0]] {
+            shape = shape.rect([x + bar[0], 24.0 + bar[1], bar[2], bar[3]], ink);
+        }
+    }
+    shape = shape.rect([big, 48.0, 28.0, 4.0], ink).rect([big + 1.0, 49.0, 26.0, 2.0], hex(0xf0f3de)).rect([big + 1.0, 49.0, 8.0, 2.0], ink);
+    let middle = (w / 2.0).round();
+    let (graphs, table) = ([5.0, 67.0, middle - 8.0, h - 73.0], [middle + 1.0, 67.0, w - middle - 6.0, h - 73.0]);
+    shape = shape.rounded_rect(graphs, 2.0, Color::BLACK.alpha(0.12)).rect(inset(graphs, 4.0), hex(0x6e6e6e)).rect(inset(graphs, 5.0), Color::WHITE);
+    let [x, y, wide, tall] = inset(graphs, 5.0);
+    let points = line.iter().enumerate().map(|(i, v)| [x + wide * i as f32 / (line.len() - 1) as f32, y + tall - 1.0 - v * (tall - 3.0)]).collect::<Vec<_>>();
+    shape = shape.stroke(points, 1.0, hex(0x2f78d6)).rect(table, hex(0x6e6e6e)).rect(inset(table, 1.0), Color::WHITE);
+    let [x, y, wide, tall] = inset(table, 1.0);
+    let head = [x, y, wide, 5.0];
+    shape = shape.rect_gradient(head, white_gel(head)).rect_gradient([x + wide - 16.0, y, 16.0, 5.0], blue_gel(head));
+    for i in 0..((tall - 5.0) / 6.0) as usize {
+        let y = y + 5.0 + 6.0 * i as f32;
         if i % 2 == 1 {
-            shape = shape.rect([43.0, y, w - 48.0, 7.0], hex(0xdfe9fb));
+            shape = shape.rect([x, y, wide, 6.0], hex(0xdfe9fb));
         }
-        if i < 4 {
-            shape = shape.rect([47.0, y + 3.0, 30.0 - 5.0 * (i % 3) as f32, 2.0], hex(0x555555)).rect([w - 34.0, y + 3.0, 9.0, 2.0], hex(0x555555));
-        }
-    }
-    let tabs = [(w + 38.0) / 2.0 - 26.0, 68.0, 52.0, 8.0];
-    shape = shape.rounded_rect(tabs, 2.5, hex(0x6c6c6c)).rounded_rect_gradient(inset(tabs, 1.0), 1.5, polished(tabs, false)).rect_gradient([tabs[0] + 1.0, 69.0, 13.0, 6.0], polished([0.0, 69.0, 0.0, 6.0], true));
-    for (i, ink) in [0x1a8f1a, 0xb3261e, 0x333333].into_iter().enumerate() {
-        shape = shape.rect([46.0, 82.0 + 5.0 * i as f32, 14.0, 2.0], hex(0x333333)).rect([63.0, 82.0 + 5.0 * i as f32, 8.0, 2.0], hex(ink));
-    }
-    shape = shape.rect([w - 62.0, 80.0, 58.0, 17.0], hex(0x6e6e6e)).rect([w - 61.0, 81.0, 56.0, 15.0], Color::BLACK);
-    for column in 0..13 {
-        let blocks = (line[column % line.len()] * 4.0).round().max(1.0) as usize;
-        for block in 0..blocks {
-            shape = shape.rect([w - 59.0 + 4.0 * column as f32, 93.0 - 3.0 * block as f32, 3.0, 2.0], hex(INKS[usize::from(block == 0)]));
-        }
+        shape = shape.rect([x + 3.0, y + 2.0, 26.0 - 5.0 * (i % 3) as f32, 2.0], hex(0x555555)).rect([x + wide - 11.0, y + 2.0, 8.0, 2.0], hex(0x555555));
     }
     shape.rect([0.0, h - 1.0, w, 1.0], hex(0x404040))
 }

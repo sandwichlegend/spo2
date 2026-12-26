@@ -33,7 +33,7 @@ use rune::{
 
 use config::{Config, Theme};
 use frame::Frame;
-use monitor::{Command, Surfaces};
+use monitor::{Command, Surface, Surfaces};
 use recorder::Incident;
 use strip::Strip;
 use ui::{Page, Ui, panel, window};
@@ -63,9 +63,14 @@ impl Live {
         self.tray.lock().unwrap_or_else(PoisonError::into_inner).as_ref().map(f)
     }
 
-    fn open_window(&self, page: Page) {
+    fn open_window(&self, page: Page, viewed: Option<Option<String>>) {
         self.hide_panel();
-        self.app.update(move |ui, _| ui.go(page));
+        self.app.update(move |ui, _| {
+            if let Some(server) = viewed {
+                ui.view(server);
+            }
+            ui.go(page);
+        });
         self.app.set_dock_icon(true);
         self.app.open();
         self.commands.send(Command::Shown).ok();
@@ -93,7 +98,6 @@ impl Live {
             }
             self.panel_open.store(true, Ordering::Relaxed);
             self.commands.send(Command::Shown).ok();
-            self.panel.update(|ui, _| mac::dark_popover(ui.config.theme.scheme() == rune::ColorScheme::Dark));
             self.panel.show();
             self.panel.request_keys();
             self.with_tray(|t| t.set_highlighted(true));
@@ -113,19 +117,19 @@ fn under(place: &mac::Place) -> OverlayPlacement {
 struct Outputs;
 
 impl Surfaces for Outputs {
-    fn watched(&self) -> bool {
-        LIVE.get().is_some_and(|l| l.app.is_visible() || l.panel_open.load(Ordering::Relaxed))
-    }
-
     fn window_visible(&self) -> bool {
         LIVE.get().is_some_and(|l| l.app.is_visible())
+    }
+
+    fn popover_visible(&self) -> bool {
+        LIVE.get().is_some_and(|l| l.panel_open.load(Ordering::Relaxed))
     }
 
     fn show(&self, frame: &Arc<Frame>) {
         let Some(live) = LIVE.get() else { return };
         let (a, b) = (frame.clone(), frame.clone());
-        live.app.update(move |ui, _| ui.receive(a));
-        live.panel.update(move |ui, _| ui.receive(b));
+        live.app.update(move |ui, tx| arrive(ui, tx, a));
+        live.panel.update(move |ui, tx| arrive(ui, tx, b));
     }
 
     fn show_fleet(&self, fleet: &Arc<fleet::FleetSnapshot>) {
@@ -137,6 +141,8 @@ impl Surfaces for Outputs {
 
     fn configure(&self, config: &Config, window: bool) {
         let Some(live) = LIVE.get() else { return };
+        // The whole app's, as the popover's menus follow no window.
+        live.app.set_color_scheme(config.theme.scheme());
         let (a, b) = (config.clone(), config.clone());
         if window {
             live.app.update(move |ui, _| ui.configure(a));
@@ -163,6 +169,12 @@ impl Surfaces for Outputs {
     }
 }
 
+/// New readings land at once. Eased, a number that grew would spill out of its place for a moment.
+fn arrive(ui: &mut Ui, tx: &mut Tx, frame: Arc<Frame>) {
+    ui.receive(frame);
+    tx.instant();
+}
+
 fn icon(strip: &Strip) -> TrayIcon {
     let ((w, h), (wide, tall)) = (strip.pixels(), strip.points());
     // macOS tints a template to suit the bar, but would take the color out of a server's marker too.
@@ -186,13 +198,17 @@ fn tell(command: Command) {
 
 fn on_menu_bar() { tell(Command::MenuBarAppearance); }
 
-fn open_window(page: Page) {
+fn open_window(page: Page, viewed: Option<String>) {
     if let Some(live) = LIVE.get() {
-        live.open_window(page);
+        live.open_window(page, Some(viewed));
     }
 }
 
-fn open_recorder() { open_window(Page::Recorder); }
+fn open_recorder() {
+    if let Some(live) = LIVE.get() {
+        live.open_window(Page::Recorder, Some(None));
+    }
+}
 
 fn refresh_notifications() {
     mac::check_notifications(|permission| {
@@ -216,9 +232,21 @@ fn clicked_outside() {
     }
 }
 
-fn on_window_key(ui: &mut Ui, event: &KeyEvent, tx: &mut Tx) -> bool {
+pub(crate) fn on_window_key(ui: &mut Ui, event: &KeyEvent, tx: &mut Tx) -> bool {
     match event.key {
         Key::Command(digit @ '1'..='9') => ui.go_to(digit as usize - '1' as usize),
+        Key::Command('[') => ui.go(Page::Overview),
+        Key::Escape => {
+            if ui.typing() {
+                return false;
+            } else if ui.held.is_some() {
+                ui.hold(None);
+            } else if ui.config.theme != Theme::Classic && ui.page != Page::Overview {
+                ui.go(Page::Overview);
+            } else {
+                return false;
+            }
+        }
         Key::Command('w') => tx.close_window(),
         Key::Command('q') => tx.quit(),
         Key::Command(',') => ui.go(Page::MenuBar),
@@ -227,12 +255,16 @@ fn on_window_key(ui: &mut Ui, event: &KeyEvent, tx: &mut Tx) -> bool {
     true
 }
 
-fn on_panel_key(_: &mut Ui, event: &KeyEvent, _: &mut Tx) -> bool {
-    let escape = event.key == Key::Escape;
-    if escape {
+fn on_panel_key(ui: &mut Ui, event: &KeyEvent, _: &mut Tx) -> bool {
+    if event.key != Key::Escape {
+        return false;
+    }
+    if ui.held.is_some() {
+        ui.hold(None);
+    } else {
         clicked_outside();
     }
-    escape
+    true
 }
 
 fn on_window_close(_: &mut Ui, _: &mut Tx) {
@@ -244,8 +276,8 @@ fn on_window_close(_: &mut Ui, _: &mut Tx) {
 
 /// Opened again from Finder or Spotlight. Rune leaves a hidden window to apps without a Dock icon.
 fn on_reopen(_: &mut Ui, window_visible: bool, _: &mut Tx) -> bool {
-    if !window_visible {
-        open_window(Page::Overview);
+    if !window_visible && let Some(live) = LIVE.get() {
+        live.open_window(Page::Overview, None);
     }
     !window_visible
 }
@@ -263,18 +295,18 @@ fn sample_frame() -> Arc<Frame> {
 
 /// Four made-up minutes, so pictures of the app show no one's processes.
 #[cfg(feature = "snapshots")]
-fn sample_frame() -> Arc<Frame> { engine::demo::frame() }
+fn sample_frame() -> Arc<Frame> { engine::demo::build_frame() }
 
 /// State for headless snapshots. Nobody listens for its edits.
 fn sample() -> Ui {
-    let mut ui = Ui::new(Config { save_history: Some(true), ..Config::default() }, channel().0, |_| {});
+    let mut ui = Ui::new(Config { save_history: Some(true), ..Config::default() }, channel().0, |_, _| {});
     ui.receive(sample_frame());
     ui
 }
 
 type Scene = (&'static str, fn(&mut Ui));
 
-fn theme(ui: &mut Ui, theme: Theme) { ui.configure(Config { theme, ..ui.config.clone() }) }
+fn theme(ui: &mut Ui, theme: Theme) { ui.configure(Config { theme, ..ui.config.clone() }); }
 
 /// Changes what the recorder knows, in a scene.
 fn record(ui: &mut Ui, change: impl FnOnce(&mut recorder::Record)) {
@@ -287,10 +319,47 @@ fn demo_fleet(_ui: &mut Ui) {
     engine::demo::apply_fleet(_ui);
 }
 
+fn demo_connecting(_ui: &mut Ui) {
+    #[cfg(feature = "snapshots")]
+    engine::demo::apply_connecting(_ui);
+}
+
+fn demo_untrusted(_ui: &mut Ui) {
+    #[cfg(feature = "snapshots")]
+    engine::demo::apply_untrusted(_ui);
+}
+
+fn demo_six_servers(_ui: &mut Ui) {
+    #[cfg(feature = "snapshots")]
+    engine::demo::apply_six_servers(_ui);
+}
+
+fn demo_battery(_ui: &mut Ui) {
+    #[cfg(feature = "snapshots")]
+    engine::demo::apply_battery(_ui);
+}
+
+fn demo_missing_sensors(_ui: &mut Ui) {
+    #[cfg(feature = "snapshots")]
+    engine::demo::apply_missing_sensors(_ui);
+}
+
 /// Every page in every theme, and the states that have a look of their own. The window draws the
 /// page; with `--panel` the same scene sets up the popover.
 const SCENES: &[Scene] = &[
-    ("overview", |_| {}),
+    ("overview", |ui| { demo_fleet(ui); record(ui, |r| r.run = None); }),
+    ("no-servers", |ui| record(ui, |r| r.run = None)),
+    ("six-servers", |ui| { demo_six_servers(ui); record(ui, |r| r.run = None); }),
+    ("server-mini", |ui| { demo_fleet(ui); ui.view(Some("mac-mini".into())); record(ui, |r| r.run = None); }),
+    ("server-prod", |ui| { demo_fleet(ui); ui.view(Some("prod-linux".into())); record(ui, |r| r.run = None); }),
+    ("server-prod-cpu", |ui| { demo_fleet(ui); ui.view(Some("prod-linux".into())); ui.go(Page::Cpu); record(ui, |r| r.run = None); }),
+    ("server-offline", |ui| { demo_fleet(ui); ui.view(Some("staging".into())); record(ui, |r| r.run = None); }),
+    ("server-connecting", |ui| { demo_connecting(ui); record(ui, |r| r.run = None); }),
+    ("server-untrusted", |ui| { demo_untrusted(ui); record(ui, |r| r.run = None); }),
+    ("memory-lead", |ui| { demo_fleet(ui); ui.set_lead(ui::Channel::Memory); record(ui, |r| r.run = None); }),
+    ("held", |ui| { demo_fleet(ui); ui.hold(Some(44)); record(ui, |r| r.run = None); }),
+    ("battery", |ui| { demo_battery(ui); demo_fleet(ui); record(ui, |r| r.run = None); }),
+    ("missing-sensors", |ui| { demo_missing_sensors(ui); record(ui, |r| r.run = None); }),
     ("cpu", |ui| ui.go(Page::Cpu)),
     ("gpu", |ui| ui.go(Page::Gpu)),
     ("memory", |ui| ui.go(Page::Memory)),
@@ -302,26 +371,23 @@ const SCENES: &[Scene] = &[
     ("menu-bar", |ui| ui.go(Page::MenuBar)),
     ("menu-bar-fleet", |ui| { demo_fleet(ui); ui.go(Page::MenuBar) }),
     ("general", |ui| ui.go(Page::General)),
-    ("bondi", |ui| theme(ui, Theme::Bondi)),
-    ("bondi-cpu", |ui| { theme(ui, Theme::Bondi); ui.go(Page::Cpu) }),
-    ("bondi-recorder", |ui| { theme(ui, Theme::Bondi); ui.go(Page::Recorder) }),
-    ("bondi-servers", |ui| { theme(ui, Theme::Bondi); demo_fleet(ui); ui.go(Page::Servers) }),
-    ("bondi-menu-bar", |ui| { theme(ui, Theme::Bondi); ui.go(Page::MenuBar) }),
-    ("bondi-memory", |ui| { theme(ui, Theme::Bondi); ui.go(Page::Memory) }),
-    ("bondi-sensors", |ui| { theme(ui, Theme::Bondi); ui.go(Page::Sensors) }),
-    ("bondi-network", |ui| { theme(ui, Theme::Bondi); ui.go(Page::Network) }),
-    ("bondi-disk", |ui| { theme(ui, Theme::Bondi); ui.go(Page::Disk) }),
-    ("bondi-grape", |ui| { ui.config.flavor = config::Flavor::Grape; theme(ui, Theme::Bondi) }),
-    ("bondi-tangerine", |ui| { ui.config.flavor = config::Flavor::Tangerine; theme(ui, Theme::Bondi) }),
-    ("bondi-welcome", |ui| { theme(ui, Theme::Bondi); ui.config.save_history = None }),
-    ("bondi-time-travel", |ui| { theme(ui, Theme::Bondi); ui.rewind(Some(21)) }),
-    ("bondi-general", |ui| { theme(ui, Theme::Bondi); ui.go(Page::General) }),
-    ("aqua", |ui| theme(ui, Theme::Aqua)),
+    ("aqua", |ui| { theme(ui, Theme::Aqua); demo_fleet(ui); record(ui, |r| r.run = None); }),
+    ("aqua-no-servers", |ui| { theme(ui, Theme::Aqua); record(ui, |r| *r = recorder::Record::default()); }),
+    ("aqua-six-servers", |ui| { theme(ui, Theme::Aqua); demo_six_servers(ui); }),
+    ("aqua-server-prod", |ui| { theme(ui, Theme::Aqua); demo_fleet(ui); ui.view(Some("prod-linux".into())); }),
+    ("aqua-server-prod-cpu", |ui| { theme(ui, Theme::Aqua); demo_fleet(ui); ui.view(Some("prod-linux".into())); ui.go(Page::Cpu) }),
+    ("aqua-server-offline", |ui| { theme(ui, Theme::Aqua); demo_fleet(ui); ui.view(Some("staging".into())); }),
+    ("aqua-server-connecting", |ui| { theme(ui, Theme::Aqua); demo_connecting(ui); }),
+    ("aqua-server-untrusted", |ui| { theme(ui, Theme::Aqua); demo_untrusted(ui); }),
+    ("aqua-memory-lead", |ui| { theme(ui, Theme::Aqua); demo_fleet(ui); ui.set_lead(ui::Channel::Memory); }),
+    ("aqua-held", |ui| { theme(ui, Theme::Aqua); demo_fleet(ui); ui.hold(Some(44)); }),
+    ("aqua-battery", |ui| { demo_battery(ui); theme(ui, Theme::Aqua); demo_fleet(ui); }),
+    ("aqua-battery-page", |ui| { demo_battery(ui); theme(ui, Theme::Aqua); ui.go(Page::Battery) }),
+    ("aqua-missing-sensors", |ui| { demo_missing_sensors(ui); theme(ui, Theme::Aqua); }),
     ("aqua-cpu", |ui| { theme(ui, Theme::Aqua); ui.go(Page::Cpu) }),
     ("aqua-gpu", |ui| { theme(ui, Theme::Aqua); ui.go(Page::Gpu) }),
     ("aqua-sensors", |ui| { theme(ui, Theme::Aqua); ui.go(Page::Sensors) }),
     ("aqua-disk", |ui| { theme(ui, Theme::Aqua); ui.go(Page::Disk) }),
-    ("aqua-tab-memory", |ui| { theme(ui, Theme::Aqua); ui.show_tab(Page::Memory) }),
     ("aqua-memory", |ui| { theme(ui, Theme::Aqua); ui.go(Page::Memory) }),
     ("aqua-network", |ui| { theme(ui, Theme::Aqua); ui.go(Page::Network) }),
     ("aqua-recorder", |ui| { theme(ui, Theme::Aqua); ui.go(Page::Recorder) }),
@@ -330,7 +396,19 @@ const SCENES: &[Scene] = &[
     ("aqua-general", |ui| { theme(ui, Theme::Aqua); ui.go(Page::General) }),
     ("aqua-welcome", |ui| { theme(ui, Theme::Aqua); ui.config.save_history = None }),
     ("aqua-time-travel", |ui| { theme(ui, Theme::Aqua); ui.rewind(Some(21)) }),
-    ("classic", |ui| theme(ui, Theme::Classic)),
+    ("classic", |ui| { theme(ui, Theme::Classic); demo_fleet(ui); record(ui, |r| r.run = None); }),
+    ("classic-no-servers", |ui| { theme(ui, Theme::Classic); record(ui, |r| *r = recorder::Record::default()); }),
+    ("classic-six-servers", |ui| { theme(ui, Theme::Classic); demo_six_servers(ui); }),
+    ("classic-server-prod", |ui| { theme(ui, Theme::Classic); demo_fleet(ui); ui.view(Some("prod-linux".into())); }),
+    ("classic-server-prod-cpu", |ui| { theme(ui, Theme::Classic); demo_fleet(ui); ui.view(Some("prod-linux".into())); ui.go(Page::Cpu) }),
+    ("classic-server-offline", |ui| { theme(ui, Theme::Classic); demo_fleet(ui); ui.view(Some("staging".into())); }),
+    ("classic-server-connecting", |ui| { theme(ui, Theme::Classic); demo_connecting(ui); }),
+    ("classic-server-untrusted", |ui| { theme(ui, Theme::Classic); demo_untrusted(ui); }),
+    ("classic-memory-lead", |ui| { theme(ui, Theme::Classic); demo_fleet(ui); ui.set_lead(ui::Channel::Memory); }),
+    ("classic-held", |ui| { theme(ui, Theme::Classic); demo_fleet(ui); ui.hold(Some(44)); }),
+    ("classic-battery", |ui| { demo_battery(ui); theme(ui, Theme::Classic); demo_fleet(ui); }),
+    ("classic-battery-page", |ui| { demo_battery(ui); theme(ui, Theme::Classic); ui.go(Page::Battery) }),
+    ("classic-missing-sensors", |ui| { demo_missing_sensors(ui); theme(ui, Theme::Classic); }),
     ("classic-cpu", |ui| { theme(ui, Theme::Classic); ui.go(Page::Cpu) }),
     ("classic-gpu", |ui| { theme(ui, Theme::Classic); ui.go(Page::Gpu) }),
     ("classic-memory", |ui| { theme(ui, Theme::Classic); ui.go(Page::Memory) }),
@@ -346,11 +424,9 @@ const SCENES: &[Scene] = &[
     // The pointer on the saved history, six hours back.
     ("cpu-day", |ui| { ui.go(Page::Cpu); ui.rewind_day(Some(360)) }),
     ("network-open", |ui| { ui.go(Page::Network); ui.toggle_app("Safari") }),
-    ("bondi-network-open", |ui| { theme(ui, Theme::Bondi); ui.go(Page::Network); ui.toggle_app("Safari") }),
     ("aqua-network-open", |ui| { theme(ui, Theme::Aqua); ui.go(Page::Network); ui.toggle_app("Safari") }),
     ("classic-network-open", |ui| { theme(ui, Theme::Classic); ui.go(Page::Network); ui.toggle_app("Safari") }),
     ("network-day", |ui| { ui.go(Page::Network); ui.rewind_day(Some(420)) }),
-    ("bondi-network-day", |ui| { theme(ui, Theme::Bondi); ui.go(Page::Network); ui.rewind_day(Some(420)) }),
     ("aqua-network-day", |ui| { theme(ui, Theme::Aqua); ui.go(Page::Network); ui.rewind_day(Some(420)) }),
     ("classic-network-day", |ui| { theme(ui, Theme::Classic); ui.go(Page::Network); ui.rewind_day(Some(420)) }),
     ("network-no-connections", |ui| {
@@ -366,7 +442,6 @@ const SCENES: &[Scene] = &[
     ("classic-time-travel", |ui| { theme(ui, Theme::Classic); ui.rewind(Some(21)) }),
     ("trouble", |ui| record(ui, |r| r.incidents[0].ongoing = true)),
     ("idle", |ui| record(ui, |r| r.run = None)),
-    ("classic-idle", |ui| { theme(ui, Theme::Classic); record(ui, |r| r.run = None) }),
     ("idle-recorder", |ui| { record(ui, |r| r.run = None); ui.go(Page::Recorder) }),
     ("empty-recorder", |ui| { record(ui, |r| *r = recorder::Record::default()); ui.go(Page::Recorder) }),
 ];
@@ -407,7 +482,7 @@ fn main() {
         ..AppSpec::new("SpO2", window::SIZE, sample, window::view)
     };
     if headless {
-        let popover = AppSpec { scenes: SCENES, fonts: CHICAGO, ..AppSpec::new("SpO2", (panel::OUTER, 520.0), sample, panel::view) };
+        let popover = AppSpec { scenes: SCENES, fonts: CHICAGO, ..AppSpec::new("SpO2", (panel::OUTER, 604.0), sample, panel::view) };
         if has("--panel") { App::new(popover).fit_content_height().run() } else { App::new(window).titlebar(Titlebar::new(window::BAR)).run() }
         return;
     }
@@ -424,7 +499,6 @@ fn main() {
         .titlebar(Titlebar::new(window::BAR))
         // Or nothing behind the window can show through it.
         .transparent(true)
-        .color_scheme(config.theme.scheme())
         .init(move || {
             let mut ui = Ui::new(state, sender, open_window);
             ui.login = rune::login_item_status();
@@ -448,13 +522,12 @@ fn main() {
     if !first_run && !has("--window") {
         app = app.accessory().windowless();
     }
-    let mut popover = OverlaySpec::new("spo2-panel", (panel::OUTER, 0.0), panel::view)
+    let popover = OverlaySpec::new("spo2-panel", (panel::OUTER, 0.0), panel::view)
         .interactive(true)
         .options(OverlayOptions { keys: KeyPolicy::OnDemand, input: OverlayInput::Regions, ..OverlayOptions::default() })
         .fit_content_height()
         .on_key(on_panel_key);
-    popover.poll = Some(Ui::blink);
-    let panel = app.overlay(popover, Ui::new(config.clone(), commands.clone(), open_window));
+    let panel = app.overlay(popover, Ui::new(config.clone(), commands.clone(), open_window).for_surface(Surface::Popover));
     let live = Live {
         app: app.handle(),
         panel,
@@ -465,6 +538,7 @@ fn main() {
     };
     LIVE.set(live).ok().expect("main runs once");
     let live = LIVE.get().expect("set above");
+    live.app.set_color_scheme(config.theme.scheme());
 
     let blank = TrayIcon::rgba(2, 44, vec![0; 2 * 44 * 4]).point_size(1.0, strip::HEIGHT).template(true);
     let menu = vec![
@@ -479,8 +553,8 @@ fn main() {
             TrayEvent::Activate { .. } => live.toggle_panel(),
             TrayEvent::MenuOpened => live.hide_panel(),
             TrayEvent::Menu(id) => match id.as_str() {
-                "open" => live.open_window(Page::Overview),
-                "settings" => live.open_window(Page::MenuBar),
+                "open" => live.open_window(Page::Overview, None),
+                "settings" => live.open_window(Page::MenuBar, None),
                 "quit" => live.app.quit(),
                 _ => {}
             },

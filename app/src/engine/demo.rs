@@ -14,7 +14,56 @@ use crate::recorder::{Incident, Record, Run, Trouble};
 use crate::server_list::{Marker, MarkerColor, MarkerIcon, ServerEntry};
 use crate::ssh;
 
-pub fn frame() -> Arc<Frame> {
+/// The minutes in Instrument's pictures: a build that keeps the CPU busy, seen just after.
+pub fn build_frame() -> Arc<Frame> {
+    let calm = frame();
+    let past = (0..HISTORY).map(|t| Arc::new(during_build(calm.back(HISTORY - 1 - t), t))).collect();
+    let mut record = calm.record.clone();
+    let ago = |samples: u64| SystemTime::now() - Duration::from_secs(samples * 2);
+    (record.incidents[0].began, record.incidents[0].peak) = (ago(60), 96.0);
+    record.incidents[1].began = ago(52);
+    Arc::new(Frame::new(past, record, calm.day.clone(), calm.connections.clone()))
+}
+
+fn during_build(calm: &Snapshot, at: usize) -> Snapshot {
+    let (t, now, building) = (at as f32, at == HISTORY - 1, (59..96).contains(&at));
+    let hills = |hills: &[(f32, f32, f32)]| hills.iter().map(|&(x, w, a)| a * (-((t - x) / w).powi(2)).exp()).sum::<f32>();
+    let shake = |k: f32| ((t * 1.31 + k * 8.0).sin() + (t * 3.45 + k).sin() + (t * 0.42 - k).sin()) * 0.5;
+    // The last sample is the one that gets read, so it has round figures.
+    let or = |last: f32, reading: f32| if now { last } else { reading };
+    let bytes = |last: f32, reading: f32| or(last, reading.max(0.1)) * 1e6;
+    let mut s = calm.clone();
+    let busy = if building { 91.0 + 4.0 * shake(0.0) } else { 17.0 + 4.0 * shake(0.0) + hills(&[(10.0, 4.0, 8.0), (26.0, 6.0, 24.0), (47.0, 3.0, 18.0), (58.0, 2.0, 34.0), (96.0, 2.0, 39.0), (108.0, 4.0, 13.0)]) };
+    s.cpu_usage = or(22.0, busy);
+    (s.cpu_user, s.cpu_system) = (s.cpu_usage * 0.72, s.cpu_usage * 0.28);
+    for core in &mut s.cores {
+        core.usage = (core.usage * s.cpu_usage / calm.cpu_usage).clamp(3.0, 98.0);
+    }
+    s.gpu_usage = or(16.0, 12.0 + 2.0 * shake(2.0) + hills(&[(14.0, 3.0, 23.0), (33.0, 6.0, 32.0), (67.0, 10.0, 27.0), (84.0, 6.0, 9.0), (105.0, 3.0, 21.0)]));
+    let memory = or(55.0, 49.0 + t / 21.0 + hills(&[(63.0, 9.0, 4.0), (80.0, 13.0, 5.0)]) + shake(1.0) * 0.5);
+    s.memory_used = (s.memory_total as f32 * memory / 100.0) as u64;
+    s.memory_app = s.memory_used - s.memory_wired - s.memory_compressed;
+    s.net_down = bytes(1.6, 1.3 + shake(4.0) * 0.9 + hills(&[(14.0, 3.0, 8.0), (23.0, 4.0, 3.0), (45.0, 6.0, 9.0), (50.0, 3.0, 9.0), (79.0, 4.0, 5.0), (103.0, 7.0, 6.0)]));
+    s.net_up = bytes(0.852, 0.65 + shake(9.0) * 0.4 + hills(&[(17.0, 4.0, 2.0), (58.0, 8.0, 4.0), (96.0, 2.0, 4.0)]));
+    s.disk_read = bytes(1.7, 2.1 + shake(5.0) * 1.7 + hills(&[(24.0, 4.0, 17.0), (48.0, 3.0, 23.0), (61.0, 4.0, 32.0), (69.0, 5.0, 11.0), (88.0, 6.0, 17.0), (96.0, 3.0, 29.0), (111.0, 2.0, 12.0)]));
+    s.disk_write = bytes(21.0, 4.0 + shake(10.0) * 2.0 + hills(&[(19.0, 2.0, 5.0), (33.0, 3.0, 12.0), (72.0, 7.0, 31.0), (87.0, 4.0, 14.0), (102.0, 4.0, 9.0), (117.0, 5.0, 19.0)]));
+    (s.interfaces[0].down, s.interfaces[0].up) = (s.net_down, s.net_up);
+    s.cpu_temp = or(53.0, 49.0 + 2.0 * (t * 0.16).sin() + hills(&[(32.0, 8.0, 6.0), (77.0, 14.0, 20.0), (94.0, 14.0, 17.0)]) + shake(3.0) * 0.7);
+    let warmer = s.cpu_temp - calm.cpu_temp;
+    s.gpu_temp += warmer;
+    for temp in s.temps.iter_mut().filter(|temp| temp.name != "SSD") {
+        temp.celsius += warmer;
+    }
+    (s.system_watts, s.fans) = if building { (35.0, vec![1550.0]) } else { (12.0, vec![1320.0]) };
+    let clang = if building { 699.0 + 19.0 * t.sin() } else { 43.6 };
+    for list in [&mut s.top_cpu, &mut s.top_memory, &mut s.top_disk, &mut s.top_network] {
+        list.iter_mut().filter(|task| task.name() == "clang").for_each(|task| task.cpu = clang);
+    }
+    s.top_cpu.sort_by(|a, b| b.cpu.total_cmp(&a.cpu));
+    s
+}
+
+fn frame() -> Arc<Frame> {
     let base = Snapshot {
         cores: ['E', 'E', 'E', 'E', 'E', 'E', 'P', 'P', 'M', 'M', 'M', 'M']
             .into_iter()
@@ -291,16 +340,273 @@ pub fn apply_fleet(ui: &mut crate::ui::Ui) {
     ]);
     ui.configure(config);
 
-    let online = |cpu_usage, cpu_temp, [used, total]: [u64; 2]| {
-        let now = Snapshot { cpu_usage, cpu_temp, memory_used: used << 30, memory_total: total << 30, ..Snapshot::default() };
-        let frame = Frame::new(VecDeque::from([Arc::new(now)]), Record::default(), Arc::default(), None);
-        ServerSnapshot { state: ServerState::Online, frame: Some(Arc::new(frame)), ..ServerSnapshot::default() }
-    };
     let refused = ServerState::Down(ssh::Trouble::Unreachable("Connection refused".into()));
+    let stg = ServerSnapshot {
+        state: refused,
+        last_reading: Some(SystemTime::now() - Duration::from_secs(21 * 60)),
+        ..ServerSnapshot::default()
+    };
     let servers = BTreeMap::from([
-        ("prod-linux".into(), online(64.0, 71.0, [41, 64])),
-        ("mac-mini".into(), online(14.0, 44.0, [11, 24])),
-        ("staging".into(), ServerSnapshot { state: refused, ..ServerSnapshot::default() }),
+        ("prod-linux".into(), demo_prod()),
+        ("mac-mini".into(), demo_mini()),
+        ("staging".into(), stg),
     ]);
     ui.receive_fleet(Arc::new(FleetSnapshot { servers, suggestions: vec!["gpu-box".into(), "nas".into()] }));
+}
+
+/// 120-sample history for `prod-linux` (Linux server: 64% CPU, 71°, 41 of 64 GB, no GPU, load 6.8, 43 days).
+fn demo_prod() -> ServerSnapshot {
+    const GB: u64 = 1 << 30;
+    let peaks = |i: f32, pairs: &[(f32, f32, f32)]| -> f32 {
+        pairs.iter().map(|&(x, w, a)| a * (-((i - x) / w).powi(2)).exp()).sum()
+    };
+    let jitter = |i: f32, k: f32| ((i * 1.31 + k * 8.0 + 3.0).sin() + (i * 3.45 + k * 3.0).sin() + (i * 0.21 - k + 3.0).sin()) * 0.4;
+    let procs = [
+        ("postgres", 212.4, 18 * GB),
+        ("node", 96.1, 6 * GB),
+        ("nginx", 31.0, 2 * GB),
+        ("redis-server", 12.2, 11 * GB),
+        ("sshd", 0.8, 128 << 20),
+    ];
+    let make_tasks = |scale: f32, by_mem: bool| {
+        let mut list: Vec<Task> = procs
+            .iter()
+            .enumerate()
+            .map(|(j, &(name, cpu, mem))| Task {
+                pid: 400 + j as i32 * 17,
+                cpu: (cpu * scale).max(0.1),
+                memory: mem,
+                disk_read: if j == 0 { 6_200_000.0 } else { 400_000.0 },
+                disk_write: if j == 0 { 22_000_000.0 } else { 1_500_000.0 },
+                net_down: if j == 2 { 8_400_000.0 } else { 1_200_000.0 },
+                net_up: if j == 2 { 6_100_000.0 } else { 700_000.0 },
+                name: name.into(),
+            })
+            .collect();
+        if by_mem {
+            list.sort_by(|a, b| b.memory.cmp(&a.memory));
+        }
+        list
+    };
+    let past: VecDeque<Arc<Snapshot>> = (0..HISTORY)
+        .map(|idx| {
+            let last = idx == HISTORY - 1;
+            let i = idx as f32;
+            let cpu = if last { 64.0 } else { (64.0 + jitter(i, 0.0) * 7.0 + peaks(i, &[(22.0, 7.0, 19.0), (70.0, 9.0, -22.0), (98.0, 5.0, 14.0)])).clamp(5.0, 99.0) };
+            let temp = if last { 71.0 } else { (71.0 + jitter(i, 3.0) * 2.0 + peaks(i, &[(28.0, 12.0, 5.0), (74.0, 12.0, -6.0)])).clamp(40.0, 95.0) };
+            let mem_used = if last { 41 * GB } else { ((41.0 + jitter(i, 1.0) * 0.6) * GB as f32) as u64 };
+            let net_down = if last { 14_200_000.0 } else { ((14.2 + jitter(i, 4.0) * 2.4 + peaks(i, &[(40.0, 8.0, 3.0), (80.0, 5.0, -6.0)])).max(0.5)) * 1e6 };
+            let net_up = if last { 9_800_000.0 } else { ((9.8 + jitter(i, 9.0) * 1.5).max(0.3)) * 1e6 };
+            let disk_read = if last { 8_400_000.0 } else { ((8.4 + jitter(i, 5.0) * 1.6 + peaks(i, &[(55.0, 5.0, 6.0)])).max(0.3)) * 1e6 };
+            let disk_write = if last { 30_000_000.0 } else { ((30.0 + jitter(i, 10.0) * 5.0 + peaks(i, &[(57.0, 6.0, 10.0)])).max(1.0)) * 1e6 };
+            let scale = cpu / 64.0;
+            Arc::new(Snapshot {
+                cpu_usage: cpu,
+                cpu_user: cpu * 0.78,
+                cpu_system: cpu * 0.22,
+                load: [6.8, 6.2, 5.9],
+                cpu_temp: temp,
+                temps: vec![Temp { name: "Package".into(), celsius: temp }, Temp { name: "NVMe".into(), celsius: 46.0 }],
+                net_down,
+                net_up,
+                interfaces: vec![Interface { name: "eth0".into(), addresses: vec!["10.0.12.4".into()], down: net_down, up: net_up }],
+                disk_read,
+                disk_write,
+                memory_total: 64 * GB,
+                memory_used: mem_used,
+                memory_app: 32 * GB,
+                memory_wired: 6 * GB,
+                memory_compressed: 3 * GB,
+                memory_cached: 16 * GB,
+                disk_total: 2_000_000_000_000,
+                disk_free: 680_000_000_000,
+                uptime_secs: 43 * 86400,
+                task_total: 214,
+                top_cpu: make_tasks(scale, false),
+                top_memory: make_tasks(scale, true),
+                top_disk: make_tasks(scale, false),
+                top_network: make_tasks(scale, false),
+                ..Snapshot::default()
+            })
+        })
+        .collect();
+    let frame = Frame::new(past, Record::default(), Arc::default(), None);
+    ServerSnapshot {
+        state: ServerState::Online,
+        frame: Some(Arc::new(frame)),
+        last_reading: Some(SystemTime::now()),
+        ..ServerSnapshot::default()
+    }
+}
+
+/// 120-sample history for `mac-mini` (Mac server: 14% CPU, 46% mem, 4% GPU, 44°, 7 W, 1000 rpm, 11 of 24 GB).
+fn demo_mini() -> ServerSnapshot {
+    const GB: u64 = 1 << 30;
+    let peaks = |i: f32, pairs: &[(f32, f32, f32)]| -> f32 {
+        pairs.iter().map(|&(x, w, a)| a * (-((i - x) / w).powi(2)).exp()).sum()
+    };
+    let jitter = |i: f32, k: f32| ((i * 1.31 + k * 8.0 + 5.0).sin() + (i * 3.45 + k * 5.0).sin() + (i * 0.21 - k + 5.0).sin()) * 0.4;
+    let procs = [
+        ("Plex Media Server", 6.2, 4 * GB),
+        ("backupd", 4.1, 2 * GB),
+        ("mds_stores", 2.0, 1400 << 20),
+        ("WindowServer", 1.1, 900 << 20),
+        ("Finder", 0.3, 420 << 20),
+    ];
+    let make_tasks = |by_mem: bool| {
+        let mut list: Vec<Task> = procs
+            .iter()
+            .enumerate()
+            .map(|(j, &(name, cpu, mem))| Task {
+                pid: 500 + j as i32 * 13,
+                cpu,
+                memory: mem,
+                disk_read: f32::NAN,
+                disk_write: f32::NAN,
+                net_down: f32::NAN,
+                net_up: f32::NAN,
+                name: name.into(),
+            })
+            .collect();
+        if by_mem {
+            list.sort_by(|a, b| b.memory.cmp(&a.memory));
+        }
+        list
+    };
+    let past: VecDeque<Arc<Snapshot>> = (0..HISTORY)
+        .map(|idx| {
+            let last = idx == HISTORY - 1;
+            let i = idx as f32;
+            let cpu = if last { 14.0 } else { (14.0 + jitter(i, 0.0) * 4.0 + peaks(i, &[(35.0, 5.0, 21.0), (88.0, 4.0, 12.0)])).clamp(2.0, 99.0) };
+            let gpu = if last { 4.0 } else { (4.0 + jitter(i, 2.0) * 2.0 + peaks(i, &[(36.0, 5.0, 9.0)])).clamp(0.0, 99.0) };
+            let temp = if last { 44.0 } else { (44.0 + jitter(i, 3.0)).clamp(30.0, 80.0) };
+            let net_down = if last { 300_000.0 } else { ((0.3 + jitter(i, 4.0) * 0.15 + peaks(i, &[(60.0, 5.0, 4.0)])).max(0.05)) * 1e6 };
+            let net_up = if last { 100_000.0 } else { ((0.1 + jitter(i, 9.0) * 0.05).max(0.02)) * 1e6 };
+            let disk_read = if last { 400_000.0 } else { ((0.4 + jitter(i, 5.0) * 0.2 + peaks(i, &[(36.0, 6.0, 7.0)])).max(0.05)) * 1e6 };
+            let disk_write = if last { 1_200_000.0 } else { ((1.2 + jitter(i, 10.0) * 0.6 + peaks(i, &[(90.0, 5.0, 6.0)])).max(0.1)) * 1e6 };
+            Arc::new(Snapshot {
+                cpu_usage: cpu,
+                cpu_user: cpu * 0.7,
+                cpu_system: cpu * 0.3,
+                load: [1.4, 1.2, 1.1],
+                gpu_usage: gpu,
+                gpu_mhz: 650.0,
+                gpu_memory: 420 << 20,
+                gpu_watts: 0.9,
+                cpu_temp: temp,
+                gpu_temp: temp - 3.0,
+                fans: vec![1000.0],
+                system_watts: 7.0,
+                net_down,
+                net_up,
+                disk_read,
+                disk_write,
+                memory_total: 24 * GB,
+                memory_used: 11 * GB,
+                memory_app: 7 * GB,
+                memory_wired: 2 * GB,
+                memory_compressed: 2 * GB,
+                disk_total: 1_000_000_000_000,
+                disk_free: 490_000_000_000,
+                uptime_secs: 12 * 86400,
+                task_total: 318,
+                top_cpu: make_tasks(false),
+                top_memory: make_tasks(true),
+                ..Snapshot::default()
+            })
+        })
+        .collect();
+    let frame = Frame::new(past, Record::default(), Arc::default(), None);
+    ServerSnapshot {
+        state: ServerState::Online,
+        frame: Some(Arc::new(frame)),
+        last_reading: Some(SystemTime::now()),
+        ..ServerSnapshot::default()
+    }
+}
+
+/// Puts `prod-linux` into the Connecting state and views it.
+pub fn apply_connecting(ui: &mut crate::ui::Ui) {
+    apply_fleet(ui);
+    let mut fleet = (*ui.fleet).clone();
+    fleet.servers.insert("prod-linux".into(), ServerSnapshot { state: ServerState::Connecting, ..ServerSnapshot::default() });
+    ui.receive_fleet(Arc::new(fleet));
+    ui.view(Some("prod-linux".into()));
+}
+
+/// Puts `staging` into the Untrusted host key state and views it.
+pub fn apply_untrusted(ui: &mut crate::ui::Ui) {
+    apply_fleet(ui);
+    let mut fleet = (*ui.fleet).clone();
+    let key = ssh::HostKey {
+        fingerprint: "256 SHA256:k4p9mN7vQ2xR8tL3wY6zB1cF5hJ0dE2aS9uK4gP8nM0 [10.0.0.12]:22 (ED25519)".into(),
+        lines: Vec::new(),
+        known_hosts: "/tmp/known_hosts".into(),
+    };
+    fleet.servers.insert("staging".into(), ServerSnapshot { state: ServerState::Down(ssh::Trouble::Untrusted(key)), ..ServerSnapshot::default() });
+    ui.receive_fleet(Arc::new(fleet));
+    ui.view(Some("staging".into()));
+}
+
+/// Six configured servers to exercise the switcher's overflow "More" menu.
+pub fn apply_six_servers(ui: &mut crate::ui::Ui) {
+    apply_fleet(ui);
+    let extra = |name: &str, label: &str, icon, color| {
+        let marker = Marker { label: label.into(), icon, color: Some(color) };
+        ServerEntry { marker, ..ServerEntry::new(name) }
+    };
+    let mut config = ui.config.clone();
+    config.servers.extend([
+        extra("gpu-box", "gpu-box", MarkerIcon::Cpu, MarkerColor::Green),
+        extra("nas", "nas", MarkerIcon::Drive, MarkerColor::Teal),
+        extra("build-eu", "build-eu", MarkerIcon::Terminal, MarkerColor::Pink),
+    ]);
+    ui.configure(config);
+    let mut fleet = (*ui.fleet).clone();
+    fleet.servers.insert("gpu-box".into(), demo_mini());
+    fleet.servers.insert("nas".into(), demo_prod());
+    fleet.servers.insert("build-eu".into(), ServerSnapshot { state: ServerState::Connecting, ..ServerSnapshot::default() });
+    ui.receive_fleet(Arc::new(fleet));
+}
+
+/// Adds battery readings to every sample on this Mac.
+pub fn apply_battery(ui: &mut crate::ui::Ui) {
+    let Some(frame) = &ui.frame else { return };
+    let past: VecDeque<Arc<Snapshot>> = (0..frame.samples())
+        .rev()
+        .map(|b| {
+            let mut s = frame.back(b).clone();
+            s.battery_present = 1;
+            s.battery_percent = 84.0;
+            s.battery_charging = 0;
+            s.battery_minutes = 260;
+            s.battery_health = 96.0;
+            s.battery_cycles = 142;
+            s.battery_watts = 11.4;
+            Arc::new(s)
+        })
+        .collect();
+    ui.receive(Arc::new(Frame::new(past, frame.record.clone(), frame.day.clone(), frame.connections.clone())));
+}
+
+/// Strips GPU, temperatures, fans and power readings to verify missing-sensor fallbacks.
+pub fn apply_missing_sensors(ui: &mut crate::ui::Ui) {
+    let Some(frame) = &ui.frame else { return };
+    let past: VecDeque<Arc<Snapshot>> = (0..frame.samples())
+        .rev()
+        .map(|b| {
+            let mut s = frame.back(b).clone();
+            s.gpu_usage = f32::NAN;
+            s.gpu_mhz = f32::NAN;
+            s.gpu_temp = f32::NAN;
+            s.gpu_watts = f32::NAN;
+            s.cpu_temp = f32::NAN;
+            s.temps.clear();
+            s.fans.clear();
+            s.system_watts = f32::NAN;
+            s.cpu_watts = f32::NAN;
+            Arc::new(s)
+        })
+        .collect();
+    ui.receive(Arc::new(Frame::new(past, frame.record.clone(), frame.day.clone(), frame.connections.clone())));
 }

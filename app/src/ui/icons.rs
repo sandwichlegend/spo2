@@ -24,7 +24,7 @@ struct Drawn {
     /// `None` where this macOS has no such picture.
     system: HashMap<(&'static str, u32), Option<Pixels>>,
     /// `None` for a process that had gone before it could be asked.
-    processes: HashMap<(i32, String, bool), Option<Pixels>>,
+    processes: HashMap<(i32, String, bool, usize), Option<Pixels>>,
 }
 
 thread_local! {
@@ -69,17 +69,29 @@ pub fn system(path: &'static str, side: f32) -> Option<El> {
 /// The icon of the app a process belongs to. A plain program has one of its own, unless `app_only`.
 pub fn process(task: &Task, app_only: bool) -> El {
     const SIDE: f32 = 16.0;
-    let pixels = DRAWN.with_borrow_mut(|drawn| {
-        if drawn.processes.len() > MOST_PROCESSES {
-            drawn.processes.clear();
-        }
-        let side = (SIDE * SCALE) as usize;
-        let draw = || Some(Pixels::from_rgba(side as u32, side as u32, mac::process_icon(task.pid, &task.name(), app_only, side)?));
-        drawn.processes.entry((task.pid, task.name(), app_only)).or_insert_with(draw).clone()
-    });
     let place = el().key("icon").size(SIDE, SIDE).a11y_hidden();
-    match pixels {
+    match process_pixels(task, app_only, SIDE) {
         Some(pixels) => place.pixels(&pixels),
         None => place,
     }
+}
+
+/// The icon of the app a process belongs to, its visible part `side` points square, if it has an app.
+pub fn app(task: &Task, side: f32) -> Option<El> {
+    // Apple's grid leaves a tenth of the picture clear on each side.
+    let whole = (side / 0.805).round();
+    let pixels = process_pixels(task, true, whole)?;
+    let out = (side - whole) / 2.0;
+    Some(el().key("icon").size(side, side).a11y_hidden().child(el().key("picture").absolute(out, out).size(whole, whole).pixels(&pixels)))
+}
+
+fn process_pixels(task: &Task, app_only: bool, side: f32) -> Option<Pixels> {
+    DRAWN.with_borrow_mut(|drawn| {
+        if drawn.processes.len() > MOST_PROCESSES {
+            drawn.processes.clear();
+        }
+        let side = (side * SCALE) as usize;
+        let draw = || Some(Pixels::from_rgba(side as u32, side as u32, mac::process_icon(task.pid, &task.name(), app_only, side)?));
+        drawn.processes.entry((task.pid, task.name(), app_only, side)).or_insert_with(draw).clone()
+    })
 }

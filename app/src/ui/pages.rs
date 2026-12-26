@@ -5,17 +5,18 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use rune::{Color, El, Shape, Tx, col, el, row, text};
 
 use super::charts::{Fit, cores, day_graph, framed, graph, hours_foot, minutes_foot};
-use super::parts::{card, choice, choices, figure, keyed, meter, note, pair, section, swatch};
-use super::platinum::{group_box, sunken};
+use super::parts::{card, choice, choices, keyed, meter, note, pair, section};
+use super::platinum::{at_once, group_box, list_head, sunken};
 use super::skin::{Skin, hex};
-use super::{Page, Ui, aqua, aqua_pages, icons};
+use super::{Page, Ui, aqua, aqua_lcd, aqua_pages, instrument, platinum_pages};
+use crate::config::Theme;
 use crate::connections::{AppSummary, Period, ServerSummary, summarize, traffic};
 use crate::engine::{Interface, Snapshot, Task, known};
 use crate::frame::{
     Frame, HISTORY, Series, degrees, duration, ghz, hours, memory, memory_percent, per_second, percent, rpm, scale, storage, uptime, watts,
 };
 use crate::history::{AppRate, Minute, minute_of, points, time_of};
-use crate::mac::{chip, short_time};
+use crate::mac::short_time;
 use crate::recorder::Trouble;
 
 /// The most apps and servers shown at once before summarizing the rest.
@@ -92,33 +93,11 @@ pub fn glance(page: Page, s: &Snapshot) -> (String, [String; 2]) {
     }
 }
 
-fn pressure(s: &Snapshot) -> &'static str {
+pub fn pressure(s: &Snapshot) -> &'static str {
     match s.memory_pressure {
         4 => "Critical",
         2 => "High",
         _ => "Normal",
-    }
-}
-
-/// The line under a page's title.
-pub fn about(ui: &Ui, page: Page, frame: &Frame) -> Vec<String> {
-    let s = frame.now();
-    match page {
-        Page::Cpu => vec![chip(), format!("{} cores", s.cores().len())],
-        Page::Gpu => vec![chip()],
-        Page::Memory => vec![format!("{} installed", memory(s.memory_total)), format!("{} processes", s.task_total)],
-        Page::Disk => vec![format!("{} available of {}", storage(s.disk_free), storage(s.disk_total))],
-        Page::Servers => vec![match ui.config.servers.len() {
-            0 => "No servers added".into(),
-            1 => "1 server".into(),
-            n => format!("{n} servers"),
-        }],
-        Page::MenuBar => vec![match ui.config.items.len() { 1 => "1 component".into(), n => format!("{n} components") }],
-        Page::General => vec![concat!("SpO2 ", env!("CARGO_PKG_VERSION")).into()],
-        _ => {
-            let (_, words, detail) = verdict(frame);
-            vec![words, detail]
-        }
     }
 }
 
@@ -144,14 +123,8 @@ pub fn heat_ink(skin: &Skin, temp: f32, cool: Color) -> Color {
     }
 }
 
-/// How far along its bar the CPU's temperature is, and the colour that goes with it. The bar spans
-/// what the temperature's graph does.
-pub fn heat(skin: &Skin, s: &Snapshot) -> (f32, Color) {
-    (crate::config::Metric::Temperature.fraction(s), heat_ink(skin, s.cpu_temp, skin.series[0]))
-}
-
 /// What fills the memory, as shares of all of it.
-pub fn memory_parts(skin: &Skin, s: &Snapshot) -> Vec<(f32, Color)> {
+fn memory_parts(skin: &Skin, s: &Snapshot) -> Vec<(f32, Color)> {
     let share = |bytes: u64| bytes as f32 / s.memory_total.max(1) as f32;
     [s.memory_app, s.memory_wired, s.memory_compressed].map(share).into_iter().zip(skin.series).collect()
 }
@@ -180,89 +153,15 @@ fn facts(skin: &Skin, facts: Vec<(String, String)>) -> El {
     col().key("facts").w_full().gap(6.0).children(lines)
 }
 
-/// Bondi's overview: the CPU large, everything else as a number, and nothing in a box.
-fn calm(ui: &Ui, skin: &Skin, s: &Snapshot) -> El {
-    let opens = |made: El, page: Page, name: &str, value: &str| {
-        made.role("button").label(format!("{name}: {value}")).focusable(true).on_press(move |ui: &mut Ui, _: &mut Tx| ui.go(page))
-    };
-    let caption = |key: &'static str, words: String| text(words).key(key).truncate().font(skin.body()).color(skin.dim).a11y_hidden();
-    let (load, about) = glance(Page::Cpu, s);
-    let cpu = opens(col().key("CPU-tile").w_full(), Page::Cpu, "CPU", &load)
-        .child(caption("title", "CPU".into()))
-        .child(figure(skin, 52.0, &load, about))
-        .child(graph(ui, skin, "CPU", series(Page::Cpu), Fit::Tile).h(124.0));
-    let of = |page: Page, detail: usize| {
-        let (value, mut about) = glance(page, s);
-        (page, page.name(), value, std::mem::take(&mut about[detail]))
-    };
-    let mut readings = vec![of(Page::Memory, 0), of(Page::Gpu, 0), of(Page::Sensors, 0), of(Page::Network, 1), of(Page::Disk, 1)];
-    if Page::Battery.present(s) {
-        readings.push(of(Page::Battery, 0));
-    } else if let Some(&fastest) = s.fans().iter().max_by(|a, b| a.total_cmp(b)) {
-        readings.push((Page::Sensors, "Fan", if fastest < 1.0 { "Off".into() } else { rpm(fastest) }, String::new()));
-    }
-    let rows = readings.chunks(3).enumerate().map(|(i, three)| {
-        let cells = three.iter().map(|(page, name, value, detail)| {
-            opens(col().key(*name).grow(1.0).flex_basis(0.0).min_w(0.0).py(12.0), *page, name, value)
-                .child(caption("title", (*name).into()))
-                .child(text(value.clone()).key("value").font(skin.display(22.0, 500.0)).color(skin.text).a11y_hidden())
-                .child(caption("detail", detail.clone()))
-        });
-        card(skin, row().key(format!("readings{i}")).w_full().items_stretch().children(cells))
-    });
-    col().key("overview").w_full().child(cpu.pb(18.0)).children(rows).child(processes(ui, skin, s, 8))
-}
-
-pub fn overview(ui: &Ui, skin: &Skin, s: &Snapshot) -> El {
-    if skin.plastic.is_some() {
-        return calm(ui, skin, s);
-    }
-    let tiles: Vec<Page> = Page::METRICS.into_iter().filter(|p| p.present(s) && *p != Page::Battery).collect();
-    let gap = if skin.framed() { 14.0 } else { skin.gap() };
-    // The mocks' order: what is worth comparing stands side by side.
-    let order = [Page::Cpu, Page::Memory, Page::Gpu, Page::Sensors, Page::Network, Page::Disk];
-    let rows = order.chunks(2).enumerate().map(|(i, two)| {
-        halves(format!("tiles{i}"), gap, two.iter().filter(|p| tiles.contains(p)).map(|&page| tile(ui, skin, page, s)).collect())
-    });
-    col().key("overview").w_full().gap(if skin.classic_look() { 6.0 } else { skin.gap() }).children(rows).child(processes(ui, skin, s, 8))
-}
-
-/// A metric at a glance. Pressing it opens its page.
-fn tile(ui: &Ui, skin: &Skin, page: Page, s: &Snapshot) -> El {
-    let (value, about) = glance(page, s);
-    let name = page.name();
-    let chart = if page == Page::Memory {
-        let legend = ["App", "Wired", "Compressed"].iter().zip(skin.series).map(|(name, color)| {
-            row().key(*name).center_y().gap(5.0).child(swatch(skin, color)).child(text(*name).key("name").font(skin.small()).color(skin.dim))
-        });
-        col().key("made-of").w_full().gap(9.0).child(meter(skin, "parts", memory_parts(skin, s))).child(row().key("legend").gap(14.0).children(legend))
-    } else {
-        graph(ui, skin, page.name(), series(page), Fit::Tile)
-    };
-    let act = move |ui: &mut Ui, _: &mut Tx| ui.go(page);
-    let described = format!("{name}: {value}, {}", about.iter().filter(|w| !w.is_empty()).cloned().collect::<Vec<_>>().join(", "));
-    let frame = col().key(format!("{name}-tile")).role("button").label(described).focusable(true).on_press(act).w_full();
-    if skin.framed() {
-        let title = text(name).key("title").font(skin.strong()).color(skin.text);
-        let chart = if page == Page::Memory { chart.pt(7.0).h(52.0) } else { chart.h(52.0) };
-        let frame = frame.gap(8.0).child(figure(skin, 24.0, &value, about)).child(chart);
-        return super::platinum::group_box(skin, Some(title), frame);
-    }
-    let title = row()
-        .key("title")
-        .center_y()
-        .gap(4.0)
-        .child(icons::symbol(page.symbol(), 12.0, skin.dim))
-        .child(text(name).key("name").font(skin.font(12.0, 600.0)).color(skin.dim));
-    let words = col().key("words").w_full().px(14.0).pt(11.0).gap(2.0).child(title).child(figure(skin, 28.0, &value, about));
-    let chart = if page == Page::Memory { chart.px(14.0).pb(13.0) } else { chart.h(62.0) };
-    // The graph runs out to the card's own edges, so the card clips it.
-    card(skin, frame.h(142.0).justify_between().clip_rounded(skin.corner()).hover(skin.hover).child(words).child(chart))
-}
-
 /// A metric's own page.
 pub fn metric(ui: &Ui, skin: &Skin, page: Page, frame: &Frame, s: &Snapshot) -> El {
-    let mut body = vec![hero(ui, skin, page, s)];
+    let remote = ui.viewed.is_some();
+    let top = match skin.theme {
+        Theme::Instrument => instrument::metric_display(ui, skin, page, s),
+        Theme::Aqua => aqua_lcd::metric(ui, skin, page, s, aqua_pages::page_width(ui)),
+        Theme::Classic => platinum_pages::metric(ui, skin, page, s),
+    };
+    let mut body = vec![top];
     let mut fact = |title: &'static str, extra: Vec<El>, list: Vec<(&str, String)>| {
         let mut inside = extra;
         if !list.is_empty() {
@@ -270,18 +169,17 @@ pub fn metric(ui: &Ui, skin: &Skin, page: Page, frame: &Frame, s: &Snapshot) -> 
         }
         body.push(section(skin, "details", title, String::new(), inside));
     };
-    // What Aqua says beside its graph needs no saying twice.
-    let aqua = skin.aqua_look();
     match page {
-        Page::Gpu | Page::Memory if aqua => {}
-        Page::Cpu => fact("Cores", vec![cores(skin, s.cores(), if skin.framed() { 46.0 } else { 52.0 })], vec![]),
+        Page::Cpu if !s.cores().is_empty() || !remote => {
+            fact("Cores", vec![cores(skin, s.cores(), if skin.framed() { 46.0 } else { 52.0 })], vec![]);
+        }
         Page::Gpu => fact("Details", vec![], vec![
             ("Clock", if s.gpu_usage == 0.0 { "Off".into() } else { ghz(s.gpu_mhz) }),
             ("Temperature", degrees(s.gpu_temp)),
             ("Memory in use", memory(s.gpu_memory)),
             ("Power", watts(s.gpu_watts)),
         ]),
-        Page::Memory => {
+        Page::Memory if s.memory_total > 0 || !remote => {
             let parts = [("App", s.memory_app), ("Wired", s.memory_wired), ("Compressed", s.memory_compressed)];
             let legend = parts.iter().zip(skin.series).map(|(&(name, bytes), color)| {
                 el().key(name).grow(1.0).flex_basis(0.0).min_w(0.0).child(keyed(skin, "part", Some(color), name, memory(bytes)))
@@ -292,46 +190,38 @@ pub fn metric(ui: &Ui, skin: &Skin, page: Page, frame: &Frame, s: &Snapshot) -> 
             ]);
         }
         Page::Sensors => {
-            let mut list: Vec<(String, String)> = if aqua && s.temps().is_empty() {
-                vec![]
-            } else {
-                s.temperatures().into_iter().map(|(name, v)| (name.to_owned(), degrees(v))).collect()
-            };
+            let mut list: Vec<(String, String)> =
+                s.temperatures().into_iter().filter(|(_, v)| !remote || known(*v).is_some()).map(|(name, v)| (name.to_owned(), degrees(v))).collect();
             let names = ["Fan 1", "Fan 2", "Fan 3", "Fan 4", "Fan 5", "Fan 6", "Fan 7", "Fan 8"];
             let many = s.fans().len() > 1;
-            if !aqua || many {
-                for (&speed, name) in s.fans().iter().zip(names) {
+            for (&speed, name) in s.fans().iter().zip(names) {
+                if !remote || known(speed).is_some() {
                     list.push((if many { name } else { "Fan" }.to_owned(), if speed < 1.0 { "Off".into() } else { rpm(speed) }));
                 }
             }
             if !list.is_empty() {
-                let title = match (aqua, s.temps().is_empty(), many) {
-                    (true, true, _) => "Fans",
-                    (true, false, false) => "Temperatures",
-                    _ => "Temperatures and fans",
-                };
-                body.push(section(skin, "details", title, String::new(), vec![facts(skin, list)]));
+                body.push(section(skin, "details", "Temperatures and fans", String::new(), vec![facts(skin, list)]));
             }
-            let mut list = vec![("Whole Mac", watts(s.system_watts)), ("GPU", watts(s.gpu_watts))];
-            if known(s.cpu_watts).is_some() {
-                list.insert(1, ("CPU", watts(s.cpu_watts)));
+            let has_power = known(s.system_watts).is_some() || known(s.cpu_watts).is_some() || known(s.gpu_watts).is_some();
+            if has_power || !remote {
+                let mut list = vec![("Whole Mac", watts(s.system_watts)), ("GPU", watts(s.gpu_watts))];
+                if known(s.cpu_watts).is_some() {
+                    list.insert(1, ("CPU", watts(s.cpu_watts)));
+                }
+                let trend = graph(ui, skin, "power-graph", &[Series::Power], Fit::Page);
+                let foot = minutes_foot(skin, span_secs(ui));
+                let list = facts(skin, list.into_iter().map(|(name, value)| (name.to_owned(), value)).collect());
+                body.push(section(skin, "power", "Power", String::new(), vec![framed(skin, 60.0, trend, bounds(ui, &[Series::Power]), Series::Power, foot), list]));
             }
-            let trend = graph(ui, skin, "power-graph", &[Series::Power], Fit::Page);
-            let foot = minutes_foot(skin, span_secs(ui));
-            let list = facts(skin, list.into_iter().map(|(name, value)| (name.to_owned(), value)).collect());
-            body.push(section(skin, "power", "Power", String::new(), vec![framed(skin, 60.0, trend, bounds(ui, &[Series::Power]), Series::Power, foot), list]));
         }
         Page::Network => {
             if let Some(list) = interfaces(skin, s.interfaces()) {
                 body.push(list);
             }
         }
-        Page::Disk => {
+        Page::Disk if s.disk_total > 0 || !remote => {
             let used = 1.0 - s.disk_free as f32 / s.disk_total.max(1) as f32;
-            let mut list = vec![("Used", storage(s.disk_total.saturating_sub(s.disk_free))), ("Available", storage(s.disk_free))];
-            if aqua {
-                list.clear();
-            }
+            let list = vec![("Used", storage(s.disk_total.saturating_sub(s.disk_free))), ("Available", storage(s.disk_free))];
             fact("Space", vec![meter(skin, "space", vec![(used, skin.series[0])])], list);
         }
         Page::Battery => fact("Details", vec![], vec![
@@ -342,24 +232,31 @@ pub fn metric(ui: &Ui, skin: &Skin, page: Page, frame: &Frame, s: &Snapshot) -> 
         _ => {}
     }
     if !series(page).is_empty() {
-        body.push(day(ui, skin, page, frame));
+        if remote {
+            body.push(if skin.framed() { aqua_pages::server_history(ui, skin) } else { instrument::server_history_note(ui, skin, false) });
+        } else {
+            body.push(day(ui, skin, page, frame));
+        }
     }
     if page == Page::Network
+        && !remote
         && let Some(list) = apps(ui, skin, frame)
     {
         body.push(list);
     }
-    // Aqua's overview has the whole list.
-    if matches!(page, Page::Cpu | Page::Memory) && !skin.aqua_look() {
-        body.push(processes(ui, skin, s, 12));
+    if matches!(page, Page::Cpu | Page::Memory) {
+        let tasks = if ui.by_memory { s.top_memory() } else { s.top_cpu() };
+        if !tasks.is_empty() || !remote {
+            body.push(processes(ui, skin, s, 12));
+        }
     }
     if page == Page::Network
-        && let Some(list) = traffic_processes(skin, "network-processes", ["Down", "Up"], s.top_network(), |t| [per_second(t.net_down), per_second(t.net_up)])
+        && let Some(list) = traffic_processes(skin, "network-processes", ["Down", "Up"], s.top_network(), remote, |t| [per_second(t.net_down), per_second(t.net_up)])
     {
         body.push(list);
     }
     if page == Page::Disk
-        && let Some(list) = traffic_processes(skin, "disk-processes", ["Read", "Write"], s.top_disk(), |t| [per_second(t.disk_read), per_second(t.disk_write)])
+        && let Some(list) = traffic_processes(skin, "disk-processes", ["Read", "Write"], s.top_disk(), remote, |t| [per_second(t.disk_read), per_second(t.disk_write)])
     {
         body.push(list);
     }
@@ -370,38 +267,8 @@ fn span_secs(ui: &Ui) -> u32 { (HISTORY - 1) as u32 * ui.config.interval_secs }
 
 /// The bottom and top of a live graph's scale.
 fn bounds(ui: &Ui, series: &[Series]) -> (f32, f32) {
-    let shown = ui.frame.iter().flat_map(|f| series.iter().flat_map(|&s| f.line(s, HISTORY)));
+    let shown = ui.source().into_iter().flat_map(|f| series.iter().flat_map(|&s| f.line(s, HISTORY)));
     scale(series, shown)
-}
-
-/// The reading large, and its last minutes.
-fn hero(ui: &Ui, skin: &Skin, page: Page, s: &Snapshot) -> El {
-    let (value, [a, mut b]) = glance(page, s);
-    if page == Page::Cpu {
-        b = format!("{b} · Load {}", s.load.map(|v| format!("{v:.1}")).join(" "));
-    }
-    let said = figure(skin, if skin.framed() { 24.0 } else { 34.0 }, &value, [a, b]);
-    let plotted = series(page);
-    let picture = if plotted.is_empty() {
-        meter(skin, "charge", vec![(known(s.battery_percent).unwrap_or(0.0) / 100.0, skin.series[2])])
-    } else {
-        framed(skin, 116.0, graph(ui, skin, "live-graph", plotted, Fit::Page), bounds(ui, plotted), plotted[0], minutes_foot(skin, span_secs(ui)))
-    };
-    if skin.aqua_look() {
-        return section(skin, "now", "Activity", String::new(), vec![aqua_pages::hero(skin, page, s, picture)]);
-    }
-    // Two lines need telling apart.
-    let names: &[&str] = match page {
-        Page::Network => &["Down", "Up"],
-        Page::Disk => &["Read", "Written"],
-        _ => &[],
-    };
-    let legend = names.iter().zip(skin.plotted()).map(|(name, color)| {
-        row().key(*name).center_y().gap(5.0).child(swatch(skin, color)).child(text(*name).key("words").font(skin.small()).color(skin.dim))
-    });
-    let head = row().key("head-line").w_full().items_end().gap(14.0).child(el().key("said").grow(1.0).flex_basis(0.0).min_w(0.0).child(said)).children(legend);
-    let body = vec![head, picture];
-    if skin.framed() { section(skin, "now", page.name(), String::new(), body) } else { section(skin, "now", "", String::new(), body) }
 }
 
 /// The saved history of a page's metric. Its heading tells the peak, or the minute under the pointer.
@@ -535,8 +402,7 @@ fn apps(ui: &Ui, skin: &Skin, frame: &Frame) -> Option<El> {
     }
     const SERVERS: f32 = 84.0;
     const BYTES: f32 = 84.0;
-    let calm = skin.plastic.is_some();
-    let pad = if calm { 0.0 } else { 6.0 };
+    let pad = 6.0;
     let head = row()
         .key("head")
         .w_full()
@@ -583,7 +449,7 @@ fn apps(ui: &Ui, skin: &Skin, frame: &Frame) -> Option<El> {
                 .px(pad)
                 .center_y()
                 .gap(12.0)
-                .radius(if calm { 0.0 } else { 5.0 })
+                .radius(5.0)
                 .hover(skin.hover)
                 .on_press(move |ui: &mut Ui, _: &mut Tx| ui.toggle_app(name.clone()))
                 .child(
@@ -602,7 +468,7 @@ fn apps(ui: &Ui, skin: &Skin, frame: &Frame) -> Option<El> {
                 .child(row().key("up").w(BYTES).justify_end().child(text(up).key("words").font(skin.body()).color(skin.text).a11y_hidden()));
             items.push(app_row);
             if open {
-                items.push(native_servers(skin, app, pad, BYTES, calm));
+                items.push(native_servers(skin, app, pad, BYTES));
             }
         }
         if list.len() > MAX_APPS {
@@ -611,10 +477,10 @@ fn apps(ui: &Ui, skin: &Skin, frame: &Frame) -> Option<El> {
         vec![col().key("list").role("table").label("Apps").w_full().children(items)]
     };
     let block = col().key("apps").role("group").label("Apps").w_full().gap(8.0);
-    Some(card(skin, block.px(if calm { 0.0 } else { 10.0 }).pt(12.0).pb(14.0)).child(head).children(body))
+    Some(card(skin, block.px(10.0).pt(12.0).pb(14.0)).child(head).children(body))
 }
 
-fn native_servers(skin: &Skin, app: &AppSummary, pad: f32, bytes_w: f32, calm: bool) -> El {
+fn native_servers(skin: &Skin, app: &AppSummary, pad: f32, bytes_w: f32) -> El {
     let mut rows = Vec::new();
     for (j, server) in app.servers.iter().take(MAX_SERVERS).enumerate() {
         let addr = server.address();
@@ -645,19 +511,16 @@ fn native_servers(skin: &Skin, app: &AppSummary, pad: f32, bytes_w: f32, calm: b
     if app.servers.len() > MAX_SERVERS {
         rows.push(note(skin, "more-servers", format!("and {} more", app.servers.len() - MAX_SERVERS)).pt(2.0));
     }
-    let block = col()
+    col()
         .key(format!("{}-servers", app_key(&app.name)))
         .w_full()
         .pl(pad + 16.0)
         .pr(pad)
         .py(4.0)
         .mb(4.0)
-        .children(rows);
-    if calm {
-        block.border_sides([0.0, 0.0, 0.5, 0.0], skin.hairline)
-    } else {
-        block.radius(6.0).fill(skin.track.alpha(skin.track.a * 0.45))
-    }
+        .children(rows)
+        .radius(6.0)
+        .fill(skin.track.alpha(skin.track.a * 0.45))
 }
 
 /// Classic (Mac OS 8 Platinum) Apps section: period buttons above a sunken list with disclosure triangles.
@@ -672,13 +535,7 @@ fn classic_apps(ui: &Ui, skin: &Skin, list: &[AppSummary], picker: Option<El>) -
     if list.is_empty() {
         body.push(note(skin, "empty", "No connections recorded in this period."));
     } else {
-        let head = |name: &'static str, right: bool| {
-            let cell = row().key(name).h_full().px(PAD).center_y().child(text(name).key("words").font(skin.small()).color(skin.text));
-            let cell = if right { cell.justify_end() } else { cell };
-            cell.fill(hex(0xdddddd)).shape_with(|[w, h], _| {
-                super::platinum::bevel(Shape::new(), [0.0, 0.0, w - 1.0, h], Color::WHITE, hex(0xaaaaaa)).rect([w - 1.0, 0.0, 1.0, h], Color::BLACK)
-            })
-        };
+        let head = |name, right| list_head(skin, name, right, false);
         let header = row()
             .key("head")
             .w_full()
@@ -853,7 +710,7 @@ fn interfaces(skin: &Skin, list: &[Interface]) -> Option<El> {
 }
 
 /// The busiest processes for a two-rate metric such as disk or network.
-fn traffic_processes(skin: &Skin, key: &'static str, cols: [&'static str; 2], tasks: &[Task], read: fn(&Task) -> [String; 2]) -> Option<El> {
+fn traffic_processes(skin: &Skin, key: &'static str, cols: [&'static str; 2], tasks: &[Task], remote: bool, read: fn(&Task) -> [String; 2]) -> Option<El> {
     if tasks.is_empty() {
         return None;
     }
@@ -863,17 +720,13 @@ fn traffic_processes(skin: &Skin, key: &'static str, cols: [&'static str; 2], ta
     }
     const WIDE: f32 = 104.0;
     let old = skin.classic_look();
-    let calm = skin.plastic.is_some();
-    let pad = if calm { 0.0 } else if old { 7.0 } else { 14.0 };
+    let pad = if old { 7.0 } else { 14.0 };
     let head = |name: &'static str, right: bool| {
-        let cell = row().key(name).h_full().px(pad).center_y().child(text(name).key("words").font(skin.small()).color(if old { skin.text } else { skin.dim }));
-        let cell = if right { cell.justify_end() } else { cell };
-        if !old {
-            return cell;
+        if old {
+            return list_head(skin, name, right, false);
         }
-        cell.fill(hex(0xdddddd)).shape_with(|[w, h], _| {
-            super::platinum::bevel(rune::Shape::new(), [0.0, 0.0, w - 1.0, h], Color::WHITE, hex(0xaaaaaa)).rect([w - 1.0, 0.0, 1.0, h], Color::BLACK)
-        })
+        let cell = row().key(name).h_full().px(pad).center_y().child(text(name).key("words").font(skin.small()).color(skin.dim));
+        if right { cell.justify_end() } else { cell }
     };
     let header = row()
         .key("head")
@@ -895,8 +748,8 @@ fn traffic_processes(skin: &Skin, key: &'static str, cols: [&'static str; 2], ta
             .w_full()
             .h(if old { 18.0 } else { 26.0 })
             .center_y()
-            .fill(if !old && !calm && i % 2 == 1 { skin.track.alpha(skin.track.a * 0.35) } else { Color::TRANSPARENT })
-            .child(process_name(skin, task).pl(pad))
+            .fill(if !old && i % 2 == 1 { skin.track.alpha(skin.track.a * 0.35) } else { Color::TRANSPARENT })
+            .child(process_name(skin, task, remote).pl(pad))
             .child(number("a", a))
             .child(number("b", b))
     });
@@ -905,9 +758,6 @@ fn traffic_processes(skin: &Skin, key: &'static str, cols: [&'static str; 2], ta
 }
 
 fn wrap_table(skin: &Skin, table: El) -> El {
-    if skin.plastic.is_some() {
-        return card(skin, table);
-    }
     if skin.classic_look() {
         el().key("table-well").w_full().mt(6.0).child(sunken(table))
     } else {
@@ -918,25 +768,26 @@ fn wrap_table(skin: &Skin, table: El) -> El {
 /// The busiest processes. A press on a column's name sorts by it.
 pub fn processes(ui: &Ui, skin: &Skin, s: &Snapshot, most: usize) -> El {
     let by_memory = ui.by_memory;
+    let remote = ui.viewed.is_some();
     let tasks = if by_memory { s.top_memory() } else { s.top_cpu() };
     let tasks = &tasks[..tasks.len().min(most)];
+    if skin.aqua_look() {
+        return aqua_pages::tasks(skin, "processes", ["CPU", "Memory"], tasks, |task| [by_cpu(task), memory(task.memory)]);
+    }
     let old = skin.classic_look();
-    let calm = skin.plastic.is_some();
-    let (cpu, memory_wide, pad) = (90.0, 100.0, if calm { 0.0 } else if old { 7.0 } else { 14.0 });
+    let (cpu, memory_wide, pad) = (90.0, 100.0, if old { 7.0 } else { 14.0 });
     let head = |key: &'static str, sorts: Option<bool>| {
         let on = sorts == Some(by_memory);
-        let words = text(key).key("words").font(if on && !old { skin.font(11.0, 600.0) } else { skin.small() }).color(if old || on { skin.text } else { skin.dim });
-        let cell = row().key(key).h_full().px(pad).center_y().child(words);
-        let cell = match sorts {
+        let cell = if old {
+            at_once(list_head(skin, key, sorts.is_some(), on).press_fill(hex(0x878787)))
+        } else {
+            let words = text(key).key("words").font(if on { skin.font(11.0, 600.0) } else { skin.small() }).color(if on { skin.text } else { skin.dim });
+            row().key(key).h_full().px(pad).center_y().child(words)
+        };
+        match sorts {
             Some(to) => cell.justify_end().role("button").label(format!("Sort by {key}")).focusable(true).on_press(move |ui: &mut Ui, _: &mut Tx| ui.by_memory = to),
             None => cell,
-        };
-        if !old {
-            return cell;
         }
-        super::platinum::at_once(cell.fill(if on { hex(0xbbbbbb) } else { hex(0xdddddd) }).press_fill(hex(0x878787))).shape_with(|[w, h], _| {
-            super::platinum::bevel(rune::Shape::new(), [0.0, 0.0, w - 1.0, h], Color::WHITE, hex(0xaaaaaa)).rect([w - 1.0, 0.0, 1.0, h], Color::BLACK)
-        })
     };
     let header = row()
         .key("head")
@@ -958,8 +809,8 @@ pub fn processes(ui: &Ui, skin: &Skin, s: &Snapshot, most: usize) -> El {
             .w_full()
             .h(if old { 18.0 } else { 26.0 })
             .center_y()
-            .fill(if !old && !calm && i % 2 == 1 { skin.track.alpha(skin.track.a * 0.35) } else { Color::TRANSPARENT })
-            .child(process_name(skin, task).pl(pad))
+            .fill(if !old && i % 2 == 1 { skin.track.alpha(skin.track.a * 0.35) } else { Color::TRANSPARENT })
+            .child(process_name(skin, task, remote).pl(pad))
             .child(number("cpu", by_cpu(task), cpu, !by_memory))
             .child(number("memory", memory(task.memory), memory_wide, by_memory))
     });
@@ -968,7 +819,7 @@ pub fn processes(ui: &Ui, skin: &Skin, s: &Snapshot, most: usize) -> El {
 }
 
 /// A process by its icon and name. Mac OS 8's lists had no room for a modern icon.
-pub fn process_name(skin: &Skin, task: &Task) -> El {
+fn process_name(skin: &Skin, task: &Task, remote: bool) -> El {
     row()
         .key("name")
         .grow(1.0)
@@ -976,7 +827,7 @@ pub fn process_name(skin: &Skin, task: &Task) -> El {
         .min_w(0.0)
         .center_y()
         .gap(7.0)
-        .children((!skin.classic_look()).then(|| icons::process(task, false)))
+        .children((!skin.classic_look()).then(|| instrument::process_icon(task, remote, 16.0)))
         .child(text(task.name()).key("words").grow(1.0).flex_basis(0.0).min_w(0.0).truncate().font(skin.body()).color(skin.text))
 }
 

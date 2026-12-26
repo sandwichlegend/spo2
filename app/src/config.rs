@@ -53,21 +53,20 @@ pub enum Look {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Theme {
-    // Two themes that are gone. A file that names one keeps the rest of its settings.
-    #[serde(alias = "glass", alias = "mono")]
-    Native,
-    Bondi,
+    // Saved as "native" because older versions set the config file aside on an unknown theme, and
+    // the `blood` branch shares this file.
+    #[serde(rename = "native", alias = "instrument", alias = "bondi", alias = "glass", alias = "mono")]
+    Instrument,
     Aqua,
     Classic,
 }
 
 impl Theme {
-    pub const ALL: [Theme; 4] = [Theme::Native, Theme::Bondi, Theme::Aqua, Theme::Classic];
+    pub const ALL: [Theme; 3] = [Theme::Instrument, Theme::Aqua, Theme::Classic];
 
     pub fn name(self) -> &'static str {
         match self {
-            Theme::Native => "macOS",
-            Theme::Bondi => "Bondi",
+            Theme::Instrument => "Instrument",
             Theme::Aqua => "Aqua",
             Theme::Classic => "Classic",
         }
@@ -75,38 +74,6 @@ impl Theme {
 
     /// Whether it draws its own window frame, as the two old ones do.
     pub fn framed(self) -> bool { matches!(self, Theme::Aqua | Theme::Classic) }
-}
-
-/// The colours the Bondi theme's plastic comes in, named as Apple named the iMac's.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum Flavor {
-    #[default]
-    Bondi,
-    Blueberry,
-    Grape,
-    Strawberry,
-    Tangerine,
-    Lime,
-    Graphite,
-}
-
-impl Flavor {
-    pub const ALL: [Flavor; 7] = [
-        Flavor::Bondi, Flavor::Blueberry, Flavor::Grape, Flavor::Strawberry, Flavor::Tangerine, Flavor::Lime, Flavor::Graphite,
-    ];
-
-    pub fn name(self) -> &'static str {
-        match self {
-            Flavor::Bondi => "Bondi Blue",
-            Flavor::Blueberry => "Blueberry",
-            Flavor::Grape => "Grape",
-            Flavor::Strawberry => "Strawberry",
-            Flavor::Tangerine => "Tangerine",
-            Flavor::Lime => "Lime",
-            Flavor::Graphite => "Graphite",
-        }
-    }
 }
 
 impl MarkerIcon {
@@ -194,9 +161,6 @@ impl Item {
 pub struct Config {
     pub items: Vec<Item>,
     pub theme: Theme,
-    /// The Bondi theme's colour, and how much shows through it, as a percentage.
-    pub flavor: Flavor,
-    pub translucency: u8,
     pub interval_secs: u32,
     /// Whether history is written to disk. `None` until the user has been asked, and then it isn't.
     #[serde(default)]
@@ -303,9 +267,7 @@ impl Default for Config {
                 item(Metric::Temperature, Look::Stacked),
                 item(Metric::Network, Look::Stacked),
             ],
-            theme: Theme::Native,
-            flavor: Flavor::default(),
-            translucency: 45,
+            theme: Theme::Instrument,
             interval_secs: 2,
             save_history: None,
             history_hours: a_day(),
@@ -401,7 +363,6 @@ impl Config {
                 item.look = item.metric.looks()[0];
             }
         }
-        self.translucency = self.translucency.min(100);
         self.interval_secs = self.interval_secs.clamp(1, 60);
         self.history_hours = self.history_hours.clamp(1, LONGEST_HISTORY);
         self
@@ -415,11 +376,15 @@ mod tests {
 
     #[test]
     fn a_file_that_names_a_removed_theme_keeps_its_other_settings() {
-        for gone in ["glass", "mono"] {
-            let text = format!(r#"{{"theme":"{gone}","interval_secs":5,"items":[{{"metric":"disk","look":"graph"}}]}}"#);
+        for gone in ["glass", "mono", "bondi", "native", "instrument"] {
+            let text = format!(
+                r#"{{"theme":"{gone}","flavor":"grape","translucency":80,"interval_secs":5,"items":[{{"metric":"disk","look":"graph"}}]}}"#
+            );
             let config: Config = serde_json::from_str(&text).unwrap();
-            assert_eq!((config.theme, config.interval_secs, config.items[0].metric), (Theme::Native, 5, Metric::Disk));
+            assert_eq!((config.theme, config.interval_secs, config.items[0].metric), (Theme::Instrument, 5, Metric::Disk));
         }
+        let saved = serde_json::to_string(&Config::default()).unwrap();
+        assert!(saved.contains(r#""theme":"native""#));
     }
 
     #[test]

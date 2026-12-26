@@ -13,7 +13,7 @@ use objc2::rc::{Retained, autoreleasepool};
 use objc2::runtime::{AnyClass, Bool, NSObject, NSObjectProtocol, ProtocolObject};
 use objc2::{AnyThread, ClassType, MainThreadMarker, define_class, msg_send};
 use objc2_app_kit::{
-    NSAppearance, NSAppearanceCustomization, NSAppearanceNameAqua, NSAppearanceNameDarkAqua, NSApplication,
+    NSAppearanceCustomization, NSAppearanceNameAqua, NSAppearanceNameDarkAqua, NSApplication,
     NSApplicationDidChangeScreenParametersNotification, NSEvent, NSEventMask, NSFont, NSFontWeightMedium,
     NSFontWeightRegular, NSFontWeightSemibold, NSGraphicsContext, NSImage, NSImageSymbolConfiguration, NSPanel, NSScreen, NSWindow,
     NSWindowDidBecomeMainNotification, NSWindowDidChangeOcclusionStateNotification, NSWindowStyleMask, NSWorkspace,
@@ -123,6 +123,23 @@ pub fn short_time(at: SystemTime) -> String {
     })
 }
 
+/// Time of day only: "5:52 PM" or "5:52:00 PM" (respects 12/24-hour preference).
+pub fn clock_time(at: SystemTime, seconds: bool) -> String {
+    autoreleasepool(|_| {
+        let date = date(at.duration_since(UNIX_EPOCH).map_or(0.0, |d| d.as_secs_f64()));
+        let formatter = NSDateFormatter::new();
+        formatter.setTimeStyle(if seconds { NSDateFormatterStyle::MediumStyle } else { NSDateFormatterStyle::ShortStyle });
+        plain(&formatter.stringFromDate(&date))
+    })
+}
+
+/// Compact time for a graph axis without AM/PM: "5:48" or "5:48:02".
+pub fn axis_time(at: SystemTime, seconds: bool) -> String {
+    let full = clock_time(at, seconds);
+    // Korean writes "오후 5:48", with the half of the day first.
+    full.split_whitespace().find(|word| word.contains(char::is_numeric)).unwrap_or(&full).to_owned()
+}
+
 /// The name of an hour, "4 PM" or "16", or of a weekday, for the foot of a graph.
 pub fn tick_name(unix_secs: u64, day: bool) -> String {
     autoreleasepool(|_| {
@@ -150,19 +167,6 @@ pub fn has_battery() -> bool {
             about.is_some_and(|about| about.cast_unchecked::<CFString, CFType>().get(&kind).is_some_and(|v| *v == **battery))
         })
     }
-}
-
-/// The chip's name, such as "Apple M6".
-pub fn chip() -> String {
-    static CHIP: OnceLock<String> = OnceLock::new();
-    CHIP.get_or_init(|| {
-        let mut out = [0u8; 64];
-        let mut size = out.len();
-        // SAFETY: the call writes at most `size` bytes and sets it to how many it wrote.
-        let failed = unsafe { libc::sysctlbyname(c"machdep.cpu.brand_string".as_ptr(), out.as_mut_ptr().cast(), &mut size, ptr::null_mut(), 0) } != 0;
-        if failed { String::new() } else { String::from_utf8_lossy(&out[..size]).trim_end_matches('\0').to_owned() }
-    })
-    .clone()
 }
 
 /// What `draw` paints with AppKit, as premultiplied RGBA. `draw` measures up from the bottom left.
@@ -255,6 +259,7 @@ fn is_main_window(window: &NSWindow) -> bool {
 }
 
 static SQUARE: AtomicBool = AtomicBool::new(false);
+static ROLLED_UP: AtomicBool = AtomicBool::new(false);
 
 fn shape(window: &NSWindow) {
     let now = window.styleMask();
@@ -264,6 +269,7 @@ fn shape(window: &NSWindow) {
     // Only a titled window has round corners.
     let mut mask = now;
     mask.set(NSWindowStyleMask::Titled, !SQUARE.load(Ordering::Relaxed));
+    mask.set(NSWindowStyleMask::Resizable, !ROLLED_UP.load(Ordering::Relaxed));
     if mask != now {
         window.setStyleMask(mask);
     }
@@ -290,14 +296,11 @@ pub fn square_window(square: bool) {
     windows().iter().for_each(|window| shape(window));
 }
 
-/// Whether macOS draws the popover's glass dark whatever the system's appearance. Call it on the
-/// main thread.
-pub fn dark_popover(dark: bool) {
-    // SAFETY: the name is a constant of AppKit's.
-    let appearance = if dark { NSAppearance::appearanceNamed(unsafe { NSAppearanceNameDarkAqua }) } else { None };
-    for window in windows().iter().filter(|w| w.isKindOfClass(NSPanel::class())) {
-        window.setAppearance(appearance.as_deref());
-    }
+/// Whether the app's window is only its title bar. macOS then stops resizing it, as the corners it
+/// would be pulled by lie over the title bar's boxes. Call it on the main thread.
+pub fn roll_up_window(up: bool) {
+    ROLLED_UP.store(up, Ordering::Relaxed);
+    windows().iter().for_each(|window| shape(window));
 }
 
 /// Calls `clicked` on the main thread for every mouse press outside the popover, for the life of
