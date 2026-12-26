@@ -29,6 +29,7 @@ priv struct CoreJson {
 priv struct TaskJson {
     pid: i32
     cpu: f32
+    gpu: f32
     memory: u64
     disk_read: f32
     disk_write: f32
@@ -83,6 +84,7 @@ priv struct SampleJson {
     task_memory: u64
     top_cpu: Vec<TaskJson>
     top_memory: Vec<TaskJson>
+    top_gpu: Vec<TaskJson>
     top_disk: Vec<TaskJson>
     top_network: Vec<TaskJson>
 }
@@ -128,7 +130,7 @@ priv fn tasks_json(tasks: [Task]) -> Vec<TaskJson> {
     let out: Vec<TaskJson> = []
     for t in tasks[0..std.num.min(tasks.len(), TOP_TASKS)] {
         out.push(TaskJson {
-            pid: t.pid, cpu: t.cpu, memory: t.memory,
+            pid: t.pid, cpu: t.cpu, gpu: t.gpu, memory: t.memory,
             disk_read: t.disk_read, disk_write: t.disk_write,
             net_down: t.net_down, net_up: t.net_up,
             name: t.display_name(),
@@ -169,6 +171,7 @@ pub fn encode_sample_msg(s: Snapshot) -> str {
             uptime_secs: s.uptime_secs, task_total: s.task_total, task_memory: s.task_memory,
             top_cpu: tasks_json(s.top_cpu.view_of()),
             top_memory: tasks_json(s.top_memory.view_of()),
+            top_gpu: tasks_json(s.top_gpu.view_of()),
             top_disk: tasks_json(s.top_disk.view_of()),
             top_network: tasks_json(s.top_network.view_of()),
         },
@@ -229,7 +232,7 @@ test "derived json matches wire and disk contract" {
     assert snap_line.contains("\"cpu_temp\":null") && snap_line.contains("{\"kind\":\"P\",\"usage\":25.5,\"mhz\":null}")
     assert snap_line.contains("\"temps\":[{\"name\":\"P cores\",\"celsius\":44.5}]")
     assert snap_line.contains("\"interfaces\":[{\"name\":\"en0\",\"addresses\":[\"192.168.1.5\"],\"down\":null,\"up\":80")
-    assert snap_line.contains("\"top_disk\":[{\"pid\":7,\"cpu\":1.5,\"memory\":1024,\"disk_read\":4096")
+    assert snap_line.contains("\"top_disk\":[{\"pid\":7,\"cpu\":1.5,\"gpu\":null,\"memory\":1024,\"disk_read\":4096")
     assert snap_line.contains("\"disk_write\":0") && snap_line.contains("\"net_down\":null,\"net_up\":null,\"name\":\"tar\"}]")
     assert decode_client_cmd("{\"type\":\"watch\",\"on\":true,\"extra\":1}") == .Some(.Watch { on: true })
     assert decode_client_cmd("{\"type\":\"connections\",\"since\":1800000000}") == .Some(.Connections { since: 1_800_000_000 })
