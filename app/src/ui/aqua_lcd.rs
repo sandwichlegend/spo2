@@ -60,7 +60,7 @@ struct Place {
 /// The samples that share a column on a graph `wide` points across, and how far apart its columns are.
 fn columns(wide: f32) -> (usize, f32) {
     // On half points, which are whole dots of a Retina screen, and never finer than can be made out.
-    (1..).map(|each| (each, (2.0 * wide * each as f32 / HISTORY as f32).floor() / 2.0)).find(|&(_, pitch)| pitch >= 3.0).unwrap_or((1, 3.0))
+    (1..=HISTORY).map(|each| (each, (2.0 * wide * each as f32 / HISTORY as f32).floor() / 2.0)).find(|&(_, pitch)| pitch >= 3.0).unwrap_or((1, 3.0))
 }
 
 /// How wide a graph comes out that has `room`: a whole number of its columns, or all of it where they are

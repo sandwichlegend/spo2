@@ -249,7 +249,12 @@ impl Ui {
     }
 
     pub fn receive_fleet(&mut self, fleet: Arc<FleetSnapshot>) {
+        // Its first readings tell what a server has.
+        let arrives = self.viewed.is_some() && self.source().is_none();
         self.fleet = fleet;
+        if arrives {
+            self.leave_missing_page();
+        }
         self.prune_held();
         self.refresh_previews();
     }
@@ -274,13 +279,18 @@ impl Ui {
             self.day_back = None;
             self.open_apps.clear();
             self.commands.send(Command::View { surface: self.surface, server: self.viewed.clone() }).ok();
-            let missing = self.source().is_some_and(|f| match self.page {
-                Page::Gpu => known(f.now().gpu_usage).is_none(),
-                page => !page.present(f.now()),
-            });
-            if missing {
-                self.go(Page::Overview);
-            }
+            self.leave_missing_page();
+        }
+    }
+
+    /// Goes to the overview if the computer on show has no such page.
+    fn leave_missing_page(&mut self) {
+        let missing = self.source().is_some_and(|f| match self.page {
+            Page::Gpu => known(f.now().gpu_usage).is_none(),
+            page => !page.present(f.now()),
+        });
+        if missing {
+            self.go(Page::Overview);
         }
     }
 

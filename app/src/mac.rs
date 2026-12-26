@@ -136,7 +136,8 @@ pub fn clock_time(at: SystemTime, seconds: bool) -> String {
 /// Compact time for a graph axis without AM/PM: "5:48" or "5:48:02".
 pub fn axis_time(at: SystemTime, seconds: bool) -> String {
     let full = clock_time(at, seconds);
-    full.split_whitespace().next().unwrap_or(&full).to_owned()
+    // Korean writes "오후 5:48", with the half of the day first.
+    full.split_whitespace().find(|word| word.contains(char::is_numeric)).unwrap_or(&full).to_owned()
 }
 
 /// The name of an hour, "4 PM" or "16", or of a weekday, for the foot of a graph.

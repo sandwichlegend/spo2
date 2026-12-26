@@ -254,7 +254,9 @@ fn run_with(
             false
         }
     };
-    let sync_viewed = |fleet: &mut Fleet, config: &Config, surfaces: &dyn Surfaces, win: &Option<String>, pop: &Option<String>| {
+    // A server stays on show for a tick after its surface closes, as the window that the popover opens shows up later.
+    let mut lately = HashSet::new();
+    let mut sync_viewed = |fleet: &mut Fleet, config: &Config, surfaces: &dyn Surfaces, win: &Option<String>, pop: &Option<String>, tick: bool| {
         let mut active = HashSet::new();
         if surfaces.window_visible() && let Some(name) = win {
             active.insert(name.clone());
@@ -262,7 +264,9 @@ fn run_with(
         if surfaces.popover_visible() && let Some(name) = pop {
             active.insert(name.clone());
         }
-        fleet.set_viewed(config, active);
+        let viewed: HashSet<String> = lately.union(&active).cloned().collect();
+        lately = if tick { active } else { viewed.clone() };
+        fleet.set_viewed(config, viewed);
     };
 
     loop {
@@ -276,7 +280,7 @@ fn run_with(
         (last_loop, last_wall) = (now, wall);
         if now >= next_tick {
             next_tick = now + TICK;
-            sync_viewed(&mut fleet, &config, &surfaces, &viewed_window, &viewed_popover);
+            sync_viewed(&mut fleet, &config, &surfaces, &viewed_window, &viewed_popover, true);
             fleet.tick(now);
             let mtime = file_mtime(&path);
             if mtime.is_some() && mtime != config_mtime {
@@ -398,7 +402,7 @@ fn run_with(
                 if let Some(frame) = &frame {
                     surfaces.show(frame);
                 }
-                sync_viewed(&mut fleet, &config, &surfaces, &viewed_window, &viewed_popover);
+                sync_viewed(&mut fleet, &config, &surfaces, &viewed_window, &viewed_popover, false);
                 surfaces.show_fleet(&servers);
                 sent_watch = sent_watch || link.watch(true);
             }
@@ -407,7 +411,7 @@ fn run_with(
                     Surface::Window => viewed_window = server,
                     Surface::Popover => viewed_popover = server,
                 }
-                sync_viewed(&mut fleet, &config, &surfaces, &viewed_window, &viewed_popover);
+                sync_viewed(&mut fleet, &config, &surfaces, &viewed_window, &viewed_popover, false);
             }
             Event::Command(Command::Measure(on)) => {
                 link.measure(on);
