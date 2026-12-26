@@ -76,6 +76,7 @@ Open **Servers** to add, test, and remove Macs and Linux servers over SSH. SpO2 
 - SpO2 runs the system `ssh` with keys and agents only, never passwords. On first contact, it displays the server's host key fingerprint and asks whether to trust it.
 - If `spo2` is missing or out of date on a server, SpO2 offers to copy the binary over SSH into `~/.local/bin/spo2` and, on Linux, optionally turn on 24-hour history recording. Nothing is installed without your confirmation.
 - A server with menu bar items keeps one shared SSH connection and reconnects after sleep, a network change, or a server reboot without showing stale numbers. If login is refused or times out, reconnection pauses and tries once again on the next wake or screen unlock, or when you click **Reconnect**.
+- Added servers show their saved history charts, incidents, network connections, and busiest processes when viewed, fetching only the gap after a disconnect. Processes are ranked only while you are viewing that server.
 - Client machines never write another server's readings or history to disk.
 
 ### Find out what slowed down your Mac
