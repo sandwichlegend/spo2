@@ -109,8 +109,6 @@ struct Server {
     last_reading: Option<SystemTime>,
     retry_at: Option<Instant>,
     retries: u32,
-    /// The screen was unlocked during this login, so it gets another try if it fails.
-    unlocked: bool,
     past: VecDeque<Arc<Snapshot>>,
     power_step: Option<String>,
     note: Option<String>,
@@ -125,26 +123,14 @@ struct Starter {
     last_epoch: u64,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Recovery {
-    Auto,
-    LoginPaused,
-    Blocked,
-}
-
 impl Server {
-    fn recovery(&self) -> Recovery {
+    /// Whether only the user can get it out of its state, or an install that is still running. A login
+    /// that failed isn't, as its key may have been locked, but no timer tries it again.
+    fn is_blocked(&self) -> bool {
         match &self.state {
-            ServerState::Installing => Recovery::Blocked,
-            ServerState::Down(trouble) => match trouble {
-                Trouble::Unreachable(_) => Recovery::Auto,
-                Trouble::AuthFailed(_) | Trouble::LoginTimedOut => Recovery::LoginPaused,
-                Trouble::Untrusted(_)
-                | Trouble::HostKeyChanged(_)
-                | Trouble::MissingSpo2(_)
-                | Trouble::VersionMismatch { .. } => Recovery::Blocked,
-            },
-            ServerState::Idle | ServerState::Connecting | ServerState::Online => Recovery::Auto,
+            ServerState::Installing => true,
+            ServerState::Down(trouble) => !matches!(trouble, Trouble::Unreachable(_) | Trouble::AuthFailed(_)),
+            _ => false,
         }
     }
 
@@ -155,16 +141,7 @@ impl Server {
             unsafe { libc::kill(pid as i32, libc::SIGTERM) };
         }
         (self.epoch, self.waiting, self.retry_at) = (0, None, None);
-        self.unlocked = false;
         self.past.clear();
-    }
-
-    /// Stops after a login that failed, unless the user may only just have unlocked its key.
-    fn pause_login(&mut self, trouble: Trouble) {
-        let again = mem::take(&mut self.unlocked) && self.watched;
-        self.disconnect();
-        self.state = ServerState::Down(trouble);
-        self.retry_at = again.then(Instant::now);
     }
 
     /// Runs `ssh` in place of the connection there was, and `work` on what it says.
@@ -320,7 +297,7 @@ impl Fleet {
             self.changed |= !self.servers.contains_key(name);
             let server = self.servers.entry(name.clone()).or_default();
             let was_watched = mem::replace(&mut server.watched, watched.contains(&**name));
-            if server.recovery() != Recovery::Auto {
+            if server.is_blocked() {
                 continue;
             }
             if was_watched && !server.watched {
@@ -396,40 +373,21 @@ impl Fleet {
 
     pub fn on_wake(&mut self) {
         self.asleep = false;
-        self.forget_unwatched_logins();
-        self.reconnect(|server| server.recovery() != Recovery::Blocked);
+        self.reconnect(|_| true);
     }
 
+    /// A login that began before the screen was unlocked may wait for a key that was locked, so it starts over.
     pub fn on_unlock(&mut self) {
         if !self.asleep {
-            self.forget_unwatched_logins();
-            for server in self.servers.values_mut().filter(|s| s.state == ServerState::Connecting) {
-                server.unlocked = true;
-            }
-            self.reconnect(|server| server.recovery() == Recovery::LoginPaused);
-        }
-    }
-
-    /// Lets a server that nothing shows now connect once something does.
-    fn forget_unwatched_logins(&mut self) {
-        for server in self.servers.values_mut().filter(|s| !s.watched && s.recovery() == Recovery::LoginPaused) {
-            server.state = ServerState::Idle;
-            self.changed = true;
-        }
-    }
-
-    pub fn on_clock_jump(&mut self) {
-        if !self.asleep {
-            self.on_sleep();
-            self.on_wake();
+            self.reconnect(|server| server.state != ServerState::Online);
         }
     }
 
     fn on_network_change(&mut self, up: bool) {
         if up {
-            return self.reconnect(|server| server.recovery() == Recovery::Auto && server.ssh.is_none());
+            return self.reconnect(|server| server.ssh.is_none());
         }
-        for server in self.servers.values_mut().filter(|s| s.watched && s.recovery() == Recovery::Auto) {
+        for server in self.servers.values_mut().filter(|s| s.watched && !s.is_blocked()) {
             server.disconnect();
             server.state = offline("Network offline");
             self.changed = true;
@@ -438,7 +396,7 @@ impl Fleet {
 
     fn reconnect(&mut self, which: fn(&Server) -> bool) {
         for (name, server) in &mut self.servers {
-            if server.watched && which(server) {
+            if server.watched && !server.is_blocked() && which(server) {
                 server.retries = 0;
                 server.connect(name, &mut self.starter);
                 self.changed = true;
@@ -456,12 +414,12 @@ impl Fleet {
         for (name, server) in &mut self.servers {
             let installing = server.state == ServerState::Installing;
             if passed(server.waiting, if installing { INSTALL_LIMIT } else { LOGIN_LIMIT }) {
-                if installing {
-                    server.disconnect();
-                    server.state = offline("Installing spo2 timed out");
+                server.disconnect();
+                server.state = if installing {
+                    offline("Installing spo2 timed out")
                 } else {
-                    server.pause_login(Trouble::LoginTimedOut);
-                }
+                    ServerState::Down(Trouble::AuthFailed("SSH login timed out".to_owned()))
+                };
             } else if server.state == ServerState::Online && passed(server.read_at, stale) {
                 server.disconnect();
                 // A test reads once and leaves no connection to renew it.
@@ -506,7 +464,6 @@ impl Fleet {
             }
             News::Line(StreamLine::Sample(sample)) => server.read(sample),
             News::Untrusted => server.state = offline("Checking server fingerprint…"),
-            News::Ended(trouble @ Trouble::AuthFailed(_)) => server.pause_login(trouble),
             News::Ended(trouble) => {
                 // Fetching a key again finds no more than it did.
                 if lost && matches!(trouble, Trouble::Unreachable(_)) {
@@ -678,26 +635,28 @@ mod tests {
     }
 
     #[test]
-    fn a_refused_login_retries_once_on_wake_and_unlock_not_on_timer() {
+    fn a_failed_login_is_tried_again_on_wake_and_unlock_but_not_on_a_timer() {
+        for again in [Fleet::on_wake, Fleet::on_unlock] {
+            let (mut fleet, _) = one_server(true);
+            let refused = Trouble::AuthFailed("Permission denied (publickey).".into());
+            answer(&mut fleet, News::Ended(refused.clone()));
+            fleet.tick(Instant::now() + LOGIN_LIMIT + Duration::from_secs(LONGEST_BACKOFF));
+            assert_eq!(state(&fleet), &ServerState::Down(refused));
+            again(&mut fleet);
+            assert_eq!(state(&fleet), &ServerState::Connecting);
+        }
+    }
+
+    #[test]
+    fn unlocking_restarts_a_login_under_way_but_not_a_live_stream() {
         let (mut fleet, _) = one_server(true);
-        let refused = Trouble::AuthFailed("Permission denied (publickey).".into());
-        answer(&mut fleet, News::Ended(refused.clone()));
-        fleet.on_network_change(false);
-        fleet.on_network_change(true);
-        fleet.tick(Instant::now() + LOGIN_LIMIT + Duration::from_secs(LONGEST_BACKOFF));
-        assert_eq!(state(&fleet), &ServerState::Down(refused.clone()));
-
-        fleet.on_wake();
-        assert_eq!(state(&fleet), &ServerState::Connecting);
-        answer(&mut fleet, News::Ended(refused.clone()));
-        fleet.tick(Instant::now() + LOGIN_LIMIT + Duration::from_secs(LONGEST_BACKOFF));
-        assert_eq!(state(&fleet), &ServerState::Down(refused.clone()));
-
+        let waiting = fleet.servers[BOX].epoch;
         fleet.on_unlock();
-        assert_eq!(state(&fleet), &ServerState::Connecting);
-        answer(&mut fleet, News::Ended(refused.clone()));
-        fleet.tick(Instant::now() + LOGIN_LIMIT + Duration::from_secs(LONGEST_BACKOFF));
-        assert_eq!(state(&fleet), &ServerState::Down(refused));
+        let live = fleet.servers[BOX].epoch;
+        assert_ne!(live, waiting);
+        answer(&mut fleet, News::Line(StreamLine::Sample(Box::default())));
+        fleet.on_unlock();
+        assert_eq!(fleet.servers[BOX].epoch, live);
     }
 
     #[test]
@@ -733,7 +692,7 @@ mod tests {
     }
 
     #[test]
-    fn a_timed_out_login_retries_once_on_wake_and_unlock_not_on_timer() {
+    fn a_login_nobody_answers_stops() {
         for watched in [true, false] {
             let (mut fleet, _) = one_server(watched);
             if !watched {
@@ -742,147 +701,12 @@ mod tests {
             let epoch = fleet.servers[BOX].epoch;
             fleet.tick(Instant::now() + LOGIN_LIMIT);
             hear(&mut fleet, epoch, closed());
-            fleet.on_network_change(true);
             fleet.tick(Instant::now() + LOGIN_LIMIT + Duration::from_secs(LONGEST_BACKOFF));
-            assert_eq!(state(&fleet), &ServerState::Down(Trouble::LoginTimedOut), "watched: {watched}");
-
-            fleet.on_wake();
-            if watched {
-                assert_eq!(state(&fleet), &ServerState::Connecting);
-                let wake_epoch = fleet.servers[BOX].epoch;
-                fleet.tick(Instant::now() + LOGIN_LIMIT);
-                hear(&mut fleet, wake_epoch, closed());
-                fleet.tick(Instant::now() + LOGIN_LIMIT + Duration::from_secs(LONGEST_BACKOFF));
-                assert_eq!(state(&fleet), &ServerState::Down(Trouble::LoginTimedOut));
-
-                fleet.on_unlock();
-                assert_eq!(state(&fleet), &ServerState::Connecting);
-                let unlock_epoch = fleet.servers[BOX].epoch;
-                fleet.tick(Instant::now() + LOGIN_LIMIT);
-                hear(&mut fleet, unlock_epoch, closed());
-                fleet.tick(Instant::now() + LOGIN_LIMIT + Duration::from_secs(LONGEST_BACKOFF));
-                assert_eq!(state(&fleet), &ServerState::Down(Trouble::LoginTimedOut));
-            } else {
-                assert_eq!(state(&fleet), &ServerState::Idle);
-            }
+            assert!(matches!(state(&fleet), ServerState::Down(Trouble::AuthFailed(_))), "watched: {watched}");
 
             fleet.connect(BOX);
             assert_eq!(state(&fleet), &ServerState::Connecting);
         }
-    }
-
-    #[test]
-    fn a_login_that_the_screen_was_unlocked_during_gets_one_more_try() {
-        for refused in [true, false] {
-            let (mut fleet, _) = one_server(true);
-            fleet.on_sleep();
-            fleet.on_wake();
-            fleet.on_unlock();
-            let fail = |fleet: &mut Fleet| {
-                if refused {
-                    answer(fleet, News::Ended(Trouble::AuthFailed("agent refused operation".into())));
-                } else {
-                    fleet.tick(Instant::now() + LOGIN_LIMIT);
-                }
-                assert!(matches!(state(fleet), ServerState::Down(_)));
-                fleet.tick(Instant::now() + Duration::from_secs(1));
-            };
-            fail(&mut fleet);
-            assert_eq!(state(&fleet), &ServerState::Connecting, "refused: {refused}");
-            fail(&mut fleet);
-            assert!(matches!(state(&fleet), ServerState::Down(_)), "refused: {refused}");
-        }
-    }
-
-    #[test]
-    fn a_paused_server_connects_when_shown_again_after_wake() {
-        let (mut fleet, config) = one_server(false);
-        let show = |on: bool| if on { HashSet::from([BOX.to_owned()]) } else { HashSet::new() };
-        fleet.set_viewed(&config, show(true));
-        fleet.tick(Instant::now() + LOGIN_LIMIT);
-        fleet.set_viewed(&config, show(false));
-        assert_eq!(state(&fleet), &ServerState::Down(Trouble::LoginTimedOut));
-        fleet.on_sleep();
-        fleet.on_wake();
-        assert_eq!(state(&fleet), &ServerState::Idle);
-        fleet.set_viewed(&config, show(true));
-        assert_eq!(state(&fleet), &ServerState::Connecting);
-    }
-
-    #[test]
-    fn host_key_and_setup_trouble_stay_blocked_on_wake_and_unlock() {
-        let host_key = ssh::HostKey {
-            fingerprint: "SHA256:test".into(),
-            lines: vec![],
-            known_hosts: PathBuf::from("/tmp/known_hosts"),
-        };
-        let system = System { os: "Linux".into(), arch: "x86_64".into() };
-        let blocked = [
-            Trouble::Untrusted(host_key),
-            Trouble::HostKeyChanged("host key changed".into()),
-            Trouble::MissingSpo2(system.clone()),
-            Trouble::VersionMismatch { system, update_remote: true, reason: "old spo2".into() },
-        ];
-        for trouble in blocked {
-            let (mut fleet, _) = one_server(true);
-            answer(&mut fleet, News::Ended(trouble.clone()));
-            fleet.on_sleep();
-            fleet.on_wake();
-            fleet.on_unlock();
-            fleet.on_network_change(true);
-            fleet.tick(Instant::now() + LOGIN_LIMIT);
-            assert_eq!(state(&fleet), &ServerState::Down(trouble));
-        }
-    }
-
-    #[test]
-    fn unlock_leaves_live_and_connecting_streams_alone() {
-        let (mut fleet, _) = one_server(true);
-        let connecting_epoch = fleet.servers[BOX].epoch;
-        fleet.on_unlock();
-        assert_eq!(state(&fleet), &ServerState::Connecting);
-        assert_eq!(fleet.servers[BOX].epoch, connecting_epoch);
-
-        answer(&mut fleet, News::Line(StreamLine::Sample(Box::default())));
-        assert!(is_live(&fleet));
-        let live_epoch = fleet.servers[BOX].epoch;
-        fleet.on_unlock();
-        assert!(is_live(&fleet));
-        assert_eq!(fleet.servers[BOX].epoch, live_epoch);
-
-        let (mut fleet, _) = one_server(true);
-        fleet.tick(Instant::now() + LOGIN_LIMIT);
-        assert_eq!(state(&fleet), &ServerState::Down(Trouble::LoginTimedOut));
-        fleet.on_sleep();
-        fleet.on_unlock();
-        assert_eq!(state(&fleet), &ServerState::Down(Trouble::LoginTimedOut));
-    }
-
-    #[test]
-    fn clock_jump_reconnects_only_without_a_sleep_notification() {
-        let (mut fleet, _) = one_server(true);
-        answer(&mut fleet, News::Line(StreamLine::Sample(Box::default())));
-        fleet.on_sleep();
-        assert_eq!(state(&fleet), &offline("Asleep"));
-        fleet.on_clock_jump();
-        assert_eq!(state(&fleet), &offline("Asleep"));
-        assert_eq!(fleet.servers[BOX].epoch, 0);
-        fleet.on_wake();
-        assert_eq!(state(&fleet), &ServerState::Connecting);
-
-        let (mut fleet, _) = one_server(true);
-        answer(&mut fleet, News::Line(StreamLine::Sample(Box::default())));
-        let live_epoch = fleet.servers[BOX].epoch;
-        fleet.on_clock_jump();
-        assert_eq!(state(&fleet), &ServerState::Connecting);
-        assert!(!is_live(&fleet));
-        assert!(fleet.servers[BOX].epoch > live_epoch);
-
-        let (mut fleet, _) = one_server(true);
-        fleet.tick(Instant::now() + LOGIN_LIMIT);
-        assert_eq!(state(&fleet), &ServerState::Down(Trouble::LoginTimedOut));
-        fleet.on_clock_jump();
-        assert_eq!(state(&fleet), &ServerState::Connecting);
     }
 
     #[test]

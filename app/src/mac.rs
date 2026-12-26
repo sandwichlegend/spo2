@@ -362,18 +362,16 @@ pub fn check_menu_bar(changed: fn()) {
     });
 }
 
-/// Calls these on sleep, wake, screen unlock, and menu bar appearance changes.
+/// Calls these when the Mac goes to sleep, wakes and is unlocked, and when the menu bar turns dark or light.
 pub fn watch_system(on_sleep: fn(), on_wake: fn(), on_unlock: fn(), on_menu_bar: fn()) {
-    fn observe(center: &NSNotificationCenter, name: &NSNotificationName, then: impl Fn() + Send + Sync + 'static) {
+    fn observe(center: &NSNotificationCenter, name: &NSNotificationName, then: impl Fn() + 'static) {
         let then = RcBlock::new(move |_: NonNull<NSNotification>| then());
-        // SAFETY: the center retains the block, and `then` is safe from any notification thread.
+        // SAFETY: the center keeps the block, and AppKit posts all of these on the main thread.
         unsafe { center.addObserverForName_object_queue_usingBlock(Some(name), None, None, &then) };
     }
     check_menu_bar(on_menu_bar);
-    let workspace = NSWorkspace::sharedWorkspace().notificationCenter();
-    let app = NSNotificationCenter::defaultCenter();
-    let distributed = NSDistributedNotificationCenter::defaultCenter();
-    observe(&distributed, &NSString::from_str("com.apple.screenIsUnlocked"), on_unlock);
+    observe(&NSDistributedNotificationCenter::defaultCenter(), &NSString::from_str("com.apple.screenIsUnlocked"), on_unlock);
+    let (workspace, app) = (NSWorkspace::sharedWorkspace().notificationCenter(), NSNotificationCenter::defaultCenter());
     // SAFETY: AppKit's constants never change.
     unsafe {
         observe(&workspace, NSWorkspaceWillSleepNotification, on_sleep);

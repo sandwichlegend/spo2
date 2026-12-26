@@ -73,7 +73,6 @@ pub fn trouble_reason(trouble: &Trouble) -> String {
         Trouble::Untrusted(_) => "First contact: verify host key fingerprint".to_owned(),
         Trouble::MissingSpo2(system) => format!("spo2 is not installed on this server ({system})"),
         Trouble::AuthFailed(reason) => format!("{reason} (paused)"),
-        Trouble::LoginTimedOut => "SSH login timed out (paused)".to_owned(),
         Trouble::HostKeyChanged(reason) | Trouble::Unreachable(reason) | Trouble::VersionMismatch { reason, .. } => {
             reason.clone()
         }
@@ -125,9 +124,7 @@ fn card(ui: &Ui, skin: &Skin, server: &ServerEntry) -> El {
         .child(row().key("status-row").center_y().gap(6.0).child(mark(Mark::Dot, dot)).child(status));
     let again = matches!(
         live.state,
-        ServerState::Down(
-            Trouble::AuthFailed(_) | Trouble::LoginTimedOut | Trouble::Unreachable(_) | Trouble::HostKeyChanged(_)
-        )
+        ServerState::Down(Trouble::AuthFailed(_) | Trouble::Unreachable(_) | Trouble::HostKeyChanged(_))
     );
     let gone = name.clone();
     let actions = row()

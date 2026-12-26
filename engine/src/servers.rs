@@ -80,7 +80,6 @@ pub fn not_installed(name: &str) -> Failure {
 pub fn no_connection(name: &str, stderr: &str) -> Failure {
     Failure::nothing(match ssh::classify_ssh_error(stderr) {
         Some(Trouble::HostKeyChanged(why) | Trouble::AuthFailed(why) | Trouble::Unreachable(why)) => format!("{name}: {why}"),
-        Some(Trouble::LoginTimedOut) => format!("{name}: SSH login timed out"),
         _ => format!("{name} isn't trusted yet (host key unknown). Run in a terminal: spo2 servers add {name}"),
     })
 }
@@ -282,9 +281,6 @@ fn add(rest: &[String]) -> Result<u8, Failure> {
             }
             Err(Trouble::HostKeyChanged(why) | Trouble::AuthFailed(why) | Trouble::Unreachable(why)) => {
                 return Err(Failure::nothing(format!("{name}: {why}")));
-            }
-            Err(Trouble::LoginTimedOut) => {
-                return Err(Failure::nothing(format!("{name}: SSH login timed out")));
             }
             Err(Trouble::MissingSpo2(system)) => {
                 if !may_install {

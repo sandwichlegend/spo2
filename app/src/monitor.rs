@@ -275,7 +275,8 @@ fn run_with(
         let (now, wall) = (Instant::now(), SystemTime::now());
         // The clock ran on without this thread, so the Mac slept.
         if wall.duration_since(last_wall).unwrap_or_default() > now - last_loop + Duration::from_secs(15) {
-            fleet.on_clock_jump();
+            fleet.on_sleep();
+            fleet.on_wake();
         }
         (last_loop, last_wall) = (now, wall);
         if now >= next_tick {
@@ -435,10 +436,7 @@ fn run_with(
             Event::Command(Command::InstallServer { name, enable_history }) => fleet.install(&name, enable_history),
             Event::Command(Command::RefreshSuggestions) => fleet.refresh_suggestions(&config),
             Event::Command(Command::SystemSleep) => fleet.on_sleep(),
-            Event::Command(Command::SystemWake) => {
-                (last_loop, last_wall) = (Instant::now(), SystemTime::now());
-                fleet.on_wake();
-            }
+            Event::Command(Command::SystemWake) => fleet.on_wake(),
             Event::Command(Command::SystemUnlock) => fleet.on_unlock(),
             Event::Command(Command::MenuBarAppearance) => (strip, redraw) = (None, true),
             Event::Fleet(event) => fleet.handle(event),

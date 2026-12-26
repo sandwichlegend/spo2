@@ -40,8 +40,6 @@ pub enum Trouble {
     Untrusted(HostKey),
     HostKeyChanged(String),
     AuthFailed(String),
-    #[allow(dead_code)]
-    LoginTimedOut,
     Unreachable(String),
     MissingSpo2(System),
     VersionMismatch { system: System, update_remote: bool, reason: String },
