@@ -95,6 +95,21 @@ impl OpenMinute {
     }
 }
 
+/// What happened when a sample was added to [`History`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Added {
+    /// Still inside the open minute.
+    Open,
+    /// Finished a minute newer than all previous ones.
+    Appended,
+    /// Finished a minute at or before an existing one (clock went back).
+    Replaced,
+}
+
+impl Added {
+    pub fn closed(self) -> bool { self != Self::Open }
+}
+
 pub struct History {
     /// Oldest first.
     pub minutes: Vec<Minute>,
@@ -111,19 +126,21 @@ impl History {
         self.minutes.retain(|m| m.at + self.secs > minute_of(now));
     }
 
-    /// Takes in a sample covering the last `secs` seconds. True when that finished a minute.
-    pub fn add(&mut self, s: &Snapshot, secs: f32, now: u64, apps: impl FnOnce(u64) -> Vec<AppTraffic>) -> bool {
+    /// Takes in a sample covering the last `secs` seconds.
+    pub fn add(&mut self, s: &Snapshot, secs: f32, now: u64, apps: impl FnOnce(u64) -> Vec<AppTraffic>) -> Added {
         let at = minute_of(now);
+        let clock_back = self.open.as_ref().is_some_and(|o| at < o.at);
         let done = self.open.take_if(|o| o.at != at).map(|o| {
             let ended_at = o.at;
             o.close(apps(ended_at))
         });
         self.open.get_or_insert_with(|| OpenMinute::new(at)).add(s, secs);
-        let Some(minute) = done else { return false };
+        let Some(minute) = done else { return Added::Open };
+        let replaced = clock_back || self.minutes.last().is_some_and(|m| m.at >= minute.at);
         // If the clock was set back, what it says now replaces what it said before.
         self.minutes.retain(|m| m.at < minute.at && m.at + self.secs > minute.at);
         self.minutes.push(minute);
-        true
+        if replaced { Added::Replaced } else { Added::Appended }
     }
 }
 
@@ -267,7 +284,7 @@ mod tests {
         for i in 0..90 {
             let s = sample(if i % 2 == 0 { 20.0 } else { 40.0 });
             rec.add(&s, 2.0, START + i * 2);
-            if history.add(&s, 2.0, START + i * 2, |_| Vec::new()) {
+            if history.add(&s, 2.0, START + i * 2, |_| Vec::new()).closed() {
                 store.add_minute(&history).unwrap();
             }
         }
@@ -294,9 +311,11 @@ mod tests {
     #[test]
     fn a_clock_set_back_replaces_what_it_said_before() {
         let mut h = History::new(24);
+        let mut results = Vec::new();
         for (cpu, at) in [(10.0, 0), (10.0, 60), (10.0, 120), (50.0, 60), (50.0, 120)] {
-            h.add(&sample(cpu), 2.0, START + at, |_| Vec::new());
+            results.push(h.add(&sample(cpu), 2.0, START + at, |_| Vec::new()));
         }
+        assert_eq!(results, [Added::Open, Added::Appended, Added::Appended, Added::Replaced, Added::Replaced]);
         let seen: Vec<_> = h.minutes.iter().map(|m| (m.at - START, m.cpu)).collect();
         assert_eq!(seen, [(0, Some(10.0)), (60, Some(50.0))]);
     }

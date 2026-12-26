@@ -671,7 +671,8 @@ fn serving() {
         assert_eq!(s.end(), Some(0));
         assert!(!home.data("server.sock").exists());
 
-        messages[0].as_object_mut().unwrap().retain(|k, _| k != "exe" && k != "built");
+        assert!(messages[0]["history_id"].as_str().is_some_and(|s| !s.is_empty()));
+        messages[0].as_object_mut().unwrap().retain(|k, _| !matches!(k.as_str(), "exe" | "built" | "history_id"));
         (messages, shapes, kept)
     }).collect();
     // A clock tick between the two may drop one more minute.

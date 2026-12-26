@@ -21,7 +21,7 @@ pub enum ClientMessage {
 #[derive(Serialize)]
 #[serde(tag = "type", rename_all = "lowercase")]
 pub enum ServerMessage<'a> {
-    Hello { protocol: u32, exe: &'a str, built: u64 },
+    Hello { protocol: u32, exe: &'a str, built: u64, history_id: &'a str },
     Minutes { minutes: &'a [Minute] },
     Minute { minute: &'a Minute },
     Connections { since: u64, connections: &'a [ConnectionRow] },

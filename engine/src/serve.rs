@@ -2,18 +2,18 @@
 //!
 //! One thread does it all: it waits in `poll` for a client, a signal or the next sample.
 
-use std::fmt::Display;
-use std::fs::{self, OpenOptions, Permissions, TryLockError};
+use std::fmt::{Display, Write as _};
+use std::fs::{self, File, OpenOptions, Permissions, TryLockError};
 use std::io::{self, ErrorKind, Read, Write};
 use std::os::fd::{AsRawFd, IntoRawFd};
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicI32, Ordering};
-use std::time::{Duration, Instant};
+use std::sync::atomic::{AtomicI32, AtomicU64, Ordering};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crate::connections::{Connections, Tracker, hour_of};
-use crate::history::{History, Store};
+use crate::history::{Added, History, Store};
 use crate::machine::{self, Follower, Sampler};
 use crate::message::{ClientMessage, ServerMessage};
 use crate::recorder::{Events, Recorder};
@@ -38,18 +38,64 @@ fn report(what: &str, result: Result<(), impl Display>) {
     }
 }
 
+/// Random in-memory id for the server's current history timeline.
+fn new_history_id() -> String {
+    let mut bytes = [0u8; 16];
+    let filled = File::open("/dev/urandom").and_then(|mut f| f.read_exact(&mut bytes)).is_ok();
+    if !filled {
+        static NEXT: AtomicU64 = AtomicU64::new(1);
+        let now = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_nanos() as u64);
+        let seq = NEXT.fetch_add(1, Ordering::Relaxed).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+        bytes[..8].copy_from_slice(&(now ^ u64::from(std::process::id())).to_le_bytes());
+        bytes[8..].copy_from_slice(&seq.to_le_bytes());
+    }
+    let mut id = String::with_capacity(32);
+    for b in bytes {
+        let _ = write!(&mut id, "{b:02x}");
+    }
+    id
+}
+
 struct Client {
     stream: UnixStream,
     unread: Vec<u8>,
     unsent: Vec<u8>,
     watching: bool,
     gone: bool,
+    /// Latest requested `connections` cutoff waiting to be answered.
+    pending_connections: Option<u64>,
+    /// `Server::samples` value when the last `connections` answer was queued.
+    connections_sent_at: Option<u64>,
+    /// Bytes at the front of `unsent` that belong to an earlier `connections` answer.
+    connections_unsent: usize,
 }
 
 impl Client {
+    fn new(stream: UnixStream) -> Self {
+        Self {
+            stream,
+            unread: Vec::new(),
+            unsent: Vec::new(),
+            watching: false,
+            gone: false,
+            pending_connections: None,
+            connections_sent_at: None,
+            connections_unsent: 0,
+        }
+    }
+
     /// Sends a line, or keeps what the client isn't ready for.
     fn send(&mut self, line: &str) {
         self.unsent.extend_from_slice(line.as_bytes());
+        self.flush();
+        self.gone |= self.unsent.len() >= MOST_WAITING;
+    }
+
+    /// Sends a `connections` answer and tracks how many bytes remain unsent.
+    fn send_connections(&mut self, line: &str, sample: u64) {
+        self.unsent.extend_from_slice(line.as_bytes());
+        self.connections_unsent = self.unsent.len();
+        self.connections_sent_at = Some(sample);
         self.flush();
         self.gone |= self.unsent.len() >= MOST_WAITING;
     }
@@ -65,9 +111,10 @@ impl Client {
             }
         }
         self.unsent.drain(..sent);
+        self.connections_unsent = self.connections_unsent.saturating_sub(sent);
     }
 
-    /// The whole lines that have come in.
+    /// The whole lines that have come in. Returns nothing once the client is gone.
     fn receive(&mut self) -> Vec<ClientMessage> {
         let mut buffer = [0; 4096];
         while !self.gone {
@@ -82,6 +129,10 @@ impl Client {
                 Err(_) => self.gone = true,
             }
         }
+        if self.gone {
+            self.unread.clear();
+            return Vec::new();
+        }
         let whole = self.unread.iter().rposition(|&b| b == b'\n').map_or(0, |at| at + 1);
         let lines: Vec<u8> = self.unread.drain(..whole).collect();
         lines.split(|&b| b == b'\n').filter_map(|line| serde_json::from_slice(line).ok()).collect()
@@ -92,6 +143,8 @@ struct Server {
     home: PathBuf,
     config: PathBuf,
     exe: PathBuf,
+    built: u64,
+    history_id: String,
     hello: String,
     settings: Settings,
     store: Store,
@@ -131,12 +184,23 @@ impl Server {
         }
     }
 
+    fn rotate_history_id(&mut self) {
+        self.history_id = new_history_id();
+        self.hello = ServerMessage::Hello {
+            protocol: 1,
+            exe: &self.exe.to_string_lossy(),
+            built: self.built,
+            history_id: &self.history_id,
+        }
+        .line();
+    }
+
     fn accept(&mut self, listener: &UnixListener) {
         while let Ok((stream, _)) = listener.accept() {
             if stream.set_nonblocking(true).is_err() {
                 continue;
             }
-            let mut c = Client { stream, unread: Vec::new(), unsent: Vec::new(), watching: false, gone: false };
+            let mut c = Client::new(stream);
             c.send(&self.hello);
             c.send(&ServerMessage::Minutes { minutes: &self.history.minutes }.line());
             c.send(&ServerMessage::record(&self.recorder.record()).line());
@@ -154,6 +218,27 @@ impl Server {
         }
     }
 
+    fn answer_connections(&mut self) {
+        let mut synced = false;
+        let samples = self.samples;
+        for i in 0..self.clients.len() {
+            let c = &self.clients[i];
+            if c.gone || c.connections_unsent > 0 || c.connections_sent_at == Some(samples) {
+                continue;
+            }
+            let Some(since) = c.pending_connections else { continue };
+            if !synced {
+                self.sync_connections();
+                self.connections.keep(self.settings.history_hours, wall_secs());
+                synced = true;
+            }
+            self.clients[i].pending_connections = None;
+            let rows = self.connections.since(since);
+            let line = ServerMessage::Connections { since, connections: &rows }.line();
+            self.clients[i].send_connections(&line, samples);
+        }
+    }
+
     fn handle(&mut self, client: usize, message: ClientMessage) {
         match message {
             ClientMessage::Watch { on } => self.clients[client].watching = on,
@@ -163,10 +248,7 @@ impl Server {
             }
             ClientMessage::Reload => self.reload(),
             ClientMessage::Connections { since } => {
-                self.sync_connections();
-                self.connections.keep(self.settings.history_hours, wall_secs());
-                let rows = self.connections.since(since);
-                self.clients[client].send(&ServerMessage::Connections { since, connections: &rows }.line());
+                self.clients[client].pending_connections = Some(since);
             }
             // Only a client knows that its user asked for that: `config.json` also says off when it was
             // damaged, or when a second copy of the app saved older settings.
@@ -201,6 +283,9 @@ impl Server {
             report("save runs and incidents", self.store.save_events(&self.recorder.events));
         }
         machine::start_at_login(&self.home, &self.exe, new.save_history);
+        if new.history_hours != old.history_hours || self.history.minutes.len() != count {
+            self.rotate_history_id();
+        }
         if self.history.minutes.len() != count {
             self.broadcast(&ServerMessage::Minutes { minutes: &self.history.minutes }.line());
         }
@@ -224,7 +309,11 @@ impl Server {
         self.sampled = Instant::now();
         let now = wall_secs();
         let mut ended = self.recorder.add(&s, secs, now);
-        let minute_done = self.history.add(&s, secs, now, |at| self.tracker.take_minute_apps(at));
+        let added = self.history.add(&s, secs, now, |at| self.tracker.take_minute_apps(at));
+        let minute_done = added.closed();
+        if added == Added::Replaced {
+            self.rotate_history_id();
+        }
         let hour = hour_of(now);
         if hour != self.last_hour {
             self.last_hour = hour;
@@ -312,6 +401,9 @@ impl Server {
                     }
                     if fd.revents & !libc::POLLOUT != 0 {
                         for message in self.clients[i].receive() {
+                            if self.clients[i].gone {
+                                break;
+                            }
                             self.handle(i, message);
                         }
                     }
@@ -321,9 +413,11 @@ impl Server {
                 }
             }
             self.sync_connections();
+            self.answer_connections();
             self.clients.retain(|c| !c.gone);
             if !self.done() && Instant::now() >= self.due {
                 self.tick();
+                self.answer_connections();
                 self.clients.retain(|c| !c.gone);
             }
         }
@@ -419,8 +513,12 @@ pub fn serve() -> u8 {
     let mut sampler = Sampler::new();
     sampler.sample_with_net(true, follower.is_some().then(|| tracker.by_pid()));
     let started = Instant::now();
+    let history_id = new_history_id();
+    let hello = ServerMessage::Hello { protocol: 1, exe: &exe.to_string_lossy(), built, history_id: &history_id }.line();
     let mut server = Server {
-        hello: ServerMessage::Hello { protocol: 1, exe: &exe.to_string_lossy(), built }.line(),
+        hello,
+        history_id,
+        built,
         home,
         config,
         exe,
@@ -453,4 +551,186 @@ pub fn serve() -> u8 {
     }
     report("remove the socket", remove_if_exists(&socket));
     0
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::Value;
+
+    use super::*;
+    use crate::connections::Protocol;
+    use crate::history::Minute;
+
+    fn test_server(home: &Path, settings: Settings) -> Server {
+        let folder = machine::data_dir(home);
+        let started = Instant::now();
+        let history_id = new_history_id();
+        let exe = PathBuf::from("/fake/spo2");
+        let hello = ServerMessage::Hello { protocol: 1, exe: "/fake/spo2", built: 1, history_id: &history_id }.line();
+        Server {
+            home: home.to_owned(),
+            config: config_path(home),
+            exe,
+            built: 1,
+            history_id,
+            hello,
+            settings,
+            store: Store::new(&folder),
+            history: History::new(settings.history_hours),
+            connections: Connections::new(settings.history_hours),
+            tracker: Tracker::default(),
+            follower: None,
+            recorder: Recorder::new(Events::default()),
+            sampler: Sampler::new(),
+            started,
+            sampled: started,
+            due: started + PRIMING_DELAY,
+            connections_appended: started,
+            connections_rewritten: started,
+            last_hour: hour_of(wall_secs()),
+            samples: 0,
+            latest: None,
+            record: String::new(),
+            measure: None,
+            had_client: false,
+            clients: Vec::new(),
+            quitting: false,
+        }
+    }
+
+    #[test]
+    fn history_id_is_unique_and_rotates_on_history_change() {
+        let a = new_history_id();
+        let b = new_history_id();
+        assert_eq!(a.len(), 32);
+        assert_ne!(a, b);
+
+        let home = std::env::temp_dir().join(format!("spo2-serve-id-{}", std::process::id()));
+        fs::create_dir_all(machine::data_dir(&home)).unwrap();
+        let settings = Settings { interval_secs: 2, save_history: true, history_hours: 24 };
+        let mut server = test_server(&home, settings);
+        let first = server.history_id.clone();
+        let now = wall_secs() / 60 * 60;
+        server.history.minutes.push(Minute { at: now - 3 * 3600, ..Minute::default() });
+        server.history.minutes.push(Minute { at: now - 60, ..Minute::default() });
+        fs::write(&server.config, r#"{"save_history":true,"history_hours":1}"#).unwrap();
+        server.reload();
+        assert_ne!(server.history_id, first);
+        assert!(server.hello.contains(&format!("\"history_id\":\"{}\"", server.history_id)));
+        fs::remove_dir_all(home).ok();
+    }
+
+    #[test]
+    fn connections_flood_answers_latest_once_per_sample_and_respects_queue_limit() {
+        let home = std::env::temp_dir().join(format!("spo2-serve-flood-{}", std::process::id()));
+        fs::create_dir_all(machine::data_dir(&home)).unwrap();
+        let settings = Settings { interval_secs: 1, save_history: false, history_hours: 24 };
+        let mut server = test_server(&home, settings);
+        let now = wall_secs();
+        let hour = hour_of(now);
+        // Seed enough rows so each answer is large (~150 KB); 512 answers would exceed MOST_WAITING (64 MB).
+        for i in 0..1000u32 {
+            server.connections.record(
+                &format!("App{i}"),
+                &format!("192.0.2.{}", i % 250),
+                443 + (i % 100) as u16,
+                Protocol::Tcp,
+                1,
+                1000,
+                500,
+                now,
+            );
+        }
+
+        let (server_end, mut peer) = UnixStream::pair().unwrap();
+        server_end.set_nonblocking(true).unwrap();
+        peer.set_nonblocking(true).unwrap();
+        server.clients.push(Client::new(server_end));
+
+        let drain_line = |server: &mut Server, peer: &mut UnixStream| -> String {
+            let mut buf = Vec::new();
+            let mut chunk = [0u8; 8192];
+            let deadline = Instant::now() + Duration::from_secs(2);
+            loop {
+                server.clients[0].flush();
+                match peer.read(&mut chunk) {
+                    Ok(0) => panic!("peer EOF before newline"),
+                    Ok(n) => {
+                        buf.extend_from_slice(&chunk[..n]);
+                        if buf.ends_with(b"\n") {
+                            return String::from_utf8(buf).unwrap();
+                        }
+                    }
+                    Err(e) if e.kind() == ErrorKind::WouldBlock => {
+                        assert!(Instant::now() < deadline, "timed out waiting for reply");
+                        std::thread::sleep(Duration::from_millis(2));
+                    }
+                    Err(e) => panic!("read failed: {e}"),
+                }
+            }
+        };
+
+        // Flood 512 connections requests in one write.
+        let mut flood = String::new();
+        for i in 0..512u64 {
+            let _ = writeln!(&mut flood, r#"{{"type":"connections","since":{}}}"#, hour.saturating_sub(i * 3600));
+        }
+        let latest_since = hour.saturating_sub(511 * 3600);
+        let began = Instant::now();
+        let mut written = 0;
+        while written < flood.len() {
+            match peer.write(&flood.as_bytes()[written..]) {
+                Ok(n) => written += n,
+                Err(e) if e.kind() == ErrorKind::WouldBlock => {
+                    for msg in server.clients[0].receive() {
+                        if server.clients[0].gone {
+                            break;
+                        }
+                        server.handle(0, msg);
+                    }
+                }
+                Err(e) => panic!("write failed: {e}"),
+            }
+        }
+        for msg in server.clients[0].receive() {
+            if server.clients[0].gone {
+                break;
+            }
+            server.handle(0, msg);
+        }
+        server.answer_connections();
+        let elapsed = began.elapsed();
+        assert!(elapsed < Duration::from_secs(1), "512 requests took {elapsed:?}");
+        assert!(!server.clients[0].gone);
+        assert!(server.clients[0].unsent.len() < MOST_WAITING);
+        // Because the peer hasn't read yet, an unsent answer blocks further answers even on a new sample.
+        assert!(server.clients[0].connections_unsent > 0);
+        server.samples += 1;
+        server.handle(0, ClientMessage::Connections { since: hour });
+        server.answer_connections();
+        assert_eq!(server.clients[0].pending_connections, Some(hour));
+
+        // Drain the first reply on the peer side and confirm it is the single latest answer.
+        let line = drain_line(&mut server, &mut peer);
+        let first: Value = serde_json::from_str(&line).unwrap();
+        assert_eq!(first["type"], "connections");
+        assert_eq!(first["since"], latest_since);
+        assert_eq!(first["connections"].as_array().unwrap().len(), 1000);
+
+        // Once flushed and on the next sample, the pending request is answered.
+        assert_eq!(server.clients[0].connections_unsent, 0);
+        server.answer_connections();
+        assert_eq!(server.clients[0].pending_connections, None);
+        let line = drain_line(&mut server, &mut peer);
+        let second: Value = serde_json::from_str(&line).unwrap();
+        assert_eq!(second["type"], "connections");
+        assert_eq!(second["since"], hour);
+
+        // Once gone (closed peer), queued messages are ignored and never handled.
+        drop(peer);
+        let msgs = server.clients[0].receive();
+        assert!(server.clients[0].gone);
+        assert!(msgs.is_empty());
+        fs::remove_dir_all(home).ok();
+    }
 }
