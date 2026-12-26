@@ -4,7 +4,9 @@ use serde::{Deserialize, Serialize};
 
 use crate::connections::ConnectionRow;
 use crate::history::Minute;
+use crate::pairing::Key;
 use crate::recorder::{Record, Run, WireIncident};
+use crate::remote::{Reach, RemoteRequest};
 use crate::snapshot::Snapshot;
 
 #[derive(Debug, PartialEq, Deserialize)]
@@ -16,17 +18,56 @@ pub enum ClientMessage {
     Connections { since: u64 },
     Forget,
     Quit,
+    /// Asks for a pairing code.
+    Pair {
+        /// The only client that may use it.
+        #[serde(rename = "for", default)]
+        only: Option<Key>,
+        #[serde(default)]
+        lan: bool,
+    },
+    Unpair { name: String },
+}
+
+/// What a client that isn't on this computer may ask for. There is no other way from its words to a message.
+impl From<RemoteRequest> for ClientMessage {
+    fn from(request: RemoteRequest) -> Self {
+        match request {
+            RemoteRequest::Watch { on } => Self::Watch { on },
+            RemoteRequest::Connections { since } => Self::Connections { since },
+        }
+    }
 }
 
 #[derive(Serialize)]
 #[serde(tag = "type", rename_all = "lowercase")]
 pub enum ServerMessage<'a> {
-    Hello { protocol: u32, exe: &'a str, built: u64, history_id: &'a str },
-    Minutes { minutes: &'a [Minute] },
+    Hello {
+        protocol: u32,
+        exe: &'a str,
+        built: u64,
+        history_id: &'a str,
+        /// Whether it would make a pairing code now. A server too old to pair doesn't say.
+        pair: bool,
+        #[serde(flatten, skip_serializing_if = "Option::is_none")]
+        reach: Option<&'a Reach>,
+    },
+    Minutes {
+        /// Set when older minutes were left out, as the client has them.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        since: Option<u64>,
+        minutes: &'a [Minute],
+    },
     Minute { minute: &'a Minute },
     Connections { since: u64, connections: &'a [ConnectionRow] },
     Record { incidents: &'a [WireIncident], runs: &'a [Run], run: Option<&'a Run> },
     Sample(&'a Snapshot),
+    Code { code: &'a str, expires: u64 },
+    Refused { why: &'a str },
+    Paired { name: &'a str },
+    Unpaired { name: &'a str },
+    /// The code ended unused.
+    Expired,
 }
 
 impl<'a> ServerMessage<'a> {

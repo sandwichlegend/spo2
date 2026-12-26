@@ -5,7 +5,7 @@
 use std::fmt::{Display, Write as _};
 use std::fs::{self, File, OpenOptions, Permissions, TryLockError};
 use std::io::{self, ErrorKind, Read, Write};
-use std::os::fd::{AsRawFd, IntoRawFd};
+use std::os::fd::{AsRawFd, IntoRawFd, RawFd};
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
@@ -13,12 +13,16 @@ use std::sync::atomic::{AtomicI32, AtomicU64, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crate::connections::{Connections, Tracker, hour_of};
+use crate::direct::{Channel, Direct, LONGEST_LINE, MOST_CLIENTS, Newcomer, SILENCE};
 use crate::history::{Added, History, Store};
 use crate::machine::{self, Follower, Sampler};
 use crate::message::{ClientMessage, ServerMessage};
+use crate::pairing::Key;
 use crate::recorder::{Events, Recorder};
+use crate::remote::{RemoteHello, RemoteRequest};
 use crate::settings::{PRIVATE, Settings, config_path, home_dir, remove_if_exists, secs_of, wall_secs};
 use crate::snapshot::Snapshot;
+use crate::stream::{linux_power_step, relay_info};
 
 /// With nothing on screen, processes are ranked once in this many samples.
 const IDLE_TASK_SAMPLES: u64 = 5;
@@ -34,7 +38,7 @@ const CONNECTIONS_PAUSE: Duration = Duration::from_secs(1);
 const CONNECTIONS_REWRITE: Duration = Duration::from_secs(60 * 60);
 
 /// Says what went wrong, and goes on.
-fn report(what: &str, result: Result<(), impl Display>) {
+pub fn report(what: &str, result: Result<(), impl Display>) {
     if let Err(e) = result {
         writeln!(io::stderr(), "spo2: can't {what}: {e}").ok();
     }
@@ -58,10 +62,42 @@ fn new_history_id() -> String {
     id
 }
 
+/// How a client is connected, which decides what it may ask for: see `Link::message`.
+enum Link {
+    /// An app or command of this user, on this computer.
+    Local(UnixStream),
+    Direct {
+        channel: Box<Channel>,
+        /// The history this client has, as told in its first `hello`.
+        history_id: String,
+        /// The `hello` it has.
+        hello: String,
+    },
+}
+
+impl Link {
+    fn fd(&self) -> RawFd {
+        match self {
+            Self::Local(stream) => stream.as_raw_fd(),
+            Self::Direct { channel, .. } => channel.stream.as_raw_fd(),
+        }
+    }
+
+    /// A message in the client's words. One that comes directly can say only what a `RemoteRequest` can.
+    fn message(&self, line: &[u8]) -> Option<ClientMessage> {
+        match self {
+            Self::Local(_) => serde_json::from_slice(line).ok(),
+            Self::Direct { .. } => serde_json::from_slice::<RemoteRequest>(line).ok().map(Into::into),
+        }
+    }
+}
+
 struct Client {
-    stream: UnixStream,
+    link: Link,
     unread: Vec<u8>,
     unsent: Vec<u8>,
+    /// When it last took something, or was first sent something after it had it all.
+    took: Instant,
     watching: bool,
     gone: bool,
     /// Latest requested `connections` cutoff waiting to be answered.
@@ -73,11 +109,12 @@ struct Client {
 }
 
 impl Client {
-    fn new(stream: UnixStream) -> Self {
+    fn new(link: Link) -> Self {
         Self {
-            stream,
+            link,
             unread: Vec::new(),
             unsent: Vec::new(),
+            took: Instant::now(),
             watching: false,
             gone: false,
             pending_connections: None,
@@ -88,18 +125,26 @@ impl Client {
 
     /// Sends a line, or keeps what the client isn't ready for.
     fn send(&mut self, line: &str) {
-        self.unsent.extend_from_slice(line.as_bytes());
+        self.queue(line);
         self.flush();
-        self.gone |= self.unsent.len() >= MOST_WAITING;
+    }
+
+    fn queue(&mut self, line: &str) {
+        if self.unsent.is_empty() {
+            self.took = Instant::now();
+        }
+        match &mut self.link {
+            Link::Local(_) => self.unsent.extend_from_slice(line.as_bytes()),
+            Link::Direct { channel, .. } => channel.seal(line.as_bytes(), &mut self.unsent),
+        }
     }
 
     /// Sends a `connections` answer and tracks how many bytes remain unsent.
     fn send_connections(&mut self, line: &str) {
-        self.unsent.extend_from_slice(line.as_bytes());
+        self.queue(line);
         self.connections_unsent = self.unsent.len();
         self.connections_sent_at = Some(Instant::now());
         self.flush();
-        self.gone |= self.unsent.len() >= MOST_WAITING;
     }
 
     /// When a waiting `connections` request may be answered. None while an earlier answer is unsent.
@@ -111,7 +156,12 @@ impl Client {
     fn flush(&mut self) {
         let mut sent = 0;
         while !self.gone && sent < self.unsent.len() {
-            match self.stream.write(&self.unsent[sent..]) {
+            let unsent = &self.unsent[sent..];
+            let wrote = match &mut self.link {
+                Link::Local(stream) => stream.write(unsent),
+                Link::Direct { channel, .. } => channel.stream.write(unsent),
+            };
+            match wrote {
                 Ok(n) => sent += n,
                 Err(e) if e.kind() == ErrorKind::Interrupted => {}
                 Err(e) if e.kind() == ErrorKind::WouldBlock => break,
@@ -121,26 +171,44 @@ impl Client {
         }
         self.unsent.drain(..sent);
         self.connections_unsent = self.connections_unsent.saturating_sub(sent);
+        if sent > 0 {
+            self.took = Instant::now();
+        }
+        self.gone |= self.unsent.len() >= MOST_WAITING;
     }
+
+    fn is_direct(&self) -> bool { matches!(self.link, Link::Direct { .. }) }
+
+    /// Whether it is a direct client that takes nothing. One on this computer may be stopped for a while.
+    fn is_stuck(&self) -> bool { self.is_direct() && !self.unsent.is_empty() && self.took.elapsed() >= SILENCE }
 
     /// The whole lines that have come in, also from a client that hung up right after.
     fn receive(&mut self) -> Vec<ClientMessage> {
         let mut buffer = [0; 4096];
-        while !self.gone {
-            match self.stream.read(&mut buffer) {
-                Ok(0) => self.gone = true,
-                Ok(n) => {
-                    self.unread.extend_from_slice(&buffer[..n]);
-                    self.gone |= self.unread.len() > LONGEST_MESSAGE;
+        match &mut self.link {
+            Link::Direct { channel, .. } => self.gone |= channel.receive(&mut self.unread).is_err(),
+            Link::Local(stream) => while !self.gone {
+                match stream.read(&mut buffer) {
+                    Ok(0) => self.gone = true,
+                    Ok(n) => {
+                        self.unread.extend_from_slice(&buffer[..n]);
+                        self.gone |= self.unread.len() > LONGEST_MESSAGE;
+                    }
+                    Err(e) if e.kind() == ErrorKind::Interrupted => {}
+                    Err(e) if e.kind() == ErrorKind::WouldBlock => break,
+                    Err(_) => self.gone = true,
                 }
-                Err(e) if e.kind() == ErrorKind::Interrupted => {}
-                Err(e) if e.kind() == ErrorKind::WouldBlock => break,
-                Err(_) => self.gone = true,
-            }
+            },
         }
+        self.messages()
+    }
+
+    /// Takes the whole lines out of what has come.
+    fn messages(&mut self) -> Vec<ClientMessage> {
         let whole = self.unread.iter().rposition(|&b| b == b'\n').map_or(0, |at| at + 1);
         let lines: Vec<u8> = self.unread.drain(..whole).collect();
-        lines.split(|&b| b == b'\n').filter_map(|line| serde_json::from_slice(line).ok()).collect()
+        self.gone |= self.is_direct() && self.unread.len() > LONGEST_LINE;
+        lines.split(|&b| b == b'\n').filter_map(|line| self.link.message(line)).collect()
     }
 }
 
@@ -150,7 +218,6 @@ struct Server {
     exe: PathBuf,
     built: u64,
     history_id: String,
-    hello: String,
     settings: Settings,
     store: Store,
     history: History,
@@ -173,6 +240,7 @@ struct Server {
     measure: Option<bool>,
     had_client: bool,
     clients: Vec<Client>,
+    direct: Direct,
     quitting: bool,
 }
 
@@ -189,15 +257,28 @@ impl Server {
         }
     }
 
-    fn rotate_history_id(&mut self) {
-        self.history_id = new_history_id();
-        self.hello = ServerMessage::Hello {
+    fn tell_local(&mut self, message: &ServerMessage) {
+        let line = message.line();
+        for c in self.clients.iter_mut().filter(|c| !c.is_direct()) {
+            c.send(&line);
+        }
+    }
+
+    fn hello(&self) -> String {
+        ServerMessage::Hello {
             protocol: 1,
             exe: &self.exe.to_string_lossy(),
             built: self.built,
             history_id: &self.history_id,
+            pair: self.settings.save_history,
+            reach: self.direct.reach().as_ref(),
         }
-        .line();
+        .line()
+    }
+
+    fn remote_hello(&self, history_id: &str) -> String {
+        let info = relay_info(&self.settings, linux_power_step(self.latest.as_ref()));
+        RemoteHello::new(info, Some(history_id), self.direct.reach().as_ref()).line()
     }
 
     fn accept(&mut self, listener: &UnixListener) {
@@ -205,16 +286,95 @@ impl Server {
             if stream.set_nonblocking(true).is_err() {
                 continue;
             }
-            let mut c = Client::new(stream);
-            c.send(&self.hello);
-            c.send(&ServerMessage::Minutes { minutes: &self.history.minutes }.line());
-            c.send(&ServerMessage::record(&self.recorder.record()).line());
-            if let Some(s) = &self.latest {
-                c.send(&ServerMessage::Sample(s).line());
-            }
+            let c = Client::new(Link::Local(stream));
+            self.greet(c, &self.hello(), None);
             self.had_client = true;
-            self.clients.push(c);
         }
+    }
+
+    /// Sends a new client everything it needs, with the minutes from `since` on.
+    fn greet(&mut self, mut c: Client, hello: &str, since: Option<u64>) {
+        let from = self.history.minutes.partition_point(|m| since.is_some_and(|since| m.at < since));
+        c.send(hello);
+        c.send(&ServerMessage::Minutes { since, minutes: &self.history.minutes[from..] }.line());
+        c.send(&ServerMessage::record(&self.recorder.record()).line());
+        if let Some(s) = &self.latest {
+            c.send(&ServerMessage::Sample(s).line());
+        }
+        self.clients.push(c);
+    }
+
+    /// Takes in a direct client, unless its key or its code stopped counting just now.
+    fn open(&mut self, newcomer: Newcomer) {
+        if self.clients.iter().filter(|c| c.is_direct()).count() >= MOST_CLIENTS {
+            return;
+        }
+        let Ok(paired) = self.direct.admit(&newcomer) else { return };
+        if let Some(name) = paired {
+            self.tell_local(&ServerMessage::Paired { name: &name });
+        }
+        let Newcomer { channel, resume, unread, .. } = newcomer;
+        let history_id = self.history_id.clone();
+        let hello = self.remote_hello(&history_id);
+        let since = resume.since.filter(|_| resume.history_id.as_ref() == Some(&history_id));
+        let mut c = Client::new(Link::Direct { channel: Box::new(channel), history_id, hello: hello.clone() });
+        c.unread = unread;
+        let messages = c.messages();
+        self.greet(c, &hello, since);
+        for message in messages {
+            self.handle(self.clients.len() - 1, message);
+        }
+    }
+
+    /// Ends codes, handshakes and clients that ran out of time, and listens where it should.
+    fn tend_direct(&mut self) {
+        if self.direct.tend() {
+            self.tell_local(&ServerMessage::Expired);
+        }
+        let on = self.direct.on;
+        self.clients.retain(|c| !c.gone && !c.is_stuck() && (on || !c.is_direct()));
+    }
+
+    /// Tells direct clients about new settings and addresses.
+    fn refresh_hellos(&mut self) {
+        for i in 0..self.clients.len() {
+            let Link::Direct { history_id, hello, .. } = &self.clients[i].link else { continue };
+            let new = self.remote_hello(history_id);
+            if new != *hello {
+                self.clients[i].send(&new);
+                if let Link::Direct { hello, .. } = &mut self.clients[i].link {
+                    *hello = new;
+                }
+            }
+        }
+    }
+
+    fn pair(&mut self, client: usize, only: Option<Key>, lan: bool) {
+        // Whoever waits for the code that this one replaces waits in vain.
+        if self.direct.has_code() {
+            self.tell_local(&ServerMessage::Expired);
+        }
+        let answer = self.direct.pair(only, lan);
+        self.clients[client].send(&match &answer {
+            Ok((code, expires)) => ServerMessage::Code { code, expires: *expires }.line(),
+            Err(why) => ServerMessage::Refused { why }.line(),
+        });
+    }
+
+    fn unpair(&mut self, client: usize, name: &str) {
+        let why = match self.direct.unpair(name) {
+            None => format!("no paired computer \"{name}\""),
+            Some((key, saved)) => {
+                for c in &mut self.clients {
+                    c.gone |= matches!(&c.link, Link::Direct { channel, .. } if channel.key == key);
+                }
+                match saved {
+                    Ok(()) => return self.tell_local(&ServerMessage::Unpaired { name }),
+                    Err(e) => format!("{name} is disconnected, but can come back once the server restarts: can't write paired.json: {e}"),
+                }
+            }
+        };
+        self.clients[client].send(&ServerMessage::Refused { why: &why }.line());
     }
 
     fn sync_connections(&mut self) {
@@ -257,12 +417,15 @@ impl Server {
             ClientMessage::Forget if !self.settings.save_history => report("delete the saved history", self.store.delete()),
             ClientMessage::Forget => {}
             ClientMessage::Quit => self.quitting = true,
+            ClientMessage::Pair { only, lan } => self.pair(client, only, lan),
+            ClientMessage::Unpair { name } => self.unpair(client, &name),
         }
     }
 
     fn reload(&mut self) {
         let old = std::mem::replace(&mut self.settings, Settings::load(&self.config));
         let new = self.settings;
+        self.direct.on = new.save_history;
         if new.interval_secs != old.interval_secs {
             self.due = Instant::now();
         }
@@ -286,10 +449,10 @@ impl Server {
         }
         machine::start_at_login(&self.home, &self.exe, new.save_history);
         if new.history_hours != old.history_hours || self.history.minutes.len() != count {
-            self.rotate_history_id();
+            self.history_id = new_history_id();
         }
         if self.history.minutes.len() != count {
-            self.broadcast(&ServerMessage::Minutes { minutes: &self.history.minutes }.line());
+            self.broadcast(&ServerMessage::Minutes { since: None, minutes: &self.history.minutes }.line());
         }
     }
 
@@ -314,7 +477,7 @@ impl Server {
         let added = self.history.add(&s, secs, now, |at| self.tracker.take_minute_apps(at));
         let minute_done = added.closed();
         if added == Added::Replaced {
-            self.rotate_history_id();
+            self.history_id = new_history_id();
         }
         let hour = hour_of(now);
         if hour != self.last_hour {
@@ -353,6 +516,7 @@ impl Server {
             }
         }
 
+        self.refresh_hellos();
         if !self.clients.is_empty() {
             let record = ServerMessage::record(&self.recorder.record()).line();
             if record != self.record {
@@ -373,7 +537,11 @@ impl Server {
 
     fn run(&mut self, listener: &UnixListener, signals: &UnixStream) {
         while !self.done() {
+            self.tend_direct();
             let mut wake = self.due;
+            if let Some(at) = self.direct.next_wake() {
+                wake = wake.min(at);
+            }
             if !self.settings.save_history && !self.had_client {
                 wake = wake.min(self.started + IDLE_EXIT);
             }
@@ -391,8 +559,10 @@ impl Server {
                 libc::pollfd { fd: net_fd, events: libc::POLLIN, revents: 0 },
             ];
             fds.extend(self.clients.iter().map(|c| {
-                ready(&c.stream, if c.unsent.is_empty() { libc::POLLIN } else { libc::POLLIN | libc::POLLOUT })
+                ready(&c.link.fd(), if c.unsent.is_empty() { libc::POLLIN } else { libc::POLLIN | libc::POLLOUT })
             }));
+            let direct = fds.len();
+            fds.extend(self.direct.fds().map(|fd| ready(&fd, libc::POLLIN)));
             // Rounded up, or the last millisecond would spin.
             let wait = wake.saturating_duration_since(Instant::now()).as_micros().div_ceil(1000) as i32;
             // SAFETY: `fds` holds `fds.len()` descriptors, all open (or -1, which `poll` skips).
@@ -400,7 +570,12 @@ impl Server {
                 if fds[0].revents != 0 {
                     return;
                 }
-                for (i, fd) in fds[3..].iter().enumerate() {
+                // First, as what clients say can change what there is to wait on. Newcomers go to the end.
+                let waiting: Vec<bool> = fds[direct..].iter().map(|fd| fd.revents != 0).collect();
+                for newcomer in self.direct.serve(&waiting) {
+                    self.open(newcomer);
+                }
+                for (i, fd) in fds[3..direct].iter().enumerate() {
                     if fd.revents & libc::POLLOUT != 0 {
                         self.clients[i].flush();
                     }
@@ -514,11 +689,12 @@ pub fn serve() -> u8 {
     let mut sampler = Sampler::new();
     sampler.sample_with_net(true, follower.is_some().then(|| tracker.by_pid()));
     let started = Instant::now();
-    let history_id = new_history_id();
-    let hello = ServerMessage::Hello { protocol: 1, exe: &exe.to_string_lossy(), built, history_id: &history_id }.line();
+    let direct = Direct::load(&folder, settings.save_history).unwrap_or_else(|e| {
+        report("let paired computers connect", Err(e));
+        Direct::empty(&folder, settings.save_history)
+    });
     let mut server = Server {
-        hello,
-        history_id,
+        history_id: new_history_id(),
         built,
         home,
         config,
@@ -543,6 +719,7 @@ pub fn serve() -> u8 {
         measure: None,
         had_client: false,
         clients: Vec::new(),
+        direct,
         quitting: false,
     };
     server.run(&listener, &signals);
@@ -555,7 +732,10 @@ pub fn serve() -> u8 {
 }
 
 #[cfg(test)]
-mod tests {
+pub mod tests {
+    use std::net::IpAddr;
+    use std::thread::{self, JoinHandle};
+
     use serde_json::Value;
 
     use super::*;
@@ -565,16 +745,12 @@ mod tests {
     fn test_server(home: &Path, settings: Settings) -> Server {
         let folder = machine::data_dir(home);
         let started = Instant::now();
-        let history_id = new_history_id();
-        let exe = PathBuf::from("/fake/spo2");
-        let hello = ServerMessage::Hello { protocol: 1, exe: "/fake/spo2", built: 1, history_id: &history_id }.line();
         Server {
             home: home.to_owned(),
             config: config_path(home),
-            exe,
+            exe: PathBuf::from("/fake/spo2"),
             built: 1,
-            history_id,
-            hello,
+            history_id: new_history_id(),
             settings,
             store: Store::new(&folder),
             history: History::new(settings.history_hours),
@@ -595,8 +771,26 @@ mod tests {
             measure: None,
             had_client: false,
             clients: Vec::new(),
+            direct: Direct::empty(&folder, settings.save_history),
             quitting: false,
         }
+    }
+
+    /// Runs a server with history on in a thread, until a client tells it to quit.
+    pub fn run_server(home: &Path, addresses: fn(bool) -> Vec<IpAddr>) -> JoinHandle<()> {
+        let home = home.to_owned();
+        let folder = machine::data_dir(&home);
+        fs::create_dir_all(&folder).unwrap();
+        let listener = listen(&folder.join("server.sock")).unwrap();
+        thread::spawn(move || {
+            let mut server = test_server(&home, Settings { interval_secs: 1, save_history: true, history_hours: 24 });
+            server.direct = Direct::load(&folder, true).unwrap();
+            server.direct.addresses = addresses;
+            let now = wall_secs() / 60 * 60;
+            server.history.minutes = [180, 120].map(|ago| Minute { at: now - ago, ..Minute::default() }).to_vec();
+            let (signals, _writer) = UnixStream::pair().unwrap();
+            server.run(&listener, &signals);
+        })
     }
 
     #[test]
@@ -617,7 +811,7 @@ mod tests {
         fs::write(&server.config, r#"{"save_history":true,"history_hours":1}"#).unwrap();
         server.reload();
         assert_ne!(server.history_id, first);
-        assert!(server.hello.contains(&format!("\"history_id\":\"{}\"", server.history_id)));
+        assert!(server.hello().contains(&format!("\"history_id\":\"{}\"", server.history_id)));
         fs::remove_dir_all(home).ok();
     }
 
@@ -646,7 +840,7 @@ mod tests {
         let (server_end, mut peer) = UnixStream::pair().unwrap();
         server_end.set_nonblocking(true).unwrap();
         peer.set_nonblocking(true).unwrap();
-        server.clients.push(Client::new(server_end));
+        server.clients.push(Client::new(Link::Local(server_end)));
 
         let drain_line = |server: &mut Server, peer: &mut UnixStream| -> String {
             let mut buf = Vec::new();

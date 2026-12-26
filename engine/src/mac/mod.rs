@@ -9,7 +9,7 @@ mod smc;
 
 use std::path::{Path, PathBuf};
 
-pub use apple::short_time;
+pub use apple::{computer_name, local_name, short_time};
 pub use network::Follower;
 pub use process::{Watch, pipes, process, processes};
 pub use sample::Sampler;
@@ -21,6 +21,9 @@ const LOGIN_LABEL: &str = "dev.spo2.server";
 const APP_ID: &str = "dev.spo2.SpO2";
 
 pub fn data_dir(home: &Path) -> PathBuf { home.join("Library/Application Support/SpO2") }
+
+/// A Mac's private network is its user's, even that of a virtual one.
+pub fn is_virtual() -> bool { false }
 
 /// Keeps the login agent in step with `on` and `exe`. Never calls `launchctl`, as the file only
 /// matters at the next login.

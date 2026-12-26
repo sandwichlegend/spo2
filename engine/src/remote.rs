@@ -1,4 +1,4 @@
-//! The remote wire protocol shared by `spo2 stream --history` and future direct connections:
+//! The remote wire protocol shared by `spo2 stream --history` and direct connections:
 //! what a remote client receives from a server, and which messages it may send.
 
 use serde::{Deserialize, Serialize};
@@ -13,6 +13,16 @@ pub struct RemoteInfo {
     pub interval_secs: u32,
     pub history: bool,
     pub history_hours: u32,
+}
+
+/// Where a listening server can be reached without SSH.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Reach {
+    pub port: u16,
+    pub addresses: Vec<String>,
+    /// Stays the same when a network hands out new addresses.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub local_name: Option<String>,
 }
 
 /// First message sent to a remote client. Never includes `exe` or `built`.
@@ -30,10 +40,12 @@ pub struct RemoteHello<'a> {
     pub history_hours: u32,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub history_id: Option<&'a str>,
+    #[serde(flatten, skip_serializing_if = "Option::is_none")]
+    pub reach: Option<&'a Reach>,
 }
 
 impl<'a> RemoteHello<'a> {
-    pub fn new(info: RemoteInfo, history_id: Option<&'a str>) -> Self {
+    pub fn new(info: RemoteInfo, history_id: Option<&'a str>, reach: Option<&'a Reach>) -> Self {
         Self {
             protocol: PROTOCOL,
             version: env!("CARGO_PKG_VERSION"),
@@ -44,6 +56,7 @@ impl<'a> RemoteHello<'a> {
             history: info.history,
             history_hours: info.history_hours,
             history_id,
+            reach,
         }
     }
 
@@ -64,8 +77,21 @@ impl RemoteRequest {
     pub fn line(&self) -> String { serde_json::to_string(self).expect("requests have string keys") + "\n" }
 }
 
+/// The first line from a direct client.
+#[derive(Deserialize)]
+#[serde(tag = "type", rename_all = "lowercase")]
+pub enum Opening {
+    Open {
+        #[serde(flatten)]
+        resume: Resume,
+        /// What the client calls itself. Kept when it pairs.
+        #[serde(default)]
+        name: String,
+    },
+}
+
 /// What a reconnecting client already holds, to ask for only the gap.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize)]
 pub struct Resume {
     pub since: Option<u64>,
     pub history_id: Option<String>,
@@ -76,6 +102,7 @@ pub struct Relay {
     info: RemoteInfo,
     resume: Resume,
     server_history_id: Option<String>,
+    reach: Option<Reach>,
     greeted: bool,
     sent_first_minutes: bool,
 }
@@ -86,6 +113,8 @@ struct Envelope<'a> {
     kind: &'a str,
     #[serde(default)]
     history_id: Option<String>,
+    #[serde(flatten)]
+    reach: Option<Reach>,
 }
 
 #[derive(Deserialize)]
@@ -104,14 +133,18 @@ struct ResumedMinutes<'a> {
 
 impl Relay {
     pub fn new(info: RemoteInfo, resume: Resume) -> Self {
-        Self { info, resume, server_history_id: None, greeted: false, sent_first_minutes: false }
+        Self { info, resume, server_history_id: None, reach: None, greeted: false, sent_first_minutes: false }
+    }
+
+    fn hello(&self) -> String {
+        RemoteHello::new(self.info, self.server_history_id.as_deref(), self.reach.as_ref()).line()
     }
 
     /// Takes in the server's current settings. The `hello` that tells the client, if they changed.
     pub fn update(&mut self, info: RemoteInfo) -> Option<String> {
         let changed = self.info != info;
         self.info = info;
-        (changed && self.greeted).then(|| RemoteHello::new(info, self.server_history_id.as_deref()).line())
+        (changed && self.greeted).then(|| self.hello())
     }
 
     /// Translates one JSON line from `server.sock` into a line (ending with `\n`) for a remote client.
@@ -119,8 +152,8 @@ impl Relay {
         let env: Envelope<'_> = serde_json::from_str(line).ok()?;
         match env.kind {
             "hello" => {
-                (self.greeted, self.server_history_id) = (true, env.history_id);
-                Some(RemoteHello::new(self.info, self.server_history_id.as_deref()).line())
+                (self.greeted, self.server_history_id, self.reach) = (true, env.history_id, env.reach);
+                Some(self.hello())
             }
             "minutes" => {
                 let first = !self.sent_first_minutes;
@@ -164,7 +197,7 @@ mod tests {
     fn remote_hello_omits_exe_and_built_and_carries_settings_and_history_id() {
         let mut relay = Relay::new(info(true), Resume::default());
         let out = relay
-            .translate(r#"{"type":"hello","protocol":1,"exe":"/Users/secret/spo2","built":123,"history_id":"abc123"}"#)
+            .translate(r#"{"type":"hello","protocol":1,"exe":"/Users/secret/spo2","built":123,"history_id":"abc123","pair":true,"port":47762,"addresses":["192.168.1.5"],"local_name":"box.local"}"#)
             .unwrap();
         let v: Value = serde_json::from_str(&out).unwrap();
         assert_eq!(v["type"], "hello");
@@ -176,6 +209,7 @@ mod tests {
         assert_eq!(v["history"], true);
         assert_eq!(v["history_hours"], 72);
         assert_eq!(v["history_id"], "abc123");
+        assert_eq!((&v["port"], &v["addresses"], &v["local_name"]), (&json!(47762), &json!(["192.168.1.5"]), &json!("box.local")));
         assert!(v.get("exe").is_none());
         assert!(v.get("built").is_none());
         assert!(v.get("power_step").is_none());

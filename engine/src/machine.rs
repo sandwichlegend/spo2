@@ -9,6 +9,9 @@
 //! - `short_time(unix_secs)`: the time of day where the user is, with the date for other days.
 //! - `data_dir(home)`: the folder for settings, history and the socket.
 //! - `start_at_login(home, exe, on)`.
+//! - `computer_name()`: what the user calls this computer, and `local_name()`: its name on the local
+//!   network, without `.local`.
+//! - `is_virtual()`: whether others may share its private network, as on a cloud provider's machine.
 
 #[cfg(target_os = "linux")]
 pub use crate::linux::system::*;

@@ -88,7 +88,7 @@ pub fn main(args: &[String]) -> Result<u8, Failure> {
     Ok(0)
 }
 
-fn relay_info(settings: &Settings, power_step: Option<&'static str>) -> RemoteInfo {
+pub fn relay_info(settings: &Settings, power_step: Option<&'static str>) -> RemoteInfo {
     RemoteInfo {
         power_step,
         interval_secs: settings.interval_secs,
@@ -97,7 +97,7 @@ fn relay_info(settings: &Settings, power_step: Option<&'static str>) -> RemoteIn
     }
 }
 
-fn linux_power_step(sample: Option<&crate::snapshot::Snapshot>) -> Option<&'static str> {
+pub fn linux_power_step(sample: Option<&crate::snapshot::Snapshot>) -> Option<&'static str> {
     #[cfg(target_os = "linux")]
     {
         if let Some(s) = sample {
@@ -340,7 +340,7 @@ fn sample_with_stdin(
     socket: &Path,
 ) -> Option<(UnixStream, bool)> {
     let interval = Duration::from_secs(interval.into());
-    if io::stdout().write_all(RemoteHello::new(info, None).line().as_bytes()).is_err() {
+    if io::stdout().write_all(RemoteHello::new(info, None, None).line().as_bytes()).is_err() {
         return None;
     }
     if !set_nonblocking(libc::STDIN_FILENO) {

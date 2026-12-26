@@ -5,6 +5,7 @@ use std::fs;
 use std::io::{self, ErrorKind};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
 use super::parse;
@@ -28,6 +29,23 @@ pub fn data_dir(home: &Path) -> PathBuf { home.join(".local/share/spo2") }
 
 /// `spo2 history on` does this, as systemd starts the server there.
 pub fn start_at_login(_: &Path, _: &Path, _: bool) {}
+
+/// The host name, without its domain.
+pub fn local_name() -> Option<String> {
+    let name = fs::read_to_string("/proc/sys/kernel/hostname").ok()?;
+    name.trim().split('.').next().filter(|name| !name.is_empty()).map(str::to_owned)
+}
+
+pub fn computer_name() -> String { local_name().unwrap_or_default() }
+
+/// Every x86 hypervisor sets this flag for its guests.
+pub fn is_virtual() -> bool {
+    static VIRTUAL: OnceLock<bool> = OnceLock::new();
+    *VIRTUAL.get_or_init(|| {
+        let info = fs::read_to_string("/proc/cpuinfo").unwrap_or_default();
+        info.split_whitespace().any(|word| word == "hypervisor")
+    })
+}
 
 /// One process, or nothing when it's gone. An exited child still has its totals.
 pub fn process(pid: i32) -> Option<Process> {

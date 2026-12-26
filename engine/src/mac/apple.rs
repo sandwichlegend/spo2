@@ -1,7 +1,7 @@
 //! CoreFoundation and IOKit, as far as the sampler needs them. An `Object` is released when dropped.
 
 use std::ffi::{CStr, c_char, c_void};
-use std::ptr::{NonNull, null};
+use std::ptr::{NonNull, null, null_mut};
 
 pub type Ref = *const c_void;
 type Port = u32;
@@ -54,6 +54,12 @@ unsafe extern "C" {
     fn IORegistryEntryCreateCFProperty(entry: Port, key: Ref, alloc: Ref, options: u32) -> Ref;
     fn IOServiceMatching(class: *const c_char) -> Ref;
     fn IOServiceGetMatchingServices(port: Port, matching: Ref, it: *mut Port) -> i32;
+}
+
+#[link(name = "SystemConfiguration", kind = "framework")]
+unsafe extern "C" {
+    fn SCDynamicStoreCopyComputerName(store: Ref, encoding: *mut u32) -> Ref;
+    fn SCDynamicStoreCopyLocalHostName(store: Ref) -> Ref;
 }
 
 /// A CoreFoundation object this program owns.
@@ -212,6 +218,22 @@ pub fn short_time(unix_secs: u64) -> String {
         // macOS puts a narrow no-break space before "PM".
         write(&time, at).replace('\u{202f}', " ")
     }
+}
+
+/// The name under General, Sharing.
+pub fn computer_name() -> String {
+    // SAFETY: both arguments may be null, and the copy is owned.
+    let name = unsafe { Object::own(SCDynamicStoreCopyComputerName(null(), null_mut())) };
+    // SAFETY: it is a live string.
+    name.map_or_else(String::new, |name| unsafe { text(name.get()) })
+}
+
+/// The name that Bonjour answers to, without `.local`.
+pub fn local_name() -> Option<String> {
+    // SAFETY: the argument may be null, and the copy is owned.
+    let name = unsafe { Object::own(SCDynamicStoreCopyLocalHostName(null())) }?;
+    // SAFETY: it is a live string.
+    Some(unsafe { text(name.get()) }).filter(|name| !name.is_empty())
 }
 
 #[cfg(test)]
