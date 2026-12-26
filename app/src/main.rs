@@ -31,7 +31,7 @@ use rune::{
     Titlebar, Tray, TrayEvent, TrayIcon, TrayItem, TraySpec, Tx,
 };
 
-use config::{Config, Theme};
+use config::{Config, MemoryView, Theme};
 use frame::Frame;
 use monitor::{Command, Surface, Surfaces};
 use recorder::Incident;
@@ -308,6 +308,8 @@ type Scene = (&'static str, fn(&mut Ui));
 
 fn theme(ui: &mut Ui, theme: Theme) { ui.configure(Config { theme, ..ui.config.clone() }); }
 
+fn memory_view(ui: &mut Ui, memory_view: MemoryView) { ui.configure(Config { memory_view, ..ui.config.clone() }); }
+
 /// Changes what the recorder knows, in a scene.
 fn record(ui: &mut Ui, change: impl FnOnce(&mut recorder::Record)) {
     let frame = ui.frame.as_mut().and_then(Arc::get_mut).expect("a scene starts with the only copy of its frame");
@@ -344,6 +346,11 @@ fn demo_missing_sensors(_ui: &mut Ui) {
     engine::demo::apply_missing_sensors(_ui);
 }
 
+fn demo_memory_pressure(_ui: &mut Ui, _pressure: u32) {
+    #[cfg(feature = "snapshots")]
+    engine::demo::apply_memory_pressure(_ui, _pressure);
+}
+
 /// Every page in every theme, and the states that have a look of their own. The window draws the
 /// page; with `--panel` the same scene sets up the popover.
 const SCENES: &[Scene] = &[
@@ -363,6 +370,16 @@ const SCENES: &[Scene] = &[
     ("cpu", |ui| ui.go(Page::Cpu)),
     ("gpu", |ui| ui.go(Page::Gpu)),
     ("memory", |ui| ui.go(Page::Memory)),
+    ("memory-display-map", |ui| { memory_view(ui, MemoryView::DisplayMap); ui.go(Page::Memory); }),
+    ("memory-display-map-graph", |ui| { memory_view(ui, MemoryView::DisplayMap); ui.go(Page::Memory); ui.memory_alt = true; }),
+    ("memory-display-map-high", |ui| { memory_view(ui, MemoryView::DisplayMap); demo_memory_pressure(ui, 2); ui.go(Page::Memory); }),
+    ("memory-color-blocks", |ui| { memory_view(ui, MemoryView::ColorBlocks); ui.go(Page::Memory); }),
+    ("memory-color-blocks-open", |ui| { memory_view(ui, MemoryView::ColorBlocks); ui.go(Page::Memory); ui.memory_alt = true; }),
+    ("memory-color-blocks-high", |ui| { memory_view(ui, MemoryView::ColorBlocks); demo_memory_pressure(ui, 2); ui.go(Page::Memory); }),
+    ("memory-process-tiles", |ui| { memory_view(ui, MemoryView::ProcessTiles); ui.go(Page::Memory); }),
+    ("memory-process-tiles-list", |ui| { memory_view(ui, MemoryView::ProcessTiles); ui.go(Page::Memory); ui.memory_alt = true; }),
+    ("memory-critical", |ui| { memory_view(ui, MemoryView::ProcessTiles); demo_memory_pressure(ui, 4); ui.go(Page::Memory); }),
+    ("server-prod-memory", |ui| { demo_fleet(ui); memory_view(ui, MemoryView::DisplayMap); ui.view(Some("prod-linux".into())); ui.go(Page::Memory); }),
     ("sensors", |ui| ui.go(Page::Sensors)),
     ("network", |ui| ui.go(Page::Network)),
     ("disk", |ui| ui.go(Page::Disk)),

@@ -129,7 +129,6 @@ fn stable_tasks(tasks: &[Task]) -> Vec<&Task> {
     list
 }
 
-/// Memory breakdown in bytes derived from a snapshot.
 struct Breakdown {
     total: u64,
     held: u64,
@@ -252,7 +251,14 @@ fn swap_color(skin: &Skin) -> Color {
     hex(if skin.dark { 0xb9a3ff } else { 0x7a5bc7 })
 }
 
-/// Three-segment pressure meter at the right of the headline. Hidden when pressure is unknown (0).
+/// Alpha-over in encoded sRGB, matching screen blending rather than linear interpolation.
+fn srgb_over(top: Color, alpha: f32, under: Color) -> Color {
+    let [tr, tg, tb, _] = top.premul_srgb(1.0);
+    let [ur, ug, ub, _] = under.premul_srgb(1.0);
+    let chan = |t: f32, u: f32| ((t * alpha + u * (1.0 - alpha)).clamp(0.0, 1.0) * 255.0).round() as u8;
+    Color::srgb_u8(chan(tr, ur), chan(tg, ug), chan(tb, ub))
+}
+
 fn pressure_meter(skin: &Skin, pressure: u32) -> Option<El> {
     let (word, lit, color) = match pressure {
         1 => ("Normal", 1usize, hex(0x46c39a)),
@@ -283,7 +289,6 @@ fn pressure_meter(skin: &Skin, pressure: u32) -> Option<El> {
     )
 }
 
-/// Glass display shared by all three views: header, headline + pressure meter, and pluggable right controls + body.
 fn memory_glass(ui: &Ui, skin: &Skin, s: &Snapshot, right_extra: Option<El>, body: El) -> El {
     let color = Channel::Memory.color();
     let (num, unit) = readout::split(percent(memory_percent(s)));
@@ -331,7 +336,6 @@ fn memory_glass(ui: &Ui, skin: &Skin, s: &Snapshot, right_extra: Option<El>, bod
     )
 }
 
-/// Map / Graph switch styled for the dark glass display in View A.
 fn glass_switch(skin: &Skin, graph_on: bool) -> El {
     let seg = |key: &'static str, words: &'static str, on: bool, target: bool| {
         let base = row()
@@ -366,7 +370,6 @@ fn glass_switch(skin: &Skin, graph_on: bool) -> El {
         .child(seg("graph", "Graph", graph_on, true))
 }
 
-/// 120×34 sparkline beside the Map/Graph switch in View A.
 fn sparkline(ui: &Ui) -> El {
     let color = Channel::Memory.color();
     let line: Vec<f32> = ui.source().map(|f| f.line(Series::Memory, HISTORY)).unwrap_or_default();
@@ -593,7 +596,6 @@ fn process_tile(skin: &Skin, tile: &PlacedTile<'_>, total: u64, remote: bool, gl
     box_el
 }
 
-/// View A: Display map inside the glass display.
 fn map_a(ui: &Ui, skin: &Skin, s: &Snapshot, b: &Breakdown, total_w: f32) -> El {
     let remote = ui.viewed.is_some();
     let ram_ref = b.held.saturating_add(b.wired).saturating_add(b.cached).saturating_add(b.free).max(1) as f64;
@@ -695,7 +697,6 @@ fn map_a(ui: &Ui, skin: &Skin, s: &Snapshot, b: &Breakdown, total_w: f32) -> El 
     strip
 }
 
-/// View B: Color blocks inside the "What it holds" card.
 fn map_b(ui: &Ui, skin: &Skin, s: &Snapshot, b: &Breakdown, total_w: f32) -> El {
     let remote = ui.viewed.is_some();
     let zoom = ui.memory_alt && s.task_memory > 0 && !s.top_memory().is_empty();
@@ -808,7 +809,6 @@ fn map_b(ui: &Ui, skin: &Skin, s: &Snapshot, b: &Breakdown, total_w: f32) -> El 
     strip
 }
 
-/// View C: "What it holds" card with RAM bar, proportional Swap bar, and legend with Swap swatch.
 fn holds_c(skin: &Skin, s: &Snapshot, b: &Breakdown) -> El {
     let swap_c = swap_color(skin);
     let mut bars = row()
@@ -818,12 +818,21 @@ fn holds_c(skin: &Skin, s: &Snapshot, b: &Breakdown) -> El {
         .child(el().key("ram-bar").grow(b.total as f32).flex_basis(0.0).min_w(0.0).child(meter(skin, "parts", pages::memory_parts(skin, s))));
     if b.has_swap {
         let fill = (b.swap as f64 / b.swap_cap.max(1.0)).min(1.0) as f32;
+        let swap_bar = el()
+            .key("swap-bar")
+            .w_full()
+            .h(10.0)
+            .radius(5.0)
+            .clip_rounded(5.0)
+            .fill(skin.track)
+            .a11y_hidden()
+            .child(el().key("fill").h_full().w_frac(fill).fill(swap_c));
         bars = bars.child(
             el().key("swap-bar-wrap")
                 .grow(b.swap_cap as f32)
                 .flex_basis(0.0)
                 .min_w(0.0)
-                .child(meter(skin, "swap-bar", vec![(fill, swap_c)])),
+                .child(swap_bar),
         );
     }
     let parts = [("App", s.memory_app), ("Wired", s.memory_wired), ("Compressed", s.memory_compressed)];
@@ -853,7 +862,6 @@ fn holds_c(skin: &Skin, s: &Snapshot, b: &Breakdown) -> El {
     card(skin, block)
 }
 
-/// View C: "Biggest processes" card with Map/List switch, CPU-tinted treemap, and ramp legend.
 fn processes_c(ui: &Ui, skin: &Skin, s: &Snapshot, card_inner_w: f32) -> El {
     let remote = ui.viewed.is_some();
     let list_on = ui.memory_alt;
@@ -899,7 +907,7 @@ fn processes_c(ui: &Ui, skin: &Skin, s: &Snapshot, card_inner_w: f32) -> El {
             let th = (r.h - inset * 2.0).max(0.0);
             let cpu = known(task.cpu).unwrap_or(0.0).max(0.0);
             let alpha = 0.03 + 0.47 * (cpu / 100.0).sqrt().min(1.0);
-            let fill = tile_base.mix(heat, alpha);
+            let fill = srgb_over(heat, alpha, tile_base);
             let name = task.name();
             let size_str = memory(task.memory);
             let help = format!("{name} — {size_str} · {} CPU", by_cpu(task));
@@ -926,9 +934,13 @@ fn processes_c(ui: &Ui, skin: &Skin, s: &Snapshot, card_inner_w: f32) -> El {
                         .child(process_icon(task, remote, 15.0))
                         .child(text(name).key("name").grow(1.0).flex_basis(0.0).min_w(0.0).truncate().font(skin.font(11.5, 600.0)).color(skin.text)),
                 );
-            } else if r.h > 30.0 && tw > 22.0 {
+            } else if r.h > 22.0 && tw > 22.0 {
                 let s_fit = icon_sz.min((tw - 8.0).max(14.0)).min((th - 8.0).max(14.0));
-                let mut stack = col().key("content").pin(Some(if tw < 42.0 { ((tw - s_fit) * 0.5).max(4.0) } else { 10.0 }), Some(9.0), Some(6.0), None);
+                let narrow = tw < 72.0;
+                let left = if tw < 42.0 { ((tw - s_fit) * 0.5).max(4.0) } else if narrow { 6.0 } else { 10.0 };
+                let top = if th < 36.0 { ((th - s_fit) * 0.5).max(3.0) } else { 9.0 };
+                let right = if narrow { 4.0 } else { 6.0 };
+                let mut stack = col().key("content").pin(Some(left), Some(top), Some(right), None);
                 stack = stack.child(process_icon(task, remote, s_fit));
                 if r.h > s_fit + 36.0 && r.w > 48.0 {
                     stack = stack.child(
@@ -949,8 +961,9 @@ fn processes_c(ui: &Ui, skin: &Skin, s: &Snapshot, card_inner_w: f32) -> El {
             map = map.child(tile);
         }
 
-        let ramp_low = tile_base.mix(heat, 0.03);
-        let ramp_high = tile_base.mix(heat, 0.50);
+        let ramp_low = srgb_over(heat, 0.03, tile_base);
+        let ramp_mid = srgb_over(heat, 0.265, tile_base);
+        let ramp_high = srgb_over(heat, 0.50, tile_base);
         let ramp = el()
             .key("ramp")
             .size(90.0, 8.0)
@@ -960,7 +973,7 @@ fn processes_c(ui: &Ui, skin: &Skin, s: &Snapshot, card_inner_w: f32) -> El {
             .shape_with(move |[w, h], _| {
                 Shape::new().fill_gradient(
                     vec![[0.0, 0.0], [w, 0.0], [w, h], [0.0, h]],
-                    ShapeGradient::linear([0.0, 0.0], [w, 0.0], [(0.0, ramp_low), (1.0, ramp_high)]),
+                    ShapeGradient::linear([0.0, 0.0], [w, 0.0], [(0.0, ramp_low), (0.5, ramp_mid), (1.0, ramp_high)]),
                 )
             });
         let foot = row()
