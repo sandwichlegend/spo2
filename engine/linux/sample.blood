@@ -673,6 +673,7 @@ priv fn read_tasks_linux(mut st: State, mut out: Snapshot, now: u64) needs { std
         let before: Option<ProcessCounters> = if first { .None } else { st.marks.lookup(p.pid) }
         let r = process_rates(counters, before, span_ns)
         next_marks.insert(p.pid, counters)
+        out.task_memory = saturating_add(out.task_memory, p.memory)
         let t = empty_task()
         t.pid = p.pid
         t.cpu = r.cpu

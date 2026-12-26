@@ -55,7 +55,8 @@ A `sample` has the fields of `Snapshot` in `engine/types.blood`, by the same nam
 - `fans` is a list of rpm, and replaces `fan_count` and `fan_rpm`.
 - `temps` is a list of `{"name":"P cores","celsius":44.2}`, one for each kind of temperature the computer reports, in the order below. A kind with several sensors gives their mean, as `cpu_temp` does. A kind with no working sensor is left out.
 - `interfaces` is a list of `{"name":"en0","addresses":["192.168.1.5"],"down":1200.0,"up":80.0}`, sorted by name: every interface that is up and has an address that isn't link-local, but not the loopback. `addresses` leaves out the link-local ones, and IPv4 comes first. `down` and `up` are bytes per second, and `null` in the first sample.
-- `top_cpu`, `top_memory`, `top_disk` and `top_network` are lists of `{"pid","cpu","memory","disk_read","disk_write","net_down","net_up","name"}`, twelve at most. The four rates are bytes per second, and `null` for a process first seen in this sample or one the system doesn't count. `top_disk` ranks by `disk_read` plus `disk_write`, and `top_network` by `net_down` plus `net_up`. A process without a name is called `pid N`. A sample that didn't rank processes repeats the last ranking.
+- `task_memory` is the sum of `memory` in bytes over every process the sampler read before cutting to twelve, or 0 when unknown.
+- `top_cpu`, `top_memory`, `top_disk` and `top_network` are lists of `{"pid","cpu","memory","disk_read","disk_write","net_down","net_up","name"}`, twelve at most. The four rates are bytes per second, and `null` for a process first seen in this sample or one the system doesn't count. `top_disk` ranks by `disk_read` plus `disk_write`, and `top_network` by `net_down` plus `net_up`. A process without a name is called `pid N`. A sample that didn't rank processes repeats `task_memory` and the last ranking.
 
 The names in `temps` on macOS, each from the SMC keys that begin with the letters given:
 
