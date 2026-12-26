@@ -6,6 +6,10 @@
 
 Everything pushed or posted to GitHub is public. Before you push, open a pull request, take a picture or cut a release, read "Keep private details out" in `docs/releasing.md`. Its push hook must be on: `git config core.hooksPath .githooks`. Never skip the hook. Take out what it finds.
 
+## Scratch builds
+
+A full app build takes 3–6 GB. When you build outside the checkout's own `target`, such as in a scratchpad or `/tmp`, delete that build folder before you finish. Keep the logs, screenshots and measurements you took from it.
+
 ## Agent skills
 
 ### Issue tracker
