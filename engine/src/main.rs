@@ -17,6 +17,7 @@ mod mac;
 mod machine;
 mod message;
 mod now;
+mod pair_command;
 mod pairing;
 mod processes;
 mod recorder;

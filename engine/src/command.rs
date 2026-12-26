@@ -8,7 +8,7 @@ use std::time::Duration;
 use serde::Serialize;
 
 use crate::processes::Busy;
-use crate::{compare, history_command, install, now, run, servers, skill, stream};
+use crate::{compare, history_command, install, now, pair_command, run, servers, skill, stream};
 
 const HELP: &str = r#"
 spo2: what this computer is doing, and what a command costs. Needs no root and no running app.
@@ -20,6 +20,7 @@ spo2: what this computer is doing, and what a command costs. Needs no root and n
   spo2 servers                      List added servers.
   spo2 servers add NAME             Add a server (SSH alias or user@address).
   spo2 servers remove NAME          Remove an added server.
+  spo2 pair                         Let another computer connect to this one without SSH.
   spo2 run -- cargo build           Run a command, then report its time, CPU, memory and energy.
   spo2 run --on NAME -- make test   Run a command on a server; --report writes on this computer.
   spo2 run --warmup 1 --runs 5 --report a.json -- make test
@@ -31,6 +32,7 @@ spo2: what this computer is doing, and what a command costs. Needs no root and n
   spo2 install                      Put spo2 on your PATH.
 
 servers   [--json] | add NAME [--label TEXT] [--icon ICON] [--color COLOR] | remove NAME
+pair      [--json] [--lan] [--for KEY] | list [--json] | remove NAME
 now       --for TIME (1s)  --pid PID  --on NAME  --all  --json
 run       --on NAME  --dir DIR  --runs N  --warmup N  --timeout TIME  --report FILE
 compare   --json
@@ -85,13 +87,14 @@ pub fn command(args: &[String]) -> u8 {
     };
     let done = match command {
         // Help on any command is the whole help. A command being measured keeps its own flags.
-        "now" | "run" | "compare" | "history" | "servers" | "skill" | "install" | "stream"
+        "now" | "run" | "compare" | "history" | "servers" | "skill" | "install" | "stream" | "pair"
             if rest.iter().take_while(|a| *a != "--").any(|a| a == "--help" || a == "-h") => help(),
         "now" => now::main(rest),
         "run" => run::main(rest),
         "compare" => compare::main(rest),
         "history" => history_command::main(rest),
         "servers" => servers::main(rest),
+        "pair" => pair_command::main(rest),
         "skill" => skill::main(rest),
         "install" => install::main(rest),
         "stream" => stream::main(rest),

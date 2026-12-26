@@ -126,6 +126,7 @@ On Mac, run this command to link `spo2` into `~/.local/bin`. Make sure that dire
 | --- | --- |
 | `spo2 servers` | Lists added servers (`--json` for agents) |
 | `spo2 servers add NAME`, `remove NAME` | Adds or removes an SSH alias or `user@address` in the shared server list |
+| `spo2 pair` | Prints a one-time code that lets another computer connect to this one without SSH. `list` and `remove NAME` manage paired computers. |
 | `spo2 now` | Busy processes, free CPU cores, and available memory |
 | `spo2 now --pid 4218 --for 30s` | Activity for process 4218 and its children over 30 seconds |
 | `spo2 now --on NAME` | Live readings from an added server (also supports `--pid`) |
