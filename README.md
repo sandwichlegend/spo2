@@ -15,7 +15,7 @@ The app requires a Mac with Apple silicon. Testing so far covers one M6 desktop 
 
 ## Themes
 
-**Instrument** shows your readings on a dark display inside a Mac window that follows light and dark mode. Switch between your Mac and your servers at the top. Its Memory page can show a map of all your memory, blocks of color or a tile for each big process. Pick one in General. **Aqua** has the same layout in the brushed metal of Mac OS X 10.4 Tiger, with a pale display like the one in iTunes. **Classic** has it again in Mac OS 8, with memory and GPU as bars like the ones in About This Computer.
+**Instrument** shows your readings on a dark display inside a Mac window that follows light and dark mode. Switch between your Mac and your servers at the top. Its Memory page can show a map of all your memory, blocks of color or a tile for each big process. Pick one in General. Its graphs plot memory pressure or memory used. **Aqua** has the same layout in the brushed metal of Mac OS X 10.4 Tiger, with a pale display like the one in iTunes. **Classic** has it again in Mac OS 8, with memory and GPU as bars like the ones in About This Computer.
 
 ![SpO2 in the Instrument theme](docs/instrument.png)
 

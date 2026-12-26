@@ -16,6 +16,7 @@ pub enum Metric {
     Cpu,
     Gpu,
     Memory,
+    Pressure,
     Clock,
     Temperature,
     Power,
@@ -217,8 +218,8 @@ pub const HISTORY_HOURS: [u32; 4] = [6, 24, 3 * 24, 7 * 24];
 const LONGEST_HISTORY: u32 = 30 * 24;
 
 impl Metric {
-    pub const ALL: [Metric; 10] = [
-        Metric::Cpu, Metric::Gpu, Metric::Memory, Metric::Clock, Metric::Temperature,
+    pub const ALL: [Metric; 11] = [
+        Metric::Cpu, Metric::Gpu, Metric::Memory, Metric::Pressure, Metric::Clock, Metric::Temperature,
         Metric::Power, Metric::Fan, Metric::Network, Metric::Disk, Metric::Battery,
     ];
 
@@ -227,6 +228,7 @@ impl Metric {
             Metric::Cpu => "CPU",
             Metric::Gpu => "GPU",
             Metric::Memory => "Memory",
+            Metric::Pressure => "Memory pressure",
             Metric::Clock => "Clock",
             Metric::Temperature => "Temperature",
             Metric::Power => "Power",
@@ -241,6 +243,7 @@ impl Metric {
     pub fn short(self) -> &'static str {
         match self {
             Metric::Memory => "MEM",
+            Metric::Pressure => "PRES",
             Metric::Clock => "CLK",
             Metric::Temperature => "TEMP",
             Metric::Power => "PWR",
@@ -258,7 +261,7 @@ impl Metric {
             Metric::Cpu => &[
                 Value, Labelled, Stacked, Bar, Column, Ring, RingValue, Gauge, Pie, Disc, Graph, GraphValue, Bars, Cores,
             ],
-            Metric::Gpu | Metric::Memory | Metric::Temperature => &[
+            Metric::Gpu | Metric::Memory | Metric::Pressure | Metric::Temperature => &[
                 Value, Labelled, Stacked, Bar, Column, Ring, RingValue, Gauge, Pie, Disc, Graph, GraphValue, Bars,
             ],
             Metric::Clock | Metric::Power => &[Value, Labelled, Stacked, Graph, GraphValue, Bars],

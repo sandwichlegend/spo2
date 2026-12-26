@@ -158,6 +158,7 @@ impl Metric {
             Metric::Cpu => &[Series::Cpu],
             Metric::Gpu => &[Series::Gpu],
             Metric::Memory => &[Series::Memory],
+            Metric::Pressure => &[Series::Pressure],
             Metric::Clock => &[Series::Clock],
             Metric::Temperature => &[Series::Temperature],
             Metric::Power => &[Series::Power],
@@ -172,6 +173,7 @@ impl Metric {
         match self {
             Metric::Battery => s.battery_present != 0,
             Metric::Fan => !s.fans().is_empty(),
+            Metric::Pressure => known(s.memory_pressure_percent).is_some(),
             _ => true,
         }
     }
@@ -182,6 +184,7 @@ impl Metric {
             Metric::Cpu => (percent(s.cpu_usage), "100%"),
             Metric::Gpu => (percent(s.gpu_usage), "100%"),
             Metric::Memory => (percent(memory_percent(s)), "100%"),
+            Metric::Pressure => (percent(s.memory_pressure_percent), "100%"),
             Metric::Clock => (ghz(s.cpu_mhz().unwrap_or(f32::NAN)), "4.4 GHz"),
             Metric::Temperature => (degrees(s.cpu_temp), "100°"),
             Metric::Power => (watts(s.system_watts), "100 W"),
@@ -198,6 +201,7 @@ impl Metric {
             Metric::Cpu => s.cpu_usage,
             Metric::Gpu => s.gpu_usage,
             Metric::Memory => memory_percent(s),
+            Metric::Pressure => s.memory_pressure_percent,
             Metric::Battery => s.battery_percent,
             // The same span its graph covers.
             Metric::Temperature => (s.cpu_temp - 20.0) / 80.0 * 100.0,
@@ -210,7 +214,7 @@ impl Metric {
     pub fn quiet_until(self) -> Option<&'static str> {
         Some(match self {
             Metric::Cpu | Metric::Gpu => "over 60%",
-            Metric::Memory => "macOS runs short",
+            Metric::Memory | Metric::Pressure => "macOS runs short",
             Metric::Temperature => "over 80°",
             Metric::Power => "over 40 W",
             Metric::Fan => "over 2500 rpm",
@@ -225,7 +229,7 @@ impl Metric {
         match self {
             Metric::Cpu => s.cpu_usage > 60.0,
             Metric::Gpu => s.gpu_usage > 60.0,
-            Metric::Memory => s.memory_pressure >= 2,
+            Metric::Memory | Metric::Pressure => s.memory_pressure >= 2,
             Metric::Temperature => s.cpu_temp > 80.0,
             Metric::Power => s.system_watts > 40.0,
             Metric::Fan => s.fans().iter().any(|&v| v > 2500.0),

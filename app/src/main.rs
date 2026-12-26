@@ -31,7 +31,7 @@ use rune::{
     Titlebar, Tray, TrayEvent, TrayIcon, TrayItem, TraySpec, Tx,
 };
 
-use config::{Config, MemoryGraph, MemoryView, Theme};
+use config::{Config, Item, Look, MemoryGraph, MemoryView, Metric, Theme};
 use frame::Frame;
 use monitor::{Command, Surface, Surfaces};
 use recorder::Incident;
@@ -395,6 +395,12 @@ const SCENES: &[Scene] = &[
     ("recorder", |ui| ui.go(Page::Recorder)),
     ("servers", |ui| { demo_fleet(ui); ui.go(Page::Servers) }),
     ("menu-bar", |ui| ui.go(Page::MenuBar)),
+    ("menu-bar-pressure", |ui| {
+        let items = [Look::GraphValue, Look::Stacked, Look::Bar, Look::Ring, Look::Gauge, Look::Pie, Look::Bars];
+        let items = items.map(|look| Item::new(Metric::Pressure, look, None)).into();
+        ui.configure(Config { items, ..ui.config.clone() });
+        ui.go(Page::MenuBar);
+    }),
     ("menu-bar-fleet", |ui| { demo_fleet(ui); ui.go(Page::MenuBar) }),
     ("general", |ui| ui.go(Page::General)),
     ("aqua", |ui| { theme(ui, Theme::Aqua); demo_fleet(ui); record(ui, |r| r.run = None); }),
