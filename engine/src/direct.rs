@@ -1,0 +1,279 @@
+//! Lets paired computers read what this server says over the network, without SSH. See `docs/server.md`.
+//! Nothing is read from them once the handshake is over, so watching is all they can do.
+
+use std::error::Error;
+use std::io::{self, ErrorKind, Read, Write};
+use std::net::{IpAddr, TcpListener, TcpStream};
+use std::os::unix::net::UnixStream;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::thread;
+use std::time::Duration;
+
+use serde::{Deserialize, Serialize};
+use snow::Builder;
+
+use crate::serve::report;
+use crate::server_list::lock;
+use crate::settings::{PRIVATE, replace, wall_secs};
+
+pub const PORT: u16 = 47762;
+const PATTERN: &str = "Noise_XK_25519_ChaChaPoly_BLAKE2s";
+const PROLOGUE: &[u8] = b"spo2 direct 1";
+const LONGEST_HANDSHAKE: usize = 512;
+/// What a frame of 65,535 bytes holds.
+const LONGEST_PLAIN: usize = 65535 - 16;
+const MOST_CONNECTIONS: usize = 32;
+const PATIENCE: Duration = Duration::from_secs(10);
+
+/// What `paired.json` holds: this server's own key, and who may connect. Keys are in hex.
+#[derive(Default, Serialize, Deserialize)]
+pub struct Access {
+    private: String,
+    pub public: String,
+    pub code: Option<Code>,
+    pub clients: Vec<PairedClient>,
+}
+
+/// The one-time secret of a pairing under way.
+#[derive(Serialize, Deserialize)]
+pub struct Code {
+    pub secret: String,
+    pub expires: u64,
+}
+
+#[derive(Serialize, Deserialize)]
+pub struct PairedClient {
+    pub name: String,
+    pub key: String,
+}
+
+/// What a client sends with its key.
+#[derive(Serialize, Deserialize)]
+struct Greeting {
+    name: String,
+    secret: Option<String>,
+}
+
+impl Access {
+    /// A missing file lets nobody in.
+    pub fn load(folder: &Path) -> io::Result<Self> {
+        match std::fs::read(folder.join("paired.json")) {
+            Ok(text) => Ok(serde_json::from_slice(&text)?),
+            Err(e) if e.kind() == ErrorKind::NotFound => Ok(Self::default()),
+            Err(e) => Err(e),
+        }
+    }
+
+    /// Reads the file, lets `change` at it, and saves it if that went well.
+    pub fn change<T, E: From<io::Error>>(folder: &Path, change: impl FnOnce(&mut Self) -> Result<T, E>) -> Result<T, E> {
+        let _held = lock(&folder.join("config.json"))?;
+        let mut access = Self::load(folder)?;
+        let done = change(&mut access)?;
+        let text = serde_json::to_vec(&access).map_err(io::Error::from)?;
+        replace(&folder.join("paired.json"), &text, PRIVATE)?;
+        Ok(done)
+    }
+
+    /// Makes a code in place of any earlier one, and this server's key if it has none.
+    pub fn make_code(&mut self, life: Duration) -> Result<&Code, snow::Error> {
+        let random = || Builder::new(PATTERN.parse()?).generate_keypair();
+        if self.private.is_empty() {
+            let own = random()?;
+            (self.private, self.public) = (hex(&own.private), hex(&own.public));
+        }
+        Ok(self.code.insert(Code { secret: hex(&random()?.private), expires: wall_secs() + life.as_secs() }))
+    }
+
+    fn knows(&self, key: &str) -> bool { self.clients.iter().any(|c| c.key == key) }
+
+    /// Adds a client that has the code, and so spends it.
+    fn admit(&mut self, key: String, greeting: Greeting) -> io::Result<()> {
+        let code = self.code.as_ref().filter(|c| wall_secs() < c.expires && greeting.secret.is_some_and(|s| same(&s, &c.secret)));
+        code.ok_or(ErrorKind::PermissionDenied)?;
+        self.code = None;
+        let name: String = greeting.name.chars().filter(|c| c.is_alphanumeric() || " .-_".contains(*c)).take(64).collect();
+        self.clients.push(PairedClient { name, key });
+        Ok(())
+    }
+}
+
+/// Compares all of both, so that the time it takes tells nothing.
+fn same(a: &str, b: &str) -> bool { a.len() == b.len() && a.bytes().zip(b.bytes()).fold(0, |all, (a, b)| all | (a ^ b)) == 0 }
+
+fn hex(bytes: &[u8]) -> String { bytes.iter().map(|b| format!("{b:02x}")).collect() }
+
+fn unhex(text: &str) -> Vec<u8> {
+    text.as_bytes().chunks(2).filter_map(|two| u8::from_str_radix(std::str::from_utf8(two).ok()?, 16).ok()).collect()
+}
+
+/// Whether an address is on a private network or a tailnet.
+pub fn is_near(ip: IpAddr) -> bool {
+    match ip.to_canonical() {
+        IpAddr::V4(ip) => ip.is_private() || ip.octets()[0] == 100 && ip.octets()[1] & 0xc0 == 64,
+        IpAddr::V6(ip) => ip.is_unique_local(),
+    }
+}
+
+/// Starts to listen, once `spo2 pair` has run on this computer, and until the program ends.
+pub fn listen(folder: &Path) {
+    static LISTENING: AtomicBool = AtomicBool::new(false);
+    let wanted = Access::load(folder).is_ok_and(|access| !access.private.is_empty());
+    if !wanted || LISTENING.swap(true, Ordering::Relaxed) {
+        return;
+    }
+    // The first takes IPv4 too. A computer without IPv6 needs the second.
+    match TcpListener::bind(("::", PORT)).or_else(|_| TcpListener::bind(("0.0.0.0", PORT))) {
+        Ok(listener) => {
+            let folder = folder.to_owned();
+            thread::spawn(move || accept(&listener, &folder, is_near));
+        }
+        Err(e) => {
+            LISTENING.store(false, Ordering::Relaxed);
+            report(&format!("listen on port {PORT}"), Err(e));
+        }
+    }
+}
+
+fn accept(listener: &TcpListener, folder: &Path, welcome: fn(IpAddr) -> bool) {
+    let slots = Arc::new(());
+    loop {
+        let Ok((stream, from)) = listener.accept() else {
+            thread::sleep(Duration::from_secs(1));
+            continue;
+        };
+        if welcome(from.ip()) && Arc::strong_count(&slots) <= MOST_CONNECTIONS {
+            let (folder, slot): (PathBuf, _) = (folder.to_owned(), Arc::clone(&slots));
+            thread::spawn(move || {
+                // Whatever went wrong, all there is to do is hang up.
+                serve(stream, &folder).ok();
+                drop(slot);
+            });
+        }
+    }
+}
+
+/// Gets nowhere with someone who doesn't know this server's public key, which only the code tells.
+fn serve(mut stream: TcpStream, folder: &Path) -> Result<(), Box<dyn Error>> {
+    stream.set_read_timeout(Some(PATIENCE))?;
+    stream.set_write_timeout(Some(PATIENCE))?;
+    let own = unhex(&Access::load(folder)?.private);
+    let mut noise = Builder::new(PATTERN.parse()?).prologue(PROLOGUE)?.local_private_key(&own)?.build_responder()?;
+    let mut plain = vec![0; LONGEST_PLAIN];
+    noise.read_message(&read_frame(&mut stream)?, &mut plain)?;
+    let mut sealed = vec![0; 65535];
+    let len = noise.write_message(&[], &mut sealed)?;
+    write_frame(&mut stream, &sealed[..len])?;
+    let len = noise.read_message(&read_frame(&mut stream)?, &mut plain)?;
+    let key = hex(noise.get_remote_static().ok_or("no key")?);
+    if !Access::load(folder)?.knows(&key) {
+        let greeting = serde_json::from_slice(&plain[..len])?;
+        Access::change(folder, |access| access.admit(key.clone(), greeting))?;
+    }
+    let mut noise = noise.into_transport_mode()?;
+    let mut server = UnixStream::connect(folder.join("server.sock"))?;
+    loop {
+        let len = server.read(&mut plain)?;
+        // Removing a client ends its connection too.
+        if len == 0 || !Access::load(folder)?.knows(&key) {
+            return Ok(());
+        }
+        let len = noise.write_message(&plain[..len], &mut sealed)?;
+        write_frame(&mut stream, &sealed[..len])?;
+    }
+}
+
+fn read_frame(stream: &mut TcpStream) -> io::Result<Vec<u8>> {
+    let mut len = [0; 2];
+    stream.read_exact(&mut len)?;
+    let len = usize::from(u16::from_be_bytes(len));
+    if len > LONGEST_HANDSHAKE {
+        return Err(ErrorKind::InvalidData.into());
+    }
+    let mut frame = vec![0; len];
+    stream.read_exact(&mut frame)?;
+    Ok(frame)
+}
+
+fn write_frame(stream: &mut TcpStream, frame: &[u8]) -> io::Result<()> {
+    stream.write_all(&[&(frame.len() as u16).to_be_bytes(), frame].concat())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fs;
+    use std::os::unix::fs::PermissionsExt;
+    use std::os::unix::net::UnixListener;
+
+    use super::*;
+
+    /// Connects as a client would, and returns the first thing the server says.
+    fn connect(port: u16, server: &str, own: &str, secret: Option<&str>) -> Result<Vec<u8>, Box<dyn Error>> {
+        let (own, server) = (unhex(own), unhex(server));
+        let builder = Builder::new(PATTERN.parse()?).prologue(PROLOGUE)?.local_private_key(&own)?.remote_public_key(&server)?;
+        let mut noise = builder.build_initiator()?;
+        let mut stream = TcpStream::connect(("127.0.0.1", port))?;
+        let mut buffer = [0; 1024];
+        let len = noise.write_message(&[], &mut buffer)?;
+        write_frame(&mut stream, &buffer[..len])?;
+        noise.read_message(&read_frame(&mut stream)?, &mut buffer)?;
+        let greeting = Greeting { name: "$(rm) laptop".into(), secret: secret.map(Into::into) };
+        let len = noise.write_message(&serde_json::to_vec(&greeting)?, &mut buffer)?;
+        write_frame(&mut stream, &buffer[..len])?;
+        let frame = read_frame(&mut stream)?;
+        let len = noise.into_transport_mode()?.read_message(&frame, &mut buffer)?;
+        Ok(buffer[..len].to_vec())
+    }
+
+    #[test]
+    fn a_code_lets_one_client_in_until_it_is_removed() {
+        let folder = PathBuf::from(format!("/tmp/spo2-direct-{}", std::process::id()));
+        fs::create_dir_all(&folder).unwrap();
+        let socket = UnixListener::bind(folder.join("server.sock")).unwrap();
+        thread::spawn(move || {
+            for mut client in socket.incoming().flatten() {
+                client.write_all(b"hello\n").unwrap();
+            }
+        });
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let (port, at) = (listener.local_addr().unwrap().port(), folder.clone());
+        thread::spawn(move || accept(&listener, &at, |_| true));
+        let code = |life| {
+            Access::change(&folder, |access| Ok::<_, io::Error>(access.make_code(life).unwrap().secret.clone())).unwrap()
+        };
+        let own = || hex(&Builder::new(PATTERN.parse().unwrap()).generate_keypair().unwrap().private);
+        let (laptop, other) = (own(), own());
+
+        let late = code(Duration::ZERO);
+        let server = Access::load(&folder).unwrap().public;
+        assert!(connect(port, &server, &laptop, Some(&late)).is_err(), "expired");
+        let secret = code(Duration::from_secs(60));
+        assert!(connect(port, &server, &laptop, None).is_err(), "no code");
+        assert!(connect(port, &server, &laptop, Some(&late)).is_err(), "an earlier code");
+        assert_eq!(connect(port, &server, &laptop, Some(&secret)).unwrap(), b"hello\n");
+        assert_eq!(connect(port, &server, &laptop, None).unwrap(), b"hello\n");
+        assert!(connect(port, &server, &other, Some(&secret)).is_err(), "a used code");
+        assert!(connect(port, &other, &laptop, None).is_err(), "another server's key");
+
+        assert_eq!(fs::metadata(folder.join("paired.json")).unwrap().permissions().mode() & 0o777, 0o600);
+        assert_eq!(Access::load(&folder).unwrap().clients[0].name, "rm laptop");
+        Access::change(&folder, |access| {
+            access.clients.clear();
+            Ok::<_, io::Error>(())
+        })
+        .unwrap();
+        assert!(connect(port, &server, &laptop, None).is_err(), "removed");
+        fs::remove_dir_all(folder).unwrap();
+    }
+
+    #[test]
+    fn only_private_and_tailscale_addresses_are_near() {
+        for near in ["192.168.1.5", "::ffff:10.0.0.4", "100.101.102.103", "fd7a:115c:a1e0::1"] {
+            assert!(is_near(near.parse().unwrap()), "{near}");
+        }
+        for far in ["203.0.113.5", "::ffff:8.8.8.8", "100.128.0.1", "2001:db8::1", "127.0.0.1"] {
+            assert!(!is_near(far.parse().unwrap()), "{far}");
+        }
+    }
+}

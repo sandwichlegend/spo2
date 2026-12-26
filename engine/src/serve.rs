@@ -13,6 +13,7 @@ use std::sync::atomic::{AtomicI32, Ordering};
 use std::time::{Duration, Instant};
 
 use crate::connections::{Connections, Tracker, hour_of};
+use crate::direct;
 use crate::history::{History, Store};
 use crate::machine::{self, Follower, Sampler};
 use crate::message::{ClientMessage, ServerMessage};
@@ -32,7 +33,7 @@ const CONNECTIONS_APPEND: Duration = Duration::from_secs(5 * 60);
 const CONNECTIONS_REWRITE: Duration = Duration::from_secs(60 * 60);
 
 /// Says what went wrong, and goes on.
-fn report(what: &str, result: Result<(), impl Display>) {
+pub fn report(what: &str, result: Result<(), impl Display>) {
     if let Err(e) = result {
         writeln!(io::stderr(), "spo2: can't {what}: {e}").ok();
     }
@@ -216,6 +217,7 @@ impl Server {
             report("save runs and incidents", self.store.save_events(&self.recorder.events));
         }
         machine::start_at_login(&self.home, &self.exe, new.save_history);
+        direct::listen(&machine::data_dir(&self.home));
         self.broadcast(&self.hello());
         if self.history.minutes.len() != count {
             self.broadcast(&ServerMessage::Minutes { minutes: &self.history.minutes }.line());
@@ -463,6 +465,7 @@ pub fn serve() -> u8 {
         clients: Vec::new(),
         quitting: false,
     };
+    direct::listen(&folder);
     server.run(&listener, &signals);
     if server.settings.save_history {
         server.sync_connections();

@@ -1,0 +1,71 @@
+//! `spo2 pair`: lets another computer read this one's server without SSH.
+
+use std::io::Write;
+use std::net::TcpStream;
+use std::os::unix::net::UnixStream;
+use std::path::Path;
+use std::thread::sleep;
+use std::time::Duration;
+
+use crate::command::{Failure, say, unknown};
+use crate::direct::{Access, PORT, is_near};
+use crate::machine;
+use crate::settings::{Settings, config_path, home_dir};
+
+const CODE_LIFE: Duration = Duration::from_secs(10 * 60);
+
+pub fn main(args: &[String]) -> Result<u8, Failure> {
+    let home = home_dir();
+    let folder = machine::data_dir(&home);
+    match &args.iter().map(String::as_str).collect::<Vec<_>>()[..] {
+        [] if Settings::load(&config_path(&home)).save_history => pair(&folder),
+        [] => {
+            let how = if cfg!(target_os = "macos") { "in SpO2, under General" } else { "with: spo2 history on" };
+            Err(Failure::nothing(format!("pairing needs history, so that the server keeps running. Switch it on {how}")))
+        }
+        ["list"] => {
+            let clients = Access::load(&folder).map_err(cant)?.clients;
+            clients.iter().for_each(|c| say(&c.name));
+            if clients.is_empty() { Err(Failure::nothing("no computer is paired")) } else { Ok(0) }
+        }
+        ["remove", name] => Access::change(&folder, |access| {
+            let before = access.clients.len();
+            access.clients.retain(|c| c.name != *name);
+            if access.clients.len() == before {
+                return Err(Failure::nothing(format!("no computer named \"{name}\" is paired. Try: spo2 pair list")));
+            }
+            say(format!("Removed {name}."));
+            Ok(0)
+        }),
+        [other, ..] => Err(unknown(other)),
+    }
+}
+
+fn cant(e: impl std::fmt::Display) -> Failure { Failure::nothing(format!("can't use paired.json: {e}")) }
+
+impl From<std::io::Error> for Failure {
+    fn from(e: std::io::Error) -> Self { cant(e) }
+}
+
+fn pair(folder: &Path) -> Result<u8, Failure> {
+    let (public, secret) = Access::change(folder, |access| {
+        let secret = access.make_code(CODE_LIFE).map_err(cant)?.secret.clone();
+        Ok::<_, Failure>((access.public.clone(), secret))
+    })?;
+    // It listens from its first code on, which this has it look for.
+    let mut server = UnixStream::connect(folder.join("server.sock"))
+        .map_err(|_| Failure::nothing("SpO2's server isn't running, so nobody could connect"))?;
+    server.write_all(b"{\"type\":\"reload\"}\n").ok();
+    let listens = || TcpStream::connect(("127.0.0.1", PORT)).is_ok();
+    if !(0..30).any(|_| listens() || { sleep(Duration::from_millis(100)); false }) {
+        return Err(Failure::nothing(format!("SpO2's server doesn't listen on port {PORT}. Is it older than this spo2?")));
+    }
+    let host = machine::host_name();
+    let addresses = machine::active_interfaces().into_iter().flat_map(|(_, all)| all);
+    let near = addresses.filter(|a| a.parse().is_ok_and(is_near)).chain([format!("{host}.local")]);
+    let near = near.collect::<Vec<_>>().join(",");
+    say("Paste this into SpO2 on the other computer within ten minutes. It works once:\n");
+    say(format!("spo2-pair/{public}/{secret}/{PORT}/{near}/{host}"));
+    say("\nThat computer can then see this one's readings and history, and nothing else.");
+    Ok(0)
+}

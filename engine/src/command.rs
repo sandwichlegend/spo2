@@ -8,7 +8,7 @@ use std::time::Duration;
 use serde::Serialize;
 
 use crate::processes::Busy;
-use crate::{compare, history_command, install, now, run, servers, skill, stream};
+use crate::{compare, history_command, install, now, pair_command, run, servers, skill, stream};
 
 const HELP: &str = r#"
 spo2: what this computer is doing, and what a command costs. Needs no root and no running app.
@@ -27,10 +27,12 @@ spo2: what this computer is doing, and what a command costs. Needs no root and n
   spo2 history --since 30m          What happened earlier. Needs history on.
   spo2 history --on NAME            Read history from an added server without saving locally.
   spo2 history on --keep 7d         Start keeping history, on Linux. A Mac has a switch in the app.
+  spo2 pair                         Let another computer see this one's readings without SSH.
   spo2 skill [install]              Print the skill that teaches agents all this, or install it.
   spo2 install                      Put spo2 on your PATH.
 
 servers   [--json] | add NAME [--label TEXT] [--icon ICON] [--color COLOR] | remove NAME
+pair      | list | remove NAME
 now       --for TIME (1s)  --pid PID  --on NAME  --all  --json
 run       --on NAME  --dir DIR  --runs N  --warmup N  --timeout TIME  --report FILE
 compare   --json
@@ -85,13 +87,14 @@ pub fn command(args: &[String]) -> u8 {
     };
     let done = match command {
         // Help on any command is the whole help. A command being measured keeps its own flags.
-        "now" | "run" | "compare" | "history" | "servers" | "skill" | "install" | "stream"
+        "now" | "run" | "compare" | "history" | "servers" | "pair" | "skill" | "install" | "stream"
             if rest.iter().take_while(|a| *a != "--").any(|a| a == "--help" || a == "-h") => help(),
         "now" => now::main(rest),
         "run" => run::main(rest),
         "compare" => compare::main(rest),
         "history" => history_command::main(rest),
         "servers" => servers::main(rest),
+        "pair" => pair_command::main(rest),
         "skill" => skill::main(rest),
         "install" => install::main(rest),
         "stream" => stream::main(rest),

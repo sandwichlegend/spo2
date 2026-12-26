@@ -13,6 +13,8 @@ path = "src/main.rs"
 libc = "0.2"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+# Exact, as it guards the listener. Read its changes before raising it.
+snow = { version = "=0.10.3", default-features = false, features = ["std", "use-blake2", "use-chacha20poly1305", "use-curve25519", "use-getrandom"] }
 
 [profile.release]
 lto = true

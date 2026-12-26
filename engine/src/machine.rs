@@ -23,6 +23,15 @@ use std::ptr::{null_mut, read_unaligned};
 /// Whether the system says how much energy each process used.
 pub const KNOWS_PROCESS_ENERGY: bool = cfg!(target_os = "macos");
 
+/// The first part of this computer's network name.
+pub fn host_name() -> String {
+    let mut name = [0u8; 256];
+    // SAFETY: it writes at most the length given, which leaves a zero at the end.
+    unsafe { libc::gethostname(name.as_mut_ptr().cast(), name.len() - 1) };
+    let text = String::from_utf8_lossy(&name);
+    text.split(['.', '\0']).next().unwrap_or_default().to_owned()
+}
+
 /// Every up, non-loopback network interface that has an IP address, sorted by name. Link-local
 /// addresses are left out and IPv4 comes first.
 pub fn active_interfaces() -> Vec<(String, Vec<String>)> {

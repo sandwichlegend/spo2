@@ -11,6 +11,7 @@ Everything lives in one folder: `~/Library/Application Support/SpO2` on macOS, `
 | `config.json` | the app, `spo2 servers add` and `remove`, or `spo2 history on` and `off` on Linux | The server reads `interval_secs`, `save_history` and `history_hours`, and ignores the rest. The app and CLI share `servers` here, so both lock `config.lock` while they read, change and write it. No remote server's readings are saved on a client. |
 | `history.jsonl`, `events.json` | the server | Mode 0600. Commands read them. |
 | `connections.jsonl` | the server | Mode 0600. See [Connections](#connections). |
+| `paired.json` | the server and `spo2 pair` | Mode 0600. This server's key, the code under way and who paired. Both lock `config.lock` to change it. |
 | `server.sock` | the server | Mode 0600. |
 | `server.lock` | the server | Held for its whole life, so there is one server per user. |
 
@@ -120,6 +121,12 @@ A client reaches another server by running the system's `ssh` with `BatchMode=ye
 The app keeps one `ssh` connection per server that has menu bar items or that a visible window or popover shows, and shares it across them. Other servers connect only when tested. If a login is declined or times out, automatic reconnect stops until the Mac wakes, is unlocked or changes networks, or the user clicks **Reconnect**. On sleep, network drop, server reboot, or a stalled stream, live samples clear immediately so no old reading appears as live.
 
 Installing `spo2` on a server, with history if asked, uses one `ssh` connection. The app stops it after two minutes, or when the server is tested or removed or the app quits. A copy that is cut off, from the app or the CLI, leaves the `spo2` already there in place.
+
+## Direct connections
+
+`spo2 pair` prints a code: `spo2-pair/KEY/SECRET/PORT/ADDRESSES/NAME`, with the server's public key and a secret in hex. It works once, for ten minutes. `spo2 pair list` and `spo2 pair remove NAME` manage who paired. The server listens on TCP port 47762 from the first code on. See [ADR-0004](adr/0004-paired-clients-connect-directly.md).
+
+Both sides speak `Noise_XK_25519_ChaChaPoly_BLAKE2s` with the prologue `spo2 direct 1`, each message after its length in two bytes, big-endian. The third message carries `{"name": …, "secret": …}`, where only a client that isn't paired yet needs the secret. From then on the server sends all that `server.sock` says, and reads nothing.
 
 ## Running over SSH
 
