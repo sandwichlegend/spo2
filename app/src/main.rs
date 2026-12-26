@@ -632,7 +632,12 @@ fn main() {
         Err(e) => eprintln!("spo2: no menu bar item: {e}"),
     }
     mac::on_outside_click(clicked_outside);
-    mac::watch_system(|| tell(Command::SystemSleep), || tell(Command::SystemWake), on_menu_bar);
+    mac::watch_system(
+        || tell(Command::SystemSleep),
+        || tell(Command::SystemWake),
+        || tell(Command::SystemUnlock),
+        on_menu_bar,
+    );
     mac::catch_sigterm(|| {
         stop_connections();
         std::process::exit(0);
