@@ -76,6 +76,28 @@ impl Theme {
     pub fn framed(self) -> bool { matches!(self, Theme::Aqua | Theme::Classic) }
 }
 
+/// Which view the Instrument theme's Memory page draws.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MemoryView {
+    DisplayMap,
+    ColorBlocks,
+    #[default]
+    ProcessTiles,
+}
+
+impl MemoryView {
+    pub const ALL: [MemoryView; 3] = [MemoryView::DisplayMap, MemoryView::ColorBlocks, MemoryView::ProcessTiles];
+
+    pub fn name(self) -> &'static str {
+        match self {
+            MemoryView::DisplayMap => "Display map",
+            MemoryView::ColorBlocks => "Color blocks",
+            MemoryView::ProcessTiles => "Process tiles",
+        }
+    }
+}
+
 impl MarkerIcon {
     /// Its name, and the SF Symbol that draws it.
     fn words(self) -> [&'static str; 2] {
@@ -161,6 +183,7 @@ impl Item {
 pub struct Config {
     pub items: Vec<Item>,
     pub theme: Theme,
+    pub memory_view: MemoryView,
     pub interval_secs: u32,
     /// Whether history is written to disk. `None` until the user has been asked, and then it isn't.
     #[serde(default)]
@@ -268,6 +291,7 @@ impl Default for Config {
                 item(Metric::Network, Look::Stacked),
             ],
             theme: Theme::Instrument,
+            memory_view: MemoryView::ProcessTiles,
             interval_secs: 2,
             save_history: None,
             history_hours: a_day(),
@@ -401,6 +425,22 @@ mod tests {
         assert!(!config.notify_trouble);
         let on: Config = serde_json::from_str(r#"{"notify_trouble":true}"#).unwrap();
         assert!(on.notify_trouble);
+    }
+
+    #[test]
+    fn memory_view_defaults_to_process_tiles_and_round_trips_snake_case() {
+        let config: Config = serde_json::from_str("{}").unwrap();
+        assert_eq!(config.memory_view, MemoryView::ProcessTiles);
+        for (view, raw) in [
+            (MemoryView::DisplayMap, r#""memory_view":"display_map""#),
+            (MemoryView::ColorBlocks, r#""memory_view":"color_blocks""#),
+            (MemoryView::ProcessTiles, r#""memory_view":"process_tiles""#),
+        ] {
+            let saved = serde_json::to_string(&Config { memory_view: view, ..Config::default() }).unwrap();
+            assert!(saved.contains(raw), "{saved}");
+            let back: Config = serde_json::from_str(&saved).unwrap();
+            assert_eq!(back.memory_view, view);
+        }
     }
 
     #[test]

@@ -215,8 +215,8 @@ impl Server {
         let net = self.follower.is_some().then(|| self.tracker.by_pid());
         let mut s = self.sampler.sample_with_net(with_tasks, net);
         if let Some(latest) = self.latest.take().filter(|_| !with_tasks) {
-            (s.top_cpu, s.top_memory, s.top_disk, s.top_network) =
-                (latest.top_cpu, latest.top_memory, latest.top_disk, latest.top_network);
+            (s.task_memory, s.top_cpu, s.top_memory, s.top_disk, s.top_network) =
+                (latest.task_memory, latest.top_cpu, latest.top_memory, latest.top_disk, latest.top_network);
         }
 
         let interval = Duration::from_secs(self.settings.interval_secs.into());

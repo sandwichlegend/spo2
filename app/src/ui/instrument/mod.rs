@@ -2,8 +2,10 @@
 
 mod display;
 mod glyphs;
+mod memory;
 
 pub use display::{metric_display, offline_display};
+pub use memory::page as memory_page;
 
 use rune::{Color, Cx, El, Icon, LineCap, Shape, Tx, col, el, row, text};
 

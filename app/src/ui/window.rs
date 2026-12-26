@@ -388,4 +388,87 @@ mod tests {
         settle(&mut rt);
         assert_eq!(rt.state.page, Page::Overview);
     }
+
+    #[test]
+    fn memory_page_setting_shows_only_for_instrument_and_each_view_toggles_its_face() {
+        use crate::config::MemoryView;
+
+        let (mut rt, inbox) = window(Config::default(), Page::General);
+        assert!(rt.find("general/theme/memory-view").is_some());
+        click(&mut rt, "general/theme/memory-view/memory-views/Display map");
+        assert_eq!(last_saved(&inbox).memory_view, MemoryView::DisplayMap);
+
+        // Switching to Classic hides the Instrument-only Memory page choice.
+        click(&mut rt, "general/theme/themes/Classic");
+        assert!(rt.find("general/theme/memory-view").is_none());
+
+        // Welcome never shows the Memory page choice even on Instrument.
+        let mut welcome_ui = Ui::new(Config { save_history: None, ..Config::default() }, channel().0, |_, _| {});
+        welcome_ui.receive(crate::sample_frame());
+        let mut welcome_rt = Runtime::new(welcome_ui, view, SIZE, Env::new(true, 2.0));
+        settle(&mut welcome_rt);
+        assert!(welcome_rt.find("welcome/theme/memory-view").is_none());
+
+        // Test all three views and their alternate faces on a snapshot with memory data.
+        let snap = crate::engine::Snapshot {
+            memory_total: 32 << 30,
+            memory_used: 18 << 30,
+            memory_app: 11 << 30,
+            memory_wired: 4 << 30,
+            memory_compressed: 3 << 30,
+            memory_cached: 9 << 30,
+            swap_used: 512 << 20,
+            memory_pressure: 2,
+            task_memory: 14 << 30,
+            top_memory: vec![crate::engine::Task {
+                pid: 42,
+                cpu: 25.0,
+                memory: 4 << 30,
+                disk_read: 0.0,
+                disk_write: 0.0,
+                net_down: 0.0,
+                net_up: 0.0,
+                name: "Xcode".into(),
+            }],
+            ..crate::engine::Snapshot::default()
+        };
+        let frame = Arc::new(crate::frame::Frame::new(
+            std::collections::VecDeque::from([Arc::new(snap)]),
+            crate::recorder::Record::default(),
+            Arc::default(),
+            None,
+        ));
+        let mut ui = Ui::new(Config { save_history: Some(false), memory_view: MemoryView::DisplayMap, ..Config::default() }, channel().0, |_, _| {});
+        ui.receive(frame);
+        ui.go(Page::Memory);
+        let mut rt = Runtime::new(ui, view, (920.0, 960.0), Env::new(true, 2.0));
+        settle(&mut rt);
+
+        // View A: Map -> Graph
+        assert!(rt.find("Memory/screen/display-map").is_some());
+        click(&mut rt, "Memory/screen/metric-headline/right/a-controls/view-switch/graph");
+        assert!(rt.state.memory_alt);
+        assert!(rt.find("Memory/screen/display-map").is_none());
+
+        // Changing memory_view resets memory_alt. View B: All memory -> Open processes
+        rt.update(|ui, _| ui.configure(Config { memory_view: MemoryView::ColorBlocks, ..ui.config.clone() }));
+        settle(&mut rt);
+        assert!(!rt.state.memory_alt);
+        assert!(rt.find("Memory/details/color-blocks/swap-slot").is_some());
+        click(&mut rt, "Memory/details/head/zoom-toggle");
+        assert!(rt.state.memory_alt);
+        assert!(rt.find("Memory/details/color-blocks/swap-slot").is_none());
+
+        // View C: Map -> List, and go() resets memory_alt.
+        rt.update(|ui, _| ui.configure(Config { memory_view: MemoryView::ProcessTiles, ..ui.config.clone() }));
+        settle(&mut rt);
+        assert!(!rt.state.memory_alt);
+        assert!(rt.find("Memory/biggest-processes/map-wrap/process-tiles/tile-42").is_some());
+        click(&mut rt, "Memory/biggest-processes/head/proc-mode/list");
+        assert!(rt.state.memory_alt);
+        assert!(rt.find("Memory/biggest-processes/processes").is_some());
+
+        rt.update(|ui, _| ui.go(Page::Memory));
+        assert!(!rt.state.memory_alt);
+    }
 }

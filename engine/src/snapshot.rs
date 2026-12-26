@@ -88,6 +88,7 @@ pub struct Snapshot {
     pub disk_free: u64,
     pub uptime_secs: u64,
     pub task_total: u64,
+    pub task_memory: u64,
     pub top_cpu: Vec<Task>,
     pub top_memory: Vec<Task>,
     pub top_disk: Vec<Task>,
@@ -139,6 +140,7 @@ impl Default for Snapshot {
             disk_free: 0,
             uptime_secs: 0,
             task_total: 0,
+            task_memory: 0,
             top_cpu: Vec::new(),
             top_memory: Vec::new(),
             top_disk: Vec::new(),
@@ -154,6 +156,7 @@ impl Snapshot {
 
     /// Ranks `tasks` by CPU, memory, disk and network. One that used nothing isn't ranked.
     pub fn rank(&mut self, tasks: &[Task]) {
+        self.task_memory = tasks.iter().fold(0u64, |sum, t| sum.saturating_add(t.memory));
         self.top_cpu = top(tasks, |t| f64::from(t.cpu));
         self.top_memory = top(tasks, |t| t.memory as f64);
         self.top_disk = top(tasks, |t| f64::from(t.disk_read) + f64::from(t.disk_write));
@@ -194,5 +197,22 @@ mod tests {
         assert_eq!(disk_pids, (1..20).step_by(2).rev().collect::<Vec<_>>());
         let net_pids: Vec<i32> = s.top_network.iter().map(|t| t.pid).collect();
         assert_eq!(net_pids, [5, 3]);
+        assert_eq!(s.task_memory, 0);
+
+        let sized: Vec<Task> = (1..=20)
+            .map(|pid| Task {
+                pid,
+                cpu: 0.0,
+                memory: pid as u64 * 100,
+                disk_read: f32::NAN,
+                disk_write: f32::NAN,
+                net_down: f32::NAN,
+                net_up: f32::NAN,
+                name: String::new(),
+            })
+            .collect();
+        s.rank(&sized);
+        assert_eq!(s.top_memory.len(), TOP_TASKS);
+        assert_eq!(s.task_memory, (1..=20).sum::<u64>() * 100);
     }
 }

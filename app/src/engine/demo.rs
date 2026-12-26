@@ -316,6 +316,7 @@ fn at(base: &Snapshot, t: f32) -> Snapshot {
     };
     s.top_cpu = cpu.into_iter().map(|(name, _)| task(name)).collect();
     s.top_memory = memory.into_iter().map(|(name, _)| task(name)).collect();
+    s.task_memory = s.top_memory.iter().map(|t| t.memory).sum::<u64>() + gb(3.4);
     s.top_disk = disk.into_iter().map(|(name, _, _)| task(name)).collect();
     s.top_network = network.into_iter().map(|(name, _, _)| task(name)).collect();
     s
@@ -422,6 +423,7 @@ fn demo_prod() -> ServerSnapshot {
                 disk_free: 680_000_000_000,
                 uptime_secs: 43 * 86400,
                 task_total: 214,
+                task_memory: 41 * GB,
                 top_cpu: make_tasks(scale, false),
                 top_memory: make_tasks(scale, true),
                 top_disk: make_tasks(scale, false),
@@ -510,6 +512,7 @@ fn demo_mini() -> ServerSnapshot {
                 disk_free: 490_000_000_000,
                 uptime_secs: 12 * 86400,
                 task_total: 318,
+                task_memory: 11 * GB,
                 top_cpu: make_tasks(false),
                 top_memory: make_tasks(true),
                 ..Snapshot::default()
@@ -605,6 +608,47 @@ pub fn apply_missing_sensors(ui: &mut crate::ui::Ui) {
             s.fans.clear();
             s.system_watts = f32::NAN;
             s.cpu_watts = f32::NAN;
+            Arc::new(s)
+        })
+        .collect();
+    ui.receive(Arc::new(Frame::new(past, frame.record.clone(), frame.day.clone(), frame.connections.clone())));
+}
+
+/// Fills memory to 86% with heavy swap and compressed memory for high/critical pressure snaps.
+pub fn apply_memory_pressure(ui: &mut crate::ui::Ui, pressure: u32) {
+    const GB: f32 = (1u64 << 30) as f32;
+    let gb = |v: f32| (v * GB) as u64;
+    let Some(frame) = &ui.frame else { return };
+    let heavy = [
+        ("Xcode", 8.1, 12.4), ("Safari", 4.2, 31.5), ("WindowServer", 2.6, 22.8), ("Photos", 2.1, 0.6),
+        ("clang", 1.7, 96.6), ("Mail", 1.4, 0.4), ("Music", 1.2, 0.6), ("Finder", 0.9, 0.9),
+        ("Notes", 0.8, 0.4), ("Calendar", 0.6, 0.8), ("Terminal", 0.5, 2.2), ("Dock", 0.3, 0.1),
+    ];
+    let tasks: Vec<Task> = heavy
+        .into_iter()
+        .map(|(name, mem, cpu)| {
+            let pid = name.bytes().fold(7, |sum, b| (sum * 31 + i32::from(b)) % 1900);
+            Task { pid, cpu, memory: gb(mem), disk_read: 0.0, disk_write: 0.0, net_down: 0.0, net_up: 0.0, name: name.into() }
+        })
+        .collect();
+    let task_memory = tasks.iter().map(|t| t.memory).sum::<u64>() + gb(25.5);
+    let past: VecDeque<Arc<Snapshot>> = (0..frame.samples())
+        .rev()
+        .map(|b| {
+            let mut s = frame.back(b).clone();
+            let t = (frame.samples() - 1 - b) as f32;
+            let pct = if b == 0 { 86.25 } else { 82.0 + 4.0 * t / frame.samples() as f32 + 0.5 * (t * 1.7).sin() };
+            s.memory_total = 32 << 30;
+            s.memory_app = gb(12.0);
+            s.memory_wired = gb(4.8);
+            s.memory_compressed = gb(10.8);
+            s.memory_cached = gb(3.6);
+            s.memory_used = if b == 0 { s.memory_app + s.memory_wired + s.memory_compressed } else { (s.memory_total as f32 * pct / 100.0) as u64 };
+            s.swap_used = gb(6.0);
+            s.swap_total = gb(8.0);
+            s.memory_pressure = pressure;
+            s.task_memory = task_memory;
+            s.top_memory = tasks.clone();
             Arc::new(s)
         })
         .collect();

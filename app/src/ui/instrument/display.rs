@@ -13,9 +13,9 @@ use crate::ui::{Channel, Page, Ui};
 
 const SCREEN_TOP: u32 = 0x122329;
 const SCREEN_BOT: u32 = 0x081217;
-const SCREEN_INK: u32 = 0xeef9ff;
+pub(super) const SCREEN_INK: u32 = 0xeef9ff;
 const SCREEN_BRAND: u32 = 0xd9ebef;
-const SCREEN_MUT: u32 = 0xa2b6bf;
+pub(super) const SCREEN_MUT: u32 = 0xa2b6bf;
 
 struct ChannelSpec {
     caption: &'static str,
@@ -78,12 +78,12 @@ impl Channel {
 fn grid_ink() -> Color { hex(0x96bac3).alpha(0.08) }
 fn inner_rule() -> Color { hex(0xb0d4dc).alpha(0.14) }
 fn gauge_bg() -> Color { hex(0xc1dce5).alpha(0.14) }
-fn mono(size: f32, weight: f32) -> TextStyle { TextStyle::new(size, weight).mono().lh(size * 1.3).features("'tnum' 1") }
+pub(super) fn mono(size: f32, weight: f32) -> TextStyle { TextStyle::new(size, weight).mono().lh(size * 1.3).features("'tnum' 1") }
 /// Laid over the whole of its parent.
-fn over(key: &'static str) -> El { el().key(key).pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0)).a11y_hidden() }
+pub(super) fn over(key: &'static str) -> El { el().key(key).pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0)).a11y_hidden() }
 
 /// The glass: sunk into the window by a dark rim and an inner shadow, with light on its lower edge.
-fn screen_box(skin: &Skin, key: &'static str, radius: f32, inner: El) -> El {
+pub(super) fn screen_box(skin: &Skin, key: &'static str, radius: f32, inner: El) -> El {
     let rim = if skin.dark { Color::WHITE.alpha(0.11) } else { Color::BLACK.alpha(0.11) };
     let shadow = |y: f32, blur: f32, spread: f32, inset: bool, color: Color| Shadow { x: 0.0, y, blur, spread, color, inset };
     inner
@@ -130,7 +130,7 @@ impl Trace {
         shape
     }
 
-    fn dot(&self, back: usize, size: [f32; 2], r: f32) -> Shape {
+    pub(super) fn dot(&self, back: usize, size: [f32; 2], r: f32) -> Shape {
         match self.point(back, size) {
             Some([x, y]) => Shape::new().rounded_rect([x - r, y - r, r * 2.0, r * 2.0], r, self.color),
             None => Shape::new(),
@@ -173,7 +173,7 @@ fn gauge(fraction: f32, color: Color, height: f32) -> El {
 }
 
 /// A reading in large figures, glowing a little.
-fn figure(skin: &Skin, (num, unit): (String, &str), [size, tight, tracking, gap]: [f32; 4], color: Color) -> El {
+pub(super) fn figure(skin: &Skin, (num, unit): (String, &str), [size, tight, tracking, gap]: [f32; 4], color: Color) -> El {
     let lit = |words: El| words.color(color).text_shadow(0.0, 0.0, 26.0, color.alpha(0.18)).a11y_hidden();
     row()
         .key("value")
@@ -192,7 +192,7 @@ fn caption(words: &'static str, size: f32, tracking: f32, color: Color) -> El {
         .child(glyph(&glyphs::RIGHT, size, color).group_opacity(0.0, 0.8))
 }
 
-fn screen_header(ui: &Ui, color: Color, show_meta: bool) -> El {
+pub(super) fn screen_header(ui: &Ui, color: Color, show_meta: bool) -> El {
     let meta = |key: &'static str, words: String| text(words).key(key).font(mono(11.0, 400.0)).color(hex(SCREEN_MUT));
     row()
         .key("screen-head")
@@ -207,7 +207,7 @@ fn screen_header(ui: &Ui, color: Color, show_meta: bool) -> El {
         .children(show_meta.then(|| meta("time", clock_time(sample_time(ui, ui.back_pos().unwrap_or(0)), true))))
 }
 
-fn scope_panel(ui: &Ui, series: &'static [Series], colors: Vec<Color>, compact: bool, height: f32, open_on_press: Option<Page>) -> El {
+pub(super) fn scope_panel(ui: &Ui, series: &'static [Series], colors: Vec<Color>, compact: bool, height: f32, open_on_press: Option<Page>) -> El {
     let lines: Vec<Vec<f32>> = ui.source().into_iter().flat_map(|f| series.iter().map(|&s| f.line(s, HISTORY))).collect();
     let bounds = scale(series, lines.iter().flatten().copied());
     let back = ui.back_pos();

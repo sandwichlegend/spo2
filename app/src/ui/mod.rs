@@ -143,6 +143,8 @@ pub struct Ui {
     day_back: Option<usize>,
     /// Whether the busiest processes are those that use the most memory, not CPU.
     by_memory: bool,
+    /// Alternate face of the Instrument Memory page (A graph, B processes only, C list).
+    pub(crate) memory_alt: bool,
     /// The window's size, and what it was before it was rolled up to its title bar.
     size: Cell<(f32, f32)>,
     rolled_up: Option<(f32, f32)>,
@@ -215,6 +217,7 @@ impl Ui {
             back: None,
             day_back: None,
             by_memory: false,
+            memory_alt: false,
             size: Cell::new(window::SIZE),
             rolled_up: None,
             save_choice: true,
@@ -372,6 +375,9 @@ impl Ui {
     pub fn configure(&mut self, config: Config) {
         // A label field nobody has typed in follows its label.
         self.label_edits.retain(|name, edit| self.config.server(name).is_some_and(|s| edit.text != s.marker.label));
+        if config.memory_view != self.config.memory_view {
+            self.memory_alt = false;
+        }
         self.config = config;
         self.forget_servers();
         self.refresh_previews();
@@ -459,6 +465,7 @@ impl Ui {
         self.page = page;
         self.back = None;
         self.day_back = None;
+        self.memory_alt = false;
         self.by_memory = match page {
             Page::Overview => self.lead == Channel::Memory,
             Page::Memory => true,
@@ -530,6 +537,9 @@ impl Ui {
     fn edit(&mut self, change: impl FnOnce(&mut Config)) {
         let before = self.config.clone();
         change(&mut self.config);
+        if self.config.memory_view != before.memory_view {
+            self.memory_alt = false;
+        }
         self.forget_servers();
         self.refresh_previews();
         self.commands.send(Command::Configure { before, after: self.config.clone() }).ok();
