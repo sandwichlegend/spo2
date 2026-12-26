@@ -180,6 +180,7 @@ cargo run --manifest-path bundle/Cargo.toml -- linux
 - **Temperatures are averages** of the sensors on the CPU or GPU cores.
 - **CPU power is hidden** on chips that don't report it, such as the M6. The whole-machine figure is still there.
 - **Process figures** cover processes your account can inspect. CPU is a percentage of one core, so it can pass 100%.
+- **The GPU page lists processes on Mac only.** On Linux it shows just the total.
 
 ## How it works
 

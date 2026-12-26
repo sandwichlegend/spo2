@@ -1437,6 +1437,7 @@ mod tests {
         let task = |pid, mem_mb: u64| Task {
             pid,
             cpu: 0.0,
+            gpu: f32::NAN,
             memory: mem_mb << 20,
             disk_read: f32::NAN,
             disk_write: f32::NAN,

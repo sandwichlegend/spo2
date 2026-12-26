@@ -238,6 +238,11 @@ pub fn metric(ui: &Ui, skin: &Skin, page: Page, frame: &Frame, s: &Snapshot) -> 
             body.push(processes(ui, skin, s, 12));
         }
     }
+    if page == Page::Gpu
+        && let Some(list) = traffic_processes(skin, "gpu-processes", ["GPU", "CPU"], s.top_gpu(), remote, |t| [share(t.gpu), by_cpu(t)])
+    {
+        body.push(list);
+    }
     if page == Page::Network
         && let Some(list) = traffic_processes(skin, "network-processes", ["Down", "Up"], s.top_network(), remote, |t| [per_second(t.net_down), per_second(t.net_up)])
     {
@@ -717,7 +722,7 @@ fn interfaces(skin: &Skin, list: &[Interface]) -> Option<El> {
     Some(section(skin, "interfaces", "Interfaces", String::new(), vec![table]))
 }
 
-/// The busiest processes for a two-rate metric such as disk or network.
+/// The busiest processes for a page with two figures of its own, such as disk or network.
 fn traffic_processes(skin: &Skin, key: &'static str, cols: [&'static str; 2], tasks: &[Task], remote: bool, read: fn(&Task) -> [String; 2]) -> Option<El> {
     if tasks.is_empty() {
         return None;
@@ -844,7 +849,9 @@ fn process_name(skin: &Skin, task: &Task, remote: bool) -> El {
         .child(text(task.name()).key("words").grow(1.0).flex_basis(0.0).min_w(0.0).truncate().font(skin.body()).color(skin.text))
 }
 
-pub fn by_cpu(task: &Task) -> String { format!("{:.1}%", task.cpu) }
+pub fn by_cpu(task: &Task) -> String { share(task.cpu) }
+
+fn share(v: f32) -> String { known(v).map_or("–".into(), |v| format!("{v:.1}%")) }
 
 pub fn waiting(skin: &Skin) -> El {
     text("Taking the first reading…").key("waiting").font(skin.body()).color(skin.dim)

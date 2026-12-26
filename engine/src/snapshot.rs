@@ -34,6 +34,8 @@ pub struct Task {
     pub pid: i32,
     /// Percent of one core, so a busy two-threaded process reads 200.
     pub cpu: f32,
+    /// Percent of the time that the GPU spent on it.
+    pub gpu: f32,
     pub memory: u64,
     /// Bytes per second, like the three after it.
     pub disk_read: f32,
@@ -92,6 +94,8 @@ pub struct Snapshot {
     pub task_memory: u64,
     pub top_cpu: Vec<Task>,
     pub top_memory: Vec<Task>,
+    /// May hold processes that no other ranking counts.
+    pub top_gpu: Vec<Task>,
     pub top_disk: Vec<Task>,
     pub top_network: Vec<Task>,
 }
@@ -145,6 +149,7 @@ impl Default for Snapshot {
             task_memory: 0,
             top_cpu: Vec::new(),
             top_memory: Vec::new(),
+            top_gpu: Vec::new(),
             top_disk: Vec::new(),
             top_network: Vec::new(),
         }
@@ -166,7 +171,7 @@ impl Snapshot {
     }
 }
 
-fn top(tasks: &[Task], rank: impl Fn(&Task) -> f64) -> Vec<Task> {
+pub fn top(tasks: &[Task], rank: impl Fn(&Task) -> f64) -> Vec<Task> {
     let mut list: Vec<&Task> = tasks.iter().filter(|t| rank(t) > 0.0).collect();
     list.sort_by(|a, b| rank(b).total_cmp(&rank(a)));
     list.into_iter().take(TOP_TASKS).cloned().collect()
@@ -182,6 +187,7 @@ mod tests {
             .map(|pid| Task {
                 pid,
                 cpu: ((pid * 7) % 20) as f32,
+                gpu: f32::NAN,
                 memory: 0,
                 disk_read: if pid % 2 == 0 { f32::NAN } else { pid as f32 * 10.0 },
                 disk_write: if pid % 2 == 0 { f32::NAN } else { 5.0 },
@@ -205,6 +211,7 @@ mod tests {
             .map(|pid| Task {
                 pid,
                 cpu: 0.0,
+                gpu: f32::NAN,
                 memory: pid as u64 * 100,
                 disk_read: f32::NAN,
                 disk_write: f32::NAN,

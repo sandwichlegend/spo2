@@ -51,6 +51,7 @@ mod tests {
             top_disk: vec![Task {
                 pid: 7,
                 cpu: 1.5,
+                gpu: f32::NAN,
                 memory: 1024,
                 disk_read: 4096.0,
                 disk_write: 0.0,
@@ -67,7 +68,7 @@ mod tests {
         assert!(line.contains(r#""temps":[{"name":"P cores","celsius":44.5}]"#));
         assert!(line.contains(r#""interfaces":[{"name":"en0","addresses":["192.168.1.5"],"down":null,"up":80.0}]"#));
         assert!(line.contains(
-            r#""top_disk":[{"pid":7,"cpu":1.5,"memory":1024,"disk_read":4096.0,"disk_write":0.0,"net_down":null,"net_up":null,"name":"tar"}]"#
+            r#""top_disk":[{"pid":7,"cpu":1.5,"gpu":null,"memory":1024,"disk_read":4096.0,"disk_write":0.0,"net_down":null,"net_up":null,"name":"tar"}]"#
         ));
     }
 

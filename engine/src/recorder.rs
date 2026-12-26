@@ -292,6 +292,7 @@ mod tests {
         let task = |pid: i32, cpu| Task {
             pid,
             cpu,
+            gpu: f32::NAN,
             memory: 0,
             disk_read: f32::NAN,
             disk_write: f32::NAN,

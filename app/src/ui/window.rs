@@ -431,6 +431,7 @@ mod tests {
             top_memory: vec![crate::engine::Task {
                 pid: 42,
                 cpu: 25.0,
+                gpu: f32::NAN,
                 memory: 4 << 30,
                 disk_read: 0.0,
                 disk_write: 0.0,

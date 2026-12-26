@@ -28,6 +28,8 @@ unsafe extern "C" {
     fn CFBooleanGetTypeID() -> usize;
     fn CFNumberGetTypeID() -> usize;
     fn CFDataGetTypeID() -> usize;
+    fn CFStringGetTypeID() -> usize;
+    fn CFArrayGetTypeID() -> usize;
     fn CFDictionaryGetTypeID() -> usize;
     fn CFBooleanGetValue(b: Ref) -> u8;
     fn CFNumberGetValue(n: Ref, kind: isize, out: *mut i64) -> u8;
@@ -36,6 +38,9 @@ unsafe extern "C" {
     fn CFDataGetLength(d: Ref) -> isize;
     fn CFDataGetBytes(d: Ref, range: Range, out: *mut u8);
     fn CFDictionaryGetValue(d: Ref, key: Ref) -> Ref;
+    fn CFArrayGetCount(a: Ref) -> isize;
+    fn CFArrayGetValueAtIndex(a: Ref, at: isize) -> Ref;
+    fn CFRetain(x: Ref) -> Ref;
     fn CFAbsoluteTimeGetCurrent() -> f64;
     fn CFLocaleCopyCurrent() -> Ref;
     fn CFDateFormatterCreate(alloc: Ref, locale: Ref, date_style: isize, time_style: isize) -> Ref;
@@ -48,6 +53,7 @@ unsafe extern "C" {
 unsafe extern "C" {
     fn IORegistryEntryFromPath(port: Port, path: *const c_char) -> Port;
     fn IORegistryEntryGetChildIterator(entry: Port, plane: *const c_char, it: *mut Port) -> i32;
+    fn IORegistryEntryGetRegistryEntryID(entry: Port, out: *mut u64) -> i32;
     fn IOIteratorNext(it: Port) -> Port;
     fn IOObjectRelease(o: Port) -> i32;
     fn IORegistryEntryCreateCFProperties(entry: Port, out: *mut Ref, alloc: Ref, options: u32) -> i32;
@@ -106,6 +112,21 @@ impl Object {
     pub fn data(&self, key: &CStr) -> Vec<u8> { self.value(key).map_or_else(Vec::new, bytes) }
 
     pub fn bytes(&self) -> Vec<u8> { bytes(self.get()) }
+
+    /// Its text, or an empty one if it isn't a string.
+    pub fn text(&self) -> String {
+        // SAFETY: it is a live object, and its type is checked.
+        unsafe { if CFGetTypeID(self.get()) == CFStringGetTypeID() { text(self.get()) } else { String::new() } }
+    }
+
+    /// What an array holds, or nothing of anything else.
+    pub fn items(&self) -> Vec<Self> {
+        // SAFETY: its type is checked, and each item is retained to outlive the array.
+        unsafe {
+            let len = if CFGetTypeID(self.get()) == CFArrayGetTypeID() { CFArrayGetCount(self.get()) } else { 0 };
+            (0..len).filter_map(|i| Self::own(CFRetain(CFArrayGetValueAtIndex(self.get(), i)))).collect()
+        }
+    }
 }
 
 /// The bytes of a `CFData`, or none of anything else.
@@ -147,6 +168,14 @@ impl Entry {
     fn own(port: Port) -> Option<Self> { (port != 0).then_some(Self(port)) }
 
     pub fn port(&self) -> Port { self.0 }
+
+    /// Its number in the registry, which is never used again.
+    pub fn id(&self) -> u64 {
+        let mut id = 0;
+        // SAFETY: `self` is live, and one number is written.
+        unsafe { IORegistryEntryGetRegistryEntryID(self.0, &mut id) };
+        id
+    }
 
     pub fn at(path: &CStr) -> Option<Self> {
         // SAFETY: `path` is NUL-terminated.

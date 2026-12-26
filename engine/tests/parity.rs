@@ -613,10 +613,14 @@ fn serving() {
         messages.push(numbers(s.next("minutes")));
         messages.push(numbers(s.next("record")));
         let mut first = s.next("sample");
-        // Empty when nothing used the disk or network in that half second.
-        for list in ["top_disk", "top_network"] {
+        // Empty when nothing used the GPU, disk or network in that half second.
+        for list in ["top_gpu", "top_disk", "top_network"] {
             assert!(first[list].is_array());
             first[list] = Value::Null;
+        }
+        // Null when the busiest process isn't connected to the GPU driver.
+        for list in ["top_cpu", "top_memory"] {
+            first[list][0]["gpu"] = Value::Null;
         }
         let mut shapes = vec![shape(&first)];
         s.send(r#"{"type":"watch","on":true}"#);
