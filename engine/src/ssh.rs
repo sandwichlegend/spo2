@@ -77,7 +77,8 @@ impl HostKey {
 
 /// Copies the new `spo2` of `size` bytes from stdin into place. A lost connection ends stdin just as
 /// the end of the file does, so only the size tells that all of it came. Each copy has its own file,
-/// as one cut off here may still be writing there when the next starts.
+/// as one cut off here may still be writing there when the next starts. A server that systemd runs
+/// starts again, as it would otherwise go on as the old version.
 pub fn install_script(size: usize) -> String {
     format!(r#"dir="$HOME/.local/bin"
 part="$dir/spo2.part.$$"
@@ -87,6 +88,7 @@ cat > "$part" &&
 chmod 0755 "$part" &&
 version=$("$part" --version) &&
 mv -f "$part" "$dir/spo2" || {{ rm -f "$part"; exit 1; }}
+[ ! -e "$HOME/.config/systemd/user/spo2.service" ] || systemctl --user try-restart spo2.service >/dev/null 2>&1 || :
 printf '%s\n' "$version""#)
 }
 
@@ -518,11 +520,17 @@ mod tests {
         let bin = home.join(".local/bin");
         fs::create_dir_all(&bin).unwrap();
         fs::write(bin.join("spo2"), "old").unwrap();
+        let tools = home.join("tools");
+        fs::create_dir_all(&tools).unwrap();
+        fs::write(tools.join("systemctl"), "#!/bin/sh\necho \"$@\" >> \"$HOME/asked\"\n").unwrap();
+        fs::set_permissions(tools.join("systemctl"), fs::Permissions::from_mode(0o755)).unwrap();
+        let path = format!("{}:{}", tools.display(), std::env::var("PATH").unwrap());
         let new = "#!/bin/sh\necho spo2 9.9.9\n";
         let copy = |sent: &str| {
             let mut sh = Command::new("sh")
                 .args(["-c", &login_command(&install_script(new.len()))])
                 .env("HOME", &home)
+                .env("PATH", &path)
                 .stdin(Stdio::piped())
                 .stdout(Stdio::piped())
                 .spawn()
@@ -534,6 +542,12 @@ mod tests {
         };
         assert_eq!(copy(&new[..20]), (false, String::new(), "old".to_owned(), 1));
         assert_eq!(copy(new), (true, "spo2 9.9.9\n".to_owned(), new.to_owned(), 1));
+        assert!(!home.join("asked").exists());
+        // Where history is on, the server that is running has to become the new one.
+        fs::create_dir_all(home.join(".config/systemd/user")).unwrap();
+        fs::write(home.join(".config/systemd/user/spo2.service"), "").unwrap();
+        assert!(copy(new).0);
+        assert_eq!(fs::read_to_string(home.join("asked")).unwrap(), "--user try-restart spo2.service\n");
         fs::remove_dir_all(&home).unwrap();
     }
 
