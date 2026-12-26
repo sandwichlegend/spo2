@@ -1,7 +1,7 @@
 //! The pages as a Tiger app laid them out: iTunes' screen over its lists, and preferences down the
 //! middle of the window.
 
-use rune::{Color, Cx, El, PopupItem, PopupMenu, Shape, Tx, col, el, row, text};
+use rune::{Color, Cx, El, Shape, Tx, col, el, row, text};
 
 use super::aqua::{self, ROW};
 use super::charts::{Fit, graph};
@@ -9,8 +9,8 @@ use super::pages::{app_key, disclosure, more_count, server_meta, waiting};
 use super::parts::{Mark, button, mark, note, toggle};
 use super::readout::{self, APP_PAGES, DISK, Leads, Line, Moment, NET, Reach, Seat, Sign, chooses, lets_down, moment, seats, that_fit, viewed_label};
 use super::skin::{Skin, hex};
-use super::{Channel, Page, Ui, aqua_lcd, general, icons};
-use crate::config::{HISTORY_HOURS, INTERVALS, Theme};
+use super::{Page, Ui, aqua_lcd, general, icons, menu};
+use crate::config::{HISTORY_HOURS, INTERVALS, MemoryView, Theme};
 use crate::connections::{AppSummary, traffic};
 use crate::engine::{Snapshot, Task};
 use crate::frame::{Frame, Series, duration, hours, memory, per_second};
@@ -116,12 +116,9 @@ fn gear(compact: bool) -> El {
         .focusable(true)
         .child(icons::symbol("gearshape.fill", 12.0, hex(0x444444)))
         .child(aqua::lets_down())
-        .on_press(move |_: &mut Ui, tx: &mut Tx| {
-            let menu = PopupMenu::new().items(APP_PAGES.map(|page| PopupItem::new(page.name(), page.name())));
-            tx.popup_menu(menu, "settings", move |ui: &mut Ui, picked, _| {
-                if let Some(page) = APP_PAGES.into_iter().find(|page| picked == Some(page.name())) {
-                    if compact { ui.open_in_window(page) } else { ui.go(page) }
-                }
+        .on_press(move |ui: &mut Ui, tx: &mut Tx| {
+            menu::open(ui, tx, "settings", APP_PAGES.map(|page| page.name().to_owned()).into(), None, move |ui, at, _| {
+                if compact { ui.open_in_window(APP_PAGES[at]) } else { ui.go(APP_PAGES[at]) }
             });
         })
 }
@@ -216,7 +213,7 @@ fn traffic_part(ui: &Ui, skin: &Skin, page: Page, series: &'static [Series], [a,
 
 /// The busiest processes, in rows of two colours to the foot of their pane.
 fn busiest(ui: &Ui, skin: &Skin, s: &Snapshot, tall: f32) -> El {
-    let by_memory = readout::lead(ui, s) == Channel::Memory;
+    let by_memory = readout::lead(ui, s).page() == Page::Memory;
     let remote = ui.viewed.is_some();
     let tasks = if by_memory { s.top_memory() } else { s.top_cpu() };
     let (name, wide) = if by_memory { ("Real Memory", 104.0) } else { ("% CPU", 78.0) };
@@ -316,7 +313,7 @@ pub fn popover(ui: &Ui, skin: &Skin, wide: f32) -> El {
     } else {
         body.child(waiting(skin).py(16.0))
     };
-    aqua::menu(body.child(foot))
+    aqua::menu(body.child(foot), false)
 }
 
 /// A list with a heading over each of its `columns`, which are a name, a width and whether to keep
@@ -339,6 +336,11 @@ pub fn grid(skin: &Skin, key: &'static str, label: &str, columns: &[(&str, f32, 
 
 /// A process list with two right-aligned readings, in a striped pane under a heading.
 pub fn tasks(skin: &Skin, key: &'static str, cols: [&str; 2], list: &[Task], read: fn(&Task) -> [String; 2]) -> El {
+    titled(skin, key, "Busiest processes", vec![task_table(skin, cols, list, read)])
+}
+
+/// The pane itself.
+pub fn task_table(skin: &Skin, cols: [&str; 2], list: &[Task], read: fn(&Task) -> [String; 2]) -> El {
     const WIDE: f32 = 104.0;
     let header = row()
         .key("head")
@@ -373,7 +375,7 @@ pub fn tasks(skin: &Skin, key: &'static str, cols: [&str; 2], list: &[Task], rea
             .child(row().key("b").w(WIDE).px(8.0).justify_end().child(words("words", b)))
     });
     let body = col().key("rows").w_full().children(rows).shape_with(|size, _| aqua::striped(Shape::new(), size, ROW, 0.0, &[WIDE, WIDE]));
-    titled(skin, key, "Busiest processes", vec![aqua::list_box(col().key("table").role("table").label("Busiest processes").w_full().child(header).child(body))])
+    aqua::list_box(col().key("table").role("table").label("Busiest processes").w_full().child(header).child(body))
 }
 
 /// A heading in plain type over something that has a frame of its own.
@@ -557,7 +559,9 @@ pub fn general(ui: &Ui, skin: &Skin) -> El {
     let small = |key: &'static str, words: String| row().key(key).w_full().pl(LABELS + 8.0).child(note(skin, "words", words).max_w(330.0));
     let line = aqua::score;
     let theme = Theme::ALL.iter().position(|&t| t == ui.config.theme).unwrap_or(0);
-    let themes = aqua::popup(skin, "theme", "Appearance", Theme::ALL.map(|t| t.name().to_owned()).to_vec(), theme, 170.0, |ui, at, _| ui.set_theme(Theme::ALL[at]));
+    let themes = aqua::popup(skin, "theme", "Appearance", Theme::ALL.map(|t| t.name().to_owned()).to_vec(), theme, |ui, at, _| ui.set_theme(Theme::ALL[at]));
+    let view = MemoryView::ALL.iter().position(|&v| v == ui.config.memory_view).unwrap_or(0);
+    let views = aqua::popup(skin, "memory-view", "Memory page", MemoryView::ALL.map(|v| v.name().to_owned()).to_vec(), view, |ui, at, _| ui.edit(|c| c.memory_view = MemoryView::ALL[at]));
     let on = ui.config.save_history == Some(true);
     // Values set in the file are on offer too.
     let with = |mut all: Vec<u32>, set: u32| {
@@ -570,16 +574,17 @@ pub fn general(ui: &Ui, skin: &Skin) -> El {
     };
     let (lengths, length) = with(HISTORY_HOURS.to_vec(), ui.config.history_hours);
     let (paces, pace) = with(INTERVALS.to_vec(), ui.config.interval_secs);
-    let keep = aqua::popup(skin, "length", "Keep history for", lengths.iter().map(|&h| hours(h)).collect(), length, 170.0, move |ui, at, _| {
+    let keep = aqua::popup(skin, "length", "Keep history for", lengths.iter().map(|&h| hours(h)).collect(), length, move |ui, at, _| {
         ui.edit(|c| c.history_hours = lengths[at]);
         ui.rewind_day(None);
     });
     let names = paces.iter().map(|&secs| if secs == 1 { "1 second".into() } else { format!("{secs} seconds") }).collect();
-    let pace = aqua::popup(skin, "pace", "Update every", names, pace, 170.0, move |ui, at, _| ui.edit(|c| c.interval_secs = paces[at]));
+    let pace = aqua::popup(skin, "pace", "Update every", names, pace, move |ui, at, _| ui.edit(|c| c.interval_secs = paces[at]));
     let login = ui.login.is_enabled();
     let notify = general::notify_on(ui);
     let mut form = vec![
         preference(skin, "theme-row", "Appearance", themes),
+        preference(skin, "memory-row", "Memory page", views),
         line("line1"),
         preference(skin, "save-row", "History", check(skin, "save", "Save history on this Mac", on, move |ui, _| ui.edit(|c| c.save_history = Some(!on)))),
         small("save-about", format!(

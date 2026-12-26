@@ -80,6 +80,7 @@ impl Live {
     fn hide_panel(&self) {
         if self.panel_open.swap(false, Ordering::Relaxed) {
             self.panel.hide();
+            self.panel.update(|ui, _| ui.menu = None);
             self.with_tray(|t| t.set_highlighted(false));
             *self.hidden_at.lock().unwrap_or_else(PoisonError::into_inner) = Some(Instant::now());
         }
@@ -312,6 +313,15 @@ fn memory_view(ui: &mut Ui, memory_view: MemoryView) { ui.configure(Config { mem
 
 fn memory_graph(ui: &mut Ui, memory_graph: MemoryGraph) { ui.configure(Config { memory_graph, ..ui.config.clone() }); }
 
+/// The popover and the overview with memory pressure on their display.
+fn pressure_lead(ui: &mut Ui, level: u32) {
+    ui.configure(Config { memory_glance: MemoryGraph::Pressure, ..ui.config.clone() });
+    if level > 1 {
+        demo_memory_pressure(ui, level);
+    }
+    ui.set_lead(ui::Channel::Pressure);
+}
+
 /// Changes what the recorder knows, in a scene.
 fn record(ui: &mut Ui, change: impl FnOnce(&mut recorder::Record)) {
     let frame = ui.frame.as_mut().and_then(Arc::get_mut).expect("a scene starts with the only copy of its frame");
@@ -366,6 +376,8 @@ const SCENES: &[Scene] = &[
     ("server-connecting", |ui| { demo_connecting(ui); record(ui, |r| r.run = None); }),
     ("server-untrusted", |ui| { demo_untrusted(ui); record(ui, |r| r.run = None); }),
     ("memory-lead", |ui| { demo_fleet(ui); ui.set_lead(ui::Channel::Memory); record(ui, |r| r.run = None); }),
+    ("pressure-lead", |ui| pressure_lead(ui, 1)),
+    ("pressure-lead-high", |ui| pressure_lead(ui, 2)),
     ("held", |ui| { demo_fleet(ui); ui.hold(Some(44)); record(ui, |r| r.run = None); }),
     ("battery", |ui| { demo_battery(ui); demo_fleet(ui); record(ui, |r| r.run = None); }),
     ("missing-sensors", |ui| { demo_missing_sensors(ui); record(ui, |r| r.run = None); }),
@@ -412,6 +424,17 @@ const SCENES: &[Scene] = &[
     ("aqua-server-connecting", |ui| { theme(ui, Theme::Aqua); demo_connecting(ui); }),
     ("aqua-server-untrusted", |ui| { theme(ui, Theme::Aqua); demo_untrusted(ui); }),
     ("aqua-memory-lead", |ui| { theme(ui, Theme::Aqua); demo_fleet(ui); ui.set_lead(ui::Channel::Memory); }),
+    ("aqua-pressure-lead", |ui| { theme(ui, Theme::Aqua); pressure_lead(ui, 1); }),
+    ("aqua-pressure-lead-critical", |ui| { theme(ui, Theme::Aqua); pressure_lead(ui, 4); }),
+    ("aqua-memory-display-map", |ui| { theme(ui, Theme::Aqua); memory_view(ui, MemoryView::DisplayMap); ui.go(Page::Memory); }),
+    ("aqua-memory-display-map-graph", |ui| { theme(ui, Theme::Aqua); memory_view(ui, MemoryView::DisplayMap); demo_memory_pressure(ui, 2); ui.go(Page::Memory); ui.memory_alt = true; }),
+    ("aqua-memory-display-map-critical", |ui| { theme(ui, Theme::Aqua); memory_view(ui, MemoryView::DisplayMap); demo_memory_pressure(ui, 4); ui.go(Page::Memory); }),
+    ("aqua-memory-color-blocks", |ui| { theme(ui, Theme::Aqua); memory_view(ui, MemoryView::ColorBlocks); ui.go(Page::Memory); }),
+    ("aqua-memory-color-blocks-open", |ui| { theme(ui, Theme::Aqua); memory_view(ui, MemoryView::ColorBlocks); ui.go(Page::Memory); ui.memory_alt = true; }),
+    ("aqua-memory-color-blocks-critical", |ui| { theme(ui, Theme::Aqua); memory_view(ui, MemoryView::ColorBlocks); demo_memory_pressure(ui, 4); ui.go(Page::Memory); }),
+    ("aqua-memory-list", |ui| { theme(ui, Theme::Aqua); ui.go(Page::Memory); ui.memory_alt = true; }),
+    ("aqua-memory-critical", |ui| { theme(ui, Theme::Aqua); demo_memory_pressure(ui, 4); ui.go(Page::Memory); }),
+    ("aqua-server-prod-memory", |ui| { theme(ui, Theme::Aqua); demo_fleet(ui); memory_view(ui, MemoryView::DisplayMap); ui.view(Some("prod-linux".into())); ui.go(Page::Memory); }),
     ("aqua-held", |ui| { theme(ui, Theme::Aqua); demo_fleet(ui); ui.hold(Some(44)); }),
     ("aqua-battery", |ui| { demo_battery(ui); theme(ui, Theme::Aqua); demo_fleet(ui); }),
     ("aqua-battery-page", |ui| { demo_battery(ui); theme(ui, Theme::Aqua); ui.go(Page::Battery) }),
@@ -437,6 +460,17 @@ const SCENES: &[Scene] = &[
     ("classic-server-connecting", |ui| { theme(ui, Theme::Classic); demo_connecting(ui); }),
     ("classic-server-untrusted", |ui| { theme(ui, Theme::Classic); demo_untrusted(ui); }),
     ("classic-memory-lead", |ui| { theme(ui, Theme::Classic); demo_fleet(ui); ui.set_lead(ui::Channel::Memory); }),
+    ("classic-pressure-lead", |ui| { theme(ui, Theme::Classic); pressure_lead(ui, 1); }),
+    ("classic-pressure-lead-critical", |ui| { theme(ui, Theme::Classic); pressure_lead(ui, 4); }),
+    ("classic-memory-display-map", |ui| { theme(ui, Theme::Classic); memory_view(ui, MemoryView::DisplayMap); ui.go(Page::Memory); }),
+    ("classic-memory-display-map-graph", |ui| { theme(ui, Theme::Classic); memory_view(ui, MemoryView::DisplayMap); demo_memory_pressure(ui, 2); ui.go(Page::Memory); ui.memory_alt = true; }),
+    ("classic-memory-display-map-critical", |ui| { theme(ui, Theme::Classic); memory_view(ui, MemoryView::DisplayMap); demo_memory_pressure(ui, 4); ui.go(Page::Memory); }),
+    ("classic-memory-color-blocks", |ui| { theme(ui, Theme::Classic); memory_view(ui, MemoryView::ColorBlocks); ui.go(Page::Memory); }),
+    ("classic-memory-color-blocks-open", |ui| { theme(ui, Theme::Classic); memory_view(ui, MemoryView::ColorBlocks); ui.go(Page::Memory); ui.memory_alt = true; }),
+    ("classic-memory-color-blocks-critical", |ui| { theme(ui, Theme::Classic); memory_view(ui, MemoryView::ColorBlocks); demo_memory_pressure(ui, 4); ui.go(Page::Memory); }),
+    ("classic-memory-list", |ui| { theme(ui, Theme::Classic); ui.go(Page::Memory); ui.memory_alt = true; }),
+    ("classic-memory-critical", |ui| { theme(ui, Theme::Classic); demo_memory_pressure(ui, 4); ui.go(Page::Memory); }),
+    ("classic-server-prod-memory", |ui| { theme(ui, Theme::Classic); demo_fleet(ui); memory_view(ui, MemoryView::DisplayMap); ui.view(Some("prod-linux".into())); ui.go(Page::Memory); }),
     ("classic-held", |ui| { theme(ui, Theme::Classic); demo_fleet(ui); ui.hold(Some(44)); }),
     ("classic-battery", |ui| { demo_battery(ui); theme(ui, Theme::Classic); demo_fleet(ui); }),
     ("classic-battery-page", |ui| { demo_battery(ui); theme(ui, Theme::Classic); ui.go(Page::Battery) }),

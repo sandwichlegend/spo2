@@ -5,9 +5,10 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use rune::{Color, El, Shape, Tx, col, el, row, text};
 
 use super::charts::{Fit, cores, day_graph, framed, graph, hours_foot, minutes_foot};
-use super::parts::{card, choice, choices, keyed, meter, note, pair, section};
+use super::parts::{card, choice, choices, meter, note, pair, section};
 use super::platinum::{at_once, group_box, list_head, sunken};
 use super::skin::{Skin, hex};
+use super::memory::page as memory_page;
 use super::{Page, Ui, aqua, aqua_lcd, aqua_pages, instrument, platinum_pages};
 use crate::config::Theme;
 use crate::connections::{AppSummary, Period, ServerSummary, summarize, traffic};
@@ -155,8 +156,8 @@ fn facts(skin: &Skin, facts: Vec<(String, String)>) -> El {
 
 /// A metric's own page.
 pub fn metric(ui: &Ui, skin: &Skin, page: Page, frame: &Frame, s: &Snapshot) -> El {
-    if skin.theme == Theme::Instrument && page == Page::Memory && s.memory_total > 0 {
-        return instrument::memory_page(ui, skin, frame, s);
+    if page == Page::Memory && s.memory_total > 0 {
+        return memory_page(ui, skin, frame, s);
     }
     let remote = ui.viewed.is_some();
     let top = match skin.theme {
@@ -182,16 +183,6 @@ pub fn metric(ui: &Ui, skin: &Skin, page: Page, frame: &Frame, s: &Snapshot) -> 
             ("Memory in use", memory(s.gpu_memory)),
             ("Power", watts(s.gpu_watts)),
         ]),
-        Page::Memory if s.memory_total > 0 || !remote => {
-            let parts = [("App", s.memory_app), ("Wired", s.memory_wired), ("Compressed", s.memory_compressed)];
-            let legend = parts.iter().zip(skin.series).map(|(&(name, bytes), color)| {
-                el().key(name).grow(1.0).flex_basis(0.0).min_w(0.0).child(keyed(skin, "part", Some(color), name, memory(bytes)))
-            });
-            fact("What it holds", vec![meter(skin, "parts", memory_parts(skin, s)), row().key("legend").w_full().gap(32.0).children(legend)], vec![
-                ("Cached files", memory(s.memory_cached)),
-                ("Swap used", memory(s.swap_used)),
-            ]);
-        }
         Page::Sensors => {
             let mut list: Vec<(String, String)> =
                 s.temperatures().into_iter().filter(|(_, v)| !remote || known(*v).is_some()).map(|(name, v)| (name.to_owned(), degrees(v))).collect();
@@ -241,12 +232,6 @@ pub fn metric(ui: &Ui, skin: &Skin, page: Page, frame: &Frame, s: &Snapshot) -> 
             body.push(day(ui, skin, page, frame));
         }
     }
-    if page == Page::Network
-        && !remote
-        && let Some(list) = apps(ui, skin, frame)
-    {
-        body.push(list);
-    }
     if matches!(page, Page::Cpu | Page::Memory) {
         let tasks = if ui.by_memory { s.top_memory() } else { s.top_cpu() };
         if !tasks.is_empty() || !remote {
@@ -255,6 +240,12 @@ pub fn metric(ui: &Ui, skin: &Skin, page: Page, frame: &Frame, s: &Snapshot) -> 
     }
     if page == Page::Network
         && let Some(list) = traffic_processes(skin, "network-processes", ["Down", "Up"], s.top_network(), remote, |t| [per_second(t.net_down), per_second(t.net_up)])
+    {
+        body.push(list);
+    }
+    if page == Page::Network
+        && !remote
+        && let Some(list) = apps(ui, skin, frame)
     {
         body.push(list);
     }

@@ -44,10 +44,12 @@ pub fn group_box(skin: &Skin, title: Option<El>, inside: El) -> El {
 
 /// The four tones of a lit cylinder: its edge, its highlight, its body and its shadow.
 fn tones(color: Color) -> [Color; 4] {
-    const LIT: [[u32; 4]; 3] = [
+    const LIT: [[u32; 4]; 5] = [
         [0x9999ff, 0xccccff, 0x6666cc, 0x333399],
         [0xff9933, 0xffcc99, 0xcc6600, 0x884400],
         [0x33bbbb, 0x99eeee, 0x118888, 0x005555],
+        [0xaa66aa, 0xddaadd, 0x884488, 0x552255],
+        [0xdd4444, 0xffaaaa, 0xb00000, 0x660000],
     ];
     let known = LIT.iter().find(|tones| hex(tones[2]) == color).map(|tones| tones.map(hex));
     known.unwrap_or_else(|| [color.mix(Color::WHITE, 0.3), color.mix(Color::WHITE, 0.65), color, color.mix(Color::BLACK, 0.4)])
@@ -259,6 +261,14 @@ pub fn resize_edges() -> [El; 5] {
         edge("left-corner", ResizeEdge::SouthWest).size(16.0, 6.0).pin(Some(0.0), None, None, Some(0.0)),
         edge("right-corner", ResizeEdge::SouthEast).size(16.0, 6.0).pin(None, None, Some(0.0), Some(0.0)),
     ]
+}
+
+/// A menu: a raised sheet with a hard shadow.
+pub fn menu(inside: El) -> El {
+    inside.px(2.0).py(4.0).shape_with(|[w, h], _| {
+        let shadow = Shape::new().rect([3.0, h, w - 1.0, 2.0], Color::BLACK.alpha(0.45)).rect([w, 3.0, 2.0, h - 3.0], Color::BLACK.alpha(0.45));
+        bevel(shadow.rect([0.0, 0.0, w, h], Color::BLACK).rect([1.0, 1.0, w - 2.0, h - 2.0], hex(0xdddddd)), [1.0, 1.0, w - 2.0, h - 2.0], Color::WHITE, hex(0x999999))
+    })
 }
 
 /// A floating window, with the short title bar those had.

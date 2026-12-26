@@ -3,7 +3,7 @@
 use rune::{Color, Cx, El, SystemMaterial, el};
 
 use super::skin::{Skin, hex};
-use super::{Ui, aqua_pages, instrument, platinum_pages};
+use super::{Ui, aqua_pages, instrument, menu, platinum_pages};
 use crate::config::Theme;
 
 const WIDTH: f32 = 332.0;
@@ -16,7 +16,7 @@ pub fn view(ui: &Ui, cx: &mut Cx<Ui>) -> El {
     // Aqua's hangs from the menu bar as a menu does. The others float a little under it.
     let gap = if skin.aqua_look() { 0.0 } else { 6.0 };
     // Only the popover itself takes clicks. The space round it lets them through.
-    el().key("room").w_full().px(ROOM).pt(gap).pb(ROOM).child(surface(ui, &skin, cx).hit())
+    el().key("room").w_full().px(ROOM).pt(gap).pb(ROOM).child(surface(ui, &skin, cx).hit()).children(menu::view(ui, &skin))
 }
 
 fn surface(ui: &Ui, skin: &Skin, cx: &mut Cx<Ui>) -> El {
@@ -46,7 +46,7 @@ mod tests {
     use rune::{Env, Runtime};
 
     use super::*;
-    use crate::config::Config;
+    use crate::config::{Config, MemoryGraph};
     use crate::fleet::{FleetSnapshot, ServerSnapshot, ServerState};
     use crate::frame::Frame;
     use crate::monitor::{Command, Surface};
@@ -130,5 +130,28 @@ mod tests {
         click(&mut rt, "panel/pop-header/switcher/seg-staging");
         let offline_h = rt.elements().into_iter().find(|e| e.key.as_deref() == Some("panel")).unwrap().rect[3];
         assert!((online_h - offline_h).abs() <= 10.0, "{theme:?}: online={online_h}, offline={offline_h}");
+    }
+
+    #[test]
+    fn memory_can_show_as_pressure_and_a_server_that_tells_none_shows_memory() {
+        for theme in Theme::ALL {
+            let frame = |pressure| {
+                let snap = Snapshot { memory_used: 18 << 30, memory_total: 32 << 30, memory_pressure: 1, memory_pressure_percent: pressure, ..Snapshot::default() };
+                Arc::new(Frame::new(VecDeque::from([Arc::new(snap)]), Record::default(), Arc::default(), None))
+            };
+            let config = Config { theme, memory_glance: MemoryGraph::Pressure, servers: vec![ServerEntry::new("prod")], ..Config::default() };
+            let mut ui = Ui::new(config, channel().0, |_, _| {}).for_surface(Surface::Popover);
+            ui.receive(frame(51.0));
+            let server = ServerSnapshot { state: ServerState::Online, frame: Some(frame(f32::NAN)), ..ServerSnapshot::default() };
+            ui.receive_fleet(Arc::new(FleetSnapshot { servers: BTreeMap::from([("prod".into(), server)]), ..FleetSnapshot::default() }));
+            let mut rt = Runtime::new(ui, view, (OUTER, 700.0), Env::new(true, 2.0));
+            (0..10).for_each(|_| _ = rt.frame(1.0 / 60.0));
+            assert!(rt.find("channel-Pressure").is_some(), "{theme:?}");
+
+            rt.update(|ui, _| ui.view(Some("prod".into())));
+            (0..10).for_each(|_| _ = rt.frame(1.0 / 60.0));
+            assert!(rt.find("channel-Pressure").is_none(), "{theme:?}");
+            assert!(rt.find("channel-Memory").is_some(), "{theme:?}");
+        }
     }
 }

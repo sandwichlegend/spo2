@@ -3,7 +3,7 @@
 use rune::{Cx, El, ScrollSpec, Titlebar, col, el};
 
 use super::skin::Skin;
-use super::{Page, Ui, aqua, aqua_pages, general, instrument, menu_bar, pages, platinum, platinum_pages, recorder, servers, welcome};
+use super::{Page, Ui, aqua, aqua_pages, general, instrument, menu, menu_bar, pages, platinum, platinum_pages, recorder, servers, welcome};
 
 pub const SIZE: (f32, f32) = (920.0, 660.0);
 pub const MIN_SIZE: (f32, f32) = (760.0, 480.0);
@@ -43,7 +43,7 @@ pub fn view(ui: &Ui, cx: &mut Cx<Ui>) -> El {
             },
         };
         let page = col().key("page-cell").pr(if aqua::bar_room(ui, ui.page.name()) > 0.0 { aqua::BAR_AIR[1] } else { 0.0 }).child(aqua::scrolled(ui, ui.page.name(), page));
-        return aqua::window(&skin, aqua_pages::header(ui, &skin, cx), page);
+        return aqua::window(&skin, aqua_pages::header(ui, &skin, cx), page).children(menu::view(ui, &skin));
     }
     if framed {
         let page = match (ui.page, &ui.frame) {
@@ -58,7 +58,7 @@ pub fn view(ui: &Ui, cx: &mut Cx<Ui>) -> El {
             },
         };
         let page = scroller(ui.page.name(), platinum_pages::EDGE).pt(platinum_pages::TOP).child(page);
-        return platinum::window(ui, &skin, "SpO2", col().key("content").child(platinum_pages::header(ui, &skin, cx)).child(page));
+        return platinum::window(ui, &skin, "SpO2", col().key("content").child(platinum_pages::header(ui, &skin, cx)).child(page)).children(menu::view(ui, &skin));
     }
     let content = match ui.page {
         Page::Overview => scroller("Overview", 0.0).child(instrument::overview(ui, &skin, cx)),
@@ -110,7 +110,7 @@ mod tests {
     use rune::{Env, Key, KeyEvent, Runtime};
 
     use super::*;
-    use crate::config::{Config, Look, MarkerShow, Metric};
+    use crate::config::{Config, Look, MarkerShow, Metric, Theme};
     use crate::fleet::{FleetSnapshot, ServerSnapshot, ServerState};
     use crate::monitor::Command;
     use crate::server_list::{Marker, MarkerColor, MarkerIcon, ServerEntry};
@@ -390,7 +390,7 @@ mod tests {
     }
 
     #[test]
-    fn memory_page_setting_shows_only_for_instrument_and_each_view_toggles_its_face() {
+    fn memory_page_setting_shows_in_every_theme_and_each_view_toggles_its_face() {
         use crate::config::MemoryView;
 
         let (mut rt, inbox) = window(Config::default(), Page::General);
@@ -398,11 +398,19 @@ mod tests {
         click(&mut rt, "general/theme/memory-view/memory-views/Display map");
         assert_eq!(last_saved(&inbox).memory_view, MemoryView::DisplayMap);
 
-        // Switching to Classic hides the Instrument-only Memory page choice.
         click(&mut rt, "general/theme/themes/Classic");
-        assert!(rt.find("general/theme/memory-view").is_none());
+        click(&mut rt, "general/theme/memory-view/memory-views/Color blocks");
+        assert_eq!(last_saved(&inbox).memory_view, MemoryView::ColorBlocks);
 
-        // Welcome never shows the Memory page choice even on Instrument.
+        // Aqua's is a pop-up button, whose menu opens with the view it shows picked out.
+        let (mut rt, inbox) = window(Config { theme: Theme::Aqua, memory_view: MemoryView::DisplayMap, ..Config::default() }, Page::General);
+        click(&mut rt, "memory-view");
+        rt.key(KeyEvent { key: Key::Down, mods: rune::Mods::default() });
+        rt.key(KeyEvent { key: Key::Enter, mods: rune::Mods::default() });
+        settle(&mut rt);
+        assert_eq!(last_saved(&inbox).memory_view, MemoryView::ALL[1]);
+
+        // Welcome never shows the Memory page choice.
         let mut welcome_ui = Ui::new(Config { save_history: None, ..Config::default() }, channel().0, |_, _| {});
         welcome_ui.receive(crate::sample_frame());
         let mut welcome_rt = Runtime::new(welcome_ui, view, SIZE, Env::new(true, 2.0));
@@ -474,6 +482,10 @@ mod tests {
 
     #[test]
     fn memory_pressure_switch_updates_config_graphs_and_falls_back_when_absent() {
+        Theme::ALL.into_iter().for_each(switches_memory_and_pressure);
+    }
+
+    fn switches_memory_and_pressure(theme: Theme) {
         use std::time::SystemTime;
 
         use crate::config::{MemoryGraph, MemoryView};
@@ -504,7 +516,7 @@ mod tests {
 
         let (commands, inbox) = channel();
         let mut ui = Ui::new(
-            Config { save_history: Some(true), memory_view: MemoryView::ProcessTiles, ..Config::default() },
+            Config { theme, save_history: Some(true), memory_view: MemoryView::ProcessTiles, ..Config::default() },
             commands,
             |_, _| {},
         );
@@ -525,7 +537,7 @@ mod tests {
         assert!(has_label(&rt, "Pressure over the last"));
 
         // Clicking Memory in Process tiles updates config and both graphs.
-        click(&mut rt, "Memory/screen/metric-headline/right/view-switch/memory");
+        click(&mut rt, "view-switch/memory");
         assert_eq!(last_saved(&inbox).memory_graph, MemoryGraph::Memory);
         assert!(has_text(&rt, "Memory used, last 24 hours"));
         assert!(has_label(&rt, "Memory over the last"));
@@ -533,30 +545,30 @@ mod tests {
         // Color blocks has the same Pressure | Memory switch.
         rt.update(|ui, _| ui.configure(Config { memory_view: MemoryView::ColorBlocks, ..ui.config.clone() }));
         settle(&mut rt);
-        click(&mut rt, "Memory/screen/metric-headline/right/view-switch/pressure");
+        click(&mut rt, "view-switch/pressure");
         assert_eq!(last_saved(&inbox).memory_graph, MemoryGraph::Pressure);
         assert!(has_text(&rt, "Memory pressure, last 24 hours"));
 
         // Display map has Map | Pressure | Memory; Pressure and Memory set memory_alt and config.
         rt.update(|ui, _| ui.configure(Config { memory_view: MemoryView::DisplayMap, ..ui.config.clone() }));
         settle(&mut rt);
-        assert!(rt.find("Memory/screen/display-map").is_some());
-        click(&mut rt, "Memory/screen/metric-headline/right/a-controls/view-switch/memory");
+        assert!(rt.find("display-map").is_some());
+        click(&mut rt, "view-switch/memory");
         assert!(rt.state.memory_alt);
         assert_eq!(last_saved(&inbox).memory_graph, MemoryGraph::Memory);
-        assert!(rt.find("Memory/screen/display-map").is_none());
+        assert!(rt.find("display-map").is_none());
         assert!(has_text(&rt, "Memory used, last 24 hours"));
         assert!(has_label(&rt, "Memory over the last"));
 
-        click(&mut rt, "Memory/screen/metric-headline/right/a-controls/view-switch/pressure");
+        click(&mut rt, "view-switch/pressure");
         assert!(rt.state.memory_alt);
         assert_eq!(last_saved(&inbox).memory_graph, MemoryGraph::Pressure);
         assert!(has_text(&rt, "Memory pressure, last 24 hours"));
         assert!(has_label(&rt, "Pressure over the last"));
 
-        click(&mut rt, "Memory/screen/metric-headline/right/a-controls/view-switch/map");
+        click(&mut rt, "view-switch/map");
         assert!(!rt.state.memory_alt);
-        assert!(rt.find("Memory/screen/display-map").is_some());
+        assert!(rt.find("display-map").is_some());
 
         // First day after update: live has pressure percent, saved history lacks it -> normal empty state.
         let old_day = vec![Minute { at: now - 60, memory: Some(55.0), ..Minute::default() }];
@@ -583,14 +595,46 @@ mod tests {
             ui.configure(Config { memory_view: MemoryView::ProcessTiles, memory_graph: MemoryGraph::Pressure, ..ui.config.clone() });
         });
         settle(&mut rt);
-        assert!(rt.find("Memory/screen/metric-headline/right/view-switch").is_none());
+        assert!(rt.find("view-switch").is_none());
         assert!(has_text(&rt, "Pressure"));
         assert!(has_text(&rt, "Memory used, last 24 hours"));
         assert!(has_label(&rt, "Memory over the last"));
 
         rt.update(|ui, _| ui.configure(Config { memory_view: MemoryView::DisplayMap, ..ui.config.clone() }));
         settle(&mut rt);
-        assert!(rt.find("Memory/screen/metric-headline/right/a-controls/view-switch/graph").is_some());
-        assert!(rt.find("Memory/screen/metric-headline/right/a-controls/view-switch/pressure").is_none());
+        assert!(rt.find("view-switch/graph").is_some());
+        assert!(rt.find("view-switch/pressure").is_none());
+    }
+
+    #[test]
+    fn a_drawn_menu_opens_picks_and_closes() {
+        for theme in [Theme::Aqua, Theme::Classic] {
+            let (mut rt, _) = window(Config { theme, ..Config::default() }, Page::Overview);
+            rt.on_key = Some(crate::on_window_key);
+            click(&mut rt, "settings");
+            assert!(rt.find("menu/item0").is_some(), "{theme:?}");
+            rt.key(KeyEvent { key: Key::Escape, mods: rune::Mods::default() });
+            settle(&mut rt);
+            assert!(rt.find("menu/item0").is_none(), "{theme:?}");
+
+            click(&mut rt, "settings");
+            rt.pointer_down(300.0, 940.0);
+            rt.pointer_up(300.0, 940.0);
+            settle(&mut rt);
+            assert!(rt.find("menu/item0").is_none(), "{theme:?}");
+            assert_eq!(rt.state.page, Page::Overview);
+
+            // A shortcut can leave the page whose control let the menu down.
+            click(&mut rt, "settings");
+            rt.key(KeyEvent { key: Key::Command('2'), mods: rune::Mods::default() });
+            settle(&mut rt);
+            assert_ne!(rt.state.page, Page::Overview);
+            assert!(rt.find("menu/item0").is_none(), "{theme:?}");
+
+            click(&mut rt, "settings");
+            click(&mut rt, "menu/item1");
+            assert!(rt.find("menu/item0").is_none(), "{theme:?}");
+            assert_eq!(rt.state.page, crate::ui::readout::APP_PAGES[1]);
+        }
     }
 }
