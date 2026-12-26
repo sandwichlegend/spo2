@@ -10,6 +10,7 @@ mod history;
 mod mac;
 mod monitor;
 mod recorder;
+mod remote;
 #[path = "../../engine/src/server_list.rs"]
 mod server_list;
 #[path = "../../engine/src/ssh.rs"]

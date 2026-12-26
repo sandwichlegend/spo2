@@ -319,7 +319,7 @@ fn run_with(
                     sent_watch = surfaces.watched() && link.watch(true);
                     need_reload = need_reload && !link.reload();
                     need_forget = need_forget && !link.forget();
-                    if let Some(period) = network_period.filter(|_| need_connections || surfaces.window_visible()) {
+                    if let Some(period) = network_period.filter(|_| viewed_window.is_none() && (need_connections || surfaces.window_visible())) {
                         let sent = ask_connections(&mut link, period, config.history_hours, &mut asked_since);
                         need_connections = !sent;
                         was_network_visible = sent;
@@ -389,6 +389,7 @@ fn run_with(
                 need_reload = !link.reload();
                 need_forget = need_forget && !link.forget();
                 if hours_changed
+                    && viewed_window.is_none()
                     && let Some(period) = network_period
                     && surfaces.window_visible()
                 {
@@ -408,7 +409,23 @@ fn run_with(
             }
             Event::Command(Command::View { surface, server }) => {
                 match surface {
-                    Surface::Window => viewed_window = server,
+                    Surface::Window => {
+                        viewed_window = server;
+                        match (network_period, &viewed_window) {
+                            (Some(period), Some(name)) => {
+                                fleet.set_connections(Some((name.clone(), period)));
+                                need_connections = false;
+                                was_network_visible = false;
+                            }
+                            (Some(period), None) => {
+                                fleet.set_connections(None);
+                                let sent = ask_connections(&mut link, period, config.history_hours, &mut asked_since);
+                                need_connections = !sent;
+                                was_network_visible = sent;
+                            }
+                            (None, _) => fleet.set_connections(None),
+                        }
+                    }
                     Surface::Popover => viewed_popover = server,
                 }
                 sync_viewed(&mut fleet, &config, &surfaces, &viewed_window, &viewed_popover, false);
@@ -418,13 +435,20 @@ fn run_with(
             }
             Event::Command(Command::Connections(period)) => {
                 network_period = period;
-                match period {
-                    Some(period) => {
+                match (period, &viewed_window) {
+                    (Some(period), Some(name)) => {
+                        fleet.set_connections(Some((name.clone(), period)));
+                        need_connections = false;
+                        was_network_visible = false;
+                    }
+                    (Some(period), None) => {
+                        fleet.set_connections(None);
                         let sent = ask_connections(&mut link, period, config.history_hours, &mut asked_since);
                         need_connections = !sent;
                         was_network_visible = sent;
                     }
-                    None => {
+                    (None, _) => {
+                        fleet.set_connections(None);
                         need_connections = false;
                         was_network_visible = false;
                     }
@@ -483,7 +507,8 @@ fn run_with(
                         // If the clock was set back, what it says now replaces what it said before.
                         list.retain(|m| m.at < minute.at && m.at + secs > minute.at);
                         list.push(minute);
-                        if let Some(period) = network_period
+                        if viewed_window.is_none()
+                            && let Some(period) = network_period
                             && surfaces.window_visible()
                         {
                             need_connections = !ask_connections(&mut link, period, config.history_hours, &mut asked_since);
@@ -532,7 +557,7 @@ fn run_with(
                         if watched != sent_watch && link.watch(watched) {
                             sent_watch = watched;
                         }
-                        let network_visible = network_period.is_some() && surfaces.window_visible();
+                        let network_visible = viewed_window.is_none() && network_period.is_some() && surfaces.window_visible();
                         if network_visible && !was_network_visible
                             && let Some(period) = network_period
                         {
