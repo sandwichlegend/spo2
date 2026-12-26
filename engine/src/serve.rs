@@ -92,7 +92,8 @@ struct Server {
     home: PathBuf,
     config: PathBuf,
     exe: PathBuf,
-    hello: String,
+    built: u64,
+    power_step: Option<&'static str>,
     settings: Settings,
     store: Store,
     history: History,
@@ -125,6 +126,20 @@ impl Server {
         self.quitting || unused && (self.had_client || self.started.elapsed() >= IDLE_EXIT)
     }
 
+    fn hello(&self) -> String {
+        ServerMessage::Hello {
+            protocol: 1,
+            exe: &self.exe.to_string_lossy(),
+            built: self.built,
+            version: env!("CARGO_PKG_VERSION"),
+            interval_secs: self.settings.interval_secs,
+            history: self.settings.save_history,
+            history_hours: self.settings.history_hours,
+            power_step: self.power_step,
+        }
+        .line()
+    }
+
     fn broadcast(&mut self, line: &str) {
         for c in &mut self.clients {
             c.send(line);
@@ -137,7 +152,7 @@ impl Server {
                 continue;
             }
             let mut c = Client { stream, unread: Vec::new(), unsent: Vec::new(), watching: false, gone: false };
-            c.send(&self.hello);
+            c.send(&self.hello());
             c.send(&ServerMessage::Minutes { minutes: &self.history.minutes }.line());
             c.send(&ServerMessage::record(&self.recorder.record()).line());
             if let Some(s) = &self.latest {
@@ -201,6 +216,7 @@ impl Server {
             report("save runs and incidents", self.store.save_events(&self.recorder.events));
         }
         machine::start_at_login(&self.home, &self.exe, new.save_history);
+        self.broadcast(&self.hello());
         if self.history.minutes.len() != count {
             self.broadcast(&ServerMessage::Minutes { minutes: &self.history.minutes }.line());
         }
@@ -417,10 +433,11 @@ pub fn serve() -> u8 {
         f.poll(&mut tracker, &mut connections);
     }
     let mut sampler = Sampler::new();
-    sampler.sample_with_net(true, follower.is_some().then(|| tracker.by_pid()));
+    let primed = sampler.sample_with_net(true, follower.is_some().then(|| tracker.by_pid()));
     let started = Instant::now();
     let mut server = Server {
-        hello: ServerMessage::Hello { protocol: 1, exe: &exe.to_string_lossy(), built }.line(),
+        built,
+        power_step: machine::power_step_needed(&primed),
         home,
         config,
         exe,

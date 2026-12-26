@@ -250,7 +250,7 @@ fn add(rest: &[String]) -> Result<u8, Failure> {
     let (mut trusted, mut installed, mut setup_said) = (false, false, String::new());
     let (hello, sample) = loop {
         let may_install = interactive && !installed;
-        let ssh = ssh::stream(&home, name, &["--once"]).spawn();
+        let ssh = ssh::stream(&home, name, "", &["--once"]).spawn();
         let ssh = ssh.map_err(|e| Failure::nothing(format!("{name}: can't run ssh: {e}")))?;
         match ssh::probe::<Value>(&home, name, ssh) {
             Ok((hello, sample)) => {

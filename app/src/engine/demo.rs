@@ -449,11 +449,12 @@ fn demo_prod() -> ServerSnapshot {
             })
         })
         .collect();
-    let frame = Frame::new(past, Record::default(), Arc::default(), None);
+    let frame = Frame::new(past, Record::default(), Arc::new(day()), None);
     ServerSnapshot {
         state: ServerState::Online,
         frame: Some(Arc::new(frame)),
         last_reading: Some(SystemTime::now()),
+        hello: ssh::Hello { history: Some(true), ..ssh::Hello::default() },
         ..ServerSnapshot::default()
     }
 }

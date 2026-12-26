@@ -21,7 +21,7 @@ use crate::connections::{Connection, Period};
 use crate::engine::Snapshot;
 use crate::fleet::{Fleet, FleetEvent, FleetSnapshot};
 use crate::frame::{Frame, HISTORY};
-use crate::history::{Minute, minute_of};
+use crate::history::{Minute, keep_minute, minute_of};
 use crate::recorder::{self, Incident, Record};
 use crate::strip::{self, Strip};
 
@@ -476,11 +476,7 @@ fn run_with(
                         minutes = Arc::new(all);
                     }
                     Message::Minute { minute } => {
-                        let secs = u64::from(config.history_hours) * 3600;
-                        let list = Arc::make_mut(&mut minutes);
-                        // If the clock was set back, what it says now replaces what it said before.
-                        list.retain(|m| m.at < minute.at && m.at + secs > minute.at);
-                        list.push(minute);
+                        keep_minute(&mut minutes, minute, config.history_hours);
                         if let Some(period) = network_period
                             && surfaces.window_visible()
                         {

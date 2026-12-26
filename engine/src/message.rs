@@ -21,7 +21,17 @@ pub enum ClientMessage {
 #[derive(Serialize)]
 #[serde(tag = "type", rename_all = "lowercase")]
 pub enum ServerMessage<'a> {
-    Hello { protocol: u32, exe: &'a str, built: u64 },
+    Hello {
+        protocol: u32,
+        exe: &'a str,
+        built: u64,
+        version: &'a str,
+        interval_secs: u32,
+        history: bool,
+        history_hours: u32,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        power_step: Option<&'static str>,
+    },
     Minutes { minutes: &'a [Minute] },
     Minute { minute: &'a Minute },
     Connections { since: u64, connections: &'a [ConnectionRow] },

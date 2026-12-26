@@ -17,13 +17,16 @@ use std::time::{Duration, Instant, SystemTime};
 use crate::config::{Config, Item};
 use crate::engine::Snapshot;
 use crate::frame::{Frame, HISTORY};
-use crate::monitor::Event;
+use crate::history::{Minute, keep_minute};
+use crate::monitor::{Event, Message};
 use crate::recorder::Record;
 use crate::server_list::ssh_config_names;
 use crate::ssh::{self, Hello, StreamLine, Trouble};
 
 const LONGEST_BACKOFF: u64 = 30;
 const LOGIN_LIMIT: Duration = Duration::from_secs(25);
+/// Asks for the history too. A `spo2` that doesn't know how exits with 2, and then sends readings only.
+const WITH_HISTORY: &str = r#""$SPO2" stream --history; [ $? -eq 2 ] || exit 1; "#;
 /// Enough to copy the 2 MB binary at 20 KB/s.
 const INSTALL_LIMIT: Duration = Duration::from_secs(120);
 
@@ -59,6 +62,8 @@ pub struct ServerSnapshot {
     pub power_step: Option<String>,
     pub note: Option<String>,
     pub update: Option<ssh::System>,
+    /// What it said when it last connected.
+    pub hello: Hello,
 }
 
 #[derive(Clone, Default)]
@@ -85,7 +90,7 @@ pub struct FleetEvent {
 }
 
 enum News {
-    Line(StreamLine<Box<Snapshot>>),
+    Line(StreamLine<Box<Snapshot>, Message>),
     /// The server isn't trusted yet, and its key is being fetched for the user to check.
     Untrusted,
     Ended(Trouble),
@@ -110,6 +115,8 @@ struct Server {
     retry_at: Option<Instant>,
     retries: u32,
     past: VecDeque<Arc<Snapshot>>,
+    minutes: Arc<Vec<Minute>>,
+    hello: Hello,
     power_step: Option<String>,
     note: Option<String>,
     update: Option<(ssh::System, String)>,
@@ -177,7 +184,7 @@ impl Server {
         self.update = None;
         let (home, target) = (starter.home.clone(), name.to_owned());
         if self.watched {
-            let ssh = ssh::stream(&home, name, &["--interval", &starter.interval_secs.to_string()]);
+            let ssh = ssh::stream(&home, name, WITH_HISTORY, &["--interval", &starter.interval_secs.to_string()]);
             self.start(name, starter, ServerState::Connecting, ssh, move |ssh, tell| {
                 let trouble = ssh::follow(&target, ssh, false, |line| tell(News::Line(line)));
                 News::Ended(trouble.unwrap_or_else(|| {
@@ -186,7 +193,7 @@ impl Server {
                 }))
             });
         } else {
-            let ssh = ssh::stream(&home, name, &["--once"]);
+            let ssh = ssh::stream(&home, name, "", &["--once"]);
             self.start(name, starter, ServerState::Connecting, ssh, move |ssh, _| {
                 match ssh::probe(&home, &target, ssh) {
                     Ok((hello, sample)) => News::Tested(hello, sample),
@@ -214,14 +221,15 @@ impl Server {
     }
 
     fn snapshot(&self) -> ServerSnapshot {
-        let frame = || Arc::new(Frame::new(self.past.clone(), Record::default(), Arc::default(), None));
+        let frame = || Arc::new(Frame::new(self.past.clone(), Record::default(), self.minutes.clone(), None));
         ServerSnapshot {
             state: self.state.clone(),
-            frame: (self.state == ServerState::Online).then(frame),
+            frame: (self.state == ServerState::Online && !self.past.is_empty()).then(frame),
             last_reading: self.last_reading,
             power_step: self.power_step.clone(),
             note: self.note.clone().or_else(|| self.update.as_ref().map(|(_, note)| note.clone())),
             update: self.update.as_ref().map(|(system, _)| system.clone()),
+            hello: self.hello.clone(),
         }
     }
 }
@@ -410,8 +418,9 @@ impl Fleet {
             return;
         }
         let passed = |since: Option<Instant>, limit| since.is_some_and(|at| now >= at + limit);
-        let stale = Duration::from_secs(u64::from(self.starter.interval_secs * 3).max(10));
         for (name, server) in &mut self.servers {
+            let interval = server.hello.interval_secs.unwrap_or(self.starter.interval_secs);
+            let stale = Duration::from_secs((u64::from(interval) * 3).max(10));
             let installing = server.state == ServerState::Installing;
             if passed(server.waiting, if installing { INSTALL_LIMIT } else { LOGIN_LIMIT }) {
                 server.disconnect();
@@ -453,9 +462,14 @@ impl Fleet {
         let greeting = |server: &mut Server, hello: Hello| {
             if hello.is_outdated() {
                 let note = format!("spo2 {} on {name} is older than this app.", hello.version);
-                server.update = Some((hello.system, note));
+                server.update = Some((hello.system.clone(), note));
             }
-            server.power_step = hello.power_step;
+            // A graph can't mix samples taken at two paces.
+            if hello.interval_secs != server.hello.interval_secs {
+                server.past.clear();
+            }
+            server.power_step = hello.power_step.clone();
+            server.hello = hello;
         };
         match news {
             News::Line(StreamLine::Hello(hello)) => {
@@ -463,6 +477,11 @@ impl Fleet {
                 greeting(server, hello);
             }
             News::Line(StreamLine::Sample(sample)) => server.read(sample),
+            News::Line(StreamLine::Other(Message::Minutes { minutes })) => server.minutes = Arc::new(minutes),
+            News::Line(StreamLine::Other(Message::Minute { minute })) => {
+                keep_minute(&mut server.minutes, minute, server.hello.history_hours.unwrap_or(24));
+            }
+            News::Line(StreamLine::Other(_)) => {}
             News::Untrusted => server.state = offline("Checking server fingerprint…"),
             News::Ended(trouble) => {
                 // Fetching a key again finds no more than it did.
@@ -632,6 +651,35 @@ mod tests {
         let hello = serde_json::from_str(r#"{"protocol":1}"#).unwrap();
         answer(&mut fleet, News::Tested(hello, Some(Box::default())));
         assert_eq!(fleet.servers[BOX].snapshot().note.as_deref(), Some(message));
+    }
+
+    #[test]
+    fn a_servers_saved_history_shows_and_grows() {
+        let (mut fleet, _) = one_server(true);
+        for line in [
+            r#"{"type":"hello","protocol":1,"history":true,"history_hours":2,"interval_secs":5}"#,
+            r#"{"type":"minutes","minutes":[{"at":0},{"at":3600}]}"#,
+            r#"{"type":"sample"}"#,
+            r#"{"type":"minute","minute":{"at":7200}}"#,
+        ] {
+            answer(&mut fleet, News::Line(serde_json::from_str(line).unwrap()));
+        }
+        let shown = fleet.servers[BOX].snapshot();
+        assert_eq!(shown.frame.unwrap().day.iter().map(|m| m.at).collect::<Vec<_>>(), [3600, 7200]);
+        fleet.tick(Instant::now() + Duration::from_secs(14));
+        assert!(is_live(&fleet), "a server that samples slower than this Mac isn't stalled");
+    }
+
+    #[test]
+    fn a_spo2_without_history_still_sends_readings() {
+        let home = std::env::temp_dir().join(format!("spo2-old-{}", std::process::id()));
+        fs::create_dir_all(home.join(".local/bin")).unwrap();
+        let old = "#!/bin/sh\n[ \"$2\" = --history ] && exit 2\necho \"$@\"\n";
+        crate::sshd::write(&home.join(".local/bin/spo2"), old, 0o755);
+        let script = ssh::spo2_script(WITH_HISTORY, &["stream", "--interval", "5"]);
+        let out = Command::new("sh").args(["-c", &script]).env("HOME", &home).output().unwrap();
+        fs::remove_dir_all(&home).unwrap();
+        assert_eq!(String::from_utf8_lossy(&out.stdout), "stream --interval 5\n");
     }
 
     #[test]

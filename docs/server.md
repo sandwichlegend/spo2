@@ -42,7 +42,7 @@ The server sends `hello`, `minutes` and `record` when a client connects, then th
 
 | Message | Fields |
 | --- | --- |
-| `hello` | `protocol` (1), `exe` (its own path, links resolved), `built` (that file's modification time when the server started, seconds since 1970) |
+| `hello` | `protocol` (1), `exe` (its own path, links resolved), `built` (that file's modification time when the server started, seconds since 1970), `version`, `interval_secs`, `history` (whether it saves any), `history_hours`, and on Linux `power_step`, the command that lets it read the power. Sent again after `reload`. |
 | `minutes` | `minutes`: every saved minute, oldest first, each as in `history.jsonl`. Sent again when `reload` changes them. |
 | `minute` | `minute`: the one that just ended. The client drops what is older than `history_hours`. |
 | `connections` | `since`, as asked; `connections`: the rows described under [Connections](#connections). Sent only when asked for. |
@@ -112,6 +112,8 @@ A client reaches another server by running the system's `ssh` with `BatchMode=ye
 
 1. `{"type":"hello","protocol":1,"version":"0.1.0","os":"linux","arch":"x86_64"}` (plus `"power_step"` on Linux when processor power readings need the optional one-time `sudo` udev rule).
 2. `{"type":"sample", ...}` with the same `Snapshot` fields as `server.sock`, after a 500 ms priming delay and then every `interval` seconds (clamped to 1..=60).
+
+`spo2 stream --history` passes on all that `server.sock` says instead, so the client gets the saved minutes each time it connects, and readings at the server's own pace. It starts `spo2 serve` if none runs. That one exits with its last client unless history is on. The app asks for this first, and falls back to readings only on a `spo2` that is too old.
 
 `spo2 stream` exits with 0 when stdout closes or on `SIGTERM`, `SIGINT`, or `SIGHUP`. If a server and client speak different `protocol` or JSON `schema` versions, the client stops with an error stating which side to update.
 

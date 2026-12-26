@@ -1,6 +1,7 @@
 use std::fs::{self, File};
-use std::io::{Read, Write};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
+use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output, Stdio};
 use std::sync::Arc;
@@ -301,6 +302,32 @@ fn now_history_and_all_work_over_ssh_without_saving_remote_history_locally() {
     assert_eq!(code, 0);
     let after: Value = serde_json::from_str(&out).unwrap();
     assert_eq!(after["servers"].as_array().unwrap().len(), 1);
+}
+
+#[test]
+fn a_stream_with_history_starts_the_server_and_sends_what_is_saved() {
+    let Some(fx) = new_server("stream") else { return };
+    let data = fx.remote.join(DATA_REL);
+    fs::create_dir_all(&data).unwrap();
+    let at = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs() / 60 * 60 - 3600;
+    fs::write(data.join("config.json"), r#"{"save_history":true,"interval_secs":1}"#).unwrap();
+    fs::write(data.join("history.jsonl"), format!("{{\"at\":{at},\"cpu\":12.5}}\n")).unwrap();
+    let mut stream = Command::new(program("SPO2_SERVER"))
+        .args(["stream", "--history"])
+        .env("HOME", &fx.remote)
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let lines = BufReader::new(stream.stdout.take().unwrap()).lines();
+    let said: Vec<Value> = lines.take(5).map(|line| serde_json::from_str(&line.unwrap()).unwrap()).collect();
+    // Its output is closed by now, so it ends.
+    stream.wait().unwrap();
+    let mut server = UnixStream::connect(data.join("server.sock")).expect("the server outlives the stream");
+    server.write_all(b"{\"type\":\"quit\"}\n").unwrap();
+    server.read_to_end(&mut Vec::new()).unwrap();
+    assert_eq!((&said[0]["type"], &said[0]["history"]), (&json!("hello"), &json!(true)));
+    assert_eq!(said[1]["minutes"][0]["at"], at);
+    assert!(said.iter().any(|line| line["type"] == "sample"));
 }
 
 #[test]

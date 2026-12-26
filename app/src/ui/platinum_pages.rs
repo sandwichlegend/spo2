@@ -199,7 +199,7 @@ fn cap(ui: &Ui, skin: &Skin, readings: bool) -> El {
         .gap(18.0)
         .child(title(skin, "SpO2").key("brand"))
         .child(el().key("space").grow(1.0))
-        .children(readings.then(|| quieter(skin, 10.0, format!("{} s / sample", ui.config.interval_secs)).key("rate")))
+        .children(readings.then(|| quieter(skin, 10.0, format!("{} s / sample", ui.interval_secs())).key("rate")))
         .children(readings.then(|| quieter(skin, 10.0, clock_time(sample_time(ui, ui.back_pos().unwrap_or(0)), true)).key("time")))
 }
 
