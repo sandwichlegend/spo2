@@ -233,12 +233,15 @@ priv fn included_files(pattern: str, home: str) -> Vec<str> needs { std.sys.Fs }
     out
 }
 
-priv fn wildcard_match(pattern: str, name: str) -> bool {
-    if pattern.is_empty() { return name.is_empty() }
-    if pattern.starts_with("*") {
-        return wildcard_match(pattern[1..], name) || (!name.is_empty() && wildcard_match(pattern, name[1..]))
+/// Compares bytes, as a position inside a character can't be sliced.
+priv fn wildcard_match(pattern: str, name: str) -> bool { wildcard_match_from(pattern, 0, name, 0) }
+
+priv fn wildcard_match_from(pattern: str, p: u64, name: str, n: u64) -> bool {
+    if p == pattern.len() { return n == name.len() }
+    if pattern.byte(p) == '*' {
+        return wildcard_match_from(pattern, p + 1, name, n) || (n < name.len() && wildcard_match_from(pattern, p, name, n + 1))
     }
-    !name.is_empty() && (pattern.byte(0) == '?' || pattern.byte(0) == name.byte(0)) && wildcard_match(pattern[1..], name[1..])
+    n < name.len() && (pattern.byte(p) == '?' || pattern.byte(p) == name.byte(n)) && wildcard_match_from(pattern, p + 1, name, n + 1)
 }
 
 pub fn servers_cmd(args: Vec<str>) -> u8 needs { std.sys.Host, std.os.Libc, Machine, Posix } fails { Failure } {
@@ -435,6 +438,7 @@ test "a name can't become an option or a second word" {
 
 test "stars and question marks match file names" {
     assert wildcard_match("*.conf", "extra.conf") && wildcard_match("a*b?c", "aXXbYc") && wildcard_match("*", "")
+    assert wildcard_match("*.conf", "café.conf") && wildcard_match("caf*.conf", "café.conf")
     assert !wildcard_match("*.conf", "extra.conf.bak") && !wildcard_match("a?", "a")
 }
 
