@@ -27,6 +27,13 @@ serde_json = "1"
 # Rune's headless commands: `cargo run --features snapshots -- --snap out.png --scene classic`.
 snapshots = ["rune/tooling"]
 
+# Full debug info makes a build more than twice as big. This keeps line numbers for our own code.
+[profile.dev]
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+debug = false
+
 [profile.release]
 lto = "thin"
 opt-level = "s"
