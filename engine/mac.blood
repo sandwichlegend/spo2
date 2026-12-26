@@ -2,6 +2,8 @@
 namespace engine
 
 priv const LOGIN_LABEL: str = "dev.spo2.server"
+/// The app's `CFBundleIdentifier`. Without it, Login Items names the signing certificate's owner.
+priv const APP_ID: str = "dev.spo2.SpO2"
 
 pub layer MacOs: Machine needs { Counters, Resolver, darwin.Apple, darwin.Proc, darwin.Net, std.os.Libc, std.sys.Fs, std.sys.Stdio, std.sys.Clock } {
     fn sample(mut st: State, mut out: Snapshot, with_tasks: bool) {
@@ -62,7 +64,7 @@ priv fn xml_escape(s: str) -> str {
 
 priv fn login_agent_plist(exe: str) -> str {
     let escaped = xml_escape(exe)
-    "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n<plist version=\"1.0\">\n<dict>\n\t<key>Label</key>\n\t<string>$LOGIN_LABEL</string>\n\t<key>ProgramArguments</key>\n\t<array>\n\t\t<string>$escaped</string>\n\t\t<string>serve</string>\n\t</array>\n\t<key>RunAtLoad</key>\n\t<true/>\n\t<key>KeepAlive</key>\n\t<dict>\n\t\t<key>SuccessfulExit</key>\n\t\t<false/>\n\t</dict>\n</dict>\n</plist>\n"
+    "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n<plist version=\"1.0\">\n<dict>\n\t<key>Label</key>\n\t<string>$LOGIN_LABEL</string>\n\t<key>ProgramArguments</key>\n\t<array>\n\t\t<string>$escaped</string>\n\t\t<string>serve</string>\n\t</array>\n\t<key>AssociatedBundleIdentifiers</key>\n\t<string>$APP_ID</string>\n\t<key>RunAtLoad</key>\n\t<true/>\n\t<key>KeepAlive</key>\n\t<dict>\n\t\t<key>SuccessfulExit</key>\n\t\t<false/>\n\t</dict>\n</dict>\n</plist>\n"
 }
 
 /// Keeps `~/Library/LaunchAgents/dev.spo2.server.plist` in sync with `on` and `exe`.
