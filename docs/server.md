@@ -115,7 +115,7 @@ A client reaches another server by running the system's `ssh` with `BatchMode=ye
 
 `spo2 stream` exits with 0 when stdout closes or on `SIGTERM`, `SIGINT`, or `SIGHUP`. If a server and client speak different `protocol` or JSON `schema` versions, the client stops with an error stating which side to update.
 
-The app keeps one `ssh` connection per server that has menu bar items or that a visible window or popover shows, and shares it across them. Other servers connect only when tested. If a login is refused or times out, automatic reconnect pauses so a login prompt never loops, and tries once again on the next wake or screen unlock, or when you click **Reconnect**. On sleep, network drop, server reboot, or a stalled stream, live samples clear immediately so no old reading appears as live.
+The app keeps one `ssh` connection per server that has menu bar items or that a visible window or popover shows, and shares it across them. Other servers connect only when tested. If a login is refused or times out, automatic reconnect pauses so a login prompt never loops, and tries once again on the next wake or screen unlock, or when you click **Reconnect**. A login still under way when the screen is unlocked gets that try if it fails. On sleep, network drop, server reboot, or a stalled stream, live samples clear immediately so no old reading appears as live.
 
 Installing `spo2` on a server, with history if asked, uses one `ssh` connection. The app stops it after two minutes, or when the server is tested or removed or the app quits. A copy that is cut off, from the app or the CLI, leaves the `spo2` already there in place.
 
