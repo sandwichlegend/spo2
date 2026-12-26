@@ -32,6 +32,7 @@ pub layer Linux: Machine needs { LinuxCalls, Posix, std.os.Libc, std.sys.Fs, std
     fn follower_stop(mut _f: Follower) {}
     fn process(pid: i32) -> Option<Process> { process_linux(pid) }
     fn processes() -> Vec<Process> { processes_linux() }
+    fn pipes(pid: i32) -> Vec<(i32, u64)> { pipes_linux(pid) }
     fn watch(pid: i32) -> Running { watch_linux(pid) }
     fn exited(mut w: Running, timeout_ns: u64) -> bool { exited_linux(mut w, timeout_ns) }
     fn reap(mut w: Running) -> Ended { reap_linux(mut w) }

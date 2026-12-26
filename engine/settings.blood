@@ -3,7 +3,7 @@ namespace engine
 
 priv const LONGEST_HISTORY: u32 = 30 * 24
 
-@derive(Copy, Eq)
+@derive(Copy, Eq, std.Json)
 priv struct Settings {
     interval_secs: u32 = 2
     save_history: bool = false
@@ -20,6 +20,22 @@ priv struct RawSettings {
 priv fn config_path(home: str) -> str needs { Machine } { std.path.join(Machine.data_dir(home), "config.json") }
 
 priv fn home_dir() -> str needs { std.sys.Env } { std.sys.Env.var("HOME") ?? "" }
+
+/// Held while `config.json` is read, changed and written, until it is closed. The app holds the same
+/// lock.
+priv fn lock_config(home: str) -> std.os.Fd needs { std.sys.Fs, std.os.Libc, Machine } fails { std.sys.IoError } {
+    let folder = Machine.data_dir(home)
+    let path = std.path.join(folder, "config.lock")
+    std.sys.Fs.make_dir_all(folder)?
+    let file = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), std.sys.OpenHow.Append, PRIVATE_MODE)?
+    try { std.os.flock(file, .Exclusive)? } catch {
+        std.os.Errno { code } => {
+            std.sys.Fs.close_quiet(move file)
+            fail std.sys.io_of(code, path)
+        }
+    }
+    file
+}
 
 pub fn ns_to_secs(ns: i64) -> u64 {
     if ns > 0 { (ns / 1_000_000_000).to_u64() } else { 0 }
@@ -42,9 +58,9 @@ priv fn remove_if_exists(path: str) needs { std.sys.Fs } fails { std.sys.IoError
 }
 
 /// Reads `interval_secs`, `save_history` and `history_hours` from `config.json` text, ignoring
-/// everything else. Invalid JSON or wrong types fall back to defaults.
-priv fn parse_settings(text: str) -> Settings {
-    let raw = std.json.decode<RawSettings>(text) catch { std.json.Bad { .. } => return Settings {} }
+/// everything else.
+priv fn parse_settings(text: str) -> Settings fails { std.json.Bad } {
+    let raw = std.json.decode<RawSettings>(text)?
     Settings {
         interval_secs: std.num.clamp(raw.interval_secs, 1, 60),
         save_history: raw.save_history ?? false,
@@ -55,20 +71,17 @@ priv fn parse_settings(text: str) -> Settings {
 /// Loads settings from `path`. Missing or bad files yield defaults and are never touched.
 priv fn load_settings(path: str) -> Settings needs { std.sys.Fs } {
     let .Some(text) = read_optional_text(path) else { return Settings {} }
-    parse_settings(text)
+    parse_settings(text) catch { std.json.Bad { .. } => Settings {} }
 }
 
 test "settings clamp and ignore unknown fields" {
-    let s = parse_settings("{\"theme\":\"glass\",\"interval_secs\":0,\"save_history\":true,\"history_hours\":9999}")
+    let s = parse_settings("{\"theme\":\"glass\",\"interval_secs\":0,\"save_history\":true,\"history_hours\":9999}")?
     assert s.interval_secs == 1
     assert s.save_history
     assert s.history_hours == 720
-    let null_save = parse_settings("{\"save_history\":null,\"interval_secs\":100}")
+    let null_save = parse_settings("{\"save_history\":null,\"interval_secs\":100}")?
     assert null_save.interval_secs == 60
     assert !null_save.save_history
     assert null_save.history_hours == 24
-    let bad = parse_settings("{not json")
-    assert bad == Settings {}
-    let wrong = parse_settings("{\"interval_secs\":\"two\"}")
-    assert wrong == Settings {}
+    for bad in ["{not json", "{\"interval_secs\":\"two\"}"] { assert (try parse_settings(bad)).ok() is .None }
 }

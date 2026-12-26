@@ -115,27 +115,37 @@ priv fn build_busiest(shown: [Minute]) -> Vec<BusiestCount> {
     out
 }
 
-pub fn history_cmd(args: Vec<str>) -> u8 needs { std.sys.Host, std.os.Libc, Machine } fails { Failure } {
+pub fn history_cmd(args: Vec<str>) -> u8 needs { std.sys.Host, std.os.Libc, Machine, Posix } fails { Failure } {
     if args.len() > 0 && (args[0] == "on" || args[0] == "off") {
         return history_switch(args[0] == "on", args.slice(1, args.len()))?
     }
     let since_ns: u64 = 3_600_000_000_000
     let show_minutes = false
     let as_json = false
+    let on: Option<str> = .None
+    let remote: Vec<str> = ["history"]
     let parsed = Args.new(args)
     while parsed.next() is .Some(flag) {
         if flag == "--since" {
-            since_ns = std.num.max(parsed.time_ns(flag)?, 60_000_000_000)
+            let (ns, words) = parsed.time_words(flag)?
+            since_ns = std.num.max(ns, 60_000_000_000)
+            remote.push(flag)
+            remote.push(words)
         } else if flag == "--minutes" {
             show_minutes = true
+            remote.push(flag)
         } else if flag == "--json" {
             as_json = true
+            remote.push(flag)
+        } else if flag == "--on" {
+            on = .Some(parsed.value(flag)?)
         } else {
             fail unknown(flag)
         }
     }
 
     let home = home_dir()
+    if on is .Some(target) { return show_remote(home, target, remote, as_json)? }
     let settings = load_settings(config_path(home))
     if !settings.save_history {
         let how: str = if std.os.target() is .MacOs { "in SpO2, under General" } else { "with: spo2 history on" }

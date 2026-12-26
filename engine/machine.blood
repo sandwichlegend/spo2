@@ -20,6 +20,8 @@ pub service Machine {
     fn process(pid: i32) -> Option<Process>;
     /// Every process this user may inspect.
     fn processes() -> Vec<Process>;
+    /// The pipes a process has open, each as its descriptor and what tells it from others.
+    fn pipes(pid: i32) -> Vec<(i32, u64)>;
     /// Follows a child just started, and passes on the signals this program receives. A terminal
     /// sends Ctrl-C to both, so that one isn't passed on.
     fn watch(pid: i32) -> Running;
@@ -45,6 +47,37 @@ pub shareable extern service Posix {
     fn freeifaddrs(head: u64) = "freeifaddrs";
     fn memcpy(@ptr mut dst: [u8], src: u64, n: u64) -> u64 = "memcpy";
     fn strnlen(src: u64, max: u64) -> u64 = "strnlen";
+    fn pipe(@ptr mut ends: [i32]) -> i32 fails { std.os.Errno } = "pipe";
+    fn dup2(from: i32, to: i32) -> i32 fails { std.os.Errno } = "dup2";
+    fn getuid() -> u32 = "getuid";
+    fn getpwuid(uid: u32) -> u64 = "getpwuid";
+}
+
+priv const POLLNVAL: i16 = 32
+
+priv fn pipe_closed(fd: i32) -> bool needs { std.os.Libc } {
+    let batch = std.os.poll_batch(fd, std.os.POLLOUT)
+    let n = std.os.Libc.poll(mut batch, std.ffi.CNfds.from_u64(1), 0) catch { std.os.Errno { .. } => 0 }
+    let rev = batch.items[0].revents
+    n > 0 && ((rev & (std.os.POLLHUP | std.os.POLLERR | POLLNVAL)) != 0)
+}
+
+/// The real home folder from passwd for the current user, unaffected by `HOME`.
+priv fn pw_home_dir() -> Option<str> needs { Posix } {
+    let pw = Posix.getpwuid(Posix.getuid())
+    if pw == 0 { return .None }
+    // `struct passwd.pw_dir` sits at byte 48 on macOS (BSD) and byte 32 on 64-bit Linux.
+    let offset: u64 = if std.os.target() is .MacOs { 48 } else { 32 }
+    let slot: [u8; 8] = [0u8; 8]
+    let _ = Posix.memcpy(mut slot, pw + offset, 8)
+    let dir_ptr = le_u64(slot[0..8], 0)
+    if dir_ptr == 0 { return .None }
+    let n = Posix.strnlen(dir_ptr, 4096)
+    if n == 0 { return .None }
+    let buf: Vec<u8> = Vec.with_capacity(n)
+    for _ in 0..n { buf.push(0) }
+    let _ = Posix.memcpy(mut buf, dir_ptr, n)
+    .Some(std.text.from_utf8_lossy(buf.view_of()))
 }
 
 priv const IFF_UP: u32 = 1

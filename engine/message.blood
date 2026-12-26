@@ -1,6 +1,8 @@
 /// Wire messages between `spo2 serve` and its clients. See `docs/server.md`.
 namespace engine
 
+pub const PROTOCOL: u32 = 1
+
 @derive(Copy, Eq, std.Json)
 @std.Json(tag: "type", rename_all: "lowercase")
 pub enum ClientCmd {
@@ -99,7 +101,7 @@ priv enum ServerMsg {
 priv fn encode_msg(msg: ServerMsg) -> str { "${std.json.encode(msg)}\n" }
 
 pub fn encode_hello_msg(exe: str, built: u64) -> str {
-    encode_msg(ServerMsg.Hello { protocol: 1, exe: exe.clone(), built })
+    encode_msg(ServerMsg.Hello { protocol: PROTOCOL, exe: exe.clone(), built })
 }
 
 pub fn encode_minutes_msg(minutes: Vec<Minute>) -> str {

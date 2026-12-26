@@ -62,6 +62,27 @@ priv fn processes_linux() -> Vec<Process> needs { std.sys.Fs } {
     out
 }
 
+/// Sockets too, as some builds of sshd use those instead.
+priv fn pipes_linux(pid: i32) -> Vec<(i32, u64)> needs { std.sys.Fs } {
+    let out: Vec<(i32, u64)> = []
+    for e in std.sys.Fs.list("/proc/$pid/fd") catch { std.sys.IoError { .. } => return out } {
+        let link = std.sys.Fs.read_link("/proc/$pid/fd/${e.name}") catch { std.sys.IoError { .. } => continue }
+        if pipe_id(link) is .Some(id) { out.push((std.num.parse_i32(e.name) ?? -1, id)) }
+    }
+    out
+}
+
+/// From `pipe:[123]`.
+priv fn pipe_id(link: str) -> Option<u64> {
+    if !link.starts_with("pipe:[") && !link.starts_with("socket:[") { return .None }
+    (try std.num.parse_u64(link.split("[")[1].replace("]", ""))).ok()
+}
+
+test "linux: pipes and sockets are told from files" {
+    assert pipe_id("pipe:[4026]") == .Some(4026) && pipe_id("socket:[7]") == .Some(7)
+    assert pipe_id("/dev/null") is .None && pipe_id("anon_inode:[eventpoll]") is .None
+}
+
 test "linux: a process name may hold brackets and spaces" {
     let .Some(p) = process_of("42 (a (b) c) S 7 1 1 0 -1 0 0 0 0 0 30 12 0 0 20 0 1 0 999 1000 5 0 0") else { assert false; return }
     assert p.pid == 42 && p.parent == 7 && p.start == 999

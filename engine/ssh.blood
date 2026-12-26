@@ -1,0 +1,496 @@
+/// What `spo2` does on an added server, through the user's own `ssh` and its settings.
+namespace engine
+
+/// Sets `SPO2` to the server's own `spo2`, which isn't on the `PATH` of every login.
+priv const FIND_SPO2: str = r#"export PATH="$HOME/.local/bin:/opt/homebrew/bin:/usr/local/bin:$PATH"
+if [ -x "$HOME/.local/bin/spo2" ]; then SPO2="$HOME/.local/bin/spo2"
+elif command -v spo2 >/dev/null 2>&1; then SPO2="$(command -v spo2)"
+elif [ -z "${SPO2_NO_APP_FALLBACK:-}" ] && [ -x /Applications/SpO2.app/Contents/Helpers/spo2 ]; then SPO2=/Applications/SpO2.app/Contents/Helpers/spo2
+else echo '__SPO2_MISSING__' >&2; exit 127; fi
+"#
+
+priv const PROBE_SYSTEM: str = r#"printf '__SPO2_SYS__\t%s\t%s\n' "$(uname -s)" "$(uname -m)"
+"#
+
+priv const PROBE_SPO2: str = r#"printf '__SPO2_VER__\t'; "$SPO2" --version 2>&1 || true
+"$SPO2" stream --once 2>&1"#
+
+/// Checks the copy before it replaces a working one, as a lost connection leaves half a file.
+priv const INSTALL_SPO2: str = r#"dir="$HOME/.local/bin"
+part="$dir/spo2.part.$$"
+mkdir -p "$dir" &&
+cat > "$part" &&
+[ $(wc -c < "$part") -eq SIZE ] &&
+chmod 0755 "$part" &&
+version=$("$part" --version) &&
+mv -f "$part" "$dir/spo2" || { rm -f "$part"; exit 1; }
+printf '%s\n' "$version""#
+
+priv const NO_SPO2: str = "__SPO2_MISSING__"
+
+/// What the server's first sample says, for the line `servers add` ends with.
+@derive(Copy, std.Json)
+pub struct ProbeSample {
+    pub cpu_usage: Option<f32>
+    pub memory_total: u64 = 0
+    pub memory_used: u64 = 0
+    pub cpu_temp: Option<f32>
+}
+
+@derive(std.Json)
+priv struct RemoteHello {
+    @std.Json(rename: "type")
+    kind: str
+    protocol: u32
+    version: str = ""
+    power_step: Option<str>
+}
+
+/// A server's system as `uname` names it.
+pub struct System {
+    pub os: str
+    pub arch: str
+}
+
+pub struct HostKeys {
+    pub fingerprint: str
+    pub lines: Vec<str>
+    pub known_hosts: str
+}
+
+pub enum Probe {
+    Ready { system: System, version: str, outdated: bool, power_step: Option<str>, sample: Option<ProbeSample> },
+    Untrusted { keys: HostKeys },
+    Failed { why: str },
+    Missing { system: System },
+    Mismatch { system: System, update_remote: bool, why: str },
+}
+
+priv fn is_file(path: str) -> bool needs { std.sys.Fs } {
+    let st = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path)) catch { std.sys.IoError { .. } => return false }
+    st.kind == .File
+}
+
+/// `ssh` finds its files from the account, not from `HOME`, so another `HOME` has to be spelled out.
+priv fn other_home(home: str) -> bool needs { std.sys.Fs, Posix } {
+    let .Some(account) = pw_home_dir() else { return false }
+    (std.sys.Fs.resolve(account) catch { std.sys.IoError { .. } => account }) != (std.sys.Fs.resolve(home) catch { std.sys.IoError { .. } => home.clone() })
+}
+
+/// Starts `ssh` with `last` as its final arguments. It never asks anything.
+priv fn start_ssh(home: str, last: [str], stdin: std.sys.StdinMode, stdout: std.sys.Stream) -> std.sys.IoChild needs { std.sys.Host, Posix } fails { Failure } {
+    let args: Vec<str> = [
+        "-T", "-o", "BatchMode=yes", "-o", "StrictHostKeyChecking=yes", "-o", "ConnectTimeout=10",
+        "-o", "ServerAliveInterval=5", "-o", "ServerAliveCountMax=3",
+    ]
+    if other_home(home) {
+        let config = std.path.join(home, ".ssh/config")
+        args.push("-F")
+        args.push(if is_file(config) { config } else { "/dev/null" })
+        args.push("-o")
+        args.push("UserKnownHostsFile=${std.path.join(home, ".ssh/known_hosts")}")
+        args.push("-o")
+        args.push("GlobalKnownHostsFile=/dev/null")
+    }
+    for word in last { args.push(word.clone()) }
+    start_tool(std.sys.Env.var_non_empty("SPO2_SSH") ?? "ssh", args, stdin, stdout, "ssh")?
+}
+
+/// Starts `ssh` to run `script` on the server.
+priv fn start_script(home: str, target: str, script: str, stdin: std.sys.StdinMode, stdout: std.sys.Stream) -> std.sys.IoChild needs { std.sys.Host, Posix } fails { Failure } {
+    start_ssh(home, ["--", target.clone(), login_command(script)], stdin, stdout)?
+}
+
+/// Has `sh` run `script`, whatever the login shell is. In single quotes, csh still expands `!` and
+/// rejects new lines, and fish still reads backslashes. So those go as octal, for `printf` to undo.
+priv fn login_command(script: str) -> str {
+    let out: str = r#"exec sh -c 'eval "$(printf %b "$1")"' sh '"#
+    for b in std.bytes.of_str(script).view_of() {
+        if b >= ' ' && b <= '~' && b != '\'' && b != '\\' && b != '!' { out.push_char(std.text.Char(b.to_u32())) }
+        else { out.push("\\0${b / 64}${b / 8 % 8}${b % 8}") }
+    }
+    out.push("'")
+    out
+}
+
+priv fn start_tool(program: str, args: Vec<str>, stdin: std.sys.StdinMode, stdout: std.sys.Stream, name: str) -> std.sys.IoChild needs { std.sys.Process } fails { Failure } {
+    let command = std.sys.Command { program: program.clone(), args: args.clone(), cwd: "", stdout: stdout.clone(), stderr: .Capture, timeout_ns: 0 }
+    let options = std.sys.SpawnOptions { stdin, stdout: stdout.clone(), stderr: .Capture, own_group: false, reset_sigpipe: true }
+    std.sys.spawn_io(command, options) catch {
+        std.sys.IoError { kind, .. } => fail Failure.nothing("can't run $name: ${std.sys.IoKind.message(kind)}"),
+    }
+}
+
+priv fn finish(move child: std.sys.IoChild, name: str) -> std.sys.Output needs { std.sys.Process } fails { Failure } {
+    std.sys.IoChild.close(move child) catch {
+        std.sys.IoError { kind, .. } => fail Failure.nothing("can't run $name: ${std.sys.IoKind.message(kind)}"),
+    }
+}
+
+priv fn exit_code(status: std.sys.Exit) -> u8 {
+    if status is .Code { code } { code } else { 1 }
+}
+
+pub fn shell_quote(word: str) -> str {
+    let plain = !word.is_empty()
+    for b in std.bytes.of_str(word).view_of() {
+        plain = plain && (std.text.is_ascii_alnum(b) || b == '-' || b == '_' || b == '.' || b == '/' || b == ':' || b == '+' || b == ',' || b == '@' || b == '%')
+    }
+    if plain { word.clone() } else { "'${word.replace("'", "'\\''")}'" }
+}
+
+/// Runs the server's `spo2` with `args`, from `dir` when given.
+pub fn remote_script(args: [str], dir: Option<str>) -> str {
+    let script: str = ""
+    if dir is .Some(folder) {
+        let place: str = if folder == "~" { "\"$$HOME\"" }
+            else if folder.starts_with("~/") { "\"$$HOME/\"${shell_quote(folder[2..].clone())}" }
+            else { shell_quote(folder) }
+        script.push("cd -- $place || { printf 'spo2: can'\\''t enter %s\\n' ${shell_quote(folder)} >&2; exit 125; }\n")
+    }
+    script.push(FIND_SPO2)
+    script.push("exec \"$$SPO2\"")
+    for arg in args { script.push(" ${shell_quote(arg)}") }
+    script
+}
+
+/// Why `ssh` failed, or none when all it lacks is the user's trust in the server's key.
+priv fn ssh_trouble(stderr: str) -> Option<str> {
+    let lines = telling_lines(stderr)
+    let changed = first_line(lines) { l =>
+        l.contains("remote host identification has changed") || (l.starts_with("offending ") && l.contains(" key"))
+            || (l.contains("host key for") && l.contains("has changed"))
+    }
+    if changed is .Some(_) { return changed }
+    let unknown_key = first_line(lines) { l =>
+        l.contains("host key verification failed") || l.contains("the authenticity of host")
+            || (l.contains("no ") && l.contains("host key is known for"))
+    }
+    if unknown_key is .Some(_) { return .None }
+    let refused = first_line(lines) { l =>
+        l.contains("permission denied (") || l.contains("agent refused operation") || l.contains("signing failed")
+            || l.contains("too many authentication failures") || l.contains("no more authentication methods")
+            || l.contains("authentication failed")
+    }
+    if refused is .Some(_) { return refused }
+    // These name the cause, and ssh prints vaguer lines after them.
+    let cause = first_line(lines) { l =>
+        l.starts_with("ssh: ") || l.contains("open failed: ") || l.contains("bad configuration option")
+    }
+    if cause is .Some(_) { return cause }
+    .Some(if lines.is_empty() { "can't reach server over SSH" } else { lines[lines.len() - 1].clone() })
+}
+
+/// The first line that `tells` when in lower case.
+priv fn first_line(lines: Vec<str>, tells: |str| -> bool) -> Option<str> {
+    for line in lines { if tells(std.text.ascii_lower_str(line)) { return .Some(line.clone()) } }
+    .None
+}
+
+/// Without what ssh prints on connections that work.
+priv fn telling_lines(stderr: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for raw in std.text.lines(stderr) {
+        let line = std.text.trim_bytes(raw, |b: u8| -> bool { b == '@' || std.text.is_ascii_space(b) })
+        if line.is_empty() || line.starts_with("** ") || line.starts_with("Warning: Permanently added") || line.starts_with("Pseudo-terminal") { continue }
+        out.push(line)
+    }
+    out
+}
+
+/// Why a remote command failed: what `spo2` said there, or else the last line. A server's banner and
+/// its shell's startup files may print before either.
+priv fn short_reason(stderr: str, otherwise: str) -> str {
+    let why: str = otherwise.clone()
+    let from_spo2 = false
+    for line in telling_lines(stderr) {
+        if line.starts_with("spo2: ") {
+            why = line[6..].clone()
+            from_spo2 = true
+        } else if !from_spo2 { why = line.clone() }
+    }
+    why
+}
+
+priv fn ssh_failure(target: str, stderr: str) -> Failure {
+    if ssh_trouble(stderr) is .Some(why) { return Failure.nothing("$target: $why") }
+    Failure.nothing("$target isn't trusted yet (host key unknown). Run in a terminal: spo2 servers add $target")
+}
+
+/// Whether the server's `spo2` speaks another protocol: if it is the older one, and what to say.
+priv fn protocol_trouble(remote: u32, target: str) -> Option<(bool, str)> {
+    if remote == PROTOCOL { return .None }
+    if remote < PROTOCOL {
+        return .Some((true, "$target has an older spo2 (protocol $remote, this client needs $PROTOCOL). Update spo2 on $target."))
+    }
+    .Some((false, "$target has a newer spo2 (protocol $remote, this client knows $PROTOCOL). Update SpO2 on this computer."))
+}
+
+pub fn check_schema(remote: u64, target: str) fails { Failure } {
+    if remote < 1 { fail Failure.nothing("$target has an older spo2 (schema $remote). Update spo2 on $target.") }
+    if remote > 1 { fail Failure.nothing("$target has a newer spo2 (schema $remote). Update SpO2 on this computer.") }
+}
+
+priv fn version_numbers(version: str) -> Option<[u64; 3]> {
+    let words = version.trim()
+    let numbers = (std.text.strip_prefix(words, "spo2 ") catch { NotFound => words }).split("-")[0].split(".")
+    if numbers.len() < 3 { return .None }
+    let out: [u64; 3] = [0u64; 3]
+    for i in 0..3u64 {
+        out[i] = std.num.parse_u64(numbers[i]) catch { std.Malformed { .. } | std.Overflow { .. } => return .None }
+    }
+    .Some(out)
+}
+
+priv fn version_is_older(remote: str, own: str) -> bool {
+    let .Some(theirs) = version_numbers(remote) else { return false }
+    let .Some(ours) = version_numbers(own) else { return false }
+    for i in 0..3u64 {
+        if theirs[i] != ours[i] { return theirs[i] < ours[i] }
+    }
+    false
+}
+
+/// The keys the server shows now, and the file `ssh` keeps trusted ones in.
+priv fn scan_host_keys(home: str, target: str) -> HostKeys needs { std.sys.Host, Posix } fails { Failure } {
+    let resolved = finish(start_ssh(home, ["-G", "--", target.clone()], .Null, .Capture)?, "ssh")?
+    if exit_code(resolved.status) != 0 { fail Failure.nothing(short_reason(resolved.stderr, "can't resolve SSH server")) }
+    let host: str = target.clone()
+    let port: str = "22"
+    let alias: Option<str> = .None
+    let known_hosts: str = ""
+    for line in std.text.lines(resolved.stdout) {
+        let words = std.text.split_whitespace(line)
+        if words.len() < 2 { continue }
+        if words[0] == "hostname" { host = words[1].clone() }
+        else if words[0] == "port" { port = words[1].clone() }
+        else if words[0] == "hostkeyalias" && words[1] != "none" { alias = .Some(words[1].clone()) }
+        else if words[0] == "userknownhostsfile" { known_hosts = words[1].clone() }
+    }
+    if known_hosts.is_empty() { known_hosts = std.path.join(home, ".ssh/known_hosts") }
+    if known_hosts.starts_with("~/") { known_hosts = std.path.join(home, known_hosts[2..].clone()) }
+
+    let keyscan = std.sys.Env.var_non_empty("SPO2_SSH_KEYSCAN") ?? "ssh-keyscan"
+    let scan = finish(start_tool(keyscan, ["-T", "5", "-t", "ed25519,ecdsa,rsa", "-p", port, host], .Null, .Capture, keyscan)?, keyscan)?
+    let lines: Vec<str> = []
+    for raw in std.text.lines(scan.stdout) {
+        let line = raw.trim()
+        if line.is_empty() || line.starts_with("#") { continue }
+        if alias is .Some(name) {
+            let words = std.text.split_whitespace(line)
+            words[0] = name.clone()
+            line = std.text.join(words, " ")
+        }
+        if !lines.contains(line) { lines.push(line) }
+    }
+    if lines.is_empty() { fail Failure.nothing("can't fetch host key fingerprint for $target (run: ssh $target)") }
+    lines.sort()
+
+    let keygen = start_tool("ssh-keygen", ["-lf", "-"], .Pipe, .Capture, "ssh-keygen")?
+    // One that stopped reading says why itself.
+    let keys = std.bytes.of_str("${std.text.join(lines, "\n")}\n")
+    let _ = try { std.sys.IoChild.write_all(mut keygen, keys.view_of())?; true } catch { std.sys.IoError { .. } => false }
+    let shown = finish(move keygen, "ssh-keygen")?
+    if exit_code(shown.status) != 0 { fail Failure.nothing(short_reason(shown.stderr, "can't fingerprint host key")) }
+    let fingerprint = shown.stdout.trim()
+    if fingerprint.is_empty() { fail Failure.nothing("can't fingerprint host key for $target") }
+    HostKeys { fingerprint, lines, known_hosts }
+}
+
+pub fn trust_host(keys: HostKeys) needs { std.sys.Fs, std.os.Libc, Posix } fails { std.sys.IoError } {
+    if (try std.path.parent(keys.known_hosts)).ok() is .Some(folder) {
+        if !std.sys.Fs.exists(folder)? {
+            std.sys.Fs.make_dir_all(folder)?
+            set_mode(folder, 0o700)
+        }
+    }
+    let saved = read_optional_text(keys.known_hosts) ?? ""
+    let known: Vec<str> = []
+    for line in std.text.lines(saved) { known.push(line.trim()) }
+    let more: str = if saved.is_empty() || saved.ends_with("\n") { "" } else { "\n" }
+    for line in keys.lines {
+        if !known.contains(line) { more.push("$line\n") }
+    }
+    let file = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(keys.known_hosts), std.sys.OpenHow.Append, PRIVATE_MODE)?
+    defer std.sys.Fs.close_quiet(move file)
+    std.sys.set_file_mode(file, PRIVATE_MODE)?
+    std.sys.Fs.write_all(file, std.bytes.of_str(more).view_of())?
+}
+
+/// Whether the server can be reached, is trusted and has a `spo2` that fits this one.
+pub fn probe(home: str, target: str) -> Probe needs { std.sys.Host, Posix } {
+    try {
+        let out = finish(start_script(home, target, "$PROBE_SYSTEM$FIND_SPO2$PROBE_SPO2", .Null, .Capture)?, "ssh")?
+        if out.status is .Code(255) {
+            if ssh_trouble(out.stderr) is .Some(why) { return Probe.Failed { why } }
+            return Probe.Untrusted { keys: scan_host_keys(home, target)? }
+        }
+        read_probe(target, out)
+    } catch {
+        Failure { words, .. } => Probe.Failed { why: words },
+    }
+}
+
+priv fn read_probe(target: str, out: std.sys.Output) -> Probe {
+    let system = System { os: "", arch: "" }
+    let version: str = ""
+    let hello: Option<RemoteHello> = .None
+    let sample: Option<ProbeSample> = .None
+    for line in std.text.lines(out.stdout) {
+        let words = line.split("\t")
+        if words[0] == "__SPO2_SYS__" && words.len() == 3 {
+            system = System { os: words[1].trim(), arch: words[2].trim() }
+        } else if words[0] == "__SPO2_VER__" && words.len() == 2 {
+            version = words[1].trim()
+        } else if line.contains("\"type\":\"hello\"") {
+            hello = (try std.json.decode<RemoteHello>(line)).ok()
+        } else if line.contains("\"type\":\"sample\"") {
+            sample = (try std.json.decode<ProbeSample>(line)).ok()
+        }
+    }
+    if system.os.is_empty() { return Probe.Failed { why: short_reason(out.stderr, "remote check failed") } }
+    if out.stderr.contains(NO_SPO2) { return Probe.Missing { system } }
+    let .Some(said) = hello else {
+        return Probe.Mismatch { system, update_remote: true, why: "$target has an older spo2 that doesn't support streaming. Update spo2 on $target." }
+    }
+    if protocol_trouble(said.protocol, target) is .Some((update_remote, why)) {
+        return Probe.Mismatch { system, update_remote, why }
+    }
+    if !said.version.is_empty() { version = said.version.clone() }
+    Probe.Ready { system, outdated: version_is_older(version, VERSION), version, power_step: said.power_step.clone(), sample }
+}
+
+/// A `spo2` that runs on `system`.
+priv fn binary_for(system: System) -> str needs { std.sys.Host, Machine } fails { Failure } {
+    let os = std.text.ascii_lower_str(system.os)
+    let arch = std.text.ascii_lower_str(system.arch)
+    if os == "darwin" && arch == "arm64" {
+        if std.sys.Env.var("SPO2_MAC_BIN") is .Some(path) && is_file(path) { return path }
+        if std.os.target() is .MacOs && std.os.host_cpu() is .Aarch64 { return own_path()? }
+        fail Failure.nothing("no Apple Silicon macOS spo2 binary is available here to copy")
+    }
+    if os == "linux" && (arch == "x86_64" || arch == "amd64") {
+        if std.sys.Env.var("SPO2_LINUX_BIN") is .Some(path) && is_file(path) { return path }
+        let near: Vec<str> = []
+        let folder: str = own_path()?
+        folder = std.path.parent(folder) ?? folder
+        near.push(std.path.join(folder, "spo2-linux-x86_64"))
+        near.push(std.path.join(folder, "../Resources/spo2-linux-x86_64"))
+        for _ in 0..5 {
+            near.push(std.path.join(folder, "dist/spo2-linux-x86_64"))
+            folder = std.path.parent(folder) ?? folder
+        }
+        near.push(std.path.join(Machine.data_dir(home_dir()), "spo2-linux-x86_64"))
+        for path in near { if is_file(path) { return path.clone() } }
+        fail Failure.nothing("no x86-64 Linux spo2 binary found locally. Build it with: blood run bundle/linux.blood")
+    }
+    fail Failure.nothing("this server runs ${system.os} ${system.arch}; v1 supports Apple Silicon Macs and x86-64 Linux")
+}
+
+/// Copies a fitting `spo2` to the server. Returns what that one says its version is.
+pub fn install_remote(home: str, target: str, system: System) -> str needs { std.sys.Host, Machine, Posix } fails { Failure } {
+    let binary = binary_for(system)?
+    let bytes = std.sys.Fs.read(binary) catch {
+        std.sys.IoError { kind, .. } => fail Failure.nothing("can't read $binary: ${std.sys.IoKind.message(kind)}"),
+    }
+    let child = start_script(home, target, INSTALL_SPO2.replace("SIZE", "${bytes.len()}"), .Pipe, .Capture)?
+    // When the other end stops reading, what it said is worth more than this.
+    let _ = try { std.sys.IoChild.write_all(mut child, bytes.view_of())?; true } catch { std.sys.IoError { .. } => false }
+    let out = finish(move child, "ssh")?
+    if exit_code(out.status) != 0 {
+        fail Failure.nothing("couldn't install spo2 on $target: ${short_reason(out.stderr, "remote install failed")}")
+    }
+    out.stdout.trim()
+}
+
+pub fn start_remote(home: str, target: str, args: [str]) -> std.sys.IoChild needs { std.sys.Host, Posix } fails { Failure } {
+    start_script(home, target, remote_script(args, .None), .Null, .Capture)?
+}
+
+/// What the server's `spo2` printed. Its own failure is passed on with its exit code.
+pub fn finish_remote(target: str, move child: std.sys.IoChild) -> str needs { std.sys.Process } fails { Failure } {
+    let out = finish(move child, "ssh")?
+    let code = exit_code(out.status)
+    if code == 0 { return out.stdout }
+    if code == 255 { fail ssh_failure(target, out.stderr) }
+    if code == 127 && out.stderr.contains(NO_SPO2) { fail not_installed(target) }
+    fail Failure { code, words: "$target: ${short_reason(out.stderr, "remote command failed")}" }
+}
+
+priv fn not_installed(target: str) -> Failure {
+    Failure.nothing("spo2 isn't installed on $target. Run: spo2 servers add $target")
+}
+
+/// Prints what the server's `spo2` says to `args`, for one reading or a history.
+pub fn show_remote(home: str, target: str, args: [str], as_json: bool) -> u8 needs { std.sys.Host, Machine, Posix } fails { Failure } {
+    find_server(home, target)?
+    let text = finish_remote(target, move start_remote(home, target, args)?)?
+    if as_json { print_json(remote_json(target, text)?) } else { write_out_str(text) }
+    0
+}
+
+@derive(Copy, std.Json)
+priv struct SchemaOnly {
+    schema: u64 = 1
+}
+
+/// The JSON a server printed, with its name added.
+pub fn remote_json(target: str, text: str) -> std.json.Value fails { Failure } {
+    let (schema, value) = try {
+        (std.json.decode<SchemaOnly>(text)?.schema, std.json.decode<std.json.Value>(text)?)
+    } catch {
+        std.json.Bad { .. } => fail Failure.nothing("$target sent unexpected output. Update spo2 on $target."),
+    }
+    check_schema(schema, target)?
+    with_member(value, "server", std.json.Value.Str { value: target.clone() })
+}
+
+/// `object` with `key` set to `value`.
+pub fn with_member(object: std.json.Value, key: str, value: std.json.Value) -> std.json.Value {
+    let out = std.json.object()
+    if object is .Object { keys, values } {
+        for i in 0..keys.len() {
+            if keys[i] != key { out.push(keys[i].clone(), values[i].clone()) }
+        }
+    }
+    out.push(key, value)
+    out.finish()
+}
+
+test "words reach the server's shell whole" {
+    assert shell_quote("") == "''"
+    assert shell_quote("plain-arg_1.2/foo") == "plain-arg_1.2/foo"
+    assert shell_quote("=ls") == "'=ls'"
+    assert shell_quote("a'b $$(id) `id`; x\ny") == "'a'\\''b $$(id) `id`; x\ny'"
+    let script = remote_script(["run", "--", "echo 'hi $$USER'"], .Some("~/my dir's"))
+    assert script.starts_with(r#"cd -- "$HOME/"'my dir'\''s' || "#)
+    assert login_command("a'b\\!\né $$HOME").ends_with(r#"' sh 'a\0047b\0134\0041\0012\0303\0251 $HOME'"#)
+    assert script.ends_with(r#"exec "$SPO2" run -- 'echo '\''hi $USER'\'''"#)
+}
+
+test "a key that isn't trusted yet is told from one that changed" {
+    assert ssh_trouble("No ED25519 host key is known for box and you have requested strict checking.\nHost key verification failed.\n") is .None
+    let changed = "@@@@@@\n@    WARNING: REMOTE HOST IDENTIFICATION HAS CHANGED!     @\n@@@@@@\nHost key verification failed.\n"
+    assert ssh_trouble(changed) == .Some("WARNING: REMOTE HOST IDENTIFICATION HAS CHANGED!")
+    assert ssh_trouble("Warning: Permanently added 'box'\nu@box: Permission denied (publickey).\n") == .Some("u@box: Permission denied (publickey).")
+    assert ssh_trouble("") == .Some("can't reach server over SSH")
+}
+
+test "what went wrong is found behind a banner" {
+    let banner = "** WARNING: connection is not using a post-quantum key exchange algorithm.\n*** Authorized use only. Offending users lose access. ***\n"
+    assert ssh_trouble("${banner}Host key verification failed.\n") is .None
+    assert ssh_trouble("${banner}ssh: connect to host box port 22: Connection refused\r\nConnection closed by UNKNOWN port 65535\r\n") == .Some("ssh: connect to host box port 22: Connection refused")
+    assert ssh_trouble("${banner}Timeout, server box not responding.\r\n") == .Some("Timeout, server box not responding.")
+    assert short_reason("${banner}spo2: history is off\n", "failed") == "history is off"
+    assert short_reason("${banner}mkdir: Read-only file system\n", "failed") == "mkdir: Read-only file system"
+    assert short_reason("** WARNING: not post-quantum\n", "failed") == "failed"
+}
+
+test "the side with the older spo2 is the one to update" {
+    assert protocol_trouble(PROTOCOL, "box") is .None
+    assert protocol_trouble(PROTOCOL - 1, "box") is .Some((update_remote, why)) && update_remote && why.contains("Update spo2 on box")
+    assert protocol_trouble(PROTOCOL + 1, "box") is .Some((update_remote, why)) && !update_remote && why.contains("Update SpO2 on this computer")
+    assert version_is_older("spo2 0.9.0", "0.10.0")
+    assert !version_is_older("spo2 0.1.0", "0.1.0")
+    assert !version_is_older("what", "0.1.0")
+}

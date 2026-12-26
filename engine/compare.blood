@@ -51,6 +51,8 @@ priv struct ReadingJson {
 @derive(std.Json)
 priv struct CompareJson {
     schema: u32
+    @std.Json(omit_empty)
+    servers: Option<Vec<Option<str>>>
     runs: Vec<u64>
     readings: Map<str, ReadingJson>
     notes: Vec<str>
@@ -127,6 +129,9 @@ pub fn compare_cmd(args: Vec<str>) -> u8 needs { std.sys.Host } fails { Failure 
         fail Failure.nothing("one of the reports has no run that succeeded")
     }
     let notes: Vec<str> = []
+    if first.server is .Some(a) && second.server is .Some(b) && a != b {
+        notes.push("the two reports ran on different servers ($a and $b)")
+    }
     if !same_strings(first.command, second.command) {
         notes.push("the two reports ran different commands")
     }
@@ -174,13 +179,14 @@ pub fn compare_cmd(args: Vec<str>) -> u8 needs { std.sys.Host } fails { Failure 
         }
         print_json(CompareJson {
             schema: 1,
+            servers: if first.server is .None && second.server is .None { .None } else { .Some([first.server.clone(), second.server.clone()]) },
             runs: [runs_a.len(), runs_b.len()],
             readings,
             notes,
         })
         return 0
     }
-    println("a  ${files[0]}, ${runs_a.len()} runs\nb  ${files[1]}, ${runs_b.len()} runs\nmedian, with the lowest and highest run")
+    println("a  ${files[0]}${ran_on(first)}, ${runs_a.len()} runs\nb  ${files[1]}${ran_on(second)}, ${runs_b.len()} runs\nmedian, with the lowest and highest run")
     for row in rows {
         let change: str = if row.a.median > 0.0 {
             "${engine.words.signed_fixed((row.b.median / row.a.median - 1.0) * 100.0, 1)}%"
@@ -193,6 +199,10 @@ pub fn compare_cmd(args: Vec<str>) -> u8 needs { std.sys.Host } fails { Failure 
         println("note: $note")
     }
     0
+}
+
+priv fn ran_on(report: Report) -> str {
+    if report.server is .Some(name) { " ($name)" } else { "" }
 }
 
 priv fn load_report(file: str) -> Report needs { std.sys.Fs } fails { Failure } {

@@ -4,28 +4,20 @@ namespace engine
 
 priv const UNIT: str = "spo2.service"
 
-@derive(Copy, std.Json)
-priv struct SavedSettings {
-    interval_secs: u32
-    save_history: bool
-    history_hours: u32
-}
-
 pub fn history_switch(on: bool, rest: Vec<str>) -> u8 needs { std.sys.Host, std.os.Libc, Machine } fails { Failure } {
     if std.os.target() is .MacOs {
         fail Failure.nothing("on a Mac, the switch is in the SpO2 app, under General")
     }
     let home = home_dir()
-    let settings = load_settings(config_path(home))
+    let keep: Option<u32> = .None
     let args = Args.new(rest)
     while args.next() is .Some(flag) {
         if !on || flag != "--keep" { fail unknown(flag) }
         let hours = (args.time_ns(flag)? + 3_599_999_999_999) / 3_600_000_000_000
         if hours > LONGEST_HISTORY.to_u64() { fail Failure.misuse("--keep goes up to ${LONGEST_HISTORY / 24}d") }
-        settings.history_hours = hours.to_u32()
+        keep = .Some(hours.to_u32())
     }
-    settings.save_history = on
-    if on { switch_on(home, settings)? } else { switch_off(home, settings)? }
+    if on { switch_on(home, keep)? } else { switch_off(home)? }
     0
 }
 
@@ -37,9 +29,32 @@ priv fn unit_text(exe: str) -> str {
     "[Unit]\nDescription=SpO2 server\n\n[Service]\nExecStart=\"$path\" serve\nRestart=on-failure\n\n[Install]\nWantedBy=default.target\n"
 }
 
-priv fn save_settings(home: str, s: Settings) needs { std.sys.Host, Machine } fails { Failure } {
-    let text = std.json.encode_pretty(SavedSettings { interval_secs: s.interval_secs, save_history: s.save_history, history_hours: s.history_hours })
-    write_file(config_path(home), "$text\n")?
+/// Switches history in `config.json`, which `spo2 servers` changes too. Stops at a file it can't read,
+/// as the server takes the usual settings then, and saving those would lose the user's own.
+priv fn save_switch(home: str, on: bool, keep: Option<u32>) -> Settings needs { std.sys.Fs, std.os.Libc, Machine } fails { Failure } {
+    try {
+        let held = lock_config(home)?
+        defer std.sys.Fs.close_quiet(move held)
+        let config = read_config(home)?
+        let settings = switched(mut config, on, keep)?
+        save_config(home, config)?
+        settings
+    } catch {
+        std.sys.IoError { kind, .. } => fail Failure.nothing("can't change the settings: ${std.sys.IoKind.message(kind)}"),
+        std.json.Bad { .. } => fail Failure.nothing("can't change the settings: ${config_path(home)} is not valid (interval_secs, save_history or history_hours has a wrong value)"),
+        Failure { words, .. } => fail Failure.nothing("can't change the settings: $words"),
+    }
+}
+
+/// Changes only the server's own settings in `config`, and returns them.
+priv fn switched(mut config: std.json.Value, on: bool, keep: Option<u32>) -> Settings fails { std.json.Bad } {
+    let settings = parse_settings(std.json.encode(config))?
+    settings.save_history = on
+    settings.history_hours = keep ?? settings.history_hours
+    if std.json.decode<std.json.Value>(std.json.encode(settings))? is .Object { keys, values } {
+        for i in 0..keys.len() { config = with_member(config, keys[i], values[i].clone()) }
+    }
+    settings
 }
 
 priv fn write_file(path: str, text: str) needs { std.sys.Host } fails { Failure } {
@@ -90,9 +105,9 @@ priv fn lock_is_free(path: str) -> bool needs { std.sys.Host } {
     }
 }
 
-priv fn switch_on(home: str, settings: Settings) needs { std.sys.Host, std.os.Libc, Machine } fails { Failure } {
+priv fn switch_on(home: str, keep: Option<u32>) needs { std.sys.Host, std.os.Libc, Machine } fails { Failure } {
     let exe = own_path()?
-    save_settings(home, settings)?
+    let settings = save_switch(home, true, keep)?
     write_file(unit_path(home), unit_text(exe))?
     end_server(home)?
     // One whose program had moved may have failed too often for systemd to start it again.
@@ -114,8 +129,8 @@ priv fn switch_on(home: str, settings: Settings) needs { std.sys.Host, std.os.Li
     tell_power_step()
 }
 
-priv fn switch_off(home: str, settings: Settings) needs { std.sys.Host, std.os.Libc, Machine } fails { Failure } {
-    save_settings(home, settings)?
+priv fn switch_off(home: str) needs { std.sys.Host, std.os.Libc, Machine } fails { Failure } {
+    save_switch(home, false, .None)?
     let unit = unit_path(home)
     if std.sys.Fs.exists(unit) ?? false {
         if tool("systemctl", ["--user", "disable", "--now", UNIT]) is .Some(why) {
@@ -133,21 +148,37 @@ priv fn switch_off(home: str, settings: Settings) needs { std.sys.Host, std.os.L
     println("History is off, and nothing saved is left.")
 }
 
+pub fn power_step_needed(s: Snapshot) -> Option<str> needs { std.sys.Fs } {
+    let counter = "/sys/class/powercap/intel-rapl:0/energy_uj"
+    if !(std.sys.Fs.exists(counter) ?? false) || read_optional_text(counter) is .Some(_) || std.f32.is_finite(s.system_watts) {
+        return .None
+    }
+    .Some(POWER_STEP)
+}
+
 /// Only root may read the processor's energy counter, unless told otherwise after every boot.
 /// Says how, where nothing else gives the power.
 pub fn tell_power_step() needs { std.sys.Fs, std.sys.Stdio, Machine } {
-    let counter = "/sys/class/powercap/intel-rapl:0/energy_uj"
-    if !(std.sys.Fs.exists(counter) ?? false) || read_optional_text(counter) is .Some(_) { return }
     let st = new_state()
     let now = empty_snapshot()
     Machine.sample(mut st, mut now, false)
-    if std.f32.is_finite(now.system_watts) { return }
-    println("Power needs one more step, as only root may read it. This lets your account, now and after each boot:")
-    println(POWER_STEP)
+    if power_step_needed(now) is .Some(step) {
+        println("Power needs one more step, as only root may read it. This lets your account, now and after each boot:")
+        println(step)
+    }
 }
 
-priv const POWER_STEP: str = r#"  echo 'SUBSYSTEM=="powercap", KERNEL=="intel-rapl:*", ACTION=="add", RUN+="/bin/chown '"$(id -un)"' /sys%p/energy_uj"' | sudo tee /etc/udev/rules.d/70-spo2.rules
+pub const POWER_STEP: str = r#"  echo 'SUBSYSTEM=="powercap", KERNEL=="intel-rapl:*", ACTION=="add", RUN+="/bin/chown '"$(id -un)"' /sys%p/energy_uj"' | sudo tee /etc/udev/rules.d/70-spo2.rules
   sudo udevadm control --reload && sudo udevadm trigger --action=add --subsystem-match=powercap"#
+
+test "linux: switching history keeps the servers and what this version doesn't know" {
+    let config = std.json.decode<std.json.Value>(r#"{"theme":"bondi","interval_secs":5,"servers":[{"name":"box","new":1.50}]}"#)?
+    assert switched(mut config, true, .Some(168))? == Settings { interval_secs: 5, save_history: true, history_hours: 168 }
+    assert switched(mut config, false, .None)?.history_hours == 168
+    assert std.json.encode(with_sorted_keys(config)) == r#"{"history_hours":168,"interval_secs":5,"save_history":false,"servers":[{"name":"box","new":1.50}],"theme":"bondi"}"#
+    let odd = std.json.decode<std.json.Value>(r#"{"interval_secs":"two"}"#)?
+    assert (try switched(mut odd, true, .None)).ok() is .None
+}
 
 test "linux: a program's path survives systemd's own quoting" {
     assert unit_text("/home/a b/100%/spo2").contains("ExecStart=\"/home/a b/100%%/spo2\" serve\n")

@@ -1,0 +1,300 @@
+/// `spo2 run --on` between a client and the server that runs the command.
+///
+/// A network can go away without closing anything, and sshd then waits for hours. So the client sends
+/// a beat, and the server ends a command whose client has gone silent. ssh's input is the only way
+/// in, so the beat shares it with the command's own input, as `docs/server.md` describes. Input that the
+/// command leaves unread must not hold up the beats behind it, so only so much may be under way.
+namespace engine
+
+priv const BEAT_NS: u64 = 5_000_000_000
+/// Longer than the client's ssh takes to give up, so that a command never ends under a client that is
+/// still waiting for it.
+priv const SILENCE_NS: u64 = 30_000_000_000
+/// How many pieces of input, of 64 KB at most, the client may send before the command takes the first.
+priv const AHEAD: u64 = 32
+/// How long processes get to end by themselves, and again once asked to.
+priv const GRACE_NS: u64 = 2_000_000_000
+/// The most one frame's length can say.
+priv const LONGEST_FRAME: u64 = 65535
+
+priv fn frame(data: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    out.push_byte('+')
+    out.push_u16_be(data.len().to_u16())
+    out.push_bytes(data)
+    out
+}
+
+/// What the client still has to send.
+pub struct Sender {
+    waiting: std.bytes.Bytes = std.bytes.Bytes.new()
+    /// This program's own input has ended.
+    ended: bool = false
+    /// Pieces sent that the command hasn't taken yet.
+    pub ahead: u64 = 0
+    /// ssh takes no more.
+    closed: bool = false
+    next_beat: u64 = 0
+    /// When input last came or went.
+    moved: u64 = 0
+}
+
+/// Sends a beat when it is time, and as much of this program's input as ssh takes now.
+pub fn Sender.send(mut s: Sender, mut ssh: std.sys.IoChild) needs { std.os.Libc, std.sys.Clock } {
+    if s.closed { return }
+    let now = std.sys.Clock.now()
+    if s.waiting.is_empty() {
+        if now >= s.next_beat {
+            s.waiting.push_byte('.')
+            s.next_beat = now + BEAT_NS
+        }
+        if !s.ended && s.ahead < AHEAD && readable(0) {
+            let data: Vec<u8> = Vec.zeroed_u8(LONGEST_FRAME)
+            let got = read_some(0, mut data)
+            if got > 0 {
+                s.waiting.push_bytes(frame(data.view_range(0, got)).view_of())
+                s.ahead += 1
+            } else {
+                s.waiting.push_byte('-')
+                s.ended = true
+            }
+        }
+    }
+    while !s.waiting.is_empty() {
+        let sent = std.sys.IoChild.write_some(mut ssh, s.waiting.view_of()) catch {
+            std.sys.IoError { kind, .. } => {
+                s.closed = !(kind is .WouldBlock)
+                return
+            }
+        }
+        s.waiting.consume(sent)
+        s.moved = now
+    }
+}
+
+/// How long to wait before the next `send`. While input moves that is less than a poll can wait, so
+/// it happens here.
+pub fn Sender.pause(s: Sender) -> u64 needs { std.sys.Clock } {
+    if s.closed || advance(std.sys.Clock.now(), s.moved) > 100_000_000 { return 20_000_000 }
+    std.sys.Clock.sleep(std.time.nanos(50_000))
+    0
+}
+
+priv fn readable(fd: i32) -> bool needs { std.os.Libc } {
+    let batch = std.os.poll_batch(fd, std.os.POLLIN)
+    (std.os.Libc.poll(mut batch, std.ffi.CNfds.from_u64(1), 0) catch { std.os.Errno { .. } => 0 }) > 0
+}
+
+/// 0 at the end, and when it can't be read.
+priv fn read_some(fd: i32, mut into: Vec<u8>) -> u64 needs { std.os.Libc } {
+    while true {
+        let got = std.os.Libc.read(fd, mut into) catch {
+            std.os.Errno { code } => if code == std.os.EINTR { continue } else { 0 },
+        }
+        return std.num.max(got, 0).to_u64()
+    }
+    0
+}
+
+/// The client that a command runs for, seen from the server.
+pub struct RunClient {
+    /// ssh's input, or -1 when there is no client.
+    ssh: i32 = -1
+    /// Where the command's input goes, or -1 once that has ended.
+    command: i32 = -1
+    /// Received, and not taken apart yet.
+    raw: std.bytes.Bytes = std.bytes.Bytes.new()
+    /// What the frame being received still lacks.
+    left: u64 = 0
+    /// For the command.
+    waiting: std.bytes.Bytes = std.bytes.Bytes.new()
+    /// What each piece in there still has to pass on.
+    pieces: Vec<u64> = []
+    /// Tells the client that the command took a piece.
+    took: str = ""
+    /// How often that is still to be said.
+    unsaid: u64 = 0
+    ended: bool = false
+    /// When something last arrived.
+    heard: u64 = 0
+    lost: bool = false
+    /// What ran before the command did.
+    before: Set<ProcKey> = Set.new()
+}
+
+/// Takes over this program's input. What takes its place is the command's, so each of several runs
+/// goes on where the last one stopped. `tag` marks what stderr carries for the client.
+pub fn listen_to_client(tag: Option<str>) -> RunClient needs { std.os.Libc, std.sys.Clock, Machine, Posix } fails { Failure } {
+    let client = RunClient { heard: std.sys.Clock.now(), took: if tag is .Some(t) { "$t+\n" } else { "" } }
+    let ends: [i32; 2] = [-1, -1]
+    try {
+        client.ssh = std.os.Libc.fcntl(0, if std.os.target() is .MacOs { 67 } else { 1030 }, 3)?
+        Posix.pipe(mut ends)?
+        Posix.dup2(ends[0], 0)?
+        std.os.close(std.os.from_raw(ends[0]))?
+        std.os.Libc.fcntl(ends[1], std.os.F_SETFD, std.os.FD_CLOEXEC)?
+        std.os.fcntl_nonblocking(ends[1], true)?
+    } catch {
+        std.os.Errno { code } => fail Failure { code: 125, words: "can't listen to the client: ${std.sys.IoKind.message(std.sys.io_of(code, "").kind)}" },
+    }
+    client.command = ends[1]
+    for p in Machine.processes() { client.before.insert(ProcKey { pid: p.pid, start: p.start }) }
+    client
+}
+
+/// Whether it hung up or went silent.
+pub fn RunClient.gone(c: RunClient) -> bool needs { std.os.Libc } {
+    c.ssh >= 0 && (c.lost || pipe_closed(1) || pipe_closed(2))
+}
+
+/// Takes apart what arrived. Returns false when no client would send it.
+priv fn RunClient.take(mut c: RunClient, data: [u8]) -> bool {
+    c.raw.push_bytes(data)
+    while !c.raw.is_empty() {
+        if c.left > 0 {
+            let now = std.num.min(c.left, c.raw.len())
+            if !c.ended { c.waiting.push_bytes(c.raw.view_range(0, now)) }
+            c.raw.consume(now)
+            c.left -= now
+            continue
+        }
+        let kind = c.raw.byte(0)
+        if kind == '+' {
+            if c.raw.len() < 3 { return true }
+            c.left = c.raw.byte(1).to_u64() * 256 + c.raw.byte(2).to_u64()
+            c.raw.consume(3)
+            if !c.ended { c.pieces.push(c.left) }
+            continue
+        }
+        if kind == '-' { c.ended = true } else if kind != '.' { return false }
+        c.raw.consume(1)
+    }
+    true
+}
+
+/// Passes the command as much of its input as it takes now.
+priv fn RunClient.pass_on(mut c: RunClient) needs { std.os.Libc } {
+    let sent = std.num.max(std.os.Libc.write(c.command, c.waiting.view_of()) catch { std.os.Errno { .. } => 0 }, 0).to_u64()
+    c.waiting.consume(sent)
+    let done: u64 = 0
+    while done < c.pieces.len() && c.pieces[done] <= sent {
+        sent -= c.pieces[done]
+        done += 1
+    }
+    c.pieces = c.pieces.slice(done, c.pieces.len())
+    if !c.pieces.is_empty() { c.pieces[0] -= sent }
+    if !c.took.is_empty() { c.unsaid += done }
+}
+
+/// Waits up to `timeout_ns`, or until one of `others` has something to say. Meanwhile it passes the
+/// command its input. It reads on while the command leaves that unread, or a silence would go
+/// unnoticed. Only a client that sends more than it may has to wait.
+priv fn RunClient.pass_input(mut c: RunClient, others: [i32; 2], timeout_ns: u64) needs { std.os.Libc, std.sys.Clock } {
+    let until = std.sys.Clock.now() + timeout_ns
+    let data: Vec<u8> = Vec.zeroed_u8(LONGEST_FRAME)
+    while true {
+        let now = std.sys.Clock.now()
+        let batch = std.os.poll_batch(others[0], std.os.POLLIN)
+        batch.items[1] = std.os.PollFd { fd: others[1], events: std.os.POLLIN, revents: 0 }
+        let full = c.pieces.len() > AHEAD
+        batch.items[2] = std.os.PollFd { fd: if c.lost || full { -1 } else { c.ssh }, events: std.os.POLLIN, revents: 0 }
+        batch.items[3] = std.os.PollFd { fd: if c.waiting.is_empty() { -1 } else { c.command }, events: std.os.POLLOUT, revents: 0 }
+        // The command shares stderr and may have filled it. Waiting here would miss a silence too.
+        batch.items[4] = std.os.PollFd { fd: if c.unsaid == 0 { -1 } else { 2 }, events: std.os.POLLOUT, revents: 0 }
+        let _ = std.os.Libc.poll(mut batch, std.ffi.CNfds.from_u64(5), ((advance(until, now) + 999_999) / 1_000_000).to_i32()) catch { std.os.Errno { .. } => 0 }
+        if batch.items[3].revents != 0 { c.pass_on() }
+        if batch.items[4].revents != 0 {
+            // A pipe takes a line this short whole or not at all.
+            let said = std.os.Libc.write(2, std.bytes.of_str(c.took).view_of()) catch {
+                std.os.Errno { code } => if code == std.os.EINTR || code == std.os.EAGAIN { 0 } else { -1 },
+            }
+            if said > 0 { c.unsaid -= 1 } else if said < 0 { c.unsaid = 0 }
+        }
+        if batch.items[2].revents != 0 {
+            let got = read_some(c.ssh, mut data)
+            c.lost = got == 0 || !c.take(data.view_range(0, got))
+            c.heard = std.sys.Clock.now()
+        } else if full { c.heard = now }
+        else if advance(now, c.heard) > SILENCE_NS { c.lost = true }
+        if c.command >= 0 && (c.lost || (c.ended && c.waiting.is_empty())) {
+            std.os.close_quiet(std.os.from_raw(c.command))
+            c.command = -1
+        }
+        if batch.items[0].revents != 0 || batch.items[1].revents != 0 || std.sys.Clock.now() >= until { return }
+    }
+}
+
+/// Like `Machine.exited`, and passes the command its input meanwhile.
+pub fn RunClient.exited(mut c: RunClient, mut w: Running, timeout_ns: u64) -> bool needs { std.os.Libc, std.sys.Clock, Machine } {
+    let until = std.sys.Clock.now() + timeout_ns
+    while true {
+        let left = advance(until, std.sys.Clock.now())
+        c.pass_input([w.exit_fd, w.signal_fd], left)
+        if Machine.exited(mut w, 0) { return true }
+        if left == 0 { return false }
+    }
+    false
+}
+
+/// sshd keeps the connection open while anything has its output open, so a process the command left
+/// behind would hold up the client, then outlive it. One that sends its output elsewhere is left
+/// alone, as it is without a client.
+pub fn RunClient.end_output(mut c: RunClient) needs { std.os.Libc, std.sys.Clock, std.sys.Process, std.sys.Stdio, Machine, Posix } {
+    let open = c.with_output(true)
+    if open.is_empty() { return }
+    // With nobody left to read them, words could wait forever.
+    if !c.gone() {
+        let names: Vec<str> = []
+        for p in open { names.push("${p.display_name()} (${p.pid})") }
+        std.sys.Stdio.eprintln("spo2: note: stopped, as the command ended but its output was still open: ${std.text.join(names, ", ")}")
+    }
+    for sig in [SIGTERM, SIGKILL] {
+        for p in open { let _ = Posix.kill(p.pid, sig) }
+        open = c.with_output(false)
+    }
+}
+
+/// New processes that have this program's output open, after giving them a moment to end. With
+/// `hurry` they don't get that once the client is gone.
+priv fn RunClient.with_output(mut c: RunClient, hurry: bool) -> Vec<Process> needs { std.os.Libc, std.sys.Clock, std.sys.Process, Machine } {
+    let output: Vec<u64> = []
+    for (fd, id) in Machine.pipes(std.sys.Process.pid().to_i32()) { if fd == 1 || fd == 2 { output.push(id) } }
+    let until = std.sys.Clock.now() + GRACE_NS
+    while true {
+        let open: Vec<Process> = []
+        for p in Machine.processes() {
+            if c.before.contains(ProcKey { pid: p.pid, start: p.start }) { continue }
+            for (_, id) in Machine.pipes(p.pid) {
+                if output.contains(id) {
+                    open.push(p.clone())
+                    break
+                }
+            }
+        }
+        if open.is_empty() || (hurry && c.gone()) || std.sys.Clock.now() >= until { return open }
+        c.pass_input([-1, -1], 100_000_000)
+    }
+    []
+}
+
+test "input and beats come apart however they arrive" {
+    let sent: Vec<u8> = []
+    sent.push_byte('.')
+    sent.push_bytes(frame(std.bytes.of_str("a.-+").view_of()).view_of())
+    sent.push_byte('.')
+    sent.push_bytes(frame(std.bytes.of_str("b").view_of()).view_of())
+    sent.push_byte('-')
+    sent.push_byte('.')
+    for step in [1u64, 2, 5, 100] {
+        let c = RunClient {}
+        let at: u64 = 0
+        while at < sent.len() {
+            let to = std.num.min(at + step, sent.len())
+            assert c.take(sent.view_range(at, to))
+            at = to
+        }
+        assert c.ended && c.raw.is_empty() && c.waiting.to_str()? == "a.-+b" && c.pieces == [4, 1]
+    }
+    let c = RunClient {}
+    assert !c.take(std.bytes.of_str("hello").view_of())
+}

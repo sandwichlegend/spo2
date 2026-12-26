@@ -186,6 +186,9 @@ fn build() needs { std.sys.Host } fails { Stop, std.sys.IoError } {
     let _ = std.sys.Fs.copy_file("bundle/Info.plist", "$app/Contents/Info.plist")?
     run("cp", ["app/target/release/spo2", "$app/Contents/MacOS/SpO2"], "")?
     run(blood, ["build", "engine.main", "--release", "-o", "../$app/Contents/Helpers/spo2"], "engine")?
+    // `spo2 servers add` copies this to a Linux server.
+    let linux = "dist/spo2-linux-x86_64"
+    if std.sys.Fs.exists(linux)? { let _ = std.sys.Fs.copy_file(linux, "$app/Contents/Resources/spo2-linux-x86_64")? }
 
     let icons = "dist/SpO2.iconset"
     if std.sys.Fs.exists(icons)? { std.sys.Fs.remove_tree(icons)? }
