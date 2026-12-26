@@ -471,4 +471,126 @@ mod tests {
         rt.update(|ui, _| ui.go(Page::Memory));
         assert!(!rt.state.memory_alt);
     }
+
+    #[test]
+    fn memory_pressure_switch_updates_config_graphs_and_falls_back_when_absent() {
+        use std::time::SystemTime;
+
+        use crate::config::{MemoryGraph, MemoryView};
+        use crate::history::{Minute, minute_of};
+
+        let now = minute_of(SystemTime::now());
+        let snap = |pct, level| crate::engine::Snapshot {
+            memory_total: 32 << 30,
+            memory_used: 18 << 30,
+            memory_app: 11 << 30,
+            memory_wired: 4 << 30,
+            memory_compressed: 3 << 30,
+            memory_cached: 9 << 30,
+            memory_pressure: level,
+            memory_pressure_percent: pct,
+            ..crate::engine::Snapshot::default()
+        };
+        let day = vec![
+            Minute { at: now - 120, memory: Some(55.0), pressure: Some(40.0), pressure_level: Some(1), ..Minute::default() },
+            Minute { at: now - 60, memory: Some(60.0), pressure: Some(72.0), pressure_level: Some(2), ..Minute::default() },
+        ];
+        let frame = Arc::new(crate::frame::Frame::new(
+            std::collections::VecDeque::from([Arc::new(snap(45.0, 1)), Arc::new(snap(51.0, 1))]),
+            crate::recorder::Record::default(),
+            Arc::new(day),
+            None,
+        ));
+
+        let (commands, inbox) = channel();
+        let mut ui = Ui::new(
+            Config { save_history: Some(true), memory_view: MemoryView::ProcessTiles, ..Config::default() },
+            commands,
+            |_, _| {},
+        );
+        ui.receive(frame);
+        ui.go(Page::Memory);
+        let mut rt = Runtime::new(ui, view, (920.0, 1100.0), Env::new(true, 2.0));
+        settle(&mut rt);
+
+        let has_text = |rt: &Runtime<Ui>, needle: &str| rt.elements().iter().any(|e| e.text.as_deref() == Some(needle));
+        let has_label = |rt: &Runtime<Ui>, needle: &str| {
+            rt.elements().iter().any(|e| e.label.as_deref().is_some_and(|l| l.contains(needle)))
+        };
+
+        // Default is Pressure: meter shows numeric pressure, 24h title and live scope show Pressure.
+        assert_eq!(rt.state.config.memory_graph, MemoryGraph::Pressure);
+        assert!(has_text(&rt, "Pressure 51%"));
+        assert!(has_text(&rt, "Memory pressure, last 24 hours"));
+        assert!(has_label(&rt, "Pressure over the last"));
+
+        // Clicking Memory in Process tiles updates config and both graphs.
+        click(&mut rt, "Memory/screen/metric-headline/right/view-switch/memory");
+        assert_eq!(last_saved(&inbox).memory_graph, MemoryGraph::Memory);
+        assert!(has_text(&rt, "Memory used, last 24 hours"));
+        assert!(has_label(&rt, "Memory over the last"));
+
+        // Color blocks has the same Pressure | Memory switch.
+        rt.update(|ui, _| ui.configure(Config { memory_view: MemoryView::ColorBlocks, ..ui.config.clone() }));
+        settle(&mut rt);
+        click(&mut rt, "Memory/screen/metric-headline/right/view-switch/pressure");
+        assert_eq!(last_saved(&inbox).memory_graph, MemoryGraph::Pressure);
+        assert!(has_text(&rt, "Memory pressure, last 24 hours"));
+
+        // Display map has Map | Pressure | Memory; Pressure and Memory set memory_alt and config.
+        rt.update(|ui, _| ui.configure(Config { memory_view: MemoryView::DisplayMap, ..ui.config.clone() }));
+        settle(&mut rt);
+        assert!(rt.find("Memory/screen/display-map").is_some());
+        click(&mut rt, "Memory/screen/metric-headline/right/a-controls/view-switch/memory");
+        assert!(rt.state.memory_alt);
+        assert_eq!(last_saved(&inbox).memory_graph, MemoryGraph::Memory);
+        assert!(rt.find("Memory/screen/display-map").is_none());
+        assert!(has_text(&rt, "Memory used, last 24 hours"));
+        assert!(has_label(&rt, "Memory over the last"));
+
+        click(&mut rt, "Memory/screen/metric-headline/right/a-controls/view-switch/pressure");
+        assert!(rt.state.memory_alt);
+        assert_eq!(last_saved(&inbox).memory_graph, MemoryGraph::Pressure);
+        assert!(has_text(&rt, "Memory pressure, last 24 hours"));
+        assert!(has_label(&rt, "Pressure over the last"));
+
+        click(&mut rt, "Memory/screen/metric-headline/right/a-controls/view-switch/map");
+        assert!(!rt.state.memory_alt);
+        assert!(rt.find("Memory/screen/display-map").is_some());
+
+        // First day after update: live has pressure percent, saved history lacks it -> normal empty state.
+        let old_day = vec![Minute { at: now - 60, memory: Some(55.0), ..Minute::default() }];
+        let partial = Arc::new(crate::frame::Frame::new(
+            std::collections::VecDeque::from([Arc::new(snap(51.0, 1))]),
+            crate::recorder::Record::default(),
+            Arc::new(old_day),
+            None,
+        ));
+        rt.update(move |ui, _| ui.receive(partial));
+        settle(&mut rt);
+        assert!(has_text(&rt, "Memory pressure, last 24 hours"));
+        assert!(has_text(&rt, "Nothing recorded yet"));
+
+        // Source without numeric pressure hides Pressure from the switch and falls back to Memory.
+        let no_pressure = Arc::new(crate::frame::Frame::new(
+            std::collections::VecDeque::from([Arc::new(snap(f32::NAN, 1))]),
+            crate::recorder::Record::default(),
+            Arc::default(),
+            None,
+        ));
+        rt.update(move |ui, _| {
+            ui.receive(no_pressure);
+            ui.configure(Config { memory_view: MemoryView::ProcessTiles, memory_graph: MemoryGraph::Pressure, ..ui.config.clone() });
+        });
+        settle(&mut rt);
+        assert!(rt.find("Memory/screen/metric-headline/right/view-switch").is_none());
+        assert!(has_text(&rt, "Pressure"));
+        assert!(has_text(&rt, "Memory used, last 24 hours"));
+        assert!(has_label(&rt, "Memory over the last"));
+
+        rt.update(|ui, _| ui.configure(Config { memory_view: MemoryView::DisplayMap, ..ui.config.clone() }));
+        settle(&mut rt);
+        assert!(rt.find("Memory/screen/metric-headline/right/a-controls/view-switch/graph").is_some());
+        assert!(rt.find("Memory/screen/metric-headline/right/a-controls/view-switch/pressure").is_none());
+    }
 }

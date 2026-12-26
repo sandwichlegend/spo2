@@ -43,6 +43,11 @@ fn during_build(calm: &Snapshot, at: usize) -> Snapshot {
     let memory = or(55.0, 49.0 + t / 21.0 + hills(&[(63.0, 9.0, 4.0), (80.0, 13.0, 5.0)]) + shake(1.0) * 0.5);
     s.memory_used = (s.memory_total as f32 * memory / 100.0) as u64;
     s.memory_app = s.memory_used - s.memory_wired - s.memory_compressed;
+    s.memory_pressure = 1;
+    s.memory_pressure_percent = or(
+        42.0,
+        (35.0 + t / 28.0 + hills(&[(64.0, 10.0, 11.0), (83.0, 12.0, 10.0)]) + shake(2.0) * 0.7).clamp(15.0, 54.0),
+    );
     s.net_down = bytes(1.6, 1.3 + shake(4.0) * 0.9 + hills(&[(14.0, 3.0, 8.0), (23.0, 4.0, 3.0), (45.0, 6.0, 9.0), (50.0, 3.0, 9.0), (79.0, 4.0, 5.0), (103.0, 7.0, 6.0)]));
     s.net_up = bytes(0.852, 0.65 + shake(9.0) * 0.4 + hills(&[(17.0, 4.0, 2.0), (58.0, 8.0, 4.0), (96.0, 2.0, 4.0)]));
     s.disk_read = bytes(1.7, 2.1 + shake(5.0) * 1.7 + hills(&[(24.0, 4.0, 17.0), (48.0, 3.0, 23.0), (61.0, 4.0, 32.0), (69.0, 5.0, 11.0), (88.0, 6.0, 17.0), (96.0, 3.0, 29.0), (111.0, 2.0, 12.0)]));
@@ -156,10 +161,19 @@ fn day() -> Vec<Minute> {
                 app("Mail", net_down * 0.14, net_up * 0.30),
             ]
         };
+        let pressure = (35.0
+            + 4.0 * (t * 0.015).sin()
+            + 56.0 * burst(360.0, 24.0)
+            + 34.0 * burst(1200.0, 38.0)
+            + 18.0 * burst(150.0, 14.0)
+            + 3.0 * noise(3.5))
+            .clamp(15.0, 94.0);
+        let pressure = (pressure * 10.0).round() / 10.0;
+        let pressure_level = if pressure >= 82.0 { 4 } else if pressure >= 58.0 { 2 } else { 1 };
         Minute {
             at: now - back as u64 * 60,
             cpu: Some(cpu), cpu_peak: Some((cpu * 1.3 + 6.0).min(100.0)), gpu: Some(6.0 + 8.0 * noise(2.0) + 30.0 * busy),
-            memory: Some(48.0 + 4.0 * (t * 0.01).sin() + 18.0 * busy), pressure: None, pressure_level: None,
+            memory: Some(48.0 + 4.0 * (t * 0.01).sin() + 18.0 * busy), pressure: Some(pressure), pressure_level: Some(pressure_level),
             temperature: Some(45.0 + 3.0 * noise(3.0) + 36.0 * busy),
             watts: Some(9.0 + 3.0 * noise(4.0) + 38.0 * busy), net_down: Some(net_down),
             net_up: Some(net_up), disk_read: Some(3e6 * noise(7.0) + 9e7 * busy),
@@ -263,6 +277,7 @@ fn at(base: &Snapshot, t: f32) -> Snapshot {
     (s.memory_total, s.memory_used, s.memory_app) = (32 << 30, gb(17.7), gb(11.4));
     (s.memory_wired, s.memory_compressed, s.memory_cached) = (gb(3.6), gb(2.7), gb(9.1));
     (s.swap_used, s.memory_pressure) = (312 << 20, 1);
+    s.memory_pressure_percent = (38.0 + 4.0 * (t * 0.09).sin() + 7.0 * swell(60.0, 14.0)).clamp(0.0, 100.0);
     (s.disk_total, s.disk_free) = (995_000_000_000, 412_000_000_000);
     s.uptime_secs = 3 * 86400 + 5 * 3600;
     let compiling = 0.2 + 3.0 * swell(58.0, 9.0) + 1.4 * swell(103.0, 7.0);
@@ -420,6 +435,7 @@ fn demo_prod() -> ServerSnapshot {
                 memory_wired: 6 * GB,
                 memory_compressed: 3 * GB,
                 memory_cached: 16 * GB,
+                memory_pressure: 1,
                 disk_total: 2_000_000_000_000,
                 disk_free: 680_000_000_000,
                 uptime_secs: 43 * 86400,
@@ -509,6 +525,12 @@ fn demo_mini() -> ServerSnapshot {
                 memory_app: 7 * GB,
                 memory_wired: 2 * GB,
                 memory_compressed: 2 * GB,
+                memory_pressure: 1,
+                memory_pressure_percent: if last {
+                    38.0
+                } else {
+                    (36.0 + jitter(i, 6.0) * 3.0 + peaks(i, &[(38.0, 9.0, 9.0), (88.0, 7.0, 6.0)])).clamp(20.0, 52.0)
+                },
                 disk_total: 1_000_000_000_000,
                 disk_free: 490_000_000_000,
                 uptime_secs: 12 * 86400,
@@ -647,7 +669,21 @@ pub fn apply_memory_pressure(ui: &mut crate::ui::Ui, pressure: u32) {
             s.memory_used = if b == 0 { s.memory_app + s.memory_wired + s.memory_compressed } else { (s.memory_total as f32 * pct / 100.0) as u64 };
             s.swap_used = gb(6.0);
             s.swap_total = gb(8.0);
-            s.memory_pressure = pressure;
+            let frac = t / (frame.samples().saturating_sub(1).max(1)) as f32;
+            let (p_pct, p_level) = match pressure {
+                1 => (if b == 0 { 46.0 } else { (38.0 + 10.0 * frac + 2.0 * (t * 0.14).sin()).clamp(25.0, 54.0) }, 1),
+                2 => {
+                    let v = if b == 0 { 68.0 } else { (48.0 + 22.0 * frac + 2.5 * (t * 0.15).sin()).clamp(42.0, 75.0) };
+                    (v, if b == 0 || v >= 58.0 { 2 } else { 1 })
+                }
+                4 => {
+                    let v = if b == 0 { 89.0 } else { (50.0 + 41.0 * frac + 2.0 * (t * 0.16).sin()).clamp(45.0, 93.0) };
+                    (v, if b == 0 || v >= 82.0 { 4 } else if v >= 58.0 { 2 } else { 1 })
+                }
+                other => (f32::NAN, other),
+            };
+            s.memory_pressure = p_level;
+            s.memory_pressure_percent = p_pct;
             s.task_memory = task_memory;
             s.top_memory = tasks.clone();
             Arc::new(s)

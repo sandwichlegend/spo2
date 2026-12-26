@@ -333,3 +333,23 @@ fn cluster_name(kind: char, cores: &[Core]) -> &'static str {
         _ => "Performance",
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn color_runs_shares_boundary_points_without_gaps() {
+        let (g, a, r) = (hex(0x46c39a), hex(0xffb256), hex(0xf0605f));
+        let pts = [([0.0, 10.0], g), ([1.0, 11.0], g), ([2.0, 20.0], a), ([3.0, 30.0], r), ([4.0, 12.0], g)];
+        let segs = color_runs(&pts);
+        assert_eq!(segs.len(), 4);
+        assert_eq!(segs[0], (g, vec![[0.0, 10.0], [1.0, 11.0]]));
+        assert_eq!(segs[1], (a, vec![[1.0, 11.0], [2.0, 20.0]]));
+        assert_eq!(segs[2], (r, vec![[2.0, 20.0], [3.0, 30.0]]));
+        assert_eq!(segs[3], (g, vec![[3.0, 30.0], [4.0, 12.0]]));
+        for pair in segs.windows(2) {
+            assert_eq!(pair[0].1.last(), pair[1].1.first());
+        }
+    }
+}
