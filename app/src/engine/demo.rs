@@ -159,7 +159,8 @@ fn day() -> Vec<Minute> {
         Minute {
             at: now - back as u64 * 60,
             cpu: Some(cpu), cpu_peak: Some((cpu * 1.3 + 6.0).min(100.0)), gpu: Some(6.0 + 8.0 * noise(2.0) + 30.0 * busy),
-            memory: Some(48.0 + 4.0 * (t * 0.01).sin() + 18.0 * busy), temperature: Some(45.0 + 3.0 * noise(3.0) + 36.0 * busy),
+            memory: Some(48.0 + 4.0 * (t * 0.01).sin() + 18.0 * busy), pressure: None, pressure_level: None,
+            temperature: Some(45.0 + 3.0 * noise(3.0) + 36.0 * busy),
             watts: Some(9.0 + 3.0 * noise(4.0) + 38.0 * busy), net_down: Some(net_down),
             net_up: Some(net_up), disk_read: Some(3e6 * noise(7.0) + 9e7 * busy),
             disk_write: Some(2e6 * noise(8.0) + 5e7 * busy), busiest: Some(if busy > 0.2 { "clang" } else { "Safari" }.into()),

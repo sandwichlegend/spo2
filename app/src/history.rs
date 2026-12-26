@@ -31,6 +31,8 @@ pub struct Minute {
     pub cpu_peak: Option<f32>,
     pub gpu: Option<f32>,
     pub memory: Option<f32>,
+    pub pressure: Option<f32>,
+    pub pressure_level: Option<u32>,
     pub temperature: Option<f32>,
     pub watts: Option<f32>,
     /// Bytes per second, like the three after it.
@@ -55,6 +57,7 @@ impl Minute {
             Series::Cpu => self.cpu,
             Series::Gpu => self.gpu,
             Series::Memory => self.memory,
+            Series::Pressure => self.pressure,
             Series::Temperature => self.temperature,
             Series::Power => self.watts,
             Series::NetDown => self.net_down,
@@ -110,17 +113,31 @@ mod tests {
     }
 
     #[test]
+    fn points_keep_the_highest_pressure_minute_in_each_bucket() {
+        let end = 1_800_000_060;
+        let minutes = vec![
+            Minute { at: end - 120, pressure: Some(42.0), pressure_level: Some(1), ..Minute::default() },
+            Minute { at: end - 60, pressure: Some(88.5), pressure_level: Some(4), ..Minute::default() },
+            Minute { at: end, pressure: Some(61.0), pressure_level: Some(2), ..Minute::default() },
+        ];
+        let shown: Vec<&Minute> = points(&minutes, end, 7 * 24, Series::Pressure).into_iter().flatten().collect();
+        assert_eq!(shown, [&minutes[1]]);
+    }
+
+    #[test]
     fn minute_apps_decode_and_default_when_missing_or_null() {
         let older: Minute = serde_json::from_str(r#"{"at":1800000000,"net_down":1200.0,"unknown":true}"#).unwrap();
         assert!(older.apps.is_empty());
+        assert_eq!((older.pressure, older.pressure_level), (None, None));
 
         let nulled: Minute = serde_json::from_str(r#"{"at":1800000000,"apps":null}"#).unwrap();
         assert!(nulled.apps.is_empty());
 
         let newer: Minute = serde_json::from_str(
-            r#"{"at":1800000000,"apps":[{"name":"Dropbox","down":1200.0,"up":80.0,"extra":1},{"name":"Safari","down":null}]}"#,
+            r#"{"at":1800000000,"pressure":63.5,"pressure_level":2,"apps":[{"name":"Dropbox","down":1200.0,"up":80.0,"extra":1},{"name":"Safari","down":null}]}"#,
         )
         .unwrap();
+        assert_eq!((newer.pressure, newer.pressure_level), (Some(63.5), Some(2)));
         assert_eq!(
             newer.apps,
             [

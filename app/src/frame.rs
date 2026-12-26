@@ -57,6 +57,16 @@ impl Frame {
         self.past.iter().skip(self.past.len().saturating_sub(count)).map(|s| series.read(s)).collect()
     }
 
+    /// The newest `count` memory pressure levels, oldest first.
+    pub fn pressure_levels(&self, count: usize) -> Vec<u32> {
+        self.past.iter().skip(self.past.len().saturating_sub(count)).map(|s| s.memory_pressure).collect()
+    }
+
+    /// Whether any live sample has a numeric memory pressure reading.
+    pub fn has_pressure_percent(&self) -> bool {
+        self.past.iter().any(|s| known(s.memory_pressure_percent).is_some())
+    }
+
     /// Whether `metric` needed attention within the last few samples.
     pub fn matters(&self, metric: Metric) -> bool {
         // A few samples' grace, or an item near its limit would blink.
@@ -69,6 +79,7 @@ pub enum Series {
     Cpu,
     Gpu,
     Memory,
+    Pressure,
     Clock,
     Temperature,
     Power,
@@ -90,6 +101,7 @@ impl Series {
             Series::Cpu => s.cpu_usage,
             Series::Gpu => s.gpu_usage,
             Series::Memory => memory_percent(s),
+            Series::Pressure => s.memory_pressure_percent,
             Series::Clock => s.cpu_mhz().unwrap_or(f32::NAN),
             Series::Temperature => s.cpu_temp,
             Series::Power => s.system_watts,
@@ -103,7 +115,7 @@ impl Series {
     /// The bottom of the scale and the least its top may be, so idle noise stays small.
     fn range(self) -> (f32, f32) {
         match self {
-            Series::Cpu | Series::Gpu | Series::Memory => (0.0, 100.0),
+            Series::Cpu | Series::Gpu | Series::Memory | Series::Pressure => (0.0, 100.0),
             Series::Clock => (0.0, 4000.0),
             Series::Temperature => (20.0, 100.0),
             Series::Power => (0.0, 20.0),
@@ -117,6 +129,7 @@ impl Series {
             Series::Cpu => "CPU",
             Series::Gpu => "GPU",
             Series::Memory => "Memory",
+            Series::Pressure => "Pressure",
             Series::Clock => "Clock",
             Series::Temperature => "Temperature",
             Series::Power => "Power",
@@ -129,7 +142,7 @@ impl Series {
 
     pub fn words(self, v: f32) -> String {
         match self {
-            Series::Cpu | Series::Gpu | Series::Memory => percent(v),
+            Series::Cpu | Series::Gpu | Series::Memory | Series::Pressure => percent(v),
             Series::Clock => ghz(v),
             Series::Temperature => degrees(v),
             Series::Power => watts(v),

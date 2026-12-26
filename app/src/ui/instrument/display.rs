@@ -214,7 +214,7 @@ pub(super) fn scope_panel(ui: &Ui, series: &'static [Series], colors: Vec<Color>
     let tiny = if compact { 9.0 } else { 10.0 };
     let units = readout::times(ui, compact).into_iter().enumerate().map(|(i, label)| text(label).key(format!("t{i}")).font(mono(tiny, 400.0)).color(hex(SCREEN_MUT)));
 
-    let pct_like = matches!(series[0], Series::Cpu | Series::Gpu | Series::Memory);
+    let pct_like = matches!(series[0], Series::Cpu | Series::Gpu | Series::Memory | Series::Pressure);
     let (gutter, gap) = match (pct_like, compact) {
         (true, true) => (21.0, 3.0),
         (true, false) => (34.0, 7.0),

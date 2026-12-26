@@ -98,6 +98,15 @@ impl MemoryView {
     }
 }
 
+/// Which graph the Instrument theme's Memory page plots.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MemoryGraph {
+    #[default]
+    Pressure,
+    Memory,
+}
+
 impl MarkerIcon {
     /// Its name, and the SF Symbol that draws it.
     fn words(self) -> [&'static str; 2] {
@@ -184,6 +193,7 @@ pub struct Config {
     pub items: Vec<Item>,
     pub theme: Theme,
     pub memory_view: MemoryView,
+    pub memory_graph: MemoryGraph,
     pub interval_secs: u32,
     /// Whether history is written to disk. `None` until the user has been asked, and then it isn't.
     #[serde(default)]
@@ -292,6 +302,7 @@ impl Default for Config {
             ],
             theme: Theme::Instrument,
             memory_view: MemoryView::ProcessTiles,
+            memory_graph: MemoryGraph::Pressure,
             interval_secs: 2,
             save_history: None,
             history_hours: a_day(),
@@ -440,6 +451,21 @@ mod tests {
             assert!(saved.contains(raw), "{saved}");
             let back: Config = serde_json::from_str(&saved).unwrap();
             assert_eq!(back.memory_view, view);
+        }
+    }
+
+    #[test]
+    fn memory_graph_defaults_to_pressure_and_round_trips_snake_case() {
+        let config: Config = serde_json::from_str("{}").unwrap();
+        assert_eq!(config.memory_graph, MemoryGraph::Pressure);
+        for (graph, raw) in [
+            (MemoryGraph::Pressure, r#""memory_graph":"pressure""#),
+            (MemoryGraph::Memory, r#""memory_graph":"memory""#),
+        ] {
+            let saved = serde_json::to_string(&Config { memory_graph: graph, ..Config::default() }).unwrap();
+            assert!(saved.contains(raw), "{saved}");
+            let back: Config = serde_json::from_str(&saved).unwrap();
+            assert_eq!(back.memory_graph, graph);
         }
     }
 
