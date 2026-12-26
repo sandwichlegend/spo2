@@ -17,6 +17,8 @@ pub use sample::Sampler;
 use crate::settings::{remove_if_exists, replace};
 
 const LOGIN_LABEL: &str = "dev.spo2.server";
+/// The app's `CFBundleIdentifier`. Without it, Login Items names the signing certificate's owner.
+const APP_ID: &str = "dev.spo2.SpO2";
 
 pub fn data_dir(home: &Path) -> PathBuf { home.join("Library/Application Support/SpO2") }
 
@@ -52,6 +54,8 @@ fn login_agent(exe: &str) -> String {
 		<string>{exe}</string>
 		<string>serve</string>
 	</array>
+	<key>AssociatedBundleIdentifiers</key>
+	<string>{APP_ID}</string>
 	<key>RunAtLoad</key>
 	<true/>
 	<key>KeepAlive</key>
