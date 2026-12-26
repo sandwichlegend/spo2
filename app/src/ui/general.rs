@@ -6,7 +6,7 @@ use super::{Ui, aqua};
 use super::parts::{button, choice, choices, note, section, toggle};
 use super::platinum::bevel;
 use super::skin::{Skin, hex};
-use crate::config::{HISTORY_HOURS, INTERVALS, Theme};
+use crate::config::{HISTORY_HOURS, INTERVALS, MemoryView, Theme};
 use crate::frame::{HISTORY, duration, hours};
 use crate::mac::NotificationPermission;
 
@@ -38,11 +38,15 @@ pub fn setting(skin: &Skin, key: &'static str, name: &str, control: El) -> El {
 
 /// `dark` and `accent` are the system's, for drawing each theme as it would look here.
 pub fn themes(ui: &Ui, skin: &Skin, dark: bool, accent: Color) -> El {
+    section(skin, "theme", "Theme", "", vec![theme_samples(ui, skin, dark, accent)])
+}
+
+fn theme_samples(ui: &Ui, skin: &Skin, dark: bool, accent: Color) -> El {
     let mut themes = row().key("themes").role("radiogroup").label("Theme").w_full().flex_wrap().gap(24.0).py(4.0);
     for theme in Theme::ALL {
         themes = themes.child(sample(skin, &Skin::new(theme, dark, accent), ui.config.theme == theme));
     }
-    section(skin, "theme", "Theme", "", vec![themes])
+    themes
 }
 
 /// Whether to save history, and what that means.
@@ -156,11 +160,21 @@ pub fn page(ui: &Ui, skin: &Skin, dark: bool, accent: Color) -> El {
     });
     history.push(setting(skin, "length", "Keep history for", keeps));
     history.push(note(skin, "length-about", "A shorter time forgets what is older right away."));
+    let mut theme_body = vec![theme_samples(ui, skin, dark, accent)];
+    if ui.config.theme == Theme::Instrument {
+        let views = MemoryView::ALL.into_iter().fold(choices(skin, "memory-views", "Memory page"), |group, view| {
+            let name = view.name();
+            group.child(choice(skin, name, name, ui.config.memory_view == view, move |ui: &mut Ui, _: &mut Tx| {
+                ui.edit(|c| c.memory_view = view);
+            }))
+        });
+        theme_body.push(setting(skin, "memory-view", "Memory page", views));
+    }
     col()
         .key("general")
         .w_full()
         .gap(skin.gap())
-        .child(themes(ui, skin, dark, accent))
+        .child(section(skin, "theme", "Theme", "", theme_body))
         .child(section(skin, "history", "History", String::new(), history))
         .child(section(skin, "running", "Running", String::new(), running))
 }

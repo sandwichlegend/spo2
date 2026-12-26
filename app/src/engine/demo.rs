@@ -316,6 +316,7 @@ fn at(base: &Snapshot, t: f32) -> Snapshot {
     };
     s.top_cpu = cpu.into_iter().map(|(name, _)| task(name)).collect();
     s.top_memory = memory.into_iter().map(|(name, _)| task(name)).collect();
+    s.task_memory = s.top_memory.iter().map(|t| t.memory).sum::<u64>() + gb(3.4);
     s.top_disk = disk.into_iter().map(|(name, _, _)| task(name)).collect();
     s.top_network = network.into_iter().map(|(name, _, _)| task(name)).collect();
     s
@@ -422,6 +423,7 @@ fn demo_prod() -> ServerSnapshot {
                 disk_free: 680_000_000_000,
                 uptime_secs: 43 * 86400,
                 task_total: 214,
+                task_memory: 41 * GB,
                 top_cpu: make_tasks(scale, false),
                 top_memory: make_tasks(scale, true),
                 top_disk: make_tasks(scale, false),
@@ -510,6 +512,7 @@ fn demo_mini() -> ServerSnapshot {
                 disk_free: 490_000_000_000,
                 uptime_secs: 12 * 86400,
                 task_total: 318,
+                task_memory: 11 * GB,
                 top_cpu: make_tasks(false),
                 top_memory: make_tasks(true),
                 ..Snapshot::default()
