@@ -99,6 +99,7 @@ pub struct Snapshot {
 
     /// 1 normal, 2 warning, 4 critical; 0 when unknown.
     memory_pressure: u32
+    memory_pressure_percent: f32
 
     gpu_memory: u64
     memory_total: u64
@@ -179,7 +180,7 @@ pub fn empty_snapshot() -> Snapshot {
         net_down: none, net_up: none, interfaces: [], disk_read: none, disk_write: none,
         battery_present: 0, battery_percent: none, battery_health: none, battery_watts: none,
         battery_cycles: 0, battery_charging: 0, battery_minutes: 0,
-        memory_pressure: 0,
+        memory_pressure: 0, memory_pressure_percent: none,
         gpu_memory: 0, memory_total: 0, memory_used: 0, memory_app: 0, memory_wired: 0, memory_compressed: 0,
         memory_cached: 0, swap_total: 0, swap_used: 0, disk_total: 0, disk_free: 0, uptime_secs: 0,
         task_total: 0, task_memory: 0,

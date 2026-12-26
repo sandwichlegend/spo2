@@ -64,6 +64,7 @@ priv struct SampleJson {
     battery_charging: u32
     battery_minutes: u32
     memory_pressure: u32
+    memory_pressure_percent: f32
     gpu_memory: u64
     memory_total: u64
     memory_used: u64
@@ -157,6 +158,7 @@ pub fn encode_sample_msg(s: Snapshot) -> str {
             battery_health: s.battery_health, battery_watts: s.battery_watts,
             battery_cycles: s.battery_cycles, battery_charging: s.battery_charging,
             battery_minutes: s.battery_minutes, memory_pressure: s.memory_pressure,
+            memory_pressure_percent: s.memory_pressure_percent,
             gpu_memory: s.gpu_memory, memory_total: s.memory_total, memory_used: s.memory_used,
             memory_app: s.memory_app, memory_wired: s.memory_wired,
             memory_compressed: s.memory_compressed, memory_cached: s.memory_cached,
@@ -173,13 +175,16 @@ pub fn encode_sample_msg(s: Snapshot) -> str {
 
 test "derived json matches wire and disk contract" {
     // None -> null, non-finite f32 -> null, short-form f32 round-trip, missing & unknown fields.
-    let m = Minute { at: 1800000000, cpu: .Some(12.3), cpu_peak: .Some(std.f32.NAN), busiest: .Some("cc") }
+    let m = Minute { at: 1800000000, cpu: .Some(12.3), cpu_peak: .Some(std.f32.NAN), memory: .Some(60.5), pressure: .Some(42.5), pressure_level: .Some(2), busiest: .Some("cc") }
     let encoded = std.json.encode(m)
     assert encoded.contains("\"cpu\":12.3")
     assert encoded.contains("\"cpu_peak\":null")
     assert encoded.contains("\"gpu\":null")
+    assert encoded.contains("\"memory\":60.5,\"pressure\":42.5,\"pressure_level\":2,\"temperature\":null")
+    let m_none = Minute { at: 1800000060 }
+    assert std.json.encode(m_none).contains("\"memory\":null,\"pressure\":null,\"pressure_level\":null,\"temperature\":null")
     let decoded = std.json.decode<Minute>("{\"at\":60,\"cpu\":12.3,\"unknown\":{\"x\":1}}")?
-    assert decoded.at == 60 && decoded.cpu == .Some(12.3) && decoded.gpu is .None && decoded.busiest is .None
+    assert decoded.at == 60 && decoded.cpu == .Some(12.3) && decoded.gpu is .None && decoded.pressure is .None && decoded.pressure_level is .None && decoded.busiest is .None
 
     // Events with null peak/energy and unknown fields decode cleanly; saved incident omits ongoing.
     let ev = std.json.decode<Events>(
@@ -210,11 +215,15 @@ test "derived json matches wire and disk contract" {
     disk_task.disk_write = 0.0
     for i in 0..3u64 { disk_task.name[i] = "tar".byte(i) }
     s.top_disk.push(move disk_task)
+    s.memory_pressure = 2
+    s.memory_pressure_percent = 54.5
     s.task_total = 42
     s.task_memory = 8192
     let snap_line = encode_sample_msg(s)
     assert snap_line.contains("\"type\":\"sample\"") && snap_line.contains("\"cpu_usage\":25.5")
+    assert snap_line.contains("\"memory_pressure\":2,\"memory_pressure_percent\":54.5,\"gpu_memory\":")
     assert snap_line.contains("\"task_total\":42,\"task_memory\":8192,\"top_cpu\":")
+    assert encode_sample_msg(empty_snapshot()).contains("\"memory_pressure\":0,\"memory_pressure_percent\":null,\"gpu_memory\":")
     assert snap_line.contains("\"cpu_temp\":null") && snap_line.contains("{\"kind\":\"P\",\"usage\":25.5,\"mhz\":null}")
     assert snap_line.contains("\"temps\":[{\"name\":\"P cores\",\"celsius\":44.5}]")
     assert snap_line.contains("\"interfaces\":[{\"name\":\"en0\",\"addresses\":[\"192.168.1.5\"],\"down\":null,\"up\":80")

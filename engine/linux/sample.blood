@@ -243,8 +243,9 @@ priv fn parse_meminfo(text: str) -> LinuxMemory {
     }
 }
 
-priv fn parse_memory_pressure(text: str) -> u32 {
-    let seen: bool = false
+priv fn parse_memory_pressure(text: str) -> (u32, f32) {
+    let seen_some: bool = false
+    let seen_full: bool = false
     let some10: f64 = 0.0
     let full10: f64 = 0.0
     for line in text.lines() {
@@ -254,16 +255,30 @@ priv fn parse_memory_pressure(text: str) -> u32 {
         if kind != "some" && kind != "full" { continue }
         for tok in w.view_of()[1..w.len()] {
             if tok.starts_with("avg10=") {
-                if parse_opt_f64(tok[6..tok.len()]) is .Some(v) {
-                    if kind == "full" { full10 = v } else { some10 = v }
-                    seen = true
+                if parse_opt_f64(tok[6..tok.len()]) is .Some(v) && std.f64.is_finite(v) {
+                    if kind == "full" {
+                        full10 = v
+                        seen_full = true
+                    } else {
+                        some10 = v
+                        seen_some = true
+                    }
                 }
                 break
             }
         }
     }
-    if !seen { return 0 }
-    if full10 >= 10.0 { 4 } else if some10 >= 10.0 { 2 } else { 1 }
+    let level: u32 = if !seen_some && !seen_full {
+        0
+    } else if full10 >= 10.0 {
+        4
+    } else if some10 >= 10.0 {
+        2
+    } else {
+        1
+    }
+    let pct: f32 = if seen_some { std.f64.clamp(some10, 0.0, 100.0).to_f32() } else { std.f32.NAN }
+    (level, pct)
 }
 
 priv fn parse_interface_traffic(text: str) -> Map<str, Traffic> {
@@ -551,7 +566,9 @@ priv fn read_memory_linux(mut out: Snapshot) needs { std.sys.Fs } {
     out.swap_total = m.swap_total
     out.swap_used = m.swap_used
     if read_optional_text("/proc/pressure/memory") is .Some(psi) {
-        out.memory_pressure = parse_memory_pressure(psi)
+        let (level, pct) = parse_memory_pressure(psi)
+        out.memory_pressure = level
+        out.memory_pressure_percent = pct
     }
 }
 
@@ -736,11 +753,17 @@ test "linux: meminfo handles missing lines and never underflows" {
     assert m.swap_total == 0 && m.swap_used == 0
 }
 
-test "linux: memory pressure thresholds and missing lines" {
-    assert parse_memory_pressure("") == 0
-    assert parse_memory_pressure("some avg10=1.50 avg60=0.00 avg300=0.00 total=10\n") == 1
-    assert parse_memory_pressure("some avg10=10.00 avg60=0.00 avg300=0.00 total=10\nfull avg10=9.99 avg60=0.00 avg300=0.00 total=5\n") == 2
-    assert parse_memory_pressure("some avg10=50.00 avg60=0.00 avg300=0.00 total=10\nfull avg10=10.00 avg60=0.00 avg300=0.00 total=5\n") == 4
+test "linux: memory pressure thresholds, avg10 percent and missing lines" {
+    let (lvl0, pct0) = parse_memory_pressure("")
+    assert lvl0 == 0 && std.f32.is_nan(pct0)
+    let (lvl1, pct1) = parse_memory_pressure("some avg10=1.50 avg60=0.00 avg300=0.00 total=10\n")
+    assert lvl1 == 1 && pct1 == 1.5
+    let (lvl2, pct2) = parse_memory_pressure("some avg10=10.00 avg60=0.00 avg300=0.00 total=10\nfull avg10=9.99 avg60=0.00 avg300=0.00 total=5\n")
+    assert lvl2 == 2 && pct2 == 10.0
+    let (lvl4, pct4) = parse_memory_pressure("some avg10=50.00 avg60=0.00 avg300=0.00 total=10\nfull avg10=10.00 avg60=0.00 avg300=0.00 total=5\n")
+    assert lvl4 == 4 && pct4 == 50.0
+    let (lvl_full_only, pct_full_only) = parse_memory_pressure("full avg10=12.50 avg60=0.00 avg300=0.00 total=5\n")
+    assert lvl_full_only == 4 && std.f32.is_nan(pct_full_only)
 }
 
 test "linux: net dev handles colons in names, jammed counters and fallback filtering" {
