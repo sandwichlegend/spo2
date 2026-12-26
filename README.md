@@ -218,20 +218,7 @@ Add `--panel` for the popover or use `--list-scenes` to see the available scenes
 
 ### Release
 
-Publish from a Mac with a `Developer ID Application` certificate in your keychain. Install the Linux target and create the `spo2` notary profile once.
-
-```sh
-rustup target add x86_64-unknown-linux-musl
-xcrun notarytool store-credentials spo2
-```
-
-Update `version` in `app/Cargo.toml`, `engine/Cargo.toml`, and `bundle/Cargo.toml`. Update each crate's `Cargo.lock` and merge the changes into `main`. Run the release command from a clean, up-to-date checkout of `main`.
-
-```sh
-cargo run --manifest-path bundle/Cargo.toml -- release
-```
-
-The command builds the Linux binary and the Mac app, signs and notarizes the app, and publishes both to GitHub as `v<version>`. Set `SIGN_IDENTITY` if your keychain holds more than one `Developer ID Application` certificate.
+See [docs/releasing.md](docs/releasing.md).
 
 ### The Blood version
 

@@ -4,12 +4,14 @@
 //! cargo run --manifest-path bundle/Cargo.toml -- mac            # dist/SpO2.app
 //! cargo run --manifest-path bundle/Cargo.toml -- mac --install  # and moves it to /Applications
 //! cargo run --manifest-path bundle/Cargo.toml -- linux          # dist/spo2-linux-x86_64
-//! cargo run --manifest-path bundle/Cargo.toml -- release        # builds, signs, notarizes and publishes
+//! cargo run --manifest-path bundle/Cargo.toml -- version 0.2.0  # sets the version to release next
+//! cargo run --manifest-path bundle/Cargo.toml -- release        # tests, builds, signs, notarizes and drafts a release
 //! ```
 //!
+//! docs/releasing.md has the whole process.
+//!
 //! Set `SIGN_IDENTITY` to choose a signing certificate. `mac` defaults to an ad-hoc signature,
-//! which runs on this Mac only. `release` defaults to `Developer ID Application` and notarizes
-//! with the `spo2` keychain profile.
+//! which runs on this Mac only. `release` defaults to `Developer ID Application`.
 
 mod icon;
 
@@ -30,6 +32,8 @@ const STAGED: &str = "/Applications/.SpO2-new.app";
 const LINUX: &str = "x86_64-unknown-linux-musl";
 const LINUX_BIN: &str = "dist/spo2-linux-x86_64";
 const DEVELOPER_ID: &str = "Developer ID Application";
+/// Each crate's folder and package name.
+const CRATES: [(&str, &str); 3] = [("app", "spo2"), ("engine", "spo2-engine"), ("bundle", "spo2-bundle")];
 
 fn run(program: &str, args: &[&str], folder: &str) -> Done {
     let status = Command::new(program).args(args).current_dir(folder).status().map_err(|e| format!("can't run {program}: {e}"))?;
@@ -65,9 +69,19 @@ fn codesign(sign: &str, extra: &[&str], target: &str) -> Done {
     run("codesign", &args, ".")
 }
 
+/// Builds a crate for others to run. Rust writes the paths of source files into a program, so this takes the
+/// home folder, and with it a user name, out of them.
+fn build(folder: &str, extra: &[&str]) -> Done {
+    let home = env::var("HOME")?;
+    let flags = format!("build.rustflags=['--remap-path-prefix={home}=~']");
+    let mut args = vec!["build", "--release", "--locked", "--config", &flags];
+    args.extend_from_slice(extra);
+    run("cargo", &args, folder)
+}
+
 fn mac(sign: &str) -> Done {
     for folder in ["app", "engine"] {
-        run("cargo", &["build", "--release", "--locked"], folder)?;
+        build(folder, &[])?;
     }
     remove(APP)?;
     for folder in ["MacOS", "Helpers", "Resources"] {
@@ -144,15 +158,52 @@ fn install() -> Done {
 
 /// One static file for any x86-64 Linux. `engine/.cargo/config.toml` names the linker.
 fn linux() -> Done {
-    run("cargo", &["build", "--release", "--locked", "--target", LINUX], "engine")?;
+    build("engine", &["--target", LINUX])?;
     fs::create_dir_all("dist")?;
     fs::copy(format!("engine/target/{LINUX}/release/spo2"), LINUX_BIN)?;
     eprintln!("Built {LINUX_BIN}");
     Ok(())
 }
 
+/// Sets the version of every crate, in `Cargo.toml` and `Cargo.lock`.
+fn set_version(new: &str) -> Done {
+    if new.split('.').count() != 3 || !new.split('.').all(|part| part.parse::<u32>().is_ok()) {
+        return Err(format!("{new} is not a version like 1.2.3.").into());
+    }
+    for (folder, package) in CRATES {
+        for file in ["Cargo.toml", "Cargo.lock"] {
+            let path = format!("{folder}/{file}");
+            let text = fs::read_to_string(&path)?;
+            let line = |version: &str| format!("name = \"{package}\"\nversion = \"{version}\"\n");
+            if !text.contains(&line(VERSION)) {
+                return Err(format!("{path} is not at version {VERSION} like bundle/Cargo.toml.").into());
+            }
+            fs::write(&path, text.replace(&line(VERSION), &line(new)))?;
+        }
+    }
+    eprintln!("Version {VERSION} is now {new}");
+    Ok(())
+}
+
+/// How `notarytool` signs in: with the App Store Connect key that the environment names, or the `spo2` keychain profile.
+fn notary_login() -> Done<Vec<String>> {
+    let Ok(key) = env::var("ASC_KEY_PATH") else { return Ok(vec!["--keychain-profile".into(), "spo2".into()]) };
+    let key = match key.strip_prefix("~/") {
+        Some(rest) => format!("{}/{rest}", env::var("HOME")?),
+        None => key,
+    };
+    let set = |name: &str| env::var(name).map_err(|_| format!("ASC_KEY_PATH is set but {name} is not."));
+    Ok(vec!["--key".into(), key, "--key-id".into(), set("ASC_KEY_ID")?, "--issuer".into(), set("ASC_ISSUER_ID")?])
+}
+
+fn notarytool(args: &[&str], login: &[String]) -> Command {
+    let mut command = Command::new("xcrun");
+    command.arg("notarytool").args(args).args(login);
+    command
+}
+
 /// Everything that would stop a release, checked before the builds. Returns the commit to release.
-fn preflight(tag: &str) -> Done<String> {
+fn preflight(tag: &str, login: &[String]) -> Done<String> {
     let version = format!("version = \"{VERSION}\"");
     for path in ["app/Cargo.toml", "engine/Cargo.toml"] {
         if !fs::read_to_string(path)?.lines().any(|line| line == version) {
@@ -181,6 +232,11 @@ fn preflight(tag: &str) -> Done<String> {
             format!("Could not check GitHub for release {tag}: {detail}").into()
         });
     }
+    let check = notarytool(&["history"], login).output()?;
+    if !check.status.success() {
+        let detail = String::from_utf8_lossy(&check.stderr);
+        return Err(format!("Can't sign in to notarize. docs/releasing.md has the setup.\n{}", detail.trim()).into());
+    }
     Ok(head)
 }
 
@@ -193,17 +249,24 @@ fn zip_app() -> Done {
 
 fn release() -> Done {
     let tag = format!("v{VERSION}");
-    let head = preflight(&tag)?;
+    let login = notary_login()?;
+    let head = preflight(&tag, &login)?;
+    for folder in ["engine", "app"] {
+        run("cargo", &["test", "--locked"], folder)?;
+    }
     linux()?;
     mac(&sign_identity(DEVELOPER_ID))?;
+    run("bundle/leaks.sh", &["files", APP, LINUX_BIN], ".").map_err(|_| "The build holds private details, so nothing was uploaded.")?;
     zip_app()?;
-    run("xcrun", &["notarytool", "submit", ZIP, "--keychain-profile", "spo2", "--wait"], ".")?;
+    if !notarytool(&["submit", ZIP, "--wait"], &login).status()?.success() {
+        return Err("notarytool failed".into());
+    }
     run("xcrun", &["stapler", "staple", APP], ".")?;
     run("spctl", &["--assess", "--type", "execute", APP], ".")?;
     zip_app()?;
     let title = format!("SpO2 {VERSION}");
-    run("gh", &["release", "create", &tag, ZIP, LINUX_BIN, "--target", &head, "--title", &title, "--generate-notes"], ".")?;
-    eprintln!("Published {tag}");
+    run("gh", &["release", "create", &tag, ZIP, LINUX_BIN, "--target", &head, "--title", &title, "--generate-notes", "--draft"], ".")?;
+    eprintln!("Drafted {tag}. Nobody else sees it yet. Check its notes and downloads, then publish it:\n  gh release edit {tag} --draft=false");
     Ok(())
 }
 
@@ -217,9 +280,10 @@ fn main() -> ExitCode {
         ["mac"] => mac(&sign_identity("-")),
         ["mac", "--install"] => mac(&sign_identity("-")).and_then(|()| install()),
         ["linux"] => linux(),
+        ["version", new] => set_version(new),
         ["release"] => release(),
         _ => {
-            eprintln!("usage: cargo run --manifest-path bundle/Cargo.toml -- mac [--install] | linux | release");
+            eprintln!("usage: cargo run --manifest-path bundle/Cargo.toml -- mac [--install] | linux | version <x.y.z> | release");
             return ExitCode::from(2);
         }
     };

@@ -1,0 +1,8 @@
+#!/bin/sh
+# Stops a push that would publish private details. `git config core.hooksPath .githooks` turns this on.
+commits=
+while read -r _ commit _ _; do
+    # All zeros is a branch being deleted.
+    case $commit in *[!0]*) commits="$commits $commit" ;; esac
+done
+[ -z "$commits" ] || exec bundle/leaks.sh commits $commits

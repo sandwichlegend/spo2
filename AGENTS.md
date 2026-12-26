@@ -2,6 +2,10 @@
 
 `main` is Rust and the one people run. The `blood` branch holds the same server and commands in Blood. A change to the socket protocol, the saved files or what a command prints goes to both, and `engine/tests/parity.rs` compares them. Never merge `blood` into `main`.
 
+## Public repository
+
+Everything pushed or posted to GitHub is public. Before you push, open a pull request, take a picture or cut a release, read "Keep private details out" in `docs/releasing.md`. Its push hook must be on: `git config core.hooksPath .githooks`. Never skip the hook. Take out what it finds.
+
 ## Agent skills
 
 ### Issue tracker
