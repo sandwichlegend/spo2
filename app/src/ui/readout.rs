@@ -44,7 +44,7 @@ pub fn server_history(ui: &Ui) -> String {
     match ui.hello().and_then(|h| h.history) {
         Some(true) => format!("Last {span}. Each page has the last {}.", hours(ui.history_hours())),
         Some(false) => format!("Last {span}. History is off on {label}."),
-        None => format!("Last {span}. Update spo2 on {label} to see its history."),
+        None => format!("Last {span}. Update SpO2 on {label} to see its history."),
     }
 }
 

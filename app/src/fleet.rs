@@ -25,7 +25,7 @@ use crate::ssh::{self, Hello, StreamLine, Trouble};
 
 const LONGEST_BACKOFF: u64 = 30;
 const LOGIN_LIMIT: Duration = Duration::from_secs(25);
-/// Asks for the history too. A `spo2` that doesn't know how exits with 2, and then sends readings only.
+/// Asks for the history too. A `spo2` that can't exits with 2, and then sends readings only.
 const WITH_HISTORY: &str = r#""$SPO2" stream --history; [ $? -eq 2 ] || exit 1; "#;
 /// Enough to copy the 2 MB binary at 20 KB/s.
 const INSTALL_LIMIT: Duration = Duration::from_secs(120);
