@@ -42,7 +42,7 @@ The server sends `hello`, `minutes` and `record` when a client connects, then th
 
 | Message | Fields |
 | --- | --- |
-| `hello` | `protocol` (1), `exe` (its own path, links resolved), `built` (that file's modification time when the server started, seconds since 1970) |
+| `hello` | `protocol` (1), `exe` (its own path, links resolved), `built` (that file's modification time when the server started, seconds since 1970), `history_id` (random in-memory id, rotated at start, on `history_hours` change or minute replacement, and when the clock goes back) |
 | `minutes` | `minutes`: every saved minute, oldest first, each as in `history.jsonl`. Sent again when `reload` changes them. Each minute holds `at`, `cpu`, `cpu_peak`, `gpu`, `memory`, `pressure` (time-weighted mean of `memory_pressure_percent`), `pressure_level` (worst `memory_pressure` level in the minute, or `null` when unknown throughout), `temperature`, `watts`, `net_down`, `net_up`, `disk_read`, `disk_write`, `busiest` and optional `apps`. |
 | `minute` | `minute`: the one that just ended. The client drops what is older than `history_hours`. |
 | `connections` | `since`, as asked; `connections`: the rows described under [Connections](#connections). Sent only when asked for. |
@@ -74,7 +74,7 @@ The names in `temps` on macOS, each from the SMC keys that begin with the letter
 
 A process's network rates on macOS come from the counts described under [Connections](#connections). They leave out the loopback, and include connections that opened and closed between two samples. A process that moved nothing has rates of 0.
 
-A client that stops reading is dropped once 64 MB wait for it. It never holds up a sample.
+A client that stops reading is dropped once 64 MB wait for it. It never holds up a sample. The server stops handling messages from a client once it is gone, and answers at most one `connections` request per client per sample (the latest one, and none while an earlier answer is still unsent).
 
 ## Connections
 
@@ -106,12 +106,14 @@ They are kept for `history_hours`, and at most 50,000 rows, dropping whole hours
 
 A client reaches another server by running the system's `ssh` with `BatchMode=yes` and `StrictHostKeyChecking=yes` (keys and SSH agents only, never passwords). See [ADR-0001](adr/0001-ssh-is-the-only-connection.md).
 
-`spo2 stream [--interval SECS] [--once]` samples the server directly without requiring `spo2 serve` or root and writes one JSON line per message to stdout:
+`spo2 stream [--interval SECS] [--once] [--history [--since UNIX --history-id ID]]` writes one JSON line per message to stdout:
 
-1. `{"type":"hello","protocol":1,"version":"0.1.0","os":"linux","arch":"x86_64"}` (plus `"power_step"` on Linux when processor power readings need the optional one-time `sudo` udev rule).
-2. `{"type":"sample", ...}` with the same `Snapshot` fields as `server.sock`, after a 500 ms priming delay and then every `interval` seconds (clamped to 1..=60).
+- Without `--history`, it samples the server directly without requiring `spo2 serve` or root:
+  1. `{"type":"hello","protocol":1,"version":"0.1.0","os":"linux","arch":"x86_64"}` (plus `"power_step"` on Linux when processor power readings need the optional one-time `sudo` udev rule).
+  2. `{"type":"sample", ...}` with the same `Snapshot` fields as `server.sock`, after a 500 ms priming delay and then every `interval` seconds (clamped to 1..=60).
+- With `--history`, it relays `server.sock` if a server answers, or samples directly with `"history":false` until one does, then sends that server's `hello` and all its minutes on the same stream. Its remote `hello` carries `protocol`, `version`, `os`, `arch`, optional `power_step`, `interval_secs`, `history`, `history_hours`, and optional `history_id` (never `exe` or `built`). It relays `minutes`, `minute`, `record`, `connections`, and `sample`. When `--since` and `--history-id` match the server's `history_id`, the first `minutes` holds only those at or after `since` and carries `"since"`; otherwise it sends all minutes without `"since"`. Stdin accepts only `watch` and `connections` lines, and EOF on stdin ends the program.
 
-`spo2 stream` exits with 0 when stdout closes or on `SIGTERM`, `SIGINT`, or `SIGHUP`. If a server and client speak different `protocol` or JSON `schema` versions, the client stops with an error stating which side to update.
+`spo2 stream` exits with 0 after one sample with `--once`, when stdout closes, when stdin closes under `--history`, or on `SIGTERM`, `SIGINT`, or `SIGHUP`. If a server and client speak different `protocol` or JSON `schema` versions, the client stops with an error stating which side to update.
 
 The app keeps one `ssh` connection per server that has menu bar items and shares it across all of that server's items. Servers without menu bar items connect only when tested. If a login is declined or times out, automatic reconnect stops until the user clicks **Reconnect**. On sleep, network drop, server reboot, or a stalled stream, live samples clear immediately so no old reading appears as live.
 

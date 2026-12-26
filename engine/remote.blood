@@ -1,0 +1,87 @@
+/// What a client on another computer gets from a server, and what it may ask.
+namespace engine
+
+/// The request in `line`, if a remote client may make it.
+pub fn remote_request(line: str) -> Option<ClientCmd> {
+    let .Some(cmd) = decode_client_cmd(line) else { return .None }
+    match cmd {
+        .Watch { .. } | .Connections { .. } => .Some(cmd),
+        .Measure { .. } | .Reload | .Forget | .Quit => .None,
+    }
+}
+
+/// Turns what the server says to clients here into what a remote one gets.
+pub struct Relay {
+    /// The remote hello. It says nothing of where `spo2` is, which can name a home folder.
+    hello: StreamHelloMsg
+    /// From when on the client lacks minutes, until those have been sent.
+    since: Option<u64>
+    /// The history that the client's own minutes came from.
+    history_id: Option<str>
+}
+
+@derive(std.Json)
+priv struct Envelope {
+    @std.Json(rename: "type")
+    kind: str
+    history_id: Option<str>
+}
+
+@derive(std.Json)
+priv struct SomeMinutes {
+    @std.Json(rename: "type")
+    kind: str
+    since: u64 = 0
+    minutes: Vec<std.json.Value> = []
+}
+
+/// The kind of message in `line`, and the line to send for it.
+pub fn Relay.translate(mut r: Relay, line: str) -> Option<(str, str)> {
+    let said = std.json.decode<Envelope>(line) catch { std.json.Bad { .. } => return .None }
+    if said.kind == "hello" {
+        if !(r.history_id is .Some(_)) || r.history_id != said.history_id { r.since = .None }
+        r.hello.history_id = said.history_id.clone()
+        return .Some((said.kind.clone(), r.hello.line()))
+    }
+    if said.kind == "minutes" && std.mem.replace(mut r.since, .None) is .Some(since) {
+        let some = std.json.decode<SomeMinutes>(line) catch { std.json.Bad { .. } => return .None }
+        some.since = since
+        some.minutes.retain { m => m.get_view("at") is .Some(at) && (at.as_u64() ?? 0) >= since }
+        return .Some((said.kind.clone(), "${std.json.encode(some)}\n"))
+    }
+    if said.kind == "minutes" || said.kind == "minute" || said.kind == "record" || said.kind == "connections" || said.kind == "sample" {
+        return .Some((said.kind.clone(), "$line\n"))
+    }
+    .None
+}
+
+test "a remote client gets the minutes it lacks, and never where spo2 is" {
+    let minutes = r#"{"type":"minutes","minutes":[{"at":60,"cpu":10.5,"new":[1]},{"at":120,"cpu":20.0},{"at":180}]}"#
+    let hello = stream_hello(.None)
+    hello.describe(Settings { interval_secs: 5, save_history: true, history_hours: 72 })
+    let relay = Relay { hello, since: .Some(120), history_id: .Some("a") }
+    let told = relay.translate(r#"{"type":"hello","protocol":1,"exe":"/somewhere/spo2","built":123,"history_id":"a"}"#)
+    assert told is .Some((_, line)) && line.ends_with(",\"interval_secs\":5,\"history\":true,\"history_hours\":72,\"history_id\":\"a\"}\n")
+        && !line.contains("somewhere") && !line.contains("built")
+    assert relay.translate(minutes) == .Some(("minutes", "{\"type\":\"minutes\",\"since\":120,\"minutes\":[{\"at\":120,\"cpu\":20.0},{\"at\":180}]}\n"))
+    // Sent again after a change, they replace what the client has.
+    assert relay.translate(minutes) == .Some(("minutes", "$minutes\n"))
+
+    // Another history, or a server from before there were ids.
+    for answer in [r#"{"type":"hello","protocol":1,"history_id":"b"}"#, r#"{"type":"hello","protocol":1}"#] {
+        for held in [Option.Some("a"), .None] {
+            let other = Relay { hello: stream_hello(.None), since: .Some(120), history_id: held.clone() }
+            assert other.translate(answer) is .Some((_, line)) && line.contains("history_id") == answer.contains("history_id")
+            assert other.translate(minutes) == .Some(("minutes", "$minutes\n"))
+        }
+    }
+    assert relay.translate(r#"{"type":"future"}"#) is .None && relay.translate("not json") is .None
+}
+
+test "a remote client may only watch and ask for connections" {
+    assert remote_request(r#"{"type":"watch","on":true}"#) == .Some(.Watch { on: true })
+    assert remote_request(r#"{"type":"connections","since":18}"#) == .Some(.Connections { since: 18 })
+    for line in [r#"{"type":"measure","on":true}"#, r#"{"type":"reload"}"#, r#"{"type":"forget"}"#, r#"{"type":"quit"}"#, "not json"] {
+        assert remote_request(line) is .None
+    }
+}

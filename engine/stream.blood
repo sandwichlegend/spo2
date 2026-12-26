@@ -1,12 +1,15 @@
-/// `spo2 stream`: writes one `hello` and periodic `sample` JSON lines to stdout for SSH clients.
+/// `spo2 stream`: this computer's readings as lines of JSON, for a client that comes over SSH. With
+/// `--history` it passes on what `spo2 serve` says instead, once there is one.
 namespace engine
 
 priv const STREAM_PRIMING_DELAY_NS: u64 = 500_000_000
 priv const STREAM_DEFAULT_INTERVAL_SECS: u32 = 2
 priv const STREAM_POLL_STEP_MS: i32 = 200
+/// With this much waiting for a slow client, the relay stops reading the server.
+priv const RELAY_PAUSE: u64 = 1024 * 1024
 
 @derive(std.Json)
-priv struct StreamHelloMsg {
+pub struct StreamHelloMsg {
     @std.Json(rename: "type")
     kind: str
     protocol: u32
@@ -15,6 +18,14 @@ priv struct StreamHelloMsg {
     arch: str
     @std.Json(omit_empty)
     power_step: Option<str>
+    @std.Json(omit_empty)
+    interval_secs: Option<u32> = .None
+    @std.Json(omit_empty)
+    history: Option<bool> = .None
+    @std.Json(omit_empty)
+    history_hours: Option<u32> = .None
+    @std.Json(omit_empty)
+    history_id: Option<str> = .None
 }
 
 priv fn target_os_slug() -> str {
@@ -67,18 +78,46 @@ priv fn wait_until_due(due_ns: u64, signals: std.sys.SignalWatcher) -> bool need
     false
 }
 
+priv fn stream_hello(power_step: Option<str>) -> StreamHelloMsg {
+    StreamHelloMsg {
+        kind: "hello", protocol: PROTOCOL, version: VERSION,
+        os: target_os_slug(), arch: target_arch_slug(), power_step: power_step.clone(),
+    }
+}
+
+/// Adds what a client that asked for history needs to know.
+pub fn StreamHelloMsg.describe(mut h: StreamHelloMsg, settings: Settings) {
+    h.interval_secs = .Some(settings.interval_secs)
+    h.history = .Some(settings.save_history)
+    h.history_hours = .Some(settings.history_hours)
+}
+
+pub fn StreamHelloMsg.line(h: StreamHelloMsg) -> str { "${std.json.encode(h)}\n" }
+
 pub fn stream_cmd(args: Vec<str>) -> u8 needs { std.sys.Host, std.os.Libc, Machine } fails { Failure } {
     let interval_secs: u32 = STREAM_DEFAULT_INTERVAL_SECS
     let once = false
+    let history = false
+    let since: Option<u64> = .None
+    let history_id: Option<str> = .None
     let parsed = Args.new(args)
     while parsed.next() is .Some(flag) {
         if flag == "--interval" {
             interval_secs = std.num.clamp(parsed.number_u32(flag)?, 1, 60)
         } else if flag == "--once" {
             once = true
+        } else if flag == "--history" {
+            history = true
+        } else if flag == "--since" {
+            since = .Some(parsed.number_u64(flag)?)
+        } else if flag == "--history-id" {
+            history_id = .Some(parsed.value(flag)?)
         } else {
             fail unknown(flag)
         }
+    }
+    if !history && (since is .Some(_) || history_id is .Some(_)) {
+        fail Failure.misuse("--since and --history-id require --history")
     }
 
     let signals = std.sys.Signals.open([std.sys.Signal.Term, std.sys.Signal.Int, std.sys.Signal.Hup]) catch {
@@ -87,18 +126,15 @@ pub fn stream_cmd(args: Vec<str>) -> u8 needs { std.sys.Host, std.os.Libc, Machi
     defer { let _ = try std.sys.Signals.close(move signals) }
     std.sys.Process.ignore_sigpipe()
 
+    if history {
+        stream_history(interval_secs, once, since, history_id, signals)
+        return 0
+    }
+
     let st = new_state()
     let primed = empty_snapshot()
     Machine.sample(mut st, mut primed, false)
-    let hello = StreamHelloMsg {
-        kind: "hello",
-        protocol: PROTOCOL,
-        version: VERSION,
-        os: target_os_slug(),
-        arch: target_arch_slug(),
-        power_step: stream_power_step(primed),
-    }
-    if !write_line_ok("${std.json.encode(hello)}\n") { return 0 }
+    if !write_line_ok(stream_hello(stream_power_step(primed)).line()) { return 0 }
 
     let interval_ns = interval_secs.to_u64() * 1_000_000_000
     let due_ns = std.sys.Clock.now() + STREAM_PRIMING_DELAY_NS
@@ -111,6 +147,151 @@ pub fn stream_cmd(args: Vec<str>) -> u8 needs { std.sys.Host, std.os.Libc, Machi
         due_ns = std.num.max(due_ns + interval_ns, std.sys.Clock.now() + interval_ns / 2)
     }
     0
+}
+
+/// Relays the server, or samples here until there is one.
+priv fn stream_history(interval_secs: u32, once: bool, since: Option<u64>, history_id: Option<str>, signals: std.sys.SignalWatcher) needs { std.sys.Host, std.os.Libc, Machine } {
+    let config = config_path(home_dir())
+    let socket = std.path.join(Machine.data_dir(home_dir()), "server.sock")
+    let st = new_state()
+    let primed = empty_snapshot()
+    let watching = false
+    let resume_from = since
+    let server = connect(socket)
+    // Only Linux learns something from it that a relay needs.
+    if server < 0 || std.os.target() is .Linux { Machine.sample(mut st, mut primed, false) }
+    let hello = stream_hello(stream_power_step(primed))
+    if server < 0 {
+        let own = hello.clone()
+        own.describe(Settings { interval_secs, save_history: false, history_hours: load_settings(config).history_hours })
+        if !write_line_ok(own.line()) { return }
+        server = sample_until_served(mut st, interval_secs, once, socket, mut watching, signals)
+        if server < 0 { return }
+        // The client dropped its minutes at the first hello, so it needs them all.
+        resume_from = .None
+    }
+    let sock = std.os.from_raw(server)
+    defer std.os.close_quiet(move sock)
+    hello.describe(load_settings(config))
+    let relay = Relay { hello, since: resume_from, history_id: history_id.clone() }
+    relay_server(server, mut relay, once, watching, signals)
+}
+
+/// The server's socket, or -1 when none answers.
+priv fn connect(path: str) -> i32 needs { std.os.Libc } {
+    std.os.into_raw(move std.os.unix_connect(path) catch { std.os.Errno { .. } => return -1 })
+}
+
+/// Waits until the client, one of `batch` from its second place on, or `timeout_ms` calls for something.
+/// The first place is for the client. False when it is time to end.
+priv fn wait_for(mut batch: std.os.PollBatch, signals: std.sys.SignalWatcher, timeout_ms: i32) -> bool needs { std.sys.Signals, std.os.Libc } {
+    if pipe_closed(1) || (std.sys.Signals.try_recv(signals) catch { std.sys.IoError { .. } => .None }) is .Some(_) { return false }
+    let signal_fd: i32 = if std.sys.Signals.poll_fd(signals) is .Some(fd) { fd.raw_fd() } else { -1 }
+    batch.items[0] = std.os.PollFd { fd: 0, events: std.os.POLLIN, revents: 0 }
+    batch.items[3] = std.os.PollFd { fd: signal_fd, events: std.os.POLLIN, revents: 0 }
+    let _ = std.os.Libc.poll(mut batch, std.ffi.CNfds.from_u64(4), std.num.min(timeout_ms, STREAM_POLL_STEP_MS)) catch { std.os.Errno { .. } => 0 }
+    batch.items[3].revents == 0
+}
+
+/// What the client asks for. None once it has gone, or sends what no client would.
+priv fn read_requests(mut heard: std.bytes.Bytes) -> Option<Vec<ClientCmd>> needs { std.os.Libc } {
+    let data: Vec<u8> = Vec.zeroed_u8(4096)
+    let got = read_some(0, mut data)
+    if got == 0 || heard.len() + got > MAX_CLIENT_READ_BUF { return .None }
+    heard.push_bytes(data.view_range(0, got))
+    let asked: Vec<ClientCmd> = []
+    for line in take_lines(mut heard) {
+        if remote_request(line) is .Some(cmd) { asked.push(cmd) }
+    }
+    .Some(asked)
+}
+
+/// Samples while no server answers, as after a reboot. Returns the socket of one that does, or -1 when
+/// it is time to end.
+priv fn sample_until_served(mut st: State, interval_secs: u32, once: bool, socket: str, mut watching: bool, signals: std.sys.SignalWatcher) -> i32 needs { std.sys.Host, std.os.Libc, Machine } {
+    let interval_ns = interval_secs.to_u64() * 1_000_000_000
+    let heard = std.bytes.Bytes.new()
+    let sampled_ns: Option<u64> = .None
+    let due_ns = std.sys.Clock.now() + STREAM_PRIMING_DELAY_NS
+    while true {
+        let left_ns = advance(due_ns, std.sys.Clock.now())
+        let batch = std.os.poll_batch(0, 0)
+        batch.items[1].fd = -1
+        batch.items[2].fd = -1
+        if !wait_for(mut batch, signals, std.num.min((left_ns + 999_999) / 1_000_000, 1000).to_i32()) { return -1 }
+        if batch.items[0].revents != 0 {
+            let .Some(asked) = read_requests(mut heard) else { return -1 }
+            let before = watching
+            for cmd in asked { if cmd is .Watch { on } { watching = on } }
+            // The first ranking shouldn't take a whole interval to come.
+            if watching && !before && sampled_ns is .Some(at) { due_ns = std.num.min(due_ns, at + STREAM_PRIMING_DELAY_NS) }
+        }
+        if std.sys.Clock.now() < due_ns { continue }
+        if !once {
+            let server = connect(socket)
+            if server >= 0 { return server }
+        }
+        let snap = empty_snapshot()
+        Machine.sample(mut st, mut snap, watching)
+        if !write_line_ok(encode_sample_msg(snap)) || once { return -1 }
+        let now_ns = std.sys.Clock.now()
+        sampled_ns = .Some(now_ns)
+        due_ns = std.num.max(due_ns + interval_ns, now_ns + interval_ns / 2)
+    }
+    -1
+}
+
+/// Sends as much of `waiting` as `fd` takes now. False when nothing reads it any more.
+priv fn send_some(fd: i32, mut waiting: std.bytes.Bytes) -> bool needs { std.os.Libc } {
+    while !waiting.is_empty() {
+        let sent = std.os.Libc.write(fd, waiting.view_of()) catch {
+            std.os.Errno { code } => {
+                if code == std.os.EINTR { continue }
+                return code == std.os.EAGAIN
+            }
+        }
+        if sent <= 0 { return false }
+        waiting.consume(sent.to_u64())
+    }
+    true
+}
+
+/// Passes on what the server says, and what the client may ask, until either goes.
+priv fn relay_server(server: i32, mut relay: Relay, once: bool, watching: bool, signals: std.sys.SignalWatcher) needs { std.sys.Signals, std.os.Libc } {
+    let ready = try { std.os.fcntl_nonblocking(server, true)?; std.os.fcntl_nonblocking(1, true)?; true } catch { std.os.Errno { .. } => false }
+    if !ready { return }
+    // A terminal shares this with the shell that takes over.
+    defer { let _ = try std.os.fcntl_nonblocking(1, false) }
+    let from_client = std.bytes.Bytes.new()
+    let from_server = std.bytes.Bytes.new()
+    let to_client = std.bytes.Bytes.new()
+    let to_server = std.bytes.Bytes.new()
+    if watching { to_server.push_str("${std.json.encode(ClientCmd.Watch { on: true })}\n") }
+    // Nothing more will come, and only what waits still has to go out.
+    let ending = false
+    while !ending || !to_client.is_empty() {
+        let batch = std.os.poll_batch(0, 0)
+        let asks: i16 = if to_server.is_empty() { std.os.POLLIN } else { std.os.POLLIN | std.os.POLLOUT }
+        batch.items[1] = std.os.PollFd { fd: if ending || to_client.len() >= RELAY_PAUSE { -1 } else { server }, events: asks, revents: 0 }
+        batch.items[2] = std.os.PollFd { fd: if to_client.is_empty() { -1 } else { 1 }, events: std.os.POLLOUT, revents: 0 }
+        if !wait_for(mut batch, signals, STREAM_POLL_STEP_MS) { return }
+        if batch.items[0].revents != 0 {
+            let .Some(asked) = read_requests(mut from_client) else { return }
+            for cmd in asked { to_server.push_str("${std.json.encode(cmd)}\n") }
+        }
+        if batch.items[1].revents != 0 {
+            ending = !send_some(server, mut to_server) || !fill(server, mut from_server, MAX_CLIENT_WRITE_BUF)
+            for line in take_lines(mut from_server) {
+                let .Some((kind, said)) = relay.translate(line) else { continue }
+                to_client.push_str(said)
+                if once && kind == "sample" {
+                    ending = true
+                    break
+                }
+            }
+        }
+        if !send_some(1, mut to_client) { return }
+    }
 }
 
 test "stream hello encodes wire contract and omits null power_step" {

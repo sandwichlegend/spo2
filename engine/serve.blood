@@ -144,8 +144,8 @@ priv fn Client.flush(mut c: Client, mut poller: std.sys.Poller) needs { std.sys.
     }
 }
 
-/// Reads what `fd` holds now, without waiting. False once it has ended, failed, or holds more than
-/// `most` bytes of unfinished work.
+/// Reads what `fd` has now, without waiting. False once that has ended or failed, or `into` would hold
+/// more than `most` bytes.
 priv fn fill(fd: i32, mut into: std.bytes.Bytes, most: u64) -> bool needs { std.os.Libc } {
     let tmp: [u8; 4096] = [0u8; 4096]
     while true {
@@ -177,7 +177,7 @@ priv fn take_lines(mut from: std.bytes.Bytes) -> Vec<str> {
     lines
 }
 
-/// The whole lines that have come in. None once the client is gone, whatever it said last.
+/// The whole lines that have come in. Once the client is gone, what it said last no longer counts.
 priv fn Client.read_lines(mut c: Client) -> Vec<str> needs { std.os.Libc } {
     if !c.dead && !fill(c.fd, mut c.read_buf, MAX_CLIENT_READ_BUF) { c.dead = true }
     if c.dead { return [] }

@@ -29,7 +29,7 @@ run       --on NAME  --dir DIR  --runs N  --warmup N  --timeout TIME  --report F
 compare   --json
 history   --on NAME  --since TIME (1h)  --minutes  --json
           on [--keep TIME (24h)]  off, which deletes it
-stream    --interval SECS (2)  --once
+stream    --interval SECS (2)  --once  --history
 skill     install [--project]
 
 TIME is 500ms, 30s, 5m, 2h or 7d.
@@ -161,15 +161,19 @@ pub fn Args.number_i32(mut a: Args, flag: str) -> i32 fails { Failure } {
     n.to_i32()
 }
 
-pub fn Args.number_u32(mut a: Args, flag: str) -> u32 fails { Failure } {
+pub fn Args.number_u32(mut a: Args, flag: str) -> u32 fails { Failure } { a.number_to(flag, 4294967295)?.to_u32() }
+
+pub fn Args.number_u64(mut a: Args, flag: str) -> u64 fails { Failure } { a.number_to(flag, std.u64.MAX)? }
+
+priv fn Args.number_to(mut a: Args, flag: str, most: u64) -> u64 fails { Failure } {
     let v: str = a.value(flag)?
     let n: u64 = try {
         std.num.parse_u64(v)?
     } catch {
         std.Malformed { .. } | std.Overflow { .. } => fail Failure.misuse("$flag needs a whole number, not \"$v\""),
     }
-    if n > 4294967295 { fail Failure.misuse("$flag needs a whole number, not \"$v\"") }
-    n.to_u32()
+    if n > most { fail Failure.misuse("$flag needs a whole number, not \"$v\"") }
+    n
 }
 
 pub fn Args.time_ns(mut a: Args, flag: str) -> u64 fails { Failure } {
