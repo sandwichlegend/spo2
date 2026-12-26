@@ -57,6 +57,16 @@ impl Frame {
         self.past.iter().skip(self.past.len().saturating_sub(count)).map(|s| series.read(s)).collect()
     }
 
+    /// The newest `count` memory pressure levels, oldest first.
+    pub fn pressure_levels(&self, count: usize) -> Vec<u32> {
+        self.past.iter().skip(self.past.len().saturating_sub(count)).map(|s| s.memory_pressure).collect()
+    }
+
+    /// Whether any live sample has a numeric memory pressure reading.
+    pub fn has_pressure_percent(&self) -> bool {
+        self.past.iter().any(|s| known(s.memory_pressure_percent).is_some())
+    }
+
     /// Whether `metric` needed attention within the last few samples.
     pub fn matters(&self, metric: Metric) -> bool {
         // A few samples' grace, or an item near its limit would blink.
@@ -69,6 +79,7 @@ pub enum Series {
     Cpu,
     Gpu,
     Memory,
+    Pressure,
     Clock,
     Temperature,
     Power,
@@ -90,6 +101,7 @@ impl Series {
             Series::Cpu => s.cpu_usage,
             Series::Gpu => s.gpu_usage,
             Series::Memory => memory_percent(s),
+            Series::Pressure => s.memory_pressure_percent,
             Series::Clock => s.cpu_mhz().unwrap_or(f32::NAN),
             Series::Temperature => s.cpu_temp,
             Series::Power => s.system_watts,
@@ -103,7 +115,7 @@ impl Series {
     /// The bottom of the scale and the least its top may be, so idle noise stays small.
     fn range(self) -> (f32, f32) {
         match self {
-            Series::Cpu | Series::Gpu | Series::Memory => (0.0, 100.0),
+            Series::Cpu | Series::Gpu | Series::Memory | Series::Pressure => (0.0, 100.0),
             Series::Clock => (0.0, 4000.0),
             Series::Temperature => (20.0, 100.0),
             Series::Power => (0.0, 20.0),
@@ -117,6 +129,7 @@ impl Series {
             Series::Cpu => "CPU",
             Series::Gpu => "GPU",
             Series::Memory => "Memory",
+            Series::Pressure => "Pressure",
             Series::Clock => "Clock",
             Series::Temperature => "Temperature",
             Series::Power => "Power",
@@ -129,7 +142,7 @@ impl Series {
 
     pub fn words(self, v: f32) -> String {
         match self {
-            Series::Cpu | Series::Gpu | Series::Memory => percent(v),
+            Series::Cpu | Series::Gpu | Series::Memory | Series::Pressure => percent(v),
             Series::Clock => ghz(v),
             Series::Temperature => degrees(v),
             Series::Power => watts(v),
@@ -145,6 +158,7 @@ impl Metric {
             Metric::Cpu => &[Series::Cpu],
             Metric::Gpu => &[Series::Gpu],
             Metric::Memory => &[Series::Memory],
+            Metric::Pressure => &[Series::Pressure],
             Metric::Clock => &[Series::Clock],
             Metric::Temperature => &[Series::Temperature],
             Metric::Power => &[Series::Power],
@@ -159,6 +173,7 @@ impl Metric {
         match self {
             Metric::Battery => s.battery_present != 0,
             Metric::Fan => !s.fans().is_empty(),
+            Metric::Pressure => known(s.memory_pressure_percent).is_some(),
             _ => true,
         }
     }
@@ -169,6 +184,7 @@ impl Metric {
             Metric::Cpu => (percent(s.cpu_usage), "100%"),
             Metric::Gpu => (percent(s.gpu_usage), "100%"),
             Metric::Memory => (percent(memory_percent(s)), "100%"),
+            Metric::Pressure => (percent(s.memory_pressure_percent), "100%"),
             Metric::Clock => (ghz(s.cpu_mhz().unwrap_or(f32::NAN)), "4.4 GHz"),
             Metric::Temperature => (degrees(s.cpu_temp), "100°"),
             Metric::Power => (watts(s.system_watts), "100 W"),
@@ -185,6 +201,7 @@ impl Metric {
             Metric::Cpu => s.cpu_usage,
             Metric::Gpu => s.gpu_usage,
             Metric::Memory => memory_percent(s),
+            Metric::Pressure => s.memory_pressure_percent,
             Metric::Battery => s.battery_percent,
             // The same span its graph covers.
             Metric::Temperature => (s.cpu_temp - 20.0) / 80.0 * 100.0,
@@ -197,7 +214,7 @@ impl Metric {
     pub fn quiet_until(self) -> Option<&'static str> {
         Some(match self {
             Metric::Cpu | Metric::Gpu => "over 60%",
-            Metric::Memory => "macOS runs short",
+            Metric::Memory | Metric::Pressure => "macOS runs short",
             Metric::Temperature => "over 80°",
             Metric::Power => "over 40 W",
             Metric::Fan => "over 2500 rpm",
@@ -212,7 +229,7 @@ impl Metric {
         match self {
             Metric::Cpu => s.cpu_usage > 60.0,
             Metric::Gpu => s.gpu_usage > 60.0,
-            Metric::Memory => s.memory_pressure >= 2,
+            Metric::Memory | Metric::Pressure => s.memory_pressure >= 2,
             Metric::Temperature => s.cpu_temp > 80.0,
             Metric::Power => s.system_watts > 40.0,
             Metric::Fan => s.fans().iter().any(|&v| v > 2500.0),

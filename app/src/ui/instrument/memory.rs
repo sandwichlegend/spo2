@@ -2,11 +2,11 @@
 
 use rune::{Color, El, Shape, ShapeGradient, Tx, col, el, row, text};
 
-use super::display::{SCREEN_INK, SCREEN_MUT, Trace, cursor, figure, mono, over, scope_panel, screen_box, screen_header};
+use super::display::{SCREEN_INK, SCREEN_MUT, Trace, cursor, figure, mono, over, scope_panel, scope_panel_colored, screen_box, screen_header};
 use super::{link_ink, process_icon, server_history_note};
-use crate::config::MemoryView;
+use crate::config::{MemoryGraph, MemoryView};
 use crate::engine::{Snapshot, Task, known};
-use crate::frame::{Frame, HISTORY, Series, memory, memory_percent, percent, scale};
+use crate::frame::{Frame, HISTORY, Series, hours, memory, memory_percent, percent, scale};
 use crate::ui::pages::{self, by_cpu};
 use crate::ui::parts::{card, choice, choices, keyed, meter, note};
 use crate::ui::readout::{self, viewed_label};
@@ -272,30 +272,50 @@ fn srgb_over(top: Color, alpha: f32, under: Color) -> Color {
     Color::srgb_u8(chan(tr, ur), chan(tg, ug), chan(tb, ub))
 }
 
-fn pressure_meter(skin: &Skin, pressure: u32) -> Option<El> {
-    let (word, lit, color) = match pressure {
-        1 => ("Normal", 1usize, hex(0x46c39a)),
-        2 => ("High", 2usize, hex(0xffb256)),
-        4 => ("Critical", 3usize, hex(0xf0605f)),
+/// Colour for a memory pressure level on dark glass / dark cards, or on a white light-mode card.
+fn pressure_color(level: u32, dark_bg: bool) -> Color {
+    match (level, dark_bg) {
+        (2, true) => hex(0xffb256),
+        (4, true) => hex(0xf0605f),
+        (_, true) => hex(0x46c39a),
+        (2, false) => hex(0xc97a12),
+        (4, false) => hex(0xd63b3a),
+        (_, false) => hex(0x1f9d76),
+    }
+}
+
+fn pressure_meter(skin: &Skin, pressure: u32, pct: f32) -> Option<El> {
+    let (word, lit) = match pressure {
+        1 => ("Normal", 1usize),
+        2 => ("High", 2usize),
+        4 => ("Critical", 3usize),
         _ => return None,
+    };
+    let color = pressure_color(pressure, true);
+    let (title, label) = match known(pct) {
+        Some(v) => {
+            let p = percent(v);
+            (format!("Pressure {p}"), format!("Memory pressure {p}, {word}"))
+        }
+        None => ("Pressure".to_owned(), format!("Memory pressure {word}")),
     };
     let unlit = Color::WHITE.alpha(31.0 / 255.0);
     let bars = (0..3).map(|i| {
-        el().key(format!("seg{i}")).size(42.0, 8.0).radius(3.0).fill(if i < lit { color } else { unlit }).a11y_hidden()
+        el().key(format!("seg{i}")).size(46.0, 8.0).radius(3.0).fill(if i < lit { color } else { unlit }).a11y_hidden()
     });
     Some(
         col()
             .key("pressure")
             .role("img")
-            .label(format!("Memory pressure {word}"))
-            .w(132.0)
+            .label(label)
+            .w(144.0)
             .gap(6.0)
             .child(
                 row()
                     .key("head")
                     .w_full()
                     .justify_between()
-                    .child(text("Pressure").key("lbl").font(skin.font(12.0, 400.0)).color(hex(SCREEN_MUT)))
+                    .child(text(title).key("lbl").font(skin.font(12.0, 400.0)).color(hex(SCREEN_MUT)))
                     .child(text(word).key("level").font(skin.font(12.0, 600.0)).color(color)),
             )
             .child(row().key("bars").gap(3.0).children(bars)),
@@ -306,9 +326,9 @@ fn memory_glass(ui: &Ui, skin: &Skin, s: &Snapshot, right_extra: Option<El>, bod
     let color = Channel::Memory.color();
     let (num, unit) = readout::split(percent(memory_percent(s)));
     let about = format!("{} of {}", memory(s.memory_used), memory(s.memory_total));
-    let pressure = pressure_meter(skin, s.memory_pressure);
+    let pressure = pressure_meter(skin, s.memory_pressure, s.memory_pressure_percent);
 
-    let mut right = row().key("right").items_end().gap(18.0);
+    let mut right = row().key("right").items_end().gap(14.0);
     if let Some(p) = pressure {
         right = right.child(p);
     }
@@ -349,52 +369,77 @@ fn memory_glass(ui: &Ui, skin: &Skin, s: &Snapshot, right_extra: Option<El>, bod
     )
 }
 
-fn glass_switch(skin: &Skin, graph_on: bool) -> El {
-    let seg = |key: &'static str, words: &'static str, on: bool, target: bool| {
-        let base = row()
-            .key(key)
-            .role("radio")
-            .label(words)
-            .checked(on)
-            .focusable(true)
-            .h(24.0)
-            .px(11.0)
-            .center()
-            .radius(7.0)
-            .on_press(move |ui: &mut Ui, _: &mut Tx| ui.memory_alt = target)
-            .child(
-                text(words)
-                    .key("words")
-                    .font(skin.font(12.0, if on { 600.0 } else { 500.0 }))
-                    .color(hex(if on { SCREEN_INK } else { SCREEN_MUT }))
-                    .a11y_hidden(),
-            );
-        if on { base.fill(Color::WHITE.alpha(0.18)) } else { base.hover(Color::WHITE.alpha(0.08)) }
-    };
-    row()
+struct SwitchOption {
+    key: &'static str,
+    words: &'static str,
+    on: bool,
+    press: fn(&mut Ui, &mut Tx),
+}
+
+fn glass_switch(skin: &Skin, label: &'static str, options: &[SwitchOption]) -> El {
+    let pad_x = if options.len() > 2 { 9.0 } else { 11.0 };
+    let mut group = row()
         .key("view-switch")
         .role("radiogroup")
-        .label("Display mode")
+        .label(label)
         .padding(2.0)
         .gap(1.0)
         .radius(9.0)
-        .fill(hex(0x767680).alpha(0.24))
-        .child(seg("map", "Map", !graph_on, false))
-        .child(seg("graph", "Graph", graph_on, true))
+        .fill(hex(0x767680).alpha(0.24));
+    for opt in options {
+        let base = row()
+            .key(opt.key)
+            .role("radio")
+            .label(opt.words)
+            .checked(opt.on)
+            .focusable(true)
+            .h(24.0)
+            .px(pad_x)
+            .center()
+            .radius(7.0)
+            .on_press(opt.press)
+            .child(
+                text(opt.words)
+                    .key("words")
+                    .font(skin.font(12.0, if opt.on { 600.0 } else { 500.0 }))
+                    .color(hex(if opt.on { SCREEN_INK } else { SCREEN_MUT }))
+                    .a11y_hidden(),
+            );
+        group = group.child(if opt.on { base.fill(Color::WHITE.alpha(0.18)) } else { base.hover(Color::WHITE.alpha(0.08)) });
+    }
+    group
 }
 
-fn sparkline(ui: &Ui) -> El {
-    let color = Channel::Memory.color();
-    let line: Vec<f32> = ui.source().map(|f| f.line(Series::Memory, HISTORY)).unwrap_or_default();
-    let bounds = scale(&[Series::Memory], line.iter().copied());
-    let trace = Trace { line, bounds, color, width: 2.0, fill: 0.095 };
+fn sparkline(ui: &Ui, show_pressure: bool, width: f32) -> El {
+    let (series, color, colors) = if show_pressure {
+        let palette = ui
+            .source()
+            .map(|f| f.pressure_levels(HISTORY).into_iter().map(|l| pressure_color(l, true)).collect());
+        (Series::Pressure, pressure_color(1, true), palette)
+    } else {
+        (Series::Memory, Channel::Memory.color(), None)
+    };
+    let line: Vec<f32> = ui.source().map(|f| f.line(series, HISTORY)).unwrap_or_default();
+    let bounds = scale(&[series], line.iter().copied());
+    let trace = Trace { line, bounds, color, colors, width: 2.0, fill: 0.095 };
     let end = trace.clone();
     let back = ui.back_pos();
     el().key("sparkline")
-        .size(120.0, 34.0)
+        .size(width, 34.0)
         .a11y_hidden()
         .shape_with(move |size, _| cursor(trace.draw(Shape::new(), size), back, size))
         .child(over("dot").shape_with(move |size, _| end.dot(back.unwrap_or(0), size, 3.5)))
+}
+
+fn memory_scope(ui: &Ui, show_pressure: bool, height: f32) -> El {
+    if show_pressure {
+        let point_colors = ui
+            .source()
+            .map(|f| f.pressure_levels(HISTORY).into_iter().map(|l| pressure_color(l, true)).collect());
+        scope_panel_colored(ui, &[Series::Pressure], vec![pressure_color(1, true)], point_colors, false, height, None).pb(14.0)
+    } else {
+        scope_panel(ui, &[Series::Memory], vec![Channel::Memory.color()], false, height, None).pb(14.0)
+    }
 }
 
 /// Splits width into RAM map width and swap slot width so both share the same px² per GB.
@@ -1006,27 +1051,106 @@ pub fn page(ui: &Ui, skin: &Skin, frame: &Frame, s: &Snapshot) -> El {
     let glass_inner_w = (page_w - 42.0).max(200.0);
     let card_inner_w = (page_w - 32.0).max(200.0);
 
-    let history = if remote { server_history_note(ui, skin, false) } else { pages::day(ui, skin, Page::Memory, frame) };
+    let has_pressure = frame.has_pressure_percent();
+    let show_pressure = has_pressure && ui.config.memory_graph == MemoryGraph::Pressure;
+
+    let history = if remote {
+        server_history_note(ui, skin, false)
+    } else if show_pressure {
+        let title = format!("Memory pressure, last {}", hours(ui.config.history_hours));
+        pages::day_for(
+            ui,
+            skin,
+            Page::Memory,
+            frame,
+            pages::DaySpec {
+                plotted: &[Series::Pressure],
+                label: title.clone(),
+                title,
+                point_color: Some(|skin, m| pressure_color(m.pressure_level.unwrap_or(0), skin.dark)),
+            },
+        )
+    } else {
+        let title = format!("Memory used, last {}", hours(ui.config.history_hours));
+        pages::day_for(
+            ui,
+            skin,
+            Page::Memory,
+            frame,
+            pages::DaySpec { plotted: &[Series::Memory], label: title.clone(), title, point_color: None },
+        )
+    };
     let proc_table = || (!s.top_memory().is_empty() || !remote).then(|| pages::processes(ui, skin, s, 12));
     let normal_glass = || {
-        let graph = scope_panel(ui, &[Series::Memory], vec![Channel::Memory.color()], false, 118.0, None).pb(14.0);
-        memory_glass(ui, skin, s, None, graph)
+        let switch = has_pressure.then(|| {
+            glass_switch(
+                skin,
+                "Graph",
+                &[
+                    SwitchOption {
+                        key: "pressure",
+                        words: "Pressure",
+                        on: show_pressure,
+                        press: |ui, _| ui.set_memory_graph(MemoryGraph::Pressure),
+                    },
+                    SwitchOption {
+                        key: "memory",
+                        words: "Memory",
+                        on: !show_pressure,
+                        press: |ui, _| ui.set_memory_graph(MemoryGraph::Memory),
+                    },
+                ],
+            )
+        });
+        memory_glass(ui, skin, s, switch, memory_scope(ui, show_pressure, 118.0))
     };
 
     let mut body = Vec::new();
     match ui.config.memory_view {
         MemoryView::DisplayMap => {
             let graph_on = ui.memory_alt;
-            let mut controls = row().key("a-controls").center_y().gap(16.0);
+            let mut controls = row().key("a-controls").center_y().gap(if has_pressure { 12.0 } else { 16.0 });
             if !graph_on {
-                controls = controls.child(sparkline(ui));
+                controls = controls.child(sparkline(ui, show_pressure, if has_pressure { 96.0 } else { 120.0 }));
             }
-            controls = controls.child(glass_switch(skin, graph_on));
-            let glass_body = if graph_on {
-                scope_panel(ui, &[Series::Memory], vec![Channel::Memory.color()], false, 266.0, None).pb(14.0)
+            let switch = if has_pressure {
+                glass_switch(
+                    skin,
+                    "Display mode",
+                    &[
+                        SwitchOption { key: "map", words: "Map", on: !graph_on, press: |ui, _| ui.memory_alt = false },
+                        SwitchOption {
+                            key: "pressure",
+                            words: "Pressure",
+                            on: graph_on && show_pressure,
+                            press: |ui, _| {
+                                ui.memory_alt = true;
+                                ui.set_memory_graph(MemoryGraph::Pressure);
+                            },
+                        },
+                        SwitchOption {
+                            key: "memory",
+                            words: "Memory",
+                            on: graph_on && !show_pressure,
+                            press: |ui, _| {
+                                ui.memory_alt = true;
+                                ui.set_memory_graph(MemoryGraph::Memory);
+                            },
+                        },
+                    ],
+                )
             } else {
-                map_a(ui, skin, s, &b, glass_inner_w)
+                glass_switch(
+                    skin,
+                    "Display mode",
+                    &[
+                        SwitchOption { key: "map", words: "Map", on: !graph_on, press: |ui, _| ui.memory_alt = false },
+                        SwitchOption { key: "graph", words: "Graph", on: graph_on, press: |ui, _| ui.memory_alt = true },
+                    ],
+                )
             };
+            controls = controls.child(switch);
+            let glass_body = if graph_on { memory_scope(ui, show_pressure, 266.0) } else { map_a(ui, skin, s, &b, glass_inner_w) };
             body.push(memory_glass(ui, skin, s, Some(controls), glass_body));
             body.push(history);
             body.extend(proc_table());

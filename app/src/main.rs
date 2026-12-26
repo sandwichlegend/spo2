@@ -31,7 +31,7 @@ use rune::{
     Titlebar, Tray, TrayEvent, TrayIcon, TrayItem, TraySpec, Tx,
 };
 
-use config::{Config, MemoryView, Theme};
+use config::{Config, Item, Look, MemoryGraph, MemoryView, Metric, Theme};
 use frame::Frame;
 use monitor::{Command, Surface, Surfaces};
 use recorder::Incident;
@@ -310,6 +310,8 @@ fn theme(ui: &mut Ui, theme: Theme) { ui.configure(Config { theme, ..ui.config.c
 
 fn memory_view(ui: &mut Ui, memory_view: MemoryView) { ui.configure(Config { memory_view, ..ui.config.clone() }); }
 
+fn memory_graph(ui: &mut Ui, memory_graph: MemoryGraph) { ui.configure(Config { memory_graph, ..ui.config.clone() }); }
+
 /// Changes what the recorder knows, in a scene.
 fn record(ui: &mut Ui, change: impl FnOnce(&mut recorder::Record)) {
     let frame = ui.frame.as_mut().and_then(Arc::get_mut).expect("a scene starts with the only copy of its frame");
@@ -372,20 +374,33 @@ const SCENES: &[Scene] = &[
     ("memory", |ui| ui.go(Page::Memory)),
     ("memory-display-map", |ui| { memory_view(ui, MemoryView::DisplayMap); ui.go(Page::Memory); }),
     ("memory-display-map-graph", |ui| { memory_view(ui, MemoryView::DisplayMap); ui.go(Page::Memory); ui.memory_alt = true; }),
+    ("memory-display-map-memory", |ui| { memory_view(ui, MemoryView::DisplayMap); memory_graph(ui, MemoryGraph::Memory); ui.go(Page::Memory); ui.memory_alt = true; }),
+    ("memory-display-map-map-memory", |ui| { memory_view(ui, MemoryView::DisplayMap); memory_graph(ui, MemoryGraph::Memory); ui.go(Page::Memory); }),
     ("memory-display-map-high", |ui| { memory_view(ui, MemoryView::DisplayMap); demo_memory_pressure(ui, 2); ui.go(Page::Memory); }),
     ("memory-color-blocks", |ui| { memory_view(ui, MemoryView::ColorBlocks); ui.go(Page::Memory); }),
+    ("memory-color-blocks-memory", |ui| { memory_view(ui, MemoryView::ColorBlocks); memory_graph(ui, MemoryGraph::Memory); ui.go(Page::Memory); }),
     ("memory-color-blocks-open", |ui| { memory_view(ui, MemoryView::ColorBlocks); ui.go(Page::Memory); ui.memory_alt = true; }),
     ("memory-color-blocks-high", |ui| { memory_view(ui, MemoryView::ColorBlocks); demo_memory_pressure(ui, 2); ui.go(Page::Memory); }),
     ("memory-process-tiles", |ui| { memory_view(ui, MemoryView::ProcessTiles); ui.go(Page::Memory); }),
+    ("memory-process-tiles-memory", |ui| { memory_view(ui, MemoryView::ProcessTiles); memory_graph(ui, MemoryGraph::Memory); ui.go(Page::Memory); }),
     ("memory-process-tiles-list", |ui| { memory_view(ui, MemoryView::ProcessTiles); ui.go(Page::Memory); ui.memory_alt = true; }),
     ("memory-critical", |ui| { memory_view(ui, MemoryView::ProcessTiles); demo_memory_pressure(ui, 4); ui.go(Page::Memory); }),
+    ("memory-day", |ui| { memory_view(ui, MemoryView::ProcessTiles); ui.go(Page::Memory); ui.rewind_day(Some(360)); }),
     ("server-prod-memory", |ui| { demo_fleet(ui); memory_view(ui, MemoryView::DisplayMap); ui.view(Some("prod-linux".into())); ui.go(Page::Memory); }),
+    ("server-prod-memory-tiles", |ui| { demo_fleet(ui); memory_view(ui, MemoryView::ProcessTiles); ui.view(Some("prod-linux".into())); ui.go(Page::Memory); }),
+    ("server-mini-memory", |ui| { demo_fleet(ui); memory_view(ui, MemoryView::ProcessTiles); ui.view(Some("mac-mini".into())); ui.go(Page::Memory); }),
     ("sensors", |ui| ui.go(Page::Sensors)),
     ("network", |ui| ui.go(Page::Network)),
     ("disk", |ui| ui.go(Page::Disk)),
     ("recorder", |ui| ui.go(Page::Recorder)),
     ("servers", |ui| { demo_fleet(ui); ui.go(Page::Servers) }),
     ("menu-bar", |ui| ui.go(Page::MenuBar)),
+    ("menu-bar-pressure", |ui| {
+        let items = [Look::GraphValue, Look::Stacked, Look::Bar, Look::Ring, Look::Gauge, Look::Pie, Look::Bars];
+        let items = items.map(|look| Item::new(Metric::Pressure, look, None)).into();
+        ui.configure(Config { items, ..ui.config.clone() });
+        ui.go(Page::MenuBar);
+    }),
     ("menu-bar-fleet", |ui| { demo_fleet(ui); ui.go(Page::MenuBar) }),
     ("general", |ui| ui.go(Page::General)),
     ("aqua", |ui| { theme(ui, Theme::Aqua); demo_fleet(ui); record(ui, |r| r.run = None); }),

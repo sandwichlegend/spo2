@@ -65,6 +65,7 @@ struct Raw {
     /// Total and used.
     swap: [u64; 2],
     pressure: u32,
+    pressure_level: Option<i32>,
     traffic: Traffic,
     interface_traffic: HashMap<String, Traffic>,
     active_interfaces: Vec<(String, Vec<String>)>,
@@ -150,6 +151,7 @@ impl Reader {
         };
         // SAFETY: the struct is only numbers.
         let swap = sysctl(c"vm.swapusage", unsafe { std::mem::zeroed::<libc::xsw_usage>() });
+        let level = sysctl(c"kern.memorystatus_level", i32::MIN);
         let (traffic, interface_traffic) = traffic(&interfaces());
         Raw {
             // SAFETY: takes and returns a number.
@@ -165,6 +167,7 @@ impl Reader {
             memory_total: sysctl(c"hw.memsize", 0),
             swap: [swap.xsu_total, swap.xsu_used],
             pressure: sysctl(c"kern.memorystatus_vm_pressure_level", 0),
+            pressure_level: (level != i32::MIN).then_some(level),
             traffic,
             interface_traffic,
             active_interfaces: active_interfaces(),
@@ -395,6 +398,7 @@ impl Ledger {
             system_watts: raw.system_watts,
             memory_total: raw.memory_total,
             memory_pressure: raw.pressure,
+            memory_pressure_percent: raw.pressure_level.map_or(f32::NAN, |v| (100 - v).clamp(0, 100) as f32),
             swap_total,
             swap_used,
             disk_total,
@@ -539,6 +543,7 @@ mod tests {
             memory_total: 0,
             swap: [0; 2],
             pressure: 0,
+            pressure_level: None,
             traffic: Traffic::default(),
             interface_traffic: HashMap::new(),
             active_interfaces: Vec::new(),
@@ -666,10 +671,19 @@ mod tests {
         let mut mac = two_cores();
         mac.take(raw(1));
         let s = mac.take(raw(2));
-        for v in [s.cpu_temp, s.gpu_temp, s.system_watts, s.gpu_usage, s.gpu_mhz, s.cpu_watts, s.cores[0].mhz] {
+        for v in [s.cpu_temp, s.gpu_temp, s.system_watts, s.gpu_usage, s.gpu_mhz, s.cpu_watts, s.cores[0].mhz, s.memory_pressure_percent] {
             assert!(v.is_nan());
         }
         assert!(s.fans.is_empty() && s.battery_present == 0);
+    }
+
+    #[test]
+    fn memory_pressure_percent_inverts_and_clamps_memorystatus_level() {
+        let mut mac = two_cores();
+        assert_eq!(mac.take(Raw { pressure_level: Some(49), ..raw(1) }).memory_pressure_percent, 51.0);
+        assert_eq!(mac.take(Raw { pressure_level: Some(120), ..raw(2) }).memory_pressure_percent, 0.0);
+        assert_eq!(mac.take(Raw { pressure_level: Some(-5), ..raw(3) }).memory_pressure_percent, 100.0);
+        assert!(mac.take(raw(4)).memory_pressure_percent.is_nan());
     }
 
     #[test]

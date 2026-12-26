@@ -16,6 +16,7 @@ pub enum Metric {
     Cpu,
     Gpu,
     Memory,
+    Pressure,
     Clock,
     Temperature,
     Power,
@@ -96,6 +97,15 @@ impl MemoryView {
             MemoryView::ProcessTiles => "Process tiles",
         }
     }
+}
+
+/// Which graph the Instrument theme's Memory page plots.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MemoryGraph {
+    #[default]
+    Pressure,
+    Memory,
 }
 
 impl MarkerIcon {
@@ -184,6 +194,7 @@ pub struct Config {
     pub items: Vec<Item>,
     pub theme: Theme,
     pub memory_view: MemoryView,
+    pub memory_graph: MemoryGraph,
     pub interval_secs: u32,
     /// Whether history is written to disk. `None` until the user has been asked, and then it isn't.
     #[serde(default)]
@@ -207,8 +218,8 @@ pub const HISTORY_HOURS: [u32; 4] = [6, 24, 3 * 24, 7 * 24];
 const LONGEST_HISTORY: u32 = 30 * 24;
 
 impl Metric {
-    pub const ALL: [Metric; 10] = [
-        Metric::Cpu, Metric::Gpu, Metric::Memory, Metric::Clock, Metric::Temperature,
+    pub const ALL: [Metric; 11] = [
+        Metric::Cpu, Metric::Gpu, Metric::Memory, Metric::Pressure, Metric::Clock, Metric::Temperature,
         Metric::Power, Metric::Fan, Metric::Network, Metric::Disk, Metric::Battery,
     ];
 
@@ -217,6 +228,7 @@ impl Metric {
             Metric::Cpu => "CPU",
             Metric::Gpu => "GPU",
             Metric::Memory => "Memory",
+            Metric::Pressure => "Memory pressure",
             Metric::Clock => "Clock",
             Metric::Temperature => "Temperature",
             Metric::Power => "Power",
@@ -231,6 +243,7 @@ impl Metric {
     pub fn short(self) -> &'static str {
         match self {
             Metric::Memory => "MEM",
+            Metric::Pressure => "PRES",
             Metric::Clock => "CLK",
             Metric::Temperature => "TEMP",
             Metric::Power => "PWR",
@@ -248,7 +261,7 @@ impl Metric {
             Metric::Cpu => &[
                 Value, Labelled, Stacked, Bar, Column, Ring, RingValue, Gauge, Pie, Disc, Graph, GraphValue, Bars, Cores,
             ],
-            Metric::Gpu | Metric::Memory | Metric::Temperature => &[
+            Metric::Gpu | Metric::Memory | Metric::Pressure | Metric::Temperature => &[
                 Value, Labelled, Stacked, Bar, Column, Ring, RingValue, Gauge, Pie, Disc, Graph, GraphValue, Bars,
             ],
             Metric::Clock | Metric::Power => &[Value, Labelled, Stacked, Graph, GraphValue, Bars],
@@ -292,6 +305,7 @@ impl Default for Config {
             ],
             theme: Theme::Instrument,
             memory_view: MemoryView::ProcessTiles,
+            memory_graph: MemoryGraph::Pressure,
             interval_secs: 2,
             save_history: None,
             history_hours: a_day(),
@@ -440,6 +454,21 @@ mod tests {
             assert!(saved.contains(raw), "{saved}");
             let back: Config = serde_json::from_str(&saved).unwrap();
             assert_eq!(back.memory_view, view);
+        }
+    }
+
+    #[test]
+    fn memory_graph_defaults_to_pressure_and_round_trips_snake_case() {
+        let config: Config = serde_json::from_str("{}").unwrap();
+        assert_eq!(config.memory_graph, MemoryGraph::Pressure);
+        for (graph, raw) in [
+            (MemoryGraph::Pressure, r#""memory_graph":"pressure""#),
+            (MemoryGraph::Memory, r#""memory_graph":"memory""#),
+        ] {
+            let saved = serde_json::to_string(&Config { memory_graph: graph, ..Config::default() }).unwrap();
+            assert!(saved.contains(raw), "{saved}");
+            let back: Config = serde_json::from_str(&saved).unwrap();
+            assert_eq!(back.memory_graph, graph);
         }
     }
 

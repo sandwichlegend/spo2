@@ -75,6 +75,7 @@ pub struct Snapshot {
     pub battery_minutes: u32,
     /// 1 normal, 2 warning, 4 critical; 0 when unknown.
     pub memory_pressure: u32,
+    pub memory_pressure_percent: f32,
     pub gpu_memory: u64,
     pub memory_total: u64,
     pub memory_used: u64,
@@ -127,6 +128,7 @@ impl Default for Snapshot {
             battery_charging: 0,
             battery_minutes: 0,
             memory_pressure: 0,
+            memory_pressure_percent: NONE,
             gpu_memory: 0,
             memory_total: 0,
             memory_used: 0,

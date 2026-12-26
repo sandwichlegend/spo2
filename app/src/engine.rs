@@ -110,6 +110,8 @@ pub struct Snapshot {
     pub battery_charging: u32,
     pub battery_minutes: u32,
     pub memory_pressure: u32,
+    #[serde(deserialize_with = "or_nan")]
+    pub memory_pressure_percent: f32,
     pub gpu_memory: u64,
     pub memory_total: u64,
     pub memory_used: u64,
@@ -164,6 +166,7 @@ impl Default for Snapshot {
             battery_charging: 0,
             battery_minutes: 0,
             memory_pressure: 0,
+            memory_pressure_percent: f32::NAN,
             gpu_memory: 0,
             memory_total: 0,
             memory_used: 0,
@@ -283,12 +286,15 @@ mod tests {
         assert!(older.top_disk().is_empty());
         assert!(older.top_network().is_empty());
         assert_eq!(older.task_memory, 0);
+        assert!(older.memory_pressure_percent.is_nan());
         assert_eq!(older.temperatures(), vec![("CPU", 51.0), ("GPU", 46.0)]);
         let t = &older.top_cpu()[0];
         assert!(t.disk_read.is_nan() && t.disk_write.is_nan() && t.net_down.is_nan() && t.net_up.is_nan());
 
         let newer: Snapshot = serde_json::from_str(
             r#"{
+                "memory_pressure":2,
+                "memory_pressure_percent":64.0,
                 "task_memory":14700000000,
                 "temps":[{"name":"P cores","celsius":54.5},{"name":"SSD","celsius":null}],
                 "interfaces":[
@@ -313,5 +319,6 @@ mod tests {
         assert!(newer.top_disk()[0].disk_write.is_nan());
         assert_eq!((newer.top_network()[0].net_down, newer.top_network()[0].net_up), (8000.0, 500.0));
         assert_eq!(newer.task_memory, 14_700_000_000);
+        assert_eq!((newer.memory_pressure, newer.memory_pressure_percent), (2, 64.0));
     }
 }

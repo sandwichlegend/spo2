@@ -28,7 +28,7 @@ use std::sync::mpsc::Sender;
 use rune::{ColorScheme, Cx, Pixels, TextEdit, Tx};
 use rune_kit::SortableState;
 
-use crate::config::{Config, Item, Look, MarkerShow, Metric, Theme};
+use crate::config::{Config, Item, Look, MarkerShow, MemoryGraph, Metric, Theme};
 use crate::connections::Period;
 use crate::engine::{Snapshot, known};
 use crate::fleet::{FleetSnapshot, ServerState};
@@ -548,6 +548,12 @@ impl Ui {
     fn set_theme(&mut self, theme: Theme) {
         self.edit(|config| config.theme = theme);
         mac::square_window(theme.framed());
+    }
+
+    pub(crate) fn set_memory_graph(&mut self, graph: MemoryGraph) {
+        if self.config.memory_graph != graph {
+            self.edit(|config| config.memory_graph = graph);
+        }
     }
 
     /// Draws what the settings page shows with the real menu bar renderer.

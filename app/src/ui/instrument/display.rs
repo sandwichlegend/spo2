@@ -6,6 +6,7 @@ use super::glyphs::{self, glyph};
 use crate::engine::{Snapshot, known};
 use crate::frame::{HISTORY, Series, scale};
 use crate::mac::clock_time;
+use crate::ui::charts::color_runs;
 use crate::ui::pages::{self, heat_ink};
 use crate::ui::readout::{self, DISK, Kind, NET, Silence, sample_time, silence, tracked};
 use crate::ui::skin::{Skin, hex};
@@ -104,6 +105,7 @@ pub(super) struct Trace {
     pub line: Vec<f32>,
     pub bounds: (f32, f32),
     pub color: Color,
+    pub colors: Option<Vec<Color>>,
     pub width: f32,
     pub fill: f32,
 }
@@ -116,23 +118,40 @@ impl Trace {
         Some([x_at(back, w), h * (1.0 - ((v - low) / (high - low).max(1e-6)).clamp(0.0, 1.0))])
     }
 
-    pub fn draw(&self, mut shape: Shape, size: [f32; 2]) -> Shape {
-        let points: Vec<_> = (0..self.line.len()).rev().map(|back| self.point(back, size)).collect();
+    pub(super) fn color_at(&self, back: usize) -> Color {
+        self.colors
+            .as_deref()
+            .and_then(|c| self.line.len().checked_sub(back + 1).and_then(|i| c.get(i).copied()))
+            .unwrap_or(self.color)
+    }
+
+    pub fn draw(&self, shape: Shape, size: [f32; 2]) -> Shape { self.draw_only(shape, size, None) }
+
+    pub(super) fn draw_only(&self, mut shape: Shape, size: [f32; 2], only: Option<Color>) -> Shape {
+        let points: Vec<_> = (0..self.line.len())
+            .rev()
+            .map(|back| self.point(back, size).map(|p| (p, self.color_at(back))))
+            .collect();
         for run in points.split(Option::is_none).filter(|run| run.len() > 1) {
-            let run: Vec<[f32; 2]> = run.iter().copied().flatten().collect();
-            if self.fill > 0.0 {
-                let mut area = run.clone();
-                area.extend([[run[run.len() - 1][0], size[1]], [run[0][0], size[1]]]);
-                shape = shape.fill(area, self.color.alpha(self.fill));
+            let run: Vec<([f32; 2], Color)> = run.iter().copied().flatten().collect();
+            for (color, seg) in color_runs(&run) {
+                if only.is_some_and(|want| want != color) {
+                    continue;
+                }
+                if self.fill > 0.0 {
+                    let mut area = seg.clone();
+                    area.extend([[seg[seg.len() - 1][0], size[1]], [seg[0][0], size[1]]]);
+                    shape = shape.fill(area, color.alpha(self.fill));
+                }
+                shape = shape.stroke(seg, self.width, color);
             }
-            shape = shape.stroke(run, self.width, self.color);
         }
         shape
     }
 
     pub(super) fn dot(&self, back: usize, size: [f32; 2], r: f32) -> Shape {
         match self.point(back, size) {
-            Some([x, y]) => Shape::new().rounded_rect([x - r, y - r, r * 2.0, r * 2.0], r, self.color),
+            Some([x, y]) => Shape::new().rounded_rect([x - r, y - r, r * 2.0, r * 2.0], r, self.color_at(back)),
             None => Shape::new(),
         }
     }
@@ -208,13 +227,25 @@ pub(super) fn screen_header(ui: &Ui, color: Color, show_meta: bool) -> El {
 }
 
 pub(super) fn scope_panel(ui: &Ui, series: &'static [Series], colors: Vec<Color>, compact: bool, height: f32, open_on_press: Option<Page>) -> El {
+    scope_panel_colored(ui, series, colors, None, compact, height, open_on_press)
+}
+
+pub(super) fn scope_panel_colored(
+    ui: &Ui,
+    series: &'static [Series],
+    colors: Vec<Color>,
+    point_colors: Option<Vec<Color>>,
+    compact: bool,
+    height: f32,
+    open_on_press: Option<Page>,
+) -> El {
     let lines: Vec<Vec<f32>> = ui.source().into_iter().flat_map(|f| series.iter().map(|&s| f.line(s, HISTORY))).collect();
     let bounds = scale(series, lines.iter().flatten().copied());
     let back = ui.back_pos();
     let tiny = if compact { 9.0 } else { 10.0 };
     let units = readout::times(ui, compact).into_iter().enumerate().map(|(i, label)| text(label).key(format!("t{i}")).font(mono(tiny, 400.0)).color(hex(SCREEN_MUT)));
 
-    let pct_like = matches!(series[0], Series::Cpu | Series::Gpu | Series::Memory);
+    let pct_like = matches!(series[0], Series::Cpu | Series::Gpu | Series::Memory | Series::Pressure);
     let (gutter, gap) = match (pct_like, compact) {
         (true, true) => (21.0, 3.0),
         (true, false) => (34.0, 7.0),
@@ -232,18 +263,51 @@ pub(super) fn scope_panel(ui: &Ui, series: &'static [Series], colors: Vec<Color>
         .children(readout::marks(series[0], bounds).into_iter().enumerate().map(|(i, s)| text(s).key(format!("y{i}")).font(mono(tiny, 400.0)).color(hex(SCREEN_MUT))));
 
     let (width, dot) = if compact { (1.65, 3.0) } else { (2.15, 4.0) };
+    let mut point_colors = point_colors;
     let traces: Vec<Trace> = lines
         .into_iter()
         .zip(&colors)
         .enumerate()
-        .map(|(i, (line, &color))| Trace { line, bounds, color, width, fill: if i == 0 { 0.055 } else { 0.0 } })
+        .map(|(i, (line, &color))| Trace {
+            line,
+            bounds,
+            color,
+            colors: if i == 0 { point_colors.take() } else { None },
+            width,
+            fill: if i == 0 { 0.055 } else { 0.0 },
+        })
         .collect();
-    let waves = traces.iter().cloned().enumerate().rev().map(|(i, trace)| {
-        let color = trace.color;
-        over("wave").key(format!("wave{i}")).drop_shadow(0.0, 0.0, 5.0, color.alpha(0.3)).shape_with(move |size, _| trace.draw(Shape::new(), size))
-    });
+    let mut waves = Vec::new();
+    for (i, trace) in traces.iter().enumerate().rev() {
+        if let Some(palette) = &trace.colors {
+            let mut distinct = Vec::new();
+            for &c in palette {
+                if !distinct.contains(&c) {
+                    distinct.push(c);
+                }
+            }
+            for (j, color) in distinct.into_iter().enumerate() {
+                let trace = trace.clone();
+                waves.push(
+                    over("wave")
+                        .key(format!("wave{i}-{j}"))
+                        .drop_shadow(0.0, 0.0, 5.0, color.alpha(0.3))
+                        .shape_with(move |size, _| trace.draw_only(Shape::new(), size, Some(color))),
+                );
+            }
+        } else {
+            let color = trace.color;
+            let trace = trace.clone();
+            waves.push(
+                over("wave")
+                    .key(format!("wave{i}"))
+                    .drop_shadow(0.0, 0.0, 5.0, color.alpha(0.3))
+                    .shape_with(move |size, _| trace.draw(Shape::new(), size)),
+            );
+        }
+    }
     let dots = traces.iter().cloned().enumerate().rev().map(|(i, trace)| {
-        let color = trace.color;
+        let color = trace.color_at(back.unwrap_or(0));
         over("dot").key(format!("dot{i}")).drop_shadow(0.0, 0.0, 10.0, color).shape_with(move |size, _| trace.dot(back.unwrap_or(0), size, dot))
     });
     let plot = el()
@@ -369,7 +433,7 @@ pub fn overview_display(ui: &Ui, skin: &Skin, s: &Snapshot, compact: bool) -> El
         let color = ch.color();
         let line: Vec<f32> = ui.source().map(|f| f.line(ch.series(), HISTORY)).unwrap_or_default();
         let bounds = scale(&[ch.series()], line.iter().copied());
-        let trace = Trace { line, bounds, color, width: if compact { 1.2 } else { 1.65 }, fill: 0.04 };
+        let trace = Trace { line, bounds, color, colors: None, width: if compact { 1.2 } else { 1.65 }, fill: 0.04 };
         let end = trace.clone();
         let spark = el()
             .key("spark")

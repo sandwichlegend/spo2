@@ -58,7 +58,7 @@ pub fn times(ui: &Ui, compact: bool) -> Vec<String> {
 
 /// The top, the middle and the bottom of a graph's scale. Its sign goes without saying for a percentage.
 pub fn marks(one: Series, (low, high): (f32, f32)) -> [String; 3] {
-    let percents = matches!(one, Series::Cpu | Series::Gpu | Series::Memory);
+    let percents = matches!(one, Series::Cpu | Series::Gpu | Series::Memory | Series::Pressure);
     [high, (low + high) * 0.5, low].map(|v| if percents { format!("{v:.0}") } else { one.words(v) })
 }
 

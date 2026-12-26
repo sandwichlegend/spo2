@@ -293,7 +293,7 @@ fn tracer(ui: &Ui, skin: &Skin, key: &'static str, series: &'static [Series], he
         .into_iter()
         .zip(colors)
         .enumerate()
-        .map(|(i, (line, color))| Trace { line, bounds, color, width: 1.35, fill: if i == 0 { 0.08 } else { 0.0 } })
+        .map(|(i, (line, color))| Trace { line, bounds, color, colors: None, width: 1.35, fill: if i == 0 { 0.08 } else { 0.0 } })
         .collect();
     el().key(key).w_full().h(height).a11y_hidden().shape_with(move |size, _| cursor(traces.iter().rev().fold(Shape::new(), |shape, trace| trace.draw(shape, size)), back, size))
 }

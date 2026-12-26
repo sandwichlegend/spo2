@@ -62,7 +62,8 @@ mod tests {
         };
         let line = ServerMessage::Sample(&s).line();
         assert!(line.starts_with(r#"{"type":"sample","cpu_usage":25.3,"#) && line.ends_with("}\n"));
-        assert!(line.contains(r#""cpu_temp":null"#) && line.contains(r#"{"kind":"P","usage":25.3,"mhz":null}"#));
+        assert!(line.contains(r#""cpu_temp":null"#) && line.contains(r#""memory_pressure_percent":null"#));
+        assert!(line.contains(r#"{"kind":"P","usage":25.3,"mhz":null}"#));
         assert!(line.contains(r#""temps":[{"name":"P cores","celsius":44.5}]"#));
         assert!(line.contains(r#""interfaces":[{"name":"en0","addresses":["192.168.1.5"],"down":null,"up":80.0}]"#));
         assert!(line.contains(
