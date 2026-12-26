@@ -5,6 +5,9 @@
 #   bundle/leaks.sh files dist/...     built files
 set -eu
 
+# Read here, as an included file can depend on the folder.
+email=$(git config --global --includes user.email || true)
+
 case "${1-}" in
 commits)
     shift
@@ -47,7 +50,6 @@ look() {
 look "your home folder" -F "$HOME" "$@"
 look "this computer's name" -Fw "$(hostname -s)" "$@"
 look "a private key or token" -E '-----BEGIN [A-Z ]*PRIVATE KEY-----|AuthKey_[A-Z0-9]{10}|gh[opsur]_[A-Za-z0-9]{36}|github_pat_[A-Za-z0-9_]{22}' "$@"
-email=$(git config --global user.email || true)
 case $email in
 '' | *@users.noreply.github.com) ;;
 *) look "your email address" -F "$email" "$@" ;;
