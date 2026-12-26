@@ -5,7 +5,7 @@ use rune::{Color, El, Tx, col, el, row, text};
 use super::parts::{Mark, button, figure, main_button, mark, note, section};
 use super::skin::Skin;
 use super::skin::hex;
-use super::{Ui, aqua, aqua_pages};
+use super::{Ui, aqua, aqua_pages, readout};
 use crate::engine::known;
 use crate::frame::{Frame, degrees, duration, energy, percent, storage};
 use crate::mac::short_time;
@@ -39,6 +39,21 @@ fn bytes(v: f64) -> String { storage(v as u64) }
 
 pub fn page(ui: &Ui, skin: &Skin, frame: &Frame) -> El {
     let record = &frame.record;
+    if ui.viewed.is_some() {
+        let label = readout::viewed_label(ui);
+        let kept = if ui.active_saves_history() {
+            format!("The latest 30 runs and incidents are saved on {label}.")
+        } else {
+            readout::server_history(ui)
+        };
+        let mut children = Vec::new();
+        if record.run.is_some() || !record.runs.is_empty() {
+            children.push(runs(ui, skin, record));
+        }
+        children.push(incidents(skin, record, &format!("Incidents on {label}")));
+        children.push(note(skin, "kept", kept));
+        return col().key("recorder").w_full().gap(skin.gap()).children(children);
+    }
     let kept = if ui.config.save_history == Some(true) {
         "The latest 30 runs and incidents are saved on this Mac."
     } else {
@@ -50,7 +65,7 @@ pub fn page(ui: &Ui, skin: &Skin, frame: &Frame) -> El {
         .gap(skin.gap())
         .child(measure(skin, record))
         .child(runs(ui, skin, record))
-        .child(incidents(skin, record))
+        .child(incidents(skin, record, "Incidents"))
         .child(note(skin, "kept", kept))
 }
 
@@ -223,12 +238,12 @@ fn differ(newer: f64, older: f64, change: Change) -> (String, bool) {
     }
 }
 
-fn incidents(skin: &Skin, record: &Record) -> El {
+fn incidents(skin: &Skin, record: &Record, title: &str) -> El {
     if record.incidents.is_empty() {
-        let empty = note(skin, "empty", 
-            "Nothing so far. An incident is written down when the CPU stays over 80%, the chip passes 90° or macOS runs short of memory, for ten seconds or more.",
+        let empty = note(skin, "empty",
+            "Nothing so far. An incident is written down when the CPU stays over 80%, the chip passes 90° or memory runs short, for ten seconds or more.",
         );
-        return section(skin, "incidents", "Incidents", String::new(), vec![empty]);
+        return section(skin, "incidents", title, String::new(), vec![empty]);
     }
     if skin.aqua_look() {
         let rows = record.incidents.iter().map(|i| {
@@ -239,10 +254,10 @@ fn incidents(skin: &Skin, record: &Record) -> El {
             cells.map(|words| (words, ink)).to_vec()
         });
         let columns = [("Time", 130.0, false), ("Incident", 130.0, false), ("Busiest Process", 0.0, false), ("Lasted", 110.0, true), ("Peak", 90.0, true)];
-        return aqua_pages::titled(skin, "incidents", "Incidents", vec![aqua_pages::grid(skin, "list", "Incidents", &columns, rows.collect())]);
+        return aqua_pages::titled(skin, "incidents", title, vec![aqua_pages::grid(skin, "list", title, &columns, rows.collect())]);
     }
     let lines = record.incidents.iter().enumerate().map(|(i, incident)| happening(skin, i, incident));
-    section(skin, "incidents", "Incidents", String::new(), vec![col().key("list").w_full().children(lines)])
+    section(skin, "incidents", title, String::new(), vec![col().key("list").w_full().children(lines)])
 }
 
 fn happening(skin: &Skin, at: usize, incident: &Incident) -> El {

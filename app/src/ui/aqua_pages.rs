@@ -7,7 +7,7 @@ use super::aqua::{self, ROW};
 use super::charts::{Fit, graph};
 use super::pages::{app_key, disclosure, more_count, server_meta, waiting};
 use super::parts::{Mark, button, mark, note, toggle};
-use super::readout::{self, APP_PAGES, DISK, Leads, Line, Moment, NET, Reach, Seat, Sign, chooses, lets_down, moment, seats, that_fit, viewed_label};
+use super::readout::{self, APP_PAGES, DISK, Leads, Line, Moment, NET, Reach, Seat, Sign, chooses, lets_down, moment, no_processes, seats, that_fit};
 use super::skin::{Skin, hex};
 use super::{Page, Ui, aqua_lcd, general, icons, menu};
 use crate::config::{HISTORY_HOURS, INTERVALS, MemoryView, Theme};
@@ -243,7 +243,7 @@ fn busiest(ui: &Ui, skin: &Skin, s: &Snapshot, tall: f32) -> El {
             .child(words("used", used))
     });
     let none = (remote && tasks.is_empty()).then(|| {
-        let told = text(format!("{} doesn’t send its processes", viewed_label(ui))).key("words").font(skin.body()).color(hex(0x5e5e5e));
+        let told = text(no_processes(ui)).key("words").font(skin.body()).color(hex(0x5e5e5e));
         row().key("none").pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0)).center().child(told)
     });
     let body = col().key("rows").w_full().grow(1.0).flex_basis(0.0).min_h(0.0).children(rows).children(none).shape_with(|size, _| aqua::striped(Shape::new(), size, TASK, 0.0, &[]));

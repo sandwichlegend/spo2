@@ -31,13 +31,16 @@ pub fn view(ui: &Ui, cx: &mut Cx<Ui>) -> El {
         };
     }
     if skin.aqua_look() {
-        let page = match (ui.page, &ui.frame) {
-            (Page::Overview, _) => aqua_pages::overview(ui, &skin, cx),
-            (Page::General, _) => aqua_pages::page(aqua_pages::general(ui, &skin)),
-            (Page::Servers, _) => aqua_pages::page(servers::page(ui, &skin)),
-            (Page::MenuBar, _) => aqua_pages::page(menu_bar::page(ui, &skin)),
-            (Page::Recorder, Some(frame)) => aqua_pages::page(recorder::page(ui, &skin, frame)),
-            (page, _) => match (ui.source(), ui.shown()) {
+        let page = match ui.page {
+            Page::Overview => aqua_pages::overview(ui, &skin, cx),
+            Page::General => aqua_pages::page(aqua_pages::general(ui, &skin)),
+            Page::Servers => aqua_pages::page(servers::page(ui, &skin)),
+            Page::MenuBar => aqua_pages::page(menu_bar::page(ui, &skin)),
+            Page::Recorder => match ui.source() {
+                Some(frame) => aqua_pages::page(recorder::page(ui, &skin, frame)),
+                None => aqua_pages::overview(ui, &skin, cx),
+            },
+            page => match (ui.source(), ui.shown()) {
                 (Some(frame), Some(s)) => aqua_pages::page(pages::metric(ui, &skin, page, frame, s)),
                 _ => aqua_pages::overview(ui, &skin, cx),
             },
@@ -46,13 +49,16 @@ pub fn view(ui: &Ui, cx: &mut Cx<Ui>) -> El {
         return menu::over(ui, &skin, aqua::window(&skin, aqua_pages::header(ui, &skin, cx), page));
     }
     if framed {
-        let page = match (ui.page, &ui.frame) {
-            (Page::Overview, _) => platinum_pages::overview(ui, &skin, cx),
-            (Page::General, _) => general::page(ui, &skin, cx.system_dark(), cx.accent()),
-            (Page::Servers, _) => servers::page(ui, &skin),
-            (Page::MenuBar, _) => menu_bar::page(ui, &skin),
-            (Page::Recorder, Some(frame)) => recorder::page(ui, &skin, frame),
-            (page, _) => match (ui.source(), ui.shown()) {
+        let page = match ui.page {
+            Page::Overview => platinum_pages::overview(ui, &skin, cx),
+            Page::General => general::page(ui, &skin, cx.system_dark(), cx.accent()),
+            Page::Servers => servers::page(ui, &skin),
+            Page::MenuBar => menu_bar::page(ui, &skin),
+            Page::Recorder => match ui.source() {
+                Some(frame) => recorder::page(ui, &skin, frame),
+                None => platinum_pages::overview(ui, &skin, cx),
+            },
+            page => match (ui.source(), ui.shown()) {
                 (Some(frame), Some(s)) => pages::metric(ui, &skin, page, frame, s),
                 _ => platinum_pages::overview(ui, &skin, cx),
             },
@@ -66,7 +72,12 @@ pub fn view(ui: &Ui, cx: &mut Cx<Ui>) -> El {
         Page::Servers => scroller("Servers", 16.0).pt(4.0).child(servers::page(ui, &skin)),
         Page::MenuBar => scroller("Menu Bar", 16.0).pt(4.0).child(menu_bar::page(ui, &skin)),
         Page::Recorder => {
-            let body = ui.frame.as_ref().map_or_else(|| pages::waiting(&skin), |f| recorder::page(ui, &skin, f));
+            let body = if ui.viewed.is_some() && ui.source().is_none() {
+                let fill_h = (cx.window_size().1 - 74.0).max(380.0);
+                instrument::offline_display(ui, &skin, false, fill_h)
+            } else {
+                ui.source().map_or_else(|| pages::waiting(&skin), |f| recorder::page(ui, &skin, f))
+            };
             scroller("Recorder", 16.0).pt(4.0).child(body)
         }
         page => {
@@ -640,6 +651,128 @@ mod tests {
             click(&mut rt, "menu/item1");
             assert!(rt.find("menu/item0").is_none(), "{theme:?}");
             assert_eq!(rt.state.page, crate::ui::readout::APP_PAGES[1]);
+        }
+    }
+
+    #[test]
+    fn added_server_pages_show_day_charts_incidents_connections_and_history_off_guidance() {
+        use std::collections::VecDeque;
+        use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+        use crate::connections::Connection;
+        use crate::engine::Snapshot;
+        use crate::frame::Frame;
+        use crate::history::{Minute, minute_of};
+        use crate::recorder::{Incident, Record, Trouble as RecTrouble};
+
+        let now = minute_of(SystemTime::now());
+        let hour = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs() / 3600 * 3600;
+        let snap = Snapshot {
+            cpu_usage: 42.0,
+            memory_total: 32 << 30,
+            memory_used: 16 << 30,
+            memory_pressure: 1,
+            ..Snapshot::default()
+        };
+        let day = vec![Minute { at: now - 60, cpu: Some(65.0), busiest: Some("postgres".into()), ..Minute::default() }];
+        let record = Record {
+            incidents: vec![Incident {
+                trouble: RecTrouble::Cpu,
+                began: SystemTime::now() - Duration::from_secs(120),
+                secs: 30.0,
+                peak: 95.0,
+                culprit: Some("postgres".into()),
+                ongoing: false,
+            }],
+            ..Record::default()
+        };
+        let conns = vec![Connection {
+            at: hour,
+            app: "Safari".into(),
+            remote: "192.0.2.10".into(),
+            port: 443,
+            protocol: "tcp".into(),
+            count: 2,
+            down: 50_000,
+            up: 4_000,
+            first: hour + 10,
+            last: hour + 60,
+        }];
+        let with_history = ServerSnapshot {
+            state: ServerState::Online,
+            frame: Some(Arc::new(Frame::new(
+                VecDeque::from([Arc::new(snap.clone())]),
+                record,
+                Arc::new(day),
+                Some(Arc::new(conns)),
+            ))),
+            interval_secs: 5,
+            saves_history: Some(true),
+            history_hours: 72,
+            os: Some("linux".into()),
+            ..ServerSnapshot::default()
+        };
+        let without_history = ServerSnapshot {
+            state: ServerState::Online,
+            frame: Some(Arc::new(Frame::new(
+                VecDeque::from([Arc::new(snap)]),
+                Record::default(),
+                Arc::default(),
+                None,
+            ))),
+            interval_secs: 5,
+            saves_history: Some(false),
+            history_hours: 24,
+            os: Some("linux".into()),
+            ..ServerSnapshot::default()
+        };
+
+        for theme in Theme::ALL {
+            let config = Config {
+                theme,
+                save_history: Some(true),
+                interval_secs: 2,
+                history_hours: 24,
+                servers: vec![ServerEntry::new("prod"), ServerEntry::new("bare")],
+                ..Config::default()
+            };
+            let mut ui = Ui::new(config, channel().0, |_, _| {});
+            ui.receive(crate::sample_frame());
+            ui.receive_fleet(Arc::new(FleetSnapshot {
+                servers: BTreeMap::from([("prod".into(), with_history.clone()), ("bare".into(), without_history.clone())]),
+                suggestions: Vec::new(),
+            }));
+            ui.view(Some("prod".into()));
+            ui.go(Page::Cpu);
+            let mut rt = Runtime::new(ui, view, (920.0, 960.0), Env::new(true, 2.0));
+            settle(&mut rt);
+
+            let has_text = |rt: &Runtime<Ui>, needle: &str| {
+                rt.elements().iter().any(|e| e.text.as_deref().is_some_and(|t| t.contains(needle)))
+            };
+            // Uses server's own interval_secs (5s) and history_hours (3 days), not Mac's (2s / 24h).
+            assert!(has_text(&rt, "5 s / sample"), "{theme:?}");
+            assert!(has_text(&rt, "Last 3 days"), "{theme:?}");
+            assert!(rt.find("day").is_some(), "{theme:?}");
+
+            // Network page shows server's Apps connections.
+            rt.update(|ui, _| ui.go(Page::Network));
+            settle(&mut rt);
+            assert!(rt.find("app-Safari").is_some(), "{theme:?}");
+
+            // Recorder page shows server's incidents.
+            rt.update(|ui, _| ui.go(Page::Recorder));
+            settle(&mut rt);
+            assert!(has_text(&rt, "Incidents on prod"), "{theme:?}");
+            assert!(has_text(&rt, "postgres"), "{theme:?}");
+
+            // Server with history off tells how to turn it on.
+            rt.update(|ui, _| {
+                ui.view(Some("bare".into()));
+                ui.go(Page::Cpu);
+            });
+            settle(&mut rt);
+            assert!(has_text(&rt, "spo2 history on"), "{theme:?}");
         }
     }
 }

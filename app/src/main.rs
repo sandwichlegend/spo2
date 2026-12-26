@@ -373,6 +373,21 @@ const SCENES: &[Scene] = &[
     ("server-mini", |ui| { demo_fleet(ui); ui.view(Some("mac-mini".into())); record(ui, |r| r.run = None); }),
     ("server-prod", |ui| { demo_fleet(ui); ui.view(Some("prod-linux".into())); record(ui, |r| r.run = None); }),
     ("server-prod-cpu", |ui| { demo_fleet(ui); ui.view(Some("prod-linux".into())); ui.go(Page::Cpu); record(ui, |r| r.run = None); }),
+    ("server-mini-network", |ui| { demo_fleet(ui); ui.view(Some("mac-mini".into())); ui.go(Page::Network); record(ui, |r| r.run = None); }),
+    ("server-prod-history-off", |ui| {
+        demo_fleet(ui);
+        let mut fleet = (*ui.fleet).clone();
+        if let Some(s) = fleet.servers.get_mut("prod-linux") {
+            s.saves_history = Some(false);
+            if let Some(frame) = &s.frame {
+                let past = (0..frame.samples()).rev().map(|b| frame.back_arc(b)).collect();
+                s.frame = Some(Arc::new(Frame::new(past, recorder::Record::default(), Arc::default(), None)));
+            }
+        }
+        ui.receive_fleet(Arc::new(fleet));
+        ui.view(Some("prod-linux".into()));
+        ui.go(Page::Cpu);
+    }),
     ("server-offline", |ui| { demo_fleet(ui); ui.view(Some("staging".into())); record(ui, |r| r.run = None); }),
     ("server-connecting", |ui| { demo_connecting(ui); record(ui, |r| r.run = None); }),
     ("server-untrusted", |ui| { demo_untrusted(ui); record(ui, |r| r.run = None); }),
@@ -421,6 +436,7 @@ const SCENES: &[Scene] = &[
     ("aqua-six-servers", |ui| { theme(ui, Theme::Aqua); demo_six_servers(ui); }),
     ("aqua-server-prod", |ui| { theme(ui, Theme::Aqua); demo_fleet(ui); ui.view(Some("prod-linux".into())); }),
     ("aqua-server-prod-cpu", |ui| { theme(ui, Theme::Aqua); demo_fleet(ui); ui.view(Some("prod-linux".into())); ui.go(Page::Cpu) }),
+    ("aqua-server-mini-network", |ui| { theme(ui, Theme::Aqua); demo_fleet(ui); ui.view(Some("mac-mini".into())); ui.go(Page::Network) }),
     ("aqua-server-offline", |ui| { theme(ui, Theme::Aqua); demo_fleet(ui); ui.view(Some("staging".into())); }),
     ("aqua-server-connecting", |ui| { theme(ui, Theme::Aqua); demo_connecting(ui); }),
     ("aqua-server-untrusted", |ui| { theme(ui, Theme::Aqua); demo_untrusted(ui); }),
@@ -457,6 +473,7 @@ const SCENES: &[Scene] = &[
     ("classic-six-servers", |ui| { theme(ui, Theme::Classic); demo_six_servers(ui); }),
     ("classic-server-prod", |ui| { theme(ui, Theme::Classic); demo_fleet(ui); ui.view(Some("prod-linux".into())); }),
     ("classic-server-prod-cpu", |ui| { theme(ui, Theme::Classic); demo_fleet(ui); ui.view(Some("prod-linux".into())); ui.go(Page::Cpu) }),
+    ("classic-server-mini-network", |ui| { theme(ui, Theme::Classic); demo_fleet(ui); ui.view(Some("mac-mini".into())); ui.go(Page::Network) }),
     ("classic-server-offline", |ui| { theme(ui, Theme::Classic); demo_fleet(ui); ui.view(Some("staging".into())); }),
     ("classic-server-connecting", |ui| { theme(ui, Theme::Classic); demo_connecting(ui); }),
     ("classic-server-untrusted", |ui| { theme(ui, Theme::Classic); demo_untrusted(ui); }),

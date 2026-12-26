@@ -28,8 +28,9 @@ pub fn viewed_label(ui: &Ui) -> String {
 }
 
 /// Live window span in plain words ("4 minutes", "2 minutes", "60 seconds").
+#[allow(dead_code)]
 pub fn span_words(ui: &Ui) -> String {
-    let secs = (HISTORY - 1) as u32 * ui.config.interval_secs;
+    let secs = (HISTORY - 1) as u32 * ui.active_interval_secs();
     if secs < 90 {
         format!("{secs} seconds")
     } else {
@@ -38,11 +39,35 @@ pub fn span_words(ui: &Ui) -> String {
     }
 }
 
-/// "Last 4 minutes. Earlier history stays on prod."
-pub fn server_history(ui: &Ui) -> String { format!("Last {}. Earlier history stays on {}.", span_words(ui), viewed_label(ui)) }
+/// Whether the computer on show has saved history to draw charts from.
+pub fn shows_server_history(ui: &Ui, frame: &Frame) -> bool {
+    ui.viewed.is_none() || ui.active_saves_history() || !frame.day.is_empty()
+}
+
+/// Shown when an added server isn't saving history or needs an update to send it.
+pub fn server_history(ui: &Ui) -> String {
+    let label = viewed_label(ui);
+    if ui.viewed_server().is_some_and(|s| s.legacy) {
+        return format!("Update spo2 on {label} to see its history and processes.");
+    }
+    match ui.viewed_server().and_then(|s| s.os.as_deref()) {
+        Some("linux") => format!("History is off on {label}. Run spo2 history on there to save it."),
+        Some("macos" | "darwin") => format!("History is off on {label}. Turn on Save history in SpO2 there."),
+        _ => format!("History is off on {label}. Turn it on there to save earlier readings."),
+    }
+}
+
+/// Shown in place of an empty process list.
+pub fn no_processes(ui: &Ui) -> String {
+    if ui.viewed.is_some() && ui.viewed_server().is_some_and(|s| s.legacy) {
+        format!("Update spo2 on {} to see its processes", viewed_label(ui))
+    } else {
+        "No process readings yet.".into()
+    }
+}
 
 pub fn sample_time(ui: &Ui, back: usize) -> SystemTime {
-    SystemTime::now() - Duration::from_secs(back as u64 * u64::from(ui.config.interval_secs))
+    SystemTime::now() - Duration::from_secs(back as u64 * u64::from(ui.active_interval_secs()))
 }
 
 /// The channel on the display: the chosen one, if this computer has it.
@@ -240,7 +265,7 @@ impl Leads {
             Leads::Recorder => recorder(ui),
             Leads::Incident(began, secs) => {
                 let middle = began.elapsed().map_or(f32::INFINITY, |ago| (ago.as_secs_f32() - secs * 0.5).max(0.0));
-                let back = (middle / ui.config.interval_secs as f32).round() as usize;
+                let back = (middle / ui.active_interval_secs() as f32).round() as usize;
                 if ui.source().is_some_and(|f| back < f.samples()) { ui.hold(Some(back)) } else { recorder(ui) }
             }
         }
@@ -256,8 +281,12 @@ pub struct Line {
 }
 
 pub fn line(ui: &Ui, frame: &Frame) -> Line {
-    if ui.viewed.is_some() {
-        return Line { sign: Sign::Clock, what: None, detail: server_history(ui), leads: ui.held.is_some().then_some(Leads::Live) };
+    if ui.viewed.is_some()
+        && ui.held.is_none()
+        && !shows_server_history(ui, frame)
+        && frame.record.incidents.is_empty()
+    {
+        return Line { sign: Sign::Clock, what: None, detail: server_history(ui), leads: None };
     }
     let told = |inc: &Incident| (short_time(inc.began), [Some(inc.trouble.words()[2].to_owned()), inc.culprit.clone(), Some(duration(inc.secs))].into_iter().flatten().collect::<Vec<_>>().join(" · "));
     if ui.held.is_some() {

@@ -9,7 +9,7 @@ use rune::{Color, Cx, El, Icon, LineCap, Shape, Tx, col, el, row, text};
 
 use super::pages::by_cpu;
 use super::parts::{Mark, mark};
-use super::readout::{self, APP_PAGES, DISK, Leads, Line, Moment, NET, Reach, Seat, Sign, chooses, lets_down, moment, seats, server_history, that_fit, viewed_label};
+use super::readout::{self, APP_PAGES, DISK, Leads, Line, Moment, NET, Reach, Seat, Sign, chooses, lets_down, moment, no_processes, seats, server_history, shows_server_history, that_fit};
 use super::skin::{Skin, hex};
 use super::{Page, Ui, icons};
 use crate::engine::{Snapshot, Task};
@@ -247,7 +247,11 @@ fn icon_button(skin: &Skin, key: &'static str, icon: &'static Icon, label: &'sta
 
 /// What stands between the display and the lists.
 fn incident_line(ui: &Ui, skin: &Skin, frame: &Frame, compact: bool) -> El {
-    if ui.viewed.is_some() {
+    if ui.viewed.is_some()
+        && ui.held.is_none()
+        && !shows_server_history(ui, frame)
+        && frame.record.incidents.is_empty()
+    {
         return server_history_note(ui, skin, compact);
     }
     let Line { sign, what, detail, leads } = readout::line(ui, frame);
@@ -323,7 +327,7 @@ fn busiest_rows(ui: &Ui, skin: &Skin, s: &Snapshot, compact: bool, max: usize) -
         list = list.child(r);
     }
     if remote && tasks.is_empty() {
-        let words = format!("{} doesn’t send its processes", viewed_label(ui));
+        let words = no_processes(ui);
         let note = row().key("none").w_full().h(row_h * max as f32).center();
         list = list.child(note.child(text(words).key("words").font(skin.font(if compact { 11.0 } else { 12.0 }, 400.0)).color(skin.dim)));
     }

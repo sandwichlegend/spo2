@@ -239,7 +239,7 @@ pub(in crate::ui) fn screen_header(ui: &Ui, color: Color, show_meta: bool) -> El
         .child(glyph(&glyphs::PULSE, 20.0, color))
         .child(text("SpO₂").key("brand").font(mono(14.0, 600.0).tracking(0.2)).color(hex(SCREEN_BRAND)))
         .child(el().key("space").grow(1.0))
-        .children(show_meta.then(|| meta("rate", format!("{} s / sample", ui.config.interval_secs)).mr(11.0)))
+        .children(show_meta.then(|| meta("rate", format!("{} s / sample", ui.active_interval_secs())).mr(11.0)))
         .children(show_meta.then(|| meta("time", clock_time(sample_time(ui, ui.back_pos().unwrap_or(0)), true))))
 }
 

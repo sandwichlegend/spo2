@@ -10,7 +10,7 @@ use crate::frame::{Frame, HISTORY, Series, hours, memory, memory_percent, percen
 use super::pages::{self, by_cpu};
 use super::parts::{boxed, button, card, choice, choices, keyed, meter, note};
 use super::platinum::{bevel, column, sunken, trough};
-use super::readout::{self, viewed_label};
+use super::readout;
 use super::skin::{Skin, hex};
 use super::{Channel, Page, Ui, aqua, aqua_lcd, aqua_pages, icons, platinum_pages};
 
@@ -1021,7 +1021,7 @@ fn holds_c(skin: &Skin, s: &Snapshot, b: &Breakdown) -> El {
     boxed(skin, "details", "What it holds", None, vec![bars, row().key("legend").w_full().gap(32.0).children(legend_top), legend_bot])
 }
 
-fn no_processes(ui: &Ui) -> String { if ui.viewed.is_some() { format!("{} doesn’t send its processes", viewed_label(ui)) } else { "No process readings yet.".into() } }
+fn no_processes(ui: &Ui) -> String { super::readout::no_processes(ui) }
 
 /// The biggest processes in the old themes: a white pane under a heading in Aqua, a box with a well in Classic.
 fn old_processes(ui: &Ui, skin: &Skin, s: &Snapshot, card_inner_w: f32, switch: El) -> El {
@@ -1187,7 +1187,7 @@ fn processes_c(ui: &Ui, skin: &Skin, s: &Snapshot, card_inner_w: f32) -> El {
 
     if list_on {
         let content = if s.top_memory().is_empty() && remote {
-            note(skin, "none", format!("{} doesn’t send its processes", viewed_label(ui))).px(16.0).pb(14.0)
+            note(skin, "none", no_processes(ui)).px(16.0).pb(14.0)
         } else {
             pages::process_table(ui, skin, s, 12, "")
         };
@@ -1219,10 +1219,10 @@ pub fn page(ui: &Ui, skin: &Skin, frame: &Frame, s: &Snapshot) -> El {
     let has_pressure = frame.has_pressure_percent();
     let show_pressure = has_pressure && ui.config.memory_graph == MemoryGraph::Pressure;
 
-    let history = if remote {
+    let history = if !super::readout::shows_server_history(ui, frame) {
         if skin.framed() { aqua_pages::server_history(ui, skin) } else { server_history_note(ui, skin, false) }
     } else if show_pressure {
-        let title = format!("Memory pressure, last {}", hours(ui.config.history_hours));
+        let title = format!("Memory pressure, last {}", hours(ui.active_history_hours()));
         pages::day_for(
             ui,
             skin,
@@ -1236,7 +1236,7 @@ pub fn page(ui: &Ui, skin: &Skin, frame: &Frame, s: &Snapshot) -> El {
             },
         )
     } else {
-        let title = format!("Memory used, last {}", hours(ui.config.history_hours));
+        let title = format!("Memory used, last {}", hours(ui.active_history_hours()));
         pages::day_for(
             ui,
             skin,

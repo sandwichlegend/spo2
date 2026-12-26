@@ -33,7 +33,7 @@ use rune_kit::SortableState;
 use crate::config::{Config, Item, Look, MarkerShow, MemoryGraph, Metric, Theme};
 use crate::connections::Period;
 use crate::engine::{Snapshot, known};
-use crate::fleet::{FleetSnapshot, ServerState};
+use crate::fleet::{FleetSnapshot, ServerSnapshot, ServerState};
 use crate::frame::Frame;
 use crate::mac;
 use crate::monitor::{Command, Surface};
@@ -271,6 +271,35 @@ impl Ui {
 
     fn skin(&self, cx: &Cx<Ui>) -> Skin { Skin::new(self.config.theme, cx.system_dark(), cx.accent()) }
 
+    /// The snapshot of the viewed server, if viewing an added server.
+    pub fn viewed_server(&self) -> Option<&ServerSnapshot> {
+        self.viewed.as_deref().and_then(|name| self.fleet.servers.get(name))
+    }
+
+    /// Sampling interval in seconds for the computer currently on show.
+    pub fn active_interval_secs(&self) -> u32 {
+        match &self.viewed {
+            Some(_) => self.viewed_server().map_or(self.config.interval_secs, |s| s.interval_secs).max(1),
+            None => self.config.interval_secs.max(1),
+        }
+    }
+
+    /// History retention in hours for the computer currently on show.
+    pub fn active_history_hours(&self) -> u32 {
+        match &self.viewed {
+            Some(_) => self.viewed_server().map_or(24, |s| s.history_hours).max(1),
+            None => self.config.history_hours.max(1),
+        }
+    }
+
+    /// Whether the computer currently on show saves history.
+    pub fn active_saves_history(&self) -> bool {
+        match &self.viewed {
+            Some(_) => self.viewed_server().is_some_and(|s| s.saves_history == Some(true)),
+            None => self.config.save_history == Some(true),
+        }
+    }
+
     /// The frame of the computer currently on show: the viewed server while online, or this Mac.
     pub fn source(&self) -> Option<&Arc<Frame>> {
         match &self.viewed {
@@ -289,6 +318,11 @@ impl Ui {
             self.day_back = None;
             self.open_apps.clear();
             self.commands.send(Command::View { surface: self.surface, server: self.viewed.clone() }).ok();
+            if self.page == Page::Network && self.config.save_history.is_some() {
+                let period = self.connections_period.clamp(self.active_history_hours());
+                self.connections_period = period;
+                self.commands.send(Command::Connections(Some(period))).ok();
+            }
             self.leave_missing_page();
         }
     }
@@ -349,7 +383,7 @@ impl Ui {
 
     /// How long ago the sample on show was taken, when it isn't the latest.
     fn ago_secs(&self) -> Option<u32> {
-        self.back_pos().filter(|&b| b > 0).map(|b| b as u32 * self.config.interval_secs)
+        self.back_pos().filter(|&b| b > 0).map(|b| b as u32 * self.active_interval_secs())
     }
 
     fn measure(&self, on: bool) { self.commands.send(Command::Measure(on)).ok(); }
@@ -488,7 +522,7 @@ impl Ui {
         }
         if self.config.save_history.is_some() {
             if page == Page::Network {
-                let period = self.connections_period.clamp(self.config.history_hours);
+                let period = self.connections_period.clamp(self.active_history_hours());
                 self.connections_period = period;
                 self.commands.send(Command::Connections(Some(period))).ok();
             } else if was_network {
@@ -500,7 +534,7 @@ impl Ui {
 
     /// Picks the period for the Network page's Apps section and asks the server for it.
     pub fn set_connections_period(&mut self, period: Period) {
-        let period = period.clamp(self.config.history_hours);
+        let period = period.clamp(self.active_history_hours());
         if self.connections_period != period {
             self.connections_period = period;
             if self.page == Page::Network && self.config.save_history.is_some() {

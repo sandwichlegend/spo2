@@ -8,7 +8,7 @@ use super::memory::pressure_ink;
 use super::pages::{glance, series, waiting};
 use super::parts::{Mark, button, main_button, mark, meter};
 use super::platinum::{BODY, TITLE, bevel, dent, group_box, list_head, push, sunken, windoid};
-use super::readout::{self, APP_PAGES, DISK, Kind, Leads, Line, Moment, NET, Reach, Seat, Sign, Silence, chooses, lets_down, moment, sample_time, seats, silence, that_fit, tracked, viewed_label};
+use super::readout::{self, APP_PAGES, DISK, Kind, Leads, Line, Moment, NET, Reach, Seat, Sign, Silence, chooses, lets_down, moment, no_processes, sample_time, seats, silence, that_fit, tracked};
 use super::skin::{Skin, hex};
 use super::{Channel, Page, Ui, icons, menu};
 use crate::engine::{Snapshot, known};
@@ -199,7 +199,7 @@ fn cap(ui: &Ui, skin: &Skin, readings: bool) -> El {
         .gap(18.0)
         .child(title(skin, "SpO2").key("brand"))
         .child(el().key("space").grow(1.0))
-        .children(readings.then(|| quieter(skin, 10.0, format!("{} s / sample", ui.config.interval_secs)).key("rate")))
+        .children(readings.then(|| quieter(skin, 10.0, format!("{} s / sample", ui.active_interval_secs())).key("rate")))
         .children(readings.then(|| quieter(skin, 10.0, clock_time(sample_time(ui, ui.back_pos().unwrap_or(0)), true)).key("time")))
 }
 
@@ -500,7 +500,7 @@ fn busiest(ui: &Ui, skin: &Skin, s: &Snapshot, tall: f32) -> El {
             .child(plain(skin, 12.0, used).key("used"))
     });
     let none = (remote && tasks.is_empty()).then(|| {
-        row().key("none").pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0)).center().child(quieter(skin, 11.0, format!("{} doesn’t send its processes", viewed_label(ui))).key("words"))
+        row().key("none").pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0)).center().child(quieter(skin, 11.0, no_processes(ui)).key("words"))
     });
     let body = col().key("rows").w_full().grow(1.0).flex_basis(0.0).min_h(0.0).children(rows).children(none);
     sunken(col().key("processes").role("table").label("Busiest processes").w_full().h(tall).child(head).child(body))

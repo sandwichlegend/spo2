@@ -449,11 +449,49 @@ fn demo_prod() -> ServerSnapshot {
             })
         })
         .collect();
-    let frame = Frame::new(past, Record::default(), Arc::default(), None);
+    let now = minute_of(SystemTime::now());
+    let prod_day: Vec<Minute> = (0..24 * 60)
+        .rev()
+        .map(|back| {
+            let t = back as f32;
+            let burst = |centre: f32, width: f32| (-((t - centre) / width).powi(2)).exp();
+            let load = burst(180.0, 22.0) + 0.8 * burst(720.0, 35.0) + 0.6 * burst(1150.0, 18.0);
+            let cpu = (38.0 + 10.0 * (t * 0.03).sin() + 48.0 * load).clamp(12.0, 96.0);
+            Minute {
+                at: now - back as u64 * 60,
+                cpu: Some(cpu),
+                cpu_peak: Some((cpu * 1.15).min(100.0)),
+                memory: Some((58.0 + 4.0 * (t * 0.015).sin() + 12.0 * load).clamp(40.0, 88.0)),
+                temperature: Some((60.0 + 4.0 * (t * 0.02).sin() + 18.0 * load).clamp(48.0, 88.0)),
+                net_down: Some(9e6 + 1.4e7 * load),
+                net_up: Some(6e6 + 8e6 * load),
+                disk_read: Some(5e6 + 2.2e7 * load),
+                disk_write: Some(1.6e7 + 4.5e7 * load),
+                busiest: Some(if load > 0.25 { "postgres" } else { "node" }.into()),
+                ..Minute::default()
+            }
+        })
+        .collect();
+    let prod_record = Record {
+        incidents: vec![Incident {
+            trouble: Trouble::Cpu,
+            began: SystemTime::now() - Duration::from_secs(18 * 60),
+            secs: 48.0,
+            peak: 94.0,
+            culprit: Some("postgres".into()),
+            ongoing: false,
+        }],
+        ..Record::default()
+    };
+    let frame = Frame::new(past, prod_record, Arc::new(prod_day), None);
     ServerSnapshot {
         state: ServerState::Online,
         frame: Some(Arc::new(frame)),
         last_reading: Some(SystemTime::now()),
+        interval_secs: 2,
+        saves_history: Some(true),
+        history_hours: 24,
+        os: Some("linux".into()),
         ..ServerSnapshot::default()
     }
 }
@@ -542,11 +580,26 @@ fn demo_mini() -> ServerSnapshot {
             })
         })
         .collect();
-    let frame = Frame::new(past, Record::default(), Arc::default(), None);
+    let mini_record = Record {
+        incidents: vec![Incident {
+            trouble: Trouble::Cpu,
+            began: SystemTime::now() - Duration::from_secs(42 * 60),
+            secs: 32.0,
+            peak: 89.0,
+            culprit: Some("backupd".into()),
+            ongoing: false,
+        }],
+        ..Record::default()
+    };
+    let frame = Frame::new(past, mini_record, Arc::new(day()), Some(Arc::new(connections())));
     ServerSnapshot {
         state: ServerState::Online,
         frame: Some(Arc::new(frame)),
         last_reading: Some(SystemTime::now()),
+        interval_secs: 2,
+        saves_history: Some(true),
+        history_hours: 24,
+        os: Some("macos".into()),
         ..ServerSnapshot::default()
     }
 }

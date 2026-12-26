@@ -9,7 +9,7 @@ use super::parts::{card, choice, choices, meter, note, pair, section};
 use super::platinum::{at_once, group_box, list_head, sunken};
 use super::skin::{Skin, hex};
 use super::memory::page as memory_page;
-use super::{Page, Ui, aqua, aqua_lcd, aqua_pages, instrument, platinum_pages};
+use super::{Page, Ui, aqua, aqua_lcd, aqua_pages, instrument, platinum_pages, readout};
 use crate::config::Theme;
 use crate::connections::{AppSummary, Period, ServerSummary, summarize, traffic};
 use crate::engine::{Interface, Snapshot, Task, known};
@@ -226,10 +226,10 @@ pub fn metric(ui: &Ui, skin: &Skin, page: Page, frame: &Frame, s: &Snapshot) -> 
         _ => {}
     }
     if !series(page).is_empty() {
-        if remote {
-            body.push(if skin.framed() { aqua_pages::server_history(ui, skin) } else { instrument::server_history_note(ui, skin, false) });
-        } else {
+        if readout::shows_server_history(ui, frame) {
             body.push(day(ui, skin, page, frame));
+        } else {
+            body.push(if skin.framed() { aqua_pages::server_history(ui, skin) } else { instrument::server_history_note(ui, skin, false) });
         }
     }
     if matches!(page, Page::Cpu | Page::Memory) {
@@ -244,7 +244,6 @@ pub fn metric(ui: &Ui, skin: &Skin, page: Page, frame: &Frame, s: &Snapshot) -> 
         body.push(list);
     }
     if page == Page::Network
-        && !remote
         && let Some(list) = apps(ui, skin, frame)
     {
         body.push(list);
@@ -257,7 +256,7 @@ pub fn metric(ui: &Ui, skin: &Skin, page: Page, frame: &Frame, s: &Snapshot) -> 
     col().key(page.name()).w_full().gap(if skin.classic_look() { 6.0 } else { skin.gap() }).children(body)
 }
 
-fn span_secs(ui: &Ui) -> u32 { (HISTORY - 1) as u32 * ui.config.interval_secs }
+fn span_secs(ui: &Ui) -> u32 { (HISTORY - 1) as u32 * ui.active_interval_secs() }
 
 /// The bottom and top of a live graph's scale.
 fn bounds(ui: &Ui, series: &[Series]) -> (f32, f32) {
@@ -274,14 +273,14 @@ pub(crate) struct DaySpec {
 
 /// The saved history of a page's metric. Its heading tells the peak, or the minute under the pointer.
 pub(crate) fn day(ui: &Ui, skin: &Skin, page: Page, frame: &Frame) -> El {
-    let title = format!("Last {}", hours(ui.config.history_hours));
+    let title = format!("Last {}", hours(ui.active_history_hours()));
     let label = format!("{}, {}", page.name(), title.to_lowercase());
     day_for(ui, skin, page, frame, DaySpec { plotted: series(page), title, label, point_color: None })
 }
 
 pub(crate) fn day_for(ui: &Ui, skin: &Skin, page: Page, frame: &Frame, spec: DaySpec) -> El {
     let DaySpec { plotted, title, label, point_color } = spec;
-    let length = ui.config.history_hours;
+    let length = ui.active_history_hours();
     let end = minute_of(std::time::SystemTime::now());
     let points = points(&frame.day, end, length, plotted[0]);
     let read = |m: &Minute| plotted.iter().map(|&s| s.words(m.read(s))).collect::<Vec<_>>().join(", ");
@@ -365,7 +364,7 @@ pub fn more_count(rest: usize, one: &str, many: &str) -> String {
 
 /// Period selector for the Network page's Apps section.
 fn period_picker(ui: &Ui, skin: &Skin) -> Option<El> {
-    let history = ui.config.history_hours;
+    let history = ui.active_history_hours();
     let periods = Period::available(history);
     if periods.len() <= 1 {
         return None;
@@ -399,7 +398,7 @@ pub fn app_key(name: &str) -> String {
 fn apps(ui: &Ui, skin: &Skin, frame: &Frame) -> Option<El> {
     let rows = frame.connections.as_ref()?;
     let now = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs());
-    let since = ui.connections_period.since(now, ui.config.history_hours);
+    let since = ui.connections_period.since(now, ui.active_history_hours());
     let list = summarize(rows, since);
     let picker = period_picker(ui, skin);
     if skin.aqua_look() {
