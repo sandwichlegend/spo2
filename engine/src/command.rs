@@ -32,7 +32,7 @@ spo2: what this computer is doing, and what a command costs. Needs no root and n
   spo2 install                      Put spo2 on your PATH.
 
 servers   [--json] | add NAME [--label TEXT] [--icon ICON] [--color COLOR] | remove NAME
-pair      | list | remove NAME
+pair      [--json] | list [--json] | remove NAME
 now       --for TIME (1s)  --pid PID  --on NAME  --all  --json
 run       --on NAME  --dir DIR  --runs N  --warmup N  --timeout TIME  --report FILE
 compare   --json

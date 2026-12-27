@@ -6,8 +6,10 @@ use std::os::unix::net::UnixStream;
 use std::path::Path;
 use std::time::Duration;
 
-use crate::command::{Failure, say, unknown};
-use crate::direct::{Access, Greeting, PORT, hex, is_near, is_taken, new_key, open};
+use serde_json::json;
+
+use crate::command::{Failure, say, say_json, unknown};
+use crate::direct::{Access, Code, Greeting, PORT, hex, is_near, is_taken, new_key, open};
 use crate::machine;
 use crate::server_list::{Direct, ServerEntry, check_name};
 use crate::settings::{Settings, config_path, home_dir};
@@ -19,8 +21,8 @@ pub fn main(args: &[String]) -> Result<u8, Failure> {
     let home = home_dir();
     let folder = machine::data_dir(&home);
     match &args.iter().map(String::as_str).collect::<Vec<_>>()[..] {
-        [] if Settings::load(&config_path(&home)).save_history => pair(&folder),
-        [] => {
+        [] | ["--json"] if Settings::load(&config_path(&home)).save_history => pair(&folder, !args.is_empty()),
+        [] | ["--json"] => {
             let how = if cfg!(target_os = "macos") { "in SpO2, under General" } else { "with: spo2 history on" };
             Err(Failure::nothing(format!("pairing needs history, so that the server keeps running. Switch it on {how}")))
         }
@@ -28,6 +30,13 @@ pub fn main(args: &[String]) -> Result<u8, Failure> {
             let clients = Access::load(&folder).map_err(cant)?.clients;
             clients.iter().for_each(|c| say(&c.name));
             if clients.is_empty() { Err(Failure::nothing("no computer is paired")) } else { Ok(0) }
+        }
+        // For the app. `expires` tells which code is under way, and is null once a client has used it.
+        ["list", "--json"] => {
+            let access = Access::load(&folder).map_err(cant)?;
+            let names: Vec<_> = access.clients.iter().map(|c| &c.name).collect();
+            say_json(&json!({"clients": names, "expires": access.code.map(|c| c.expires)}));
+            Ok(0)
         }
         ["remove", name] => {
             Access::change(&folder, |access| {
@@ -62,10 +71,11 @@ fn tell_server(folder: &Path) -> io::Result<()> {
     io::copy(&mut server, &mut io::sink()).map(drop)
 }
 
-fn pair(folder: &Path) -> Result<u8, Failure> {
-    let (public, secret) = Access::change(folder, |access| {
-        let secret = access.make_code(CODE_LIFE).map_err(cant)?.secret.clone();
-        Ok::<_, Failure>((access.public.clone(), secret))
+fn pair(folder: &Path, json: bool) -> Result<u8, Failure> {
+    let (public, secret, expires) = Access::change(folder, |access| {
+        let Code { secret, expires } = access.make_code(CODE_LIFE).map_err(cant)?;
+        let (secret, expires) = (secret.clone(), *expires);
+        Ok::<_, Failure>((access.public.clone(), secret, expires))
     })?;
     tell_server(folder).map_err(|_| Failure::nothing("SpO2's server isn't running, so nobody could connect"))?;
     if TcpStream::connect(("127.0.0.1", PORT)).is_err() {
@@ -80,6 +90,10 @@ fn pair(folder: &Path) -> Result<u8, Failure> {
     let host = machine::host_name();
     own.addresses.push(format!("{host}.local"));
     let code = format!("{CODE}{}/{secret}/{PORT}/{}/{host}", own.server, own.addresses.join(","));
+    if json {
+        say_json(&json!({"code": code, "expires": expires}));
+        return Ok(0);
+    }
     say("Paste this into SpO2 on the other computer within ten minutes. It works once:\n");
     say(code);
     say("\nThat computer can then see this one's readings and history, and nothing else.");
