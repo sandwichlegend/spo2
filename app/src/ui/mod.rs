@@ -590,9 +590,10 @@ impl Ui {
         let (items, bare) = (&self.config.items, MarkerShow::default());
         self.bar.clear();
         for group in strip::group_items(&self.config, items.iter().enumerate()) {
+            let marker = MarkerShow { color: false, ..strip::lead(group.iter().map(|&at| &items[at])) };
             for at in group.iter().copied() {
                 let leads = at == group[0];
-                self.bar.push((at, leads, draw(&items[at], items[at].look, if leads { MarkerShow { color: false, ..items[at].marker } } else { bare })));
+                self.bar.push((at, leads, draw(&items[at], items[at].look, if leads { marker } else { bare })));
             }
         }
         self.items = items.iter().map(|i| draw(i, i.look, bare)).collect();
