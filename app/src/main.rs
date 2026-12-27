@@ -571,8 +571,8 @@ fn main() {
             ui.request_notifications = request_notifications;
             ui
         })
+        // Without `release_gpu_when_closed`: the window it reopens can panic (anomalyco/rune#11902).
         .keep_running()
-        .release_gpu_when_closed()
         .on_close(on_window_close)
         .on_reopen(on_reopen);
     let has_battery = mac::has_battery();
