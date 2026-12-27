@@ -1,6 +1,6 @@
 //! The Menu bar page: the components in order, and the server, marker and looks of the one that is picked.
 
-use rune::{Color, El, LineCap, Pixels, Shape, Tx, col, el, row, text};
+use rune::{Color, El, LineCap, Shape, Tx, col, el, row, text};
 use rune_kit::{Kit, SortableItem, SortableList};
 
 use super::general::setting;
@@ -8,6 +8,8 @@ use super::parts::{button, choice, choices, note, section, toggle};
 use super::skin::{Skin, hex};
 use super::{Preview, Ui, aqua, aqua_pages, menu};
 use crate::config::{Item, Look, MarkerShow, MemoryGraph, Metric, Theme};
+use crate::server_list::MarkerColor;
+use crate::strip;
 
 /// The room a row keeps for its quiet switch, whichever theme draws it.
 const QUIET: f32 = 46.0;
@@ -49,11 +51,7 @@ fn glance(ui: &Ui, skin: &Skin) -> El {
 fn picture(skin: &Skin, preview: &Preview) -> El { inked(preview, skin.text) }
 
 fn inked(preview: &Preview, ink: Color) -> El {
-    let picture = el().key("picture").size(preview.size.0, preview.size.1).a11y_hidden();
-    let Some(strip) = &preview.colored else { return picture.pixels(&preview.pixels).pixels_tint(ink) };
-    let [r, g, b, _] = ink.premul_srgb(1.0).map(|part| (part * 255.0).round() as u8);
-    let (w, h) = strip.pixels();
-    picture.pixels(&Pixels::from_rgba(w, h, strip.rgba([r, g, b])))
+    el().key("picture").size(preview.size.0, preview.size.1).a11y_hidden().pixels(&preview.pixels).pixels_tint(ink)
 }
 
 /// What marks the picked component, in the row and in the preview: lavender in Classic, a tint of
@@ -96,30 +94,50 @@ fn preview(ui: &Ui, skin: &Skin) -> El {
         // The menu bar itself, right across, with its items where they would be.
         strip = row().key("strip").w_full().h(26.0).px(8.0).center_y().justify_end().shape_with(|size, _| aqua::menu_bar(size));
     }
-    for (at, leads, preview) in &ui.bar {
-        let at = *at;
-        let Some(item) = ui.config.items.get(at) else { continue };
-        if *leads && at != ui.bar[0].0 {
-            strip = strip.child(el().key(format!("gap{at}")).w(5.0));
-        }
+    let place = |at: usize, preview: &Preview, pill: Option<MarkerColor>, online: bool| {
+        let item = ui.config.items.get(at)?;
+        let on = at == ui.picked;
+        let ink = match pill {
+            Some(color) if online => { let [r, g, b] = color.ink(); Color::srgb_u8(r, g, b) }
+            None if aqua && on => Color::WHITE,
+            _ => skin.text,
+        };
         let server = item.server.as_ref().map_or_else(String::new, |name| format!(" on {name}"));
-        strip = strip.child(
+        Some(
             row()
                 .key(format!("item{at}"))
                 .role("button")
                 .label(format!("Pick {}{server}", item.metric.name()))
                 .focusable(true)
-                .h(26.0)
+                .h(if pill.is_some() { 20.0 } else { 26.0 })
                 .px(4.0)
                 .center()
-                .radius(if aqua { 0.0 } else { skin.corner().min(5.0) })
-                .fill(picked(skin, at == ui.picked))
+                .radius(if pill.is_some() { 10.0 } else if aqua { 0.0 } else { skin.corner().min(5.0) })
+                .fill(if on && pill.is_some() { ink.alpha(0.25) } else { picked(skin, on) })
                 .hover(skin.hover)
                 .on_press(move |ui: &mut Ui, _: &mut Tx| ui.pick(at))
-                .child(inked(preview, if aqua && at == ui.picked { Color::WHITE } else { skin.text }).opacity(if item.quiet { 0.35 } else { 1.0 })),
-        );
+                .child(inked(preview, ink).opacity(if item.quiet { 0.35 } else { 1.0 })),
+        )
+    };
+    // Each group starts with the item that leads it.
+    for group in ui.bar.chunk_by(|_, next| !next.1) {
+        let first = group[0].0;
+        let Some(item) = ui.config.items.get(first) else { continue };
+        if first != ui.bar[0].0 {
+            strip = strip.child(el().key(format!("gap{first}")).w(5.0));
+        }
+        let pill = ui.config.pill(item);
+        let online = ui.fleet.frame_for(item, ui.frame.as_deref()).is_some();
+        let places = group.iter().filter_map(|(at, _, preview)| place(*at, preview, pill, online));
+        strip = match pill {
+            Some(color) => {
+                let faint = if online { 1.0 } else { strip::OFFLINE };
+                strip.child(row().key(format!("pill{first}")).h(20.0).px(3.0).center_y().gap(1.0).radius(10.0).fill(Color::srgb(color.hex()).alpha(faint)).children(places))
+            }
+            None => strip.children(places),
+        };
     }
-    let words = "Drawn by the menu bar's own code, from live readings. A server's items sit together behind its marker, and faint items are quiet.";
+    let words = "Drawn by the menu bar's own code, from live readings. A server's items sit together behind its marker, on a pill if it has a color, and faint items are quiet.";
     if aqua {
         return aqua_pages::titled(skin, "preview", "Your menu bar", vec![strip, note(skin, "help", "A faint item is quiet: it stays out of the menu bar until it has something to say.")]);
     }
@@ -172,9 +190,13 @@ fn components(ui: &Ui, skin: &Skin) -> El {
 
 fn component(ui: &Ui, skin: &Skin, at: usize, item: &Item) -> SortableItem {
     let (name, on, is_quiet) = (title(ui, item), at == ui.picked, item.quiet);
-    let quiet = match item.metric.quiet_until() {
+    let quiet = match item.metric.quiet_until(item.threshold) {
         Some(until) => toggle(skin, "quiet", &format!("Quiet: hide {name} until {until}"), item.quiet, move |ui: &mut Ui, _: &mut Tx| {
             ui.edit(|config| config.items[at].quiet = !is_quiet);
+            // Its threshold is with its looks.
+            if !is_quiet {
+                ui.pick(at);
+            }
         })
         .help(format!("Hidden until {until}")),
         // A clock is never news, so it can't be quiet.
@@ -305,6 +327,35 @@ fn origin(ui: &Ui, skin: &Skin, item: &Item) -> [El; 2] {
     ]
 }
 
+/// The reading at which the picked component stops being quiet.
+fn threshold(ui: &Ui, skin: &Skin, item: &Item) -> El {
+    let (at, metric, limit) = (ui.picked, item.metric, item.threshold);
+    let step = |key: &'static str, sign: &str, about: &str, up: bool| {
+        let to = metric.step_limit(limit, up);
+        button(skin, key, sign, move |ui: &mut Ui, _: &mut Tx| {
+            if let Some(to) = to {
+                ui.edit(|config| config.items[at].threshold = to);
+            }
+        })
+        .label(about)
+        .opacity(if to.is_some() { 1.0 } else { 0.5 })
+    };
+    let words = metric.limit_words(limit).unwrap_or_else(|| "macOS decides".to_owned());
+    let title = if metric == Metric::Battery { "Show under" } else { "Show over" };
+    row()
+        .key("threshold")
+        .w_full()
+        .center_y()
+        .gap(8.0)
+        .child(text(title).key("title").font(skin.body()).color(skin.dim))
+        .child(step("lower", "−", "Lower the threshold", false))
+        .child(text(words).key("value").font(skin.strong()).color(skin.text))
+        .child(step("raise", "+", "Raise the threshold", true))
+        .children(limit.is_some().then(|| {
+            button(skin, "usual", "Default", move |ui: &mut Ui, _: &mut Tx| ui.edit(|config| config.items[at].threshold = None))
+        }))
+}
+
 /// Every look the picked component can take, and what quiet means for it.
 fn looks(ui: &Ui, skin: &Skin, item: &Item) -> El {
     let at = ui.picked;
@@ -321,9 +372,9 @@ fn looks(ui: &Ui, skin: &Skin, item: &Item) -> El {
         body.extend(origin(ui, skin, item));
     }
     body.push(gallery);
-    if let Some(until) = item.metric.quiet_until() {
+    if let Some(until) = item.metric.quiet_until(item.threshold) {
         let now = match ui.fleet.frame_for(item, ui.frame.as_deref()) {
-            Some(frame) if frame.matters(item.metric) => "It is showing now.",
+            Some(frame) if frame.matters(item) => "It is showing now.",
             Some(_) => "It is hidden now.",
             None => "Server is offline.",
         };
@@ -337,6 +388,7 @@ fn looks(ui: &Ui, skin: &Skin, item: &Item) -> El {
         } else {
             format!("Always in the menu bar. Make it quiet to hide it until {until}.")
         };
+        body.extend(item.quiet.then(|| threshold(ui, skin, item)));
         body.push(note(skin, "quiet", &words));
     }
     if aqua {

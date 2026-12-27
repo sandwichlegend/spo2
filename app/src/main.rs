@@ -329,6 +329,15 @@ fn record(ui: &mut Ui, change: impl FnOnce(&mut recorder::Record)) {
     change(&mut frame.record);
 }
 
+/// A quiet component with a threshold of its own.
+fn quiet(ui: &mut Ui) {
+    demo_fleet(ui);
+    let mut config = ui.config.clone();
+    (config.items[0].quiet, config.items[0].threshold) = (true, Some(75));
+    ui.configure(config);
+    ui.go(Page::MenuBar);
+}
+
 fn demo_fleet(_ui: &mut Ui) {
     #[cfg(feature = "snapshots")]
     engine::demo::apply_fleet(_ui);
@@ -435,6 +444,7 @@ const SCENES: &[Scene] = &[
         ui.go(Page::MenuBar);
     }),
     ("menu-bar-fleet", |ui| { demo_fleet(ui); ui.go(Page::MenuBar) }),
+    ("menu-bar-quiet", quiet),
     ("general", |ui| ui.go(Page::General)),
     ("aqua", |ui| { theme(ui, Theme::Aqua); demo_fleet(ui); record(ui, |r| r.run = None); }),
     ("aqua-no-servers", |ui| { theme(ui, Theme::Aqua); record(ui, |r| *r = recorder::Record::default()); }),
@@ -473,6 +483,7 @@ const SCENES: &[Scene] = &[
     ("aqua-servers-code-used", |ui| { theme(ui, Theme::Aqua); demo_code_used(ui); ui.go(Page::Servers) }),
     ("aqua-servers-no-history", |ui| { theme(ui, Theme::Aqua); ui.config.save_history = Some(false); ui.go(Page::Servers) }),
     ("aqua-menu-bar", |ui| { theme(ui, Theme::Aqua); ui.go(Page::MenuBar) }),
+    ("aqua-menu-bar-quiet", |ui| { theme(ui, Theme::Aqua); quiet(ui) }),
     ("aqua-general", |ui| { theme(ui, Theme::Aqua); ui.go(Page::General) }),
     ("aqua-welcome", |ui| { theme(ui, Theme::Aqua); ui.config.save_history = None }),
     ("aqua-time-travel", |ui| { theme(ui, Theme::Aqua); ui.rewind(Some(21)) }),
@@ -513,6 +524,7 @@ const SCENES: &[Scene] = &[
     ("classic-servers-code-used", |ui| { theme(ui, Theme::Classic); demo_code_used(ui); ui.go(Page::Servers) }),
     ("classic-servers-no-history", |ui| { theme(ui, Theme::Classic); ui.config.save_history = Some(false); ui.go(Page::Servers) }),
     ("classic-menu-bar", |ui| { theme(ui, Theme::Classic); ui.go(Page::MenuBar) }),
+    ("classic-menu-bar-quiet", |ui| { theme(ui, Theme::Classic); quiet(ui) }),
     ("classic-general", |ui| { theme(ui, Theme::Classic); ui.go(Page::General) }),
     ("welcome", |ui| ui.config.save_history = None),
     ("classic-welcome", |ui| { theme(ui, Theme::Classic); ui.config.save_history = None }),

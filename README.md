@@ -64,9 +64,9 @@ Click the menu bar item to open the popover. Right-click for the menu. You can o
 
 SpO2 tracks CPU use per core, GPU use, memory, clock speeds, temperatures, power, fan speeds, network and disk activity, and battery status.
 
-In **Menu bar**, drag components into order and preview each style. Choose a Mac or Linux machine for each component. SpO2 groups readings from the same machine behind a marker. You can choose which parts of the marker to show and give it a color.
+In **Menu bar**, drag components into order and preview each style. Choose a Mac or Linux machine for each component. SpO2 groups readings from the same machine behind a marker. You can choose which parts of the marker to show. If you give it a color, that machine's readings sit on a pill of that color.
 
-Quiet components stay hidden until a reading crosses a threshold. When a server goes offline, its readings dim and show a dash. Quiet components also appear unless you enable **Hide quiet menu bar items when offline** for that server.
+Quiet components stay hidden until a reading crosses a threshold. Select a quiet component to change its threshold. When a server goes offline, its readings dim and show a dash. Quiet components also appear unless you enable **Hide quiet menu bar items when offline** for that server.
 
 ### Monitor other computers
 

@@ -149,9 +149,17 @@ impl MarkerColor {
         let [_, r, g, b] = self.hex().to_be_bytes();
         [r, g, b]
     }
+
+    /// What is written on a pill of this color: white, or black where white would be faint.
+    pub fn ink(self) -> [u8; 3] {
+        match self {
+            MarkerColor::Blue | MarkerColor::Red | MarkerColor::Purple | MarkerColor::Pink => [255; 3],
+            MarkerColor::Green | MarkerColor::Orange | MarkerColor::Teal | MarkerColor::Yellow => [0; 3],
+        }
+    }
 }
 
-/// Which parts of its server's marker an item shows.
+/// Which parts of its server's marker an item shows. The color is a pill behind the item.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(default)]
 pub struct MarkerShow {
@@ -173,6 +181,9 @@ pub struct Item {
     /// Hidden until the metric needs attention.
     #[serde(default)]
     pub quiet: bool,
+    /// The reading at which a quiet item shows itself, in the units of [`Metric::limits`]. `None` is the usual one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub threshold: Option<u32>,
     /// The added server it reads from. `None` is this Mac.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub server: Option<String>,
@@ -183,7 +194,7 @@ pub struct Item {
 impl Item {
     pub fn new(metric: Metric, look: Look, server: Option<String>) -> Self {
         let marker = if server.is_some() { MarkerShow::ALL } else { MarkerShow::default() };
-        Self { metric, look, quiet: false, server, marker }
+        Self { metric, look, quiet: false, threshold: None, server, marker }
     }
 }
 
@@ -390,6 +401,9 @@ impl Config {
 
     /// The server an item reads from. `None` is this Mac.
     pub fn server_of(&self, item: &Item) -> Option<&ServerEntry> { self.server(item.server.as_deref()?) }
+
+    /// The color of the pill behind an item, if it has one.
+    pub fn pill(&self, item: &Item) -> Option<MarkerColor> { self.server_of(item)?.marker.color.filter(|_| item.marker.color) }
 
     pub fn server_mut(&mut self, name: &str) -> Option<&mut ServerEntry> { self.servers.iter_mut().find(|s| s.name == name) }
 

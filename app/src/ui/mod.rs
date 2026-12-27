@@ -121,8 +121,6 @@ pub enum Channel {
 struct Preview {
     pixels: Pixels,
     size: (f32, f32),
-    /// Kept when a marker has a color, which a tint would take away.
-    colored: Option<Strip>,
 }
 
 pub struct Ui {
@@ -192,7 +190,7 @@ impl Preview {
         let (w, h) = strip.pixels();
         // White, so the theme can tint it.
         let pixels = Pixels::from_rgba(w, h, strip.rgba([255; 3]));
-        Self { pixels, size: strip.points(), colored: strip.has_color().then_some(strip) }
+        Self { pixels, size: strip.points() }
     }
 }
 
@@ -585,7 +583,7 @@ impl Ui {
     fn refresh_previews(&mut self) {
         let Some(frame) = self.frame.clone().filter(|_| self.page == Page::MenuBar) else { return };
         self.picked = self.picked.min(self.config.items.len().saturating_sub(1));
-        // A preview shows its item even when it is quiet.
+        // A preview shows its item even when it is quiet, and leaves the pill to the page.
         let draw = |item: &Item, look: Look, marker: MarkerShow| {
             Preview::new(strip::render_item(&self.config, &Item { look, marker, ..item.clone() }, &frame, &self.fleet))
         };
@@ -594,7 +592,7 @@ impl Ui {
         for group in strip::group_items(&self.config, items.iter().enumerate()) {
             for at in group.iter().copied() {
                 let leads = at == group[0];
-                self.bar.push((at, leads, draw(&items[at], items[at].look, if leads { items[at].marker } else { bare })));
+                self.bar.push((at, leads, draw(&items[at], items[at].look, if leads { MarkerShow { color: false, ..items[at].marker } } else { bare })));
             }
         }
         self.items = items.iter().map(|i| draw(i, i.look, bare)).collect();

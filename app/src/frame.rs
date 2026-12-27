@@ -3,7 +3,7 @@
 use std::collections::VecDeque;
 use std::sync::Arc;
 
-use crate::config::Metric;
+use crate::config::{Item, Metric};
 use crate::connections::Connection;
 use crate::engine::{Snapshot, known};
 use crate::history::Minute;
@@ -73,10 +73,10 @@ impl Frame {
         self.past.iter().any(|s| known(s.memory_pressure_percent).is_some())
     }
 
-    /// Whether `metric` needed attention within the last few samples.
-    pub fn matters(&self, metric: Metric) -> bool {
+    /// Whether the item's metric needed attention within the last few samples.
+    pub fn matters(&self, item: &Item) -> bool {
         // A few samples' grace, or an item near its limit would blink.
-        self.past.iter().rev().take(5).any(|s| metric.matters(s))
+        self.past.iter().rev().take(5).any(|s| item.metric.matters(s, item.threshold))
     }
 }
 
@@ -216,33 +216,85 @@ impl Metric {
         known(percent).unwrap_or(0.0).clamp(0.0, 100.0) / 100.0
     }
 
-    /// When a quiet item shows itself, in words. A clock is never news.
-    pub fn quiet_until(self) -> Option<&'static str> {
+    /// The reading at which a quiet item shows itself unless the user chose another. Memory has
+    /// none, as macOS says when it runs short.
+    fn usual_limit(self) -> Option<u32> {
+        match self {
+            Metric::Cpu | Metric::Gpu => Some(60),
+            Metric::Temperature => Some(80),
+            Metric::Power => Some(40),
+            Metric::Fan => Some(2500),
+            Metric::Network => Some(1_000_000),
+            Metric::Disk => Some(50_000_000),
+            Metric::Battery => Some(20),
+            Metric::Memory | Metric::Pressure | Metric::Clock => None,
+        }
+    }
+
+    /// The thresholds on offer, lowest first: percent, degrees, watts, rpm or bytes per second.
+    fn limits(self) -> Vec<u32> {
+        match self {
+            Metric::Cpu | Metric::Gpu | Metric::Memory | Metric::Pressure | Metric::Battery => (5..=95).step_by(5).collect(),
+            Metric::Temperature => (30..=110).step_by(5).collect(),
+            Metric::Power => (5..=300).step_by(5).collect(),
+            Metric::Fan => (500..=8000).step_by(500).collect(),
+            Metric::Network | Metric::Disk => (5..9).flat_map(|zeros| [1, 2, 5].map(|n| n * 10_u32.pow(zeros))).collect(),
+            Metric::Clock => Vec::new(),
+        }
+    }
+
+    /// The threshold one step above or below `from`, as an item keeps it. `None` at the end of the range.
+    pub fn step_limit(self, from: Option<u32>, up: bool) -> Option<Option<u32>> {
+        let limits = self.limits();
+        let to = match from.or(self.usual_limit()) {
+            Some(from) if up => limits.into_iter().find(|&l| l > from)?,
+            Some(from) => limits.into_iter().rfind(|&l| l < from)?,
+            // Where memory starts, when the user takes over from macOS.
+            None => 80,
+        };
+        Some((self.usual_limit() != Some(to)).then_some(to))
+    }
+
+    /// The threshold in words. `None` where macOS decides.
+    pub fn limit_words(self, limit: Option<u32>) -> Option<String> {
+        let v = limit.or(self.usual_limit())? as f32;
         Some(match self {
-            Metric::Cpu | Metric::Gpu => "over 60%",
-            Metric::Memory | Metric::Pressure => "macOS runs short",
-            Metric::Temperature => "over 80°",
-            Metric::Power => "over 40 W",
-            Metric::Fan => "over 2500 rpm",
-            Metric::Network => "over 1 MB/s",
-            Metric::Disk => "over 50 MB/s",
-            Metric::Battery => "under 20%",
-            Metric::Clock => return None,
+            Metric::Temperature => degrees(v),
+            Metric::Power => format!("{v:.0} W"),
+            Metric::Fan => rpm(v),
+            Metric::Network | Metric::Disk => per_second(v),
+            _ => percent(v),
         })
     }
 
-    fn matters(self, s: &Snapshot) -> bool {
+    /// When a quiet item shows itself, in words. A clock is never news.
+    pub fn quiet_until(self, limit: Option<u32>) -> Option<String> {
+        let words = self.limit_words(limit);
         match self {
-            Metric::Cpu => s.cpu_usage > 60.0,
-            Metric::Gpu => s.gpu_usage > 60.0,
-            Metric::Memory | Metric::Pressure => s.memory_pressure >= 2,
-            Metric::Temperature => s.cpu_temp > 80.0,
-            Metric::Power => s.system_watts > 40.0,
-            Metric::Fan => s.fans().iter().any(|&v| v > 2500.0),
-            Metric::Network => s.net_down.max(s.net_up) > 1e6,
-            Metric::Disk => s.disk_read.max(s.disk_write) > 50e6,
-            Metric::Battery => s.battery_percent < 20.0,
-            Metric::Clock => true,
+            Metric::Clock => None,
+            Metric::Battery => words.map(|w| format!("under {w}")),
+            _ => Some(words.map_or_else(|| "macOS runs short".to_owned(), |w| format!("over {w}"))),
+        }
+    }
+
+    fn matters(self, s: &Snapshot, limit: Option<u32>) -> bool {
+        let reading = match self {
+            Metric::Cpu => s.cpu_usage,
+            Metric::Gpu => s.gpu_usage,
+            Metric::Memory => memory_percent(s),
+            Metric::Pressure => s.memory_pressure_percent,
+            Metric::Temperature => s.cpu_temp,
+            Metric::Power => s.system_watts,
+            Metric::Fan => s.fans().iter().copied().fold(f32::NAN, f32::max),
+            Metric::Network => s.net_down.max(s.net_up),
+            Metric::Disk => s.disk_read.max(s.disk_write),
+            Metric::Battery => s.battery_percent,
+            Metric::Clock => return true,
+        };
+        match limit.or(self.usual_limit()) {
+            Some(limit) if self == Metric::Battery => reading < limit as f32,
+            Some(limit) => reading > limit as f32,
+            None => s.memory_pressure >= 2,
         }
     }
 }
@@ -334,6 +386,30 @@ mod tests {
         assert_eq!(rate(0.0), "0 KB");
         assert_eq!(memory(32 << 30), "32 GB");
         assert_eq!(memory(1 << 30), "1.0 GB");
+    }
+
+    #[test]
+    fn a_threshold_steps_from_the_usual_one_and_back() {
+        assert_eq!(Metric::Cpu.step_limit(None, false), Some(Some(55)));
+        assert_eq!(Metric::Cpu.step_limit(Some(55), true), Some(None));
+        assert_eq!(Metric::Cpu.step_limit(Some(95), true), None);
+        assert_eq!(Metric::Memory.step_limit(None, true), Some(Some(80)));
+        assert_eq!(Metric::Network.quiet_until(Some(200_000)).as_deref(), Some("over 200 KB/s"));
+    }
+
+    #[test]
+    fn a_chosen_threshold_replaces_the_usual_one() {
+        let s = Snapshot { cpu_usage: 45.0, memory_total: 100, memory_used: 50, memory_pressure: 2, battery_percent: 30.0, ..Snapshot::default() };
+        for (metric, limit, shows) in [
+            (Metric::Cpu, None, false),
+            (Metric::Cpu, Some(40), true),
+            (Metric::Memory, None, true),
+            (Metric::Memory, Some(80), false),
+            (Metric::Battery, None, false),
+            (Metric::Battery, Some(40), true),
+        ] {
+            assert_eq!(metric.matters(&s, limit), shows, "{metric:?} {limit:?}");
+        }
     }
 
     #[test]
