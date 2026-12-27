@@ -31,6 +31,8 @@ const INSTALLED: &str = "/Applications/SpO2.app";
 const STAGED: &str = "/Applications/.SpO2-new.app";
 const LINUX: &str = "x86_64-unknown-linux-musl";
 const LINUX_BIN: &str = "dist/spo2-linux-x86_64";
+/// Goes with both downloads, as some licenses ask for.
+const NOTICES: &str = "bundle/third-party-notices.txt";
 const DEVELOPER_ID: &str = "Developer ID Application";
 /// Each crate's folder and package name.
 const CRATES: [(&str, &str); 3] = [("app", "spo2"), ("engine", "spo2-engine"), ("bundle", "spo2-bundle")];
@@ -92,6 +94,7 @@ fn mac(sign: &str) -> Done {
     fs::write(format!("{APP}/Contents/Info.plist"), plist)?;
     fs::copy("app/target/release/spo2", format!("{APP}/Contents/MacOS/SpO2"))?;
     fs::copy("engine/target/release/spo2", &helper)?;
+    fs::copy(NOTICES, format!("{APP}/Contents/Resources/third-party-notices.txt"))?;
     if Path::new(LINUX_BIN).is_file() {
         fs::copy(LINUX_BIN, format!("{APP}/Contents/Resources/spo2-linux-x86_64"))?;
     }
@@ -265,7 +268,7 @@ fn release() -> Done {
     run("spctl", &["--assess", "--type", "execute", APP], ".")?;
     zip_app()?;
     let title = format!("SpO2 {VERSION}");
-    run("gh", &["release", "create", &tag, ZIP, LINUX_BIN, "--target", &head, "--title", &title, "--generate-notes", "--draft"], ".")?;
+    run("gh", &["release", "create", &tag, ZIP, LINUX_BIN, NOTICES, "--target", &head, "--title", &title, "--generate-notes", "--draft"], ".")?;
     eprintln!("Drafted {tag}. Nobody else sees it yet. Check its notes and downloads, then publish it:\n  gh release edit {tag} --draft=false");
     Ok(())
 }
