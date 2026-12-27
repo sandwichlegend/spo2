@@ -122,12 +122,15 @@ pub fn render_item(config: &Config, item: &Item, mac: &Frame, fleet: &FleetSnaps
 }
 
 /// Puts each server's items together, where its first one is, and splits them where the marker they
-/// choose changes. Takes and gives positions in `config.items`.
+/// choose changes. Items on a pill stay together whatever they choose. Takes and gives positions in `config.items`.
 pub fn group_items<'a>(config: &Config, items: impl IntoIterator<Item = (usize, &'a Item)>) -> Vec<Vec<usize>> {
     let mut groups: Vec<(&Option<String>, MarkerShow, Vec<usize>)> = Vec::new();
     for (at, item) in items {
         let mut show = item.marker;
         show.color = config.pill(item).is_some();
+        if show.color {
+            show = MarkerShow { color: true, ..MarkerShow::default() };
+        }
         let last = groups.iter().rposition(|g| *g.0 == item.server);
         match last {
             Some(last) if groups[last].1 == show => groups[last].2.push(at),
@@ -137,12 +140,21 @@ pub fn group_items<'a>(config: &Config, items: impl IntoIterator<Item = (usize, 
     groups.into_iter().map(|g| g.2).collect()
 }
 
+/// The parts of the marker that lead a group: all that any of its items chose.
+pub fn lead<'a>(items: impl IntoIterator<Item = &'a Item>) -> MarkerShow {
+    items.into_iter().fold(MarkerShow::default(), |all, Item { marker, .. }| MarkerShow {
+        icon: all.icon || marker.icon,
+        label: all.label || marker.label,
+        color: all.color || marker.color,
+    })
+}
+
 fn made<'a>(config: &Config, items: Vec<&'a Item>, mac: &'a Frame, fleet: &'a FleetSnapshot) -> Group<'a> {
     let marker = config.server_of(items[0]).map(|s| s.marker.clone()).unwrap_or_else(|| {
         let icon = if mac.now().battery_present != 0 { MarkerIcon::Laptop } else { MarkerIcon::Desktop };
         Marker { label: "Mac".to_owned(), icon, color: None }
     });
-    Group { marker, show: items[0].marker, pill: config.pill(items[0]), frame: fleet.frame_for(items[0], Some(mac)), items }
+    Group { marker, show: lead(items.iter().copied()), pill: config.pill(items[0]), frame: fleet.frame_for(items[0], Some(mac)), items }
 }
 
 fn system(size: f32, bold: bool) -> Font { Font { size, bold } }
@@ -528,5 +540,20 @@ mod tests {
         assert!(shared < bare && bare < icon && bare < label && icon != label, "{shared} {bare} {icon} {label}");
         // The server has no color, so choosing one doesn't call for a second marker.
         assert_eq!(width(MarkerShow { color: false, ..MarkerShow::ALL }), shared);
+    }
+
+    #[test]
+    fn items_on_a_pill_share_it_and_one_marker_whatever_parts_they_choose() {
+        let mut config = config();
+        config.servers[0].marker.color = Some(MarkerColor::Purple);
+        let color = MarkerShow { color: true, ..MarkerShow::default() };
+        let mut strip = |first, second| {
+            (config.items[0].marker, config.items[2].marker) = (first, second);
+            render(&config, &frame(), &FleetSnapshot::default())
+        };
+        let icon = MarkerShow { icon: true, ..color };
+        let both = strip(icon, icon);
+        assert_eq!(both.pills.len(), 1);
+        assert!(strip(icon, color) == both && strip(color, icon) == both);
     }
 }
