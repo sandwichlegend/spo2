@@ -388,13 +388,12 @@ pub fn filled(shape: Shape, [w, h]: [f32; 2], share: f32) -> Shape {
 /// The screen at the top of a metric's page. Two rates have a graph each, on one scale.
 pub fn metric(ui: &Ui, skin: &Skin, page: Page, s: &Snapshot, wide: f32) -> El {
     let (value, _) = glance(page, s);
-    let [a, b] = readout::about(page, s);
+    let about = readout::about(page, s).into_iter().filter(|w| !w.is_empty()).collect::<Vec<_>>().join(" · ");
     let plotted = series(page);
     let head = |name: &str, value: String, about: String| reading(skin, name, value, about);
     let inner = inner(wide);
     let inside = col().key("inside").w_full().h_full().px(SIDE).child(top_line(ui, skin, true));
     if plotted.is_empty() {
-        let about = [a, b].into_iter().filter(|w| !w.is_empty()).collect::<Vec<_>>().join(" · ");
         let charge = gauge(known(s.battery_percent).unwrap_or(0.0) / 100.0, 14.0);
         return screen(36.0 + HEAD + 32.0, 8.0, inside.child(head(page.name(), value, about)).child(charge));
     }
@@ -412,7 +411,7 @@ pub fn metric(ui: &Ui, skin: &Skin, page: Page, s: &Snapshot, wide: f32) -> El {
             let name = match one { Series::NetDown => "Down", Series::NetUp => "Up", Series::DiskRead => "Read", _ => "Write" };
             head(name, one.words(one.read(s)), String::new()).pl(gutter)
         } else {
-            head(page.name(), value.clone(), format!("{a} · {b}"))
+            head(page.name(), value.clone(), about.clone())
         };
         col().key(format!("part{at}")).child(head).child(scope(ui, skin, one, plotted, bounds, [width_in(room), PLOT], if two { 3.0 } else { 4.5 }, place, gutter, false, None))
     });
