@@ -12,6 +12,12 @@ use crate::recorder::Record;
 /// Samples kept.
 pub const HISTORY: usize = 120;
 
+/// The samples a server took before a client came, as many as are kept.
+pub fn recent(samples: Vec<Snapshot>) -> VecDeque<Arc<Snapshot>> {
+    let extra = samples.len().saturating_sub(HISTORY);
+    samples.into_iter().skip(extra).map(Arc::new).collect()
+}
+
 /// What every surface draws from: the recent samples, and what the recorder made of them.
 pub struct Frame {
     /// Oldest first, never empty.

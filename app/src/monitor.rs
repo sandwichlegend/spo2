@@ -20,7 +20,7 @@ use crate::config::Config;
 use crate::connections::{Connection, Period};
 use crate::engine::Snapshot;
 use crate::fleet::{Fleet, FleetEvent, FleetSnapshot};
-use crate::frame::{Frame, HISTORY};
+use crate::frame::{Frame, HISTORY, recent};
 use crate::history::{Minute, keep_minute, minute_of};
 use crate::recorder::{self, Incident, Record};
 use crate::strip::{self, Strip};
@@ -107,6 +107,11 @@ pub enum Message {
         connections: Vec<Connection>,
     },
     Record(Record),
+    /// The samples before the one that follows, oldest first.
+    Recent {
+        #[serde(default)]
+        samples: Vec<Snapshot>,
+    },
     Sample(Box<Snapshot>),
     #[serde(other)]
     Other,
@@ -514,6 +519,8 @@ fn run_with(
                         }
                         record = Some(new);
                     }
+                    // In place of what there was, as after a reconnect it holds the same samples.
+                    Message::Recent { samples } => past = recent(samples),
                     Message::Sample(now) => {
                         if past.len() == HISTORY {
                             past.pop_front();

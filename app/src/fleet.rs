@@ -16,7 +16,7 @@ use std::time::{Duration, Instant, SystemTime};
 
 use crate::config::{Config, Item};
 use crate::engine::Snapshot;
-use crate::frame::{Frame, HISTORY};
+use crate::frame::{Frame, HISTORY, recent};
 use crate::history::{Minute, keep_minute};
 use crate::monitor::{Event, Message};
 use crate::recorder::Record;
@@ -522,6 +522,7 @@ impl Fleet {
             News::Line(StreamLine::Other(Message::Minute { minute })) => {
                 keep_minute(&mut server.minutes, minute, server.hello.history_hours.unwrap_or(24));
             }
+            News::Line(StreamLine::Other(Message::Recent { samples })) => server.past = recent(samples),
             News::Line(StreamLine::Other(_)) => {}
             News::Untrusted => server.state = offline("Checking server fingerprint…"),
             News::Ended(trouble) => {
