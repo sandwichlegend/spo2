@@ -68,7 +68,7 @@ fn adding(ui: &Ui, skin: &Skin) -> El {
         rows.push(note(skin, "suggestions-note", "From your SSH config (none are added automatically):"));
         rows.push(row().key("suggestions-list").w_full().flex_wrap().gap(6.0).children(pills));
     }
-    section(skin, "add-server-section", "Add a server", "", rows)
+    section(skin, "add-server-section", "Watch another computer", "", rows)
 }
 
 /// Lets another computer watch this Mac, and lists those that may.

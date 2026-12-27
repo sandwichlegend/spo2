@@ -9,7 +9,7 @@ use std::time::Duration;
 use serde_json::json;
 
 use crate::command::{Failure, say, say_json, unknown};
-use crate::direct::{Access, Code, Greeting, PORT, hex, is_near, is_taken, new_key, open};
+use crate::direct::{Access, Code, Greeting, NO_ANSWER, PORT, hex, is_near, is_taken, new_key, open};
 use crate::machine;
 use crate::server_list::{Direct, ServerEntry, check_name};
 use crate::settings::{Settings, config_path, home_dir};
@@ -119,7 +119,12 @@ pub fn join(code: &str, known: impl FnOnce(&str) -> Option<ServerEntry>) -> Resu
         addresses: addresses.split(',').map(str::to_owned).collect(),
     };
     let greeting = Greeting { name: machine::host_name(), secret: Some(secret.to_owned()) };
-    open(&direct, &greeting).map_err(|why| Failure::nothing(format!("{name}: {why}")))?;
+    open(&direct, &greeting).map_err(|why| {
+        // The attempt that makes macOS ask fails, whatever the answer.
+        let asked = "If macOS asked about devices on your local network, click Allow and paste the same code again.";
+        let hint = if cfg!(target_os = "macos") && why == NO_ANSWER { asked } else { "" };
+        Failure::nothing(format!("{name}: {why} {hint}").trim_end().to_owned())
+    })?;
     Ok((name.to_owned(), direct))
 }
 

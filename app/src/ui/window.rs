@@ -401,7 +401,7 @@ mod tests {
     fn escape_in_server_input_blurs_without_leaving_page_and_overview_follows_lead() {
         let (mut rt, _) = window(Config::default(), Page::Servers);
         rt.on_key = Some(crate::on_window_key);
-        // Focus the "Add a server" field and type into it.
+        // Focus the "Watch another computer" field and type into it.
         click(&mut rt, "add-server-section/entry/box/server-input");
         rt.key(KeyEvent { key: Key::Text("prod".into()), mods: rune::Mods::default() });
         settle(&mut rt);

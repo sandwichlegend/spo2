@@ -28,6 +28,9 @@ const PATIENCE: Duration = Duration::from_secs(10);
 /// For each address of a server, as some belong to networks this computer has left.
 const REACH: Duration = Duration::from_secs(2);
 
+/// Why [`open`] failed when no address could be reached.
+pub const NO_ANSWER: &str = "no answer. Is it on, and on this network or tailnet?";
+
 /// What `paired.json` holds: this server's own key, and who may connect. Keys are in hex.
 #[derive(Default, Serialize, Deserialize)]
 pub struct Access {
@@ -223,7 +226,7 @@ pub fn is_taken(server: &Direct) -> bool {
 
 /// Connects to a server at the first of its addresses that lets this computer in.
 pub fn open(server: &Direct, greeting: &Greeting) -> Result<BufReader<Incoming>, &'static str> {
-    let mut why = "no answer. Is it on, and on this network or tailnet?";
+    let mut why = NO_ANSWER;
     for address in addresses(server) {
         match TcpStream::connect_timeout(&address, REACH) {
             Ok(stream) => {
