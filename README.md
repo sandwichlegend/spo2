@@ -104,7 +104,7 @@ SpO2 keeps your data on your Mac unless you let another computer read it. Only y
 
 | File | Contents |
 | --- | --- |
-| `config.json` | Settings that SpO2 reads at launch |
+| `config.json` | Settings that SpO2 reads at launch, your servers, and the private keys for paired ones. Don't share this file. |
 | `history.jsonl` | One record per minute with average readings, peak CPU use, and the busiest process |
 | `events.json` | The 30 most recent runs and incidents |
 | `connections.jsonl` | Each app's connections by hour, including server addresses, ports, times, and byte counts |
