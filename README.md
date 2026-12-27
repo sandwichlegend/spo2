@@ -99,7 +99,7 @@ SpO2 asks whether to save history on first launch. You can change your choice an
 
 With history on, the server starts at login and keeps recording after you quit the app, including each app's connections. **Turning history off deletes the saved history.**
 
-SpO2 keeps your data on your Mac. Only your account can read the history files in `~/Library/Application Support/SpO2/`.
+SpO2 keeps your data on your Mac unless you let another computer read it. Only your account can read the history files in `~/Library/Application Support/SpO2/`.
 
 | File | Contents |
 | --- | --- |
