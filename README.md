@@ -223,16 +223,6 @@ Add `--panel` for the popover or use `--list-scenes` to see the available scenes
 
 See [docs/releasing.md](docs/releasing.md).
 
-### The Blood version
-
-The [`blood` branch](https://github.com/sandwichlegend/spo2/tree/blood) has the server and commands written in [Blood](https://github.com/anomalyco/blood), a young language. Both versions speak the same protocol and share the saved files, so the app works with either server. Only one server runs at a time.
-
-To run the parity tests, build `spo2` on the `blood` branch. From the Rust checkout, set `SPO2_OTHER` to the Blood binary.
-
-```sh
-cd engine && SPO2_OTHER=/path/to/blood/spo2 cargo test --test parity -- --ignored
-```
-
 ## License
 
 [MIT](LICENSE)
