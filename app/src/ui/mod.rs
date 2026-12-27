@@ -169,6 +169,8 @@ pub struct Ui {
     bar: Vec<(usize, bool, Preview)>,
     server_draft: TextEdit,
     server_error: Option<String>,
+    /// When the pairing code that was last copied expires, which tells it from others.
+    copied: Option<u64>,
     /// What the user has typed over the labels of servers.
     label_edits: HashMap<String, TextEdit>,
     /// The servers where installing `spo2` also turns history on.
@@ -237,6 +239,7 @@ impl Ui {
             bar: Vec::new(),
             server_draft: TextEdit::new(""),
             server_error: None,
+            copied: None,
             label_edits: HashMap::new(),
             with_history: HashSet::new(),
             scrolls: HashMap::new(),

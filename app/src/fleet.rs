@@ -3,17 +3,18 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashSet, VecDeque};
 use std::ffi::{CStr, CString};
-use std::io::Write;
+use std::io::{ErrorKind, Write};
 use std::mem;
 use std::net::IpAddr;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::ptr::null_mut;
-use std::sync::Arc;
 use std::sync::mpsc::Sender;
+use std::sync::{Arc, Mutex, PoisonError};
 use std::thread;
-use std::time::{Duration, Instant, SystemTime};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use crate::access::{Access, Code, Said};
 use crate::config::{Config, Item};
 use crate::engine::Snapshot;
 use crate::frame::{Frame, HISTORY, recent};
@@ -75,6 +76,8 @@ pub struct FleetSnapshot {
     pub suggestions: Vec<String>,
     /// How the pairing under way goes, or why the last one failed.
     pub pairing: Option<String>,
+    /// Who may watch this Mac.
+    pub access: Access,
 }
 
 impl FleetSnapshot {
@@ -264,6 +267,11 @@ pub struct Fleet {
     viewed: HashSet<String>,
     suggestions: Vec<String>,
     pairing: Option<String>,
+    access: Access,
+    /// When `paired.json` had last changed, while a code can be used.
+    access_changed: Option<SystemTime>,
+    /// Held by the helper that is at work on `paired.json`, so that what each says comes in the order it happened.
+    access_turn: Arc<Mutex<()>>,
     starter: Starter,
     networks: BTreeSet<(CString, IpAddr)>,
     asleep: bool,
@@ -279,6 +287,9 @@ impl Fleet {
             suggestions: Vec::new(),
             starter: Starter { home, events, interval_secs: config.interval_secs, last_epoch: 0, helper },
             pairing: None,
+            access: Access::default(),
+            access_changed: None,
+            access_turn: Arc::default(),
             networks: networks(),
             asleep: false,
             changed: true,
@@ -291,7 +302,12 @@ impl Fleet {
     pub fn news(&mut self) -> Option<Arc<FleetSnapshot>> {
         mem::take(&mut self.changed).then(|| {
             let servers = self.servers.iter().map(|(name, server)| (name.clone(), server.snapshot())).collect();
-            Arc::new(FleetSnapshot { servers, suggestions: self.suggestions.clone(), pairing: self.pairing.clone() })
+            Arc::new(FleetSnapshot {
+                servers,
+                suggestions: self.suggestions.clone(),
+                pairing: self.pairing.clone(),
+                access: self.access.clone(),
+            })
         })
     }
 
@@ -357,18 +373,67 @@ impl Fleet {
     /// Has `spo2` pair with a server and add it to `config.json`, where the app finds it.
     pub fn pair(&mut self, code: &str) {
         self.paired(Some("Pairing…".to_owned()));
-        let (mut spo2, events) = (self.starter.spo2(&["servers", "add", code]), self.starter.events.clone());
-        thread::spawn(move || {
-            let failure = match spo2.output() {
-                Ok(out) if out.status.success() => None,
-                Ok(out) => Some(ssh::short_reason(&String::from_utf8_lossy(&out.stderr), "Pairing failed")),
-                Err(e) => Some(format!("Can't run spo2: {e}")),
-            };
-            events.send(Event::Paired(failure)).ok();
-        });
+        let (spo2, events) = (self.starter.spo2(&["servers", "add", code]), self.starter.events.clone());
+        thread::spawn(move || _ = events.send(Event::Paired(output(spo2).err())));
     }
 
     pub fn paired(&mut self, news: Option<String>) { (self.pairing, self.changed) = (news, true); }
+
+    /// Has `spo2` make a code that lets one more computer watch this Mac.
+    pub fn make_code(&mut self) {
+        (self.access.code, self.changed) = (Code::Making, true);
+        self.ask_access(&[&["pair", "--json"]]);
+    }
+
+    pub fn remove_client(&mut self, name: &str) {
+        self.forget_old_code();
+        self.ask_access(&[&["pair", "remove", name], &["pair", "list", "--json"]]);
+    }
+
+    /// Finds out who may watch this Mac, for a page that is about to show it.
+    pub fn show_clients(&mut self) {
+        if matches!(self.access.code, Code::Failed(_)) {
+            self.forget_old_code();
+        }
+        self.ask_access(&[&["pair", "list", "--json"]]);
+    }
+
+    /// Drops the news about a code that is done with.
+    fn forget_old_code(&mut self) {
+        if !matches!(self.access.code, Code::Making | Code::Ready { .. }) {
+            (self.access.code, self.changed) = (Code::None, true);
+        }
+    }
+
+    /// Runs `spo2` with each of `commands` until one fails. The last says what `Access` hears.
+    fn ask_access(&self, commands: &[&[&str]]) {
+        let commands: Vec<Command> = commands.iter().map(|args| self.starter.spo2(args)).collect();
+        let (events, turn) = (self.starter.events.clone(), self.access_turn.clone());
+        thread::spawn(move || {
+            let _held = turn.lock().unwrap_or_else(PoisonError::into_inner);
+            let said = commands.into_iter().try_fold(String::new(), |_, spo2| output(spo2));
+            let unclear = |_| "SpO2 can't read what its helper says. Reinstall SpO2.".to_owned();
+            events.send(Event::Access(said.and_then(|json| serde_json::from_str(&json).map_err(unclear)))).ok();
+        });
+    }
+
+    pub fn hear_access(&mut self, said: Result<Said, String>) {
+        if let Ok(Said::Made { .. }) = said {
+            self.access_changed = None;
+        }
+        self.access.hear(said, wall_secs());
+        self.changed = true;
+    }
+
+    /// Looks whether a code was used, which changes `paired.json`, or has expired.
+    fn check_code(&mut self) {
+        let Code::Ready { expires, .. } = self.access.code else { return };
+        let file = self.starter.home.join("Library/Application Support/SpO2/paired.json");
+        let changed = file.metadata().and_then(|m| m.modified()).ok();
+        if mem::replace(&mut self.access_changed, changed) != changed || wall_secs() >= expires {
+            self.ask_access(&[&["pair", "list", "--json"]]);
+        }
+    }
 
     pub fn trust(&mut self, name: &str) {
         let Some(server) = self.servers.get_mut(name) else { return };
@@ -455,6 +520,7 @@ impl Fleet {
 
     /// Gives up on servers that don't answer, and tries again those that were lost.
     pub fn tick(&mut self, now: Instant) {
+        self.check_code();
         if self.asleep {
             return;
         }
@@ -552,6 +618,18 @@ impl Fleet {
     pub fn shutdown(&mut self) { self.servers.values_mut().for_each(Server::disconnect); }
 }
 
+fn wall_secs() -> u64 { SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs()) }
+
+/// What the helper says, or why it failed.
+fn output(mut spo2: Command) -> Result<String, String> {
+    match spo2.output() {
+        Ok(out) if out.status.success() => Ok(String::from_utf8_lossy(&out.stdout).into_owned()),
+        Ok(out) => Err(ssh::short_reason(&String::from_utf8_lossy(&out.stderr), "Pairing failed")),
+        Err(e) if e.kind() == ErrorKind::NotFound => Err("SpO2's helper is missing. Reinstall SpO2.".to_owned()),
+        Err(e) => Err(format!("Can't run spo2: {e}")),
+    }
+}
+
 fn finish_install(mut ssh: Child, binary: &[u8]) -> Result<(String, Option<String>), String> {
     // When this fails, what `ssh` says tells why.
     ssh.stdin.take().expect("piped").write_all(binary).ok();
@@ -611,7 +689,7 @@ fn networks() -> BTreeSet<(CString, IpAddr)> {
 #[cfg(test)]
 mod tests {
     use std::fs;
-    use std::sync::mpsc::channel;
+    use std::sync::mpsc::{Receiver, channel};
 
     use super::*;
     use crate::config::{Look, Metric};
@@ -727,6 +805,96 @@ mod tests {
         let out = Command::new("sh").args(["-c", &script]).env("HOME", &home).output().unwrap();
         fs::remove_dir_all(&home).unwrap();
         assert_eq!(String::from_utf8_lossy(&out.stdout), "stream --interval 5\n");
+    }
+
+    /// A home with a helper that answers with what the files `made` and `listed` hold.
+    fn home_with_helper(name: &str) -> (PathBuf, Fleet, Receiver<Event>) {
+        let home = std::env::temp_dir().join(format!("spo2-pair-{name}-{}", std::process::id()));
+        fs::create_dir_all(home.join("Library/Application Support/SpO2")).unwrap();
+        let script = r#"#!/bin/sh
+cd "${0%/*}"
+case "$*" in
+"pair --json") cat made || { echo "spo2: SpO2's server isn't running" >&2; exit 1; } ;;
+"pair remove laptop") echo '{"clients":[],"expires":null}' > listed ;;
+"pair list --json") cat listed ;;
+*) exit 2 ;;
+esac"#;
+        crate::sshd::write(&home.join("spo2"), script, 0o755);
+        let (tx, events) = channel();
+        let fleet = Fleet::new(home.clone(), Some(home.join("spo2")), tx, &Config::default());
+        (home, fleet, events)
+    }
+
+    /// Passes on what the helper says next, and returns what the page shows then.
+    fn helper_answers(fleet: &mut Fleet, events: &Receiver<Event>) -> Access {
+        let Ok(Event::Access(said)) = events.recv_timeout(Duration::from_secs(5)) else { panic!("the helper said nothing") };
+        fleet.hear_access(said);
+        fleet.news().expect("something new").access.clone()
+    }
+
+    #[test]
+    fn a_pairing_code_shows_until_a_computer_uses_it() {
+        let (home, mut fleet, events) = home_with_helper("used");
+        let expires = wall_secs() + 600;
+        fs::write(home.join("made"), format!(r#"{{"code":"spo2-pair/fake","expires":{expires}}}"#)).unwrap();
+        fs::write(home.join("listed"), format!(r#"{{"clients":["mini"],"expires":{expires}}}"#)).unwrap();
+        fleet.make_code();
+        assert!(fleet.news().unwrap().access.code == Code::Making);
+        let ready = Code::Ready { code: "spo2-pair/fake".into(), expires };
+        assert!(helper_answers(&mut fleet, &events).code == ready);
+        // The page asks too when it appears, which mustn't end the code.
+        fleet.show_clients();
+        assert!(helper_answers(&mut fleet, &events).code == ready);
+
+        fs::write(home.join("listed"), r#"{"clients":["mini","laptop","laptop"],"expires":null}"#).unwrap();
+        fs::write(home.join("Library/Application Support/SpO2/paired.json"), "").unwrap();
+        fleet.tick(Instant::now());
+        let used = helper_answers(&mut fleet, &events);
+        assert!(used.code == Code::Used("laptop".into()));
+        assert!(used.clients.iter().eq(["laptop", "mini"]));
+
+        fleet.remove_client("laptop");
+        let removed = helper_answers(&mut fleet, &events);
+        assert!(removed.code == Code::None && removed.clients.is_empty());
+        fs::remove_dir_all(home).unwrap();
+    }
+
+    #[test]
+    fn the_helper_runs_for_a_pairing_code_only_when_its_file_changes_or_it_expires() {
+        let (home, mut fleet, events) = home_with_helper("expired");
+        let file = home.join("Library/Application Support/SpO2/paired.json");
+        let live = |fleet: &mut Fleet, expires: u64| {
+            fs::write(home.join("listed"), format!(r#"{{"clients":["mini"],"expires":{expires}}}"#)).unwrap();
+            fleet.hear_access(Ok(Said::Made { code: "spo2-pair/fake".into(), expires }));
+        };
+        let silent = |events: &Receiver<Event>| events.recv_timeout(Duration::from_millis(300)).is_err();
+        fs::write(&file, "").unwrap();
+        fleet.tick(Instant::now());
+        assert!(silent(&events), "no code");
+
+        live(&mut fleet, wall_secs() + 600);
+        fleet.tick(Instant::now());
+        assert!(matches!(helper_answers(&mut fleet, &events).code, Code::Ready { .. }), "one that came before the first look counts");
+        fleet.tick(Instant::now());
+        assert!(silent(&events), "nothing changed");
+
+        live(&mut fleet, wall_secs());
+        fleet.tick(Instant::now());
+        assert!(helper_answers(&mut fleet, &events).code == Code::Expired);
+        fleet.tick(Instant::now());
+        assert!(silent(&events), "it has expired");
+        fs::remove_dir_all(home).unwrap();
+    }
+
+    #[test]
+    fn a_pairing_code_that_cannot_be_made_says_why() {
+        let (home, mut fleet, events) = home_with_helper("failed");
+        fleet.make_code();
+        assert!(helper_answers(&mut fleet, &events).code == Code::Failed("SpO2's server isn't running".into()));
+        fs::remove_file(home.join("spo2")).unwrap();
+        fleet.make_code();
+        assert!(helper_answers(&mut fleet, &events).code == Code::Failed("SpO2's helper is missing. Reinstall SpO2.".into()));
+        fs::remove_dir_all(home).unwrap();
     }
 
     #[test]

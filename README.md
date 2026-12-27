@@ -72,7 +72,9 @@ Quiet components stay hidden until a reading crosses a threshold. When a server 
 
 Open **Servers** to add, test, and remove Macs and Linux servers over SSH. SpO2 suggests aliases from `~/.ssh/config` without adding any automatically, and shares the server list with the CLI in `config.json`.
 
-- To connect without SSH, run `spo2 pair` on the server and paste its code here. The app then reads it over your local network or tailnet, with nothing to log in to. The server needs history on. Updating `spo2` there and commands such as `spo2 run --on` still need SSH.
+- To connect without SSH, pair the two computers. On the Mac you want to watch, open **Servers** and click **Make a code** under **Let another computer watch this Mac**. On Linux, run `spo2 pair`. Paste the code under **Watch another computer** in **Servers** on the other computer within ten minutes. It works once. The first time, macOS may ask whether SpO2 may find devices on your local network. That attempt fails, so click **Allow** and paste the same code again. The app then reads the server over your local network or tailnet, with nothing to log in to. The server needs history on.
+- **Servers** also lists the computers that can watch your Mac. Click **Remove** to end a computer's access. On Linux, use `spo2 pair list` and `spo2 pair remove NAME`.
+- For a paired server, updating `spo2` there and commands such as `spo2 run --on` still need SSH.
 - Each server has a marker with a label, an icon, and an optional color.
 - SpO2 runs the system `ssh` with keys and agents only, never passwords. On first contact, it displays the server's host key fingerprint and asks whether to trust it.
 - If `spo2` is missing or out of date on a server, SpO2 offers to copy the binary over SSH into `~/.local/bin/spo2` and, on Linux, optionally turn on 24-hour history recording. Nothing is installed without your confirmation.

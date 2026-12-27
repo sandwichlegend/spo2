@@ -16,6 +16,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Deserializer};
 
+use crate::access::Said;
 use crate::config::Config;
 use crate::connections::{Connection, Period};
 use crate::engine::Snapshot;
@@ -51,10 +52,15 @@ pub enum Command {
     /// The Network page is on screen for this period, or has left the screen.
     Connections(Option<Period>),
     TestServer(String),
-    /// With the code that `spo2 pair` printed there.
+    /// With the code that was made there.
     PairServer(String),
+    /// Makes a code that lets another computer watch this Mac.
+    MakeCode,
+    /// Ends the access of the computer with this name.
+    RemoveClient(String),
     TrustServer(String),
     InstallServer { name: String, enable_history: bool },
+    /// The Servers page appeared.
     RefreshSuggestions,
     SystemSleep,
     SystemWake,
@@ -124,6 +130,8 @@ pub enum Event {
     Fleet(FleetEvent),
     /// Pairing ended, for this reason if it failed.
     Paired(Option<String>),
+    /// What the helper said about who may watch this Mac, or why it failed.
+    Access(Result<Said, String>),
     Quit,
 }
 
@@ -442,15 +450,21 @@ fn run_with(
             }
             Event::Command(Command::TestServer(name)) => fleet.connect(&name),
             Event::Command(Command::PairServer(code)) => fleet.pair(&code),
+            Event::Command(Command::MakeCode) => fleet.make_code(),
+            Event::Command(Command::RemoveClient(name)) => fleet.remove_client(&name),
             Event::Command(Command::TrustServer(name)) => fleet.trust(&name),
             Event::Command(Command::InstallServer { name, enable_history }) => fleet.install(&name, enable_history),
-            Event::Command(Command::RefreshSuggestions) => fleet.refresh_suggestions(&config),
+            Event::Command(Command::RefreshSuggestions) => {
+                fleet.refresh_suggestions(&config);
+                fleet.show_clients();
+            }
             Event::Command(Command::SystemSleep) => fleet.on_sleep(),
             Event::Command(Command::SystemWake) => fleet.on_wake(),
             Event::Command(Command::SystemUnlock) => fleet.on_unlock(),
             Event::Command(Command::MenuBarAppearance) => (strip, redraw) = (None, true),
             Event::Fleet(event) => fleet.handle(event),
             Event::Paired(failure) => fleet.paired(failure),
+            Event::Access(said) => fleet.hear_access(said),
             Event::Closed(id) => {
                 let Some(replacing) = link.conn.as_ref().filter(|c| c.id == id).map(|c| c.replacing) else { continue };
                 link.close();
