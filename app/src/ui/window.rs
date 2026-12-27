@@ -168,6 +168,14 @@ mod tests {
         click(&mut rt, &format!("{MEMORY}/quiet-cell/quiet"));
         assert_eq!(saved(&inbox)[1], (Metric::Memory, Look::Bar, true));
 
+        // Hushing another picks it, which puts its threshold on offer.
+        click(&mut rt, "components-item-CPU 0/inner/component/quiet-cell/quiet");
+        click(&mut rt, "inspector/threshold/raise");
+        assert_eq!(last_saved(&inbox).items[0].threshold, Some(65));
+        click(&mut rt, "inspector/threshold/usual");
+        assert_eq!(last_saved(&inbox).items[0].threshold, None);
+        click(&mut rt, "components-item-CPU 0/inner/component/quiet-cell/quiet");
+
         let [x, y] = centre(&rt, &format!("{MEMORY}/name"));
         rt.pointer_move(x, y);
         rt.pointer_down(x, y);

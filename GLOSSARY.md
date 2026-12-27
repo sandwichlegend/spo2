@@ -25,5 +25,5 @@ The label, icon and optional color that tell one **Server**'s readings from anot
 _Avoid_: Badge, tag
 
 **Quiet**:
-Said of a menu bar item that stays hidden until its reading needs attention, or its **Server** can't be reached.
+Said of a menu bar item that stays hidden until its reading crosses a threshold, which the user can change, or its **Server** can't be reached.
 _Avoid_: Hidden, muted

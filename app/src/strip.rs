@@ -1,5 +1,5 @@
-//! Draws the menu bar's components as one image. It has the ink of the bar, but for the markers of
-//! servers that have a color.
+//! Draws the menu bar's components as one image. It has the ink of the bar, but for the items of
+//! servers that have a color, which sit on a pill of it.
 
 use std::ops::Range;
 
@@ -15,9 +15,12 @@ const SCALE: f32 = 2.0;
 const GAP: f32 = 9.0;
 const GROUP_GAP: f32 = 12.0;
 const MARKER_GAP: f32 = 5.0;
+/// The room a pill has at each end, and above and below it.
+const PILL_PAD: f32 = 7.0;
+const PILL_INSET: f32 = 1.0;
 const MARKER_ICON: f32 = 13.0;
-/// How much of a server's marker and dashes shows while it is offline.
-const OFFLINE: f32 = 0.45;
+/// How much of a server's pill, marker and dashes shows while it is offline.
+pub const OFFLINE: f32 = 0.45;
 const TOP: f32 = 4.0;
 const BOTTOM: f32 = 18.0;
 const GRAPH_WIDTH: f32 = 34.0;
@@ -27,12 +30,31 @@ const DIAL: f32 = 7.5;
 const TRACK: f32 = 0.25;
 
 /// Coverage only: one byte per pixel, `HEIGHT` points tall.
-#[derive(Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq)]
 pub struct Strip {
     pub width: usize,
     pub coverage: Vec<u8>,
-    /// The columns of markers that have their own color.
-    colors: Vec<(Range<usize>, MarkerColor)>,
+    pills: Vec<Pill>,
+}
+
+/// The color behind one group.
+#[derive(Clone, PartialEq)]
+struct Pill {
+    columns: Range<usize>,
+    color: MarkerColor,
+    opacity: f32,
+}
+
+impl Pill {
+    /// How much of a pixel it covers.
+    fn cover(&self, x: usize, y: usize) -> f32 {
+        let (half, middle) = ((HEIGHT / 2.0 - PILL_INSET) * SCALE, HEIGHT / 2.0 * SCALE);
+        let (x, y) = (x as f32 + 0.5, y as f32 + 0.5);
+        let (left, right) = (self.columns.start as f32 + half, self.columns.end as f32 - half);
+        // Never narrower than it is tall, so the ends of its middle line are in order.
+        let from_line = (x - x.clamp(left, right.max(left))).hypot(y - middle);
+        (half - from_line + 0.5).clamp(0.0, 1.0) * self.opacity
+    }
 }
 
 impl Strip {
@@ -40,13 +62,20 @@ impl Strip {
 
     pub fn pixels(&self) -> (u32, u32) { (self.width as u32, (HEIGHT * SCALE) as u32) }
 
-    pub fn has_color(&self) -> bool { !self.colors.is_empty() }
+    pub fn has_color(&self) -> bool { !self.pills.is_empty() }
 
     pub fn rgba(&self, ink: [u8; 3]) -> Vec<u8> {
         let pixel = |(at, &a): (usize, &u8)| {
-            let color = self.colors.iter().find(|(columns, _)| columns.contains(&(at % self.width)));
-            let [r, g, b] = color.map_or(ink, |(_, color)| color.rgb());
-            [r, g, b, a]
+            let (x, y) = (at % self.width, at / self.width);
+            let Some(pill) = self.pills.iter().find(|p| p.columns.contains(&x)) else { return [ink[0], ink[1], ink[2], a] };
+            // The ink over the pill, and the pill over nothing.
+            let above = f32::from(a) / 255.0;
+            let below = pill.cover(x, y) * (1.0 - above);
+            // A faded pill lets the bar through, so it takes the bar's ink.
+            let ink = if pill.opacity < 1.0 { ink } else { pill.color.ink() };
+            let color = pill.color.rgb();
+            let mixed = |i: usize| ((f32::from(ink[i]) * above + f32::from(color[i]) * below) / (above + below).max(f32::EPSILON)).round() as u8;
+            [mixed(0), mixed(1), mixed(2), ((above + below) * 255.0).round() as u8]
         };
         self.coverage.iter().enumerate().flat_map(pixel).collect()
     }
@@ -56,6 +85,7 @@ impl Strip {
 struct Group<'a> {
     marker: Marker,
     show: MarkerShow,
+    pill: Option<MarkerColor>,
     /// `None` while their server is offline.
     frame: Option<&'a Frame>,
     items: Vec<&'a Item>,
@@ -66,11 +96,13 @@ struct Pen<'a> {
     strip: Option<&'a mut Strip>,
     x: f32,
     opacity: f32,
+    /// The least that text shows, as small faint words are hard to read on a color.
+    faintest: f32,
 }
 
 pub fn render(config: &Config, mac: &Frame, fleet: &FleetSnapshot) -> Strip {
     let visible = config.items.iter().enumerate().filter(|(_, item)| match fleet.frame_for(item, Some(mac)) {
-        Some(frame) => item.metric.present(frame.now()) && (!item.quiet || frame.matters(item.metric)),
+        Some(frame) => item.metric.present(frame.now()) && (!item.quiet || frame.matters(item)),
         None => !item.quiet || !config.server_of(item).is_some_and(|s| s.hide_when_offline),
     });
     let mut groups = group_items(config, visible);
@@ -95,8 +127,7 @@ pub fn group_items<'a>(config: &Config, items: impl IntoIterator<Item = (usize, 
     let mut groups: Vec<(&Option<String>, MarkerShow, Vec<usize>)> = Vec::new();
     for (at, item) in items {
         let mut show = item.marker;
-        // Color only shows on a part that is there, for a server that has one.
-        show.color &= (show.icon || show.label) && config.server_of(item).is_some_and(|s| s.marker.color.is_some());
+        show.color = config.pill(item).is_some();
         let last = groups.iter().rposition(|g| *g.0 == item.server);
         match last {
             Some(last) if groups[last].1 == show => groups[last].2.push(at),
@@ -111,17 +142,17 @@ fn made<'a>(config: &Config, items: Vec<&'a Item>, mac: &'a Frame, fleet: &'a Fl
         let icon = if mac.now().battery_present != 0 { MarkerIcon::Laptop } else { MarkerIcon::Desktop };
         Marker { label: "Mac".to_owned(), icon, color: None }
     });
-    Group { marker, show: items[0].marker, frame: fleet.frame_for(items[0], Some(mac)), items }
+    Group { marker, show: items[0].marker, pill: config.pill(items[0]), frame: fleet.frame_for(items[0], Some(mac)), items }
 }
 
 fn system(size: f32, bold: bool) -> Font { Font { size, bold } }
 
 fn draw(groups: &[Group]) -> Strip {
-    let mut measure = Pen { strip: None, x: 0.0, opacity: 1.0 };
+    let mut measure = Pen { strip: None, x: 0.0, opacity: 1.0, faintest: 0.0 };
     measure.groups(groups);
     let width = (measure.x * SCALE).ceil().max(2.0) as usize;
-    let mut strip = Strip { width, coverage: vec![0; width * (HEIGHT * SCALE) as usize], colors: Vec::new() };
-    Pen { strip: Some(&mut strip), x: 0.0, opacity: 1.0 }.groups(groups);
+    let mut strip = Strip { width, coverage: vec![0; width * (HEIGHT * SCALE) as usize], pills: Vec::new() };
+    Pen { strip: Some(&mut strip), x: 0.0, opacity: 1.0, faintest: 0.0 }.groups(groups);
     strip
 }
 
@@ -132,6 +163,11 @@ impl Pen<'_> {
                 self.x += GROUP_GAP;
             }
             self.opacity = if group.frame.is_some() { 1.0 } else { OFFLINE };
+            self.faintest = if group.pill.is_some() { 0.85 } else { 0.0 };
+            let start = (self.x * SCALE).ceil() as usize;
+            if group.pill.is_some() {
+                self.x = start as f32 / SCALE + PILL_PAD;
+            }
             if group.show.icon || group.show.label {
                 self.marker(&group.marker, group.show);
             }
@@ -146,13 +182,19 @@ impl Pen<'_> {
                     None => self.offline(item),
                 }
             }
+            if let Some(color) = group.pill {
+                self.x += PILL_PAD;
+                let columns = start..(self.x * SCALE).ceil() as usize;
+                if let Some(strip) = &mut self.strip {
+                    strip.pills.push(Pill { columns, color, opacity: self.opacity });
+                }
+            }
         }
     }
 
     fn marker(&mut self, marker: &Marker, show: MarkerShow) {
         let start = (self.x * SCALE).ceil() as usize;
         self.x = start as f32 / SCALE;
-        let color = marker.color.filter(|_| show.color);
         if show.icon {
             if let Some(strip) = &mut self.strip {
                 let side = (MARKER_ICON * SCALE) as usize;
@@ -166,12 +208,9 @@ impl Pen<'_> {
             self.x += MARKER_ICON + if show.label { 2.5 } else { 0.0 };
         }
         if show.label {
-            self.text(system(10.5, true), 14.8, &marker.label, if color.is_some() { 1.0 } else { 0.9 });
+            self.text(system(10.5, true), 14.8, &marker.label, 0.9);
         }
         self.x += MARKER_GAP;
-        if let (Some(strip), Some(color)) = (&mut self.strip, color) {
-            strip.colors.push((start..(self.x * SCALE) as usize, color));
-        }
     }
 
     /// Dashes, so that a server that is offline never shows an old reading or a zero.
@@ -295,7 +334,7 @@ impl Pen<'_> {
 
     fn draw(&mut self, font: Font, x: f32, baseline: f32, text: &str, opacity: f32) {
         if let Some(strip) = &mut self.strip {
-            font.draw(&mut strip.coverage, strip.width, SCALE, [x, baseline], text, opacity * self.opacity);
+            font.draw(&mut strip.coverage, strip.width, SCALE, [x, baseline], text, opacity.max(self.faintest) * self.opacity);
         }
     }
 
@@ -447,17 +486,21 @@ mod tests {
     }
 
     #[test]
-    fn a_colored_marker_keeps_its_color_and_readings_follow_the_menu_bars_ink() {
+    fn a_servers_color_is_behind_its_items_and_other_readings_follow_the_menu_bars_ink() {
         let mut config = config();
         config.servers[0].marker.color = Some(MarkerColor::Orange);
         let online = ServerSnapshot { state: ServerState::Online, frame: Some(frame()), ..ServerSnapshot::default() };
         let fleet = FleetSnapshot { servers: BTreeMap::from([("prod".into(), online)]), ..FleetSnapshot::default() };
+        // With no icon or label, the color alone tells the server apart.
+        for item in &mut config.items {
+            item.marker = MarkerShow { color: true, ..MarkerShow::default() };
+        }
         let strip = render(&config, &frame(), &fleet);
         assert!(strip.has_color());
         for ink in [[255; 3], [0; 3]] {
             let pixels = strip.rgba(ink);
             let shows = |rgb: [u8; 3]| pixels.as_chunks::<4>().0.iter().any(|px| px[3] > 0 && px[..3] == rgb);
-            assert!(shows(MarkerColor::Orange.rgb()) && shows(ink));
+            assert!(shows(MarkerColor::Orange.rgb()) && shows(MarkerColor::Orange.ink()) && shows(ink));
         }
     }
 
