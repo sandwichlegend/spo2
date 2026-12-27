@@ -4,7 +4,7 @@
 
 use std::error::Error;
 use std::io::{self, BufRead, BufReader, ErrorKind, Read, Write};
-use std::net::{IpAddr, TcpListener, TcpStream, ToSocketAddrs};
+use std::net::{IpAddr, SocketAddr, TcpListener, TcpStream, ToSocketAddrs};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -12,7 +12,7 @@ use std::thread;
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
-use snow::{Builder, Keypair, TransportState};
+use snow::{Builder, HandshakeState, Keypair, TransportState};
 
 use crate::serve::report;
 use crate::server_list::{Direct, lock};
@@ -211,10 +211,20 @@ impl Read for Incoming {
     }
 }
 
+fn addresses(server: &Direct) -> impl Iterator<Item = SocketAddr> {
+    server.addresses.iter().filter_map(|a| (a.as_str(), server.port).to_socket_addrs().ok()).flatten()
+}
+
+/// Whether something else answers at the server's addresses, and never the server.
+pub fn is_taken(server: &Direct) -> bool {
+    let mut answers = addresses(server).filter_map(|a| TcpStream::connect_timeout(&a, REACH).ok()).peekable();
+    answers.peek().is_some() && !answers.any(|mut stream| meet(&mut stream, server).is_ok())
+}
+
 /// Connects to a server at the first of its addresses that lets this computer in.
 pub fn open(server: &Direct, greeting: &Greeting) -> Result<BufReader<Incoming>, &'static str> {
     let mut why = "no answer. Is it on, and on this network or tailnet?";
-    for address in server.addresses.iter().filter_map(|a| (a.as_str(), server.port).to_socket_addrs().ok()).flatten() {
+    for address in addresses(server) {
         match TcpStream::connect_timeout(&address, REACH) {
             Ok(stream) => {
                 if let Ok(incoming) = greet(stream, server, greeting) {
@@ -230,15 +240,22 @@ pub fn open(server: &Direct, greeting: &Greeting) -> Result<BufReader<Incoming>,
     Err(why)
 }
 
-fn greet(mut stream: TcpStream, server: &Direct, greeting: &Greeting) -> Result<BufReader<Incoming>, Box<dyn Error>> {
+/// The first two messages. Only the server that has the key can answer.
+fn meet(stream: &mut TcpStream, server: &Direct) -> Result<HandshakeState, Box<dyn Error>> {
     stream.set_read_timeout(Some(PATIENCE))?;
     let (own, theirs) = (unhex(&server.private), unhex(&server.server));
     let builder = Builder::new(PATTERN.parse()?).prologue(PROLOGUE)?.local_private_key(&own)?.remote_public_key(&theirs)?;
     let mut noise = builder.build_initiator()?;
     let mut buffer = [0; 1024];
     let len = noise.write_message(&[], &mut buffer)?;
-    write_frame(&mut stream, &buffer[..len])?;
-    noise.read_message(&read_frame(&mut stream)?, &mut buffer)?;
+    write_frame(stream, &buffer[..len])?;
+    noise.read_message(&read_frame(stream)?, &mut buffer)?;
+    Ok(noise)
+}
+
+fn greet(mut stream: TcpStream, server: &Direct, greeting: &Greeting) -> Result<BufReader<Incoming>, Box<dyn Error>> {
+    let mut noise = meet(&mut stream, server)?;
+    let mut buffer = [0; 1024];
     let len = noise.write_message(&serde_json::to_vec(greeting)?, &mut buffer)?;
     write_frame(&mut stream, &buffer[..len])?;
     let mut incoming = BufReader::with_capacity(65535, Incoming { stream, noise: noise.into_transport_mode()? });
@@ -285,6 +302,12 @@ mod tests {
 
         let late = code(Duration::ZERO);
         let server = Access::load(&folder).unwrap().public;
+        let taken = |server: &str, port| {
+            is_taken(&Direct { private: own(), server: server.into(), port, addresses: vec!["127.0.0.1".into()] })
+        };
+        assert!(!taken(&server, port), "its own port");
+        assert!(taken(&other, port), "another server's port");
+        assert!(!taken(&server, 1), "nobody's port");
         assert!(connect(port, &server, &laptop, Some(&late)).is_err(), "expired");
         assert!(!expects_anyone(), "only an expired code");
         let secret = code(Duration::from_secs(60));

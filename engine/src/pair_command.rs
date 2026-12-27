@@ -7,7 +7,7 @@ use std::path::Path;
 use std::time::Duration;
 
 use crate::command::{Failure, say, unknown};
-use crate::direct::{Access, Greeting, PORT, hex, is_near, new_key, open};
+use crate::direct::{Access, Greeting, PORT, hex, is_near, is_taken, new_key, open};
 use crate::machine;
 use crate::server_list::{Direct, ServerEntry, check_name};
 use crate::settings::{Settings, config_path, home_dir};
@@ -71,12 +71,17 @@ fn pair(folder: &Path) -> Result<u8, Failure> {
     if TcpStream::connect(("127.0.0.1", PORT)).is_err() {
         return Err(Failure::nothing(format!("SpO2's server doesn't listen on port {PORT}. Is it older than this spo2?")));
     }
-    let host = machine::host_name();
     let addresses = machine::active_interfaces().into_iter().flat_map(|(_, all)| all);
-    let near = addresses.filter(|a| a.parse().is_ok_and(is_near)).chain([format!("{host}.local")]);
-    let near = near.collect::<Vec<_>>().join(",");
+    let near = addresses.filter(|a| a.parse().is_ok_and(is_near)).collect();
+    let mut own = Direct { private: hex(&new_key().map_err(cant)?.private), server: public, port: PORT, addresses: near };
+    if is_taken(&own) {
+        return Err(Failure::nothing(format!("SpO2's server can't listen on port {PORT}, because another program does")));
+    }
+    let host = machine::host_name();
+    own.addresses.push(format!("{host}.local"));
+    let code = format!("{CODE}{}/{secret}/{PORT}/{}/{host}", own.server, own.addresses.join(","));
     say("Paste this into SpO2 on the other computer within ten minutes. It works once:\n");
-    say(format!("{CODE}{public}/{secret}/{PORT}/{near}/{host}"));
+    say(code);
     say("\nThat computer can then see this one's readings and history, and nothing else.");
     Ok(0)
 }
