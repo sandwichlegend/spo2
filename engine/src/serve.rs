@@ -13,6 +13,7 @@ use std::sync::atomic::{AtomicI32, Ordering};
 use std::time::{Duration, Instant};
 
 use crate::connections::{Connections, Tracker, hour_of};
+use crate::direct::{self, Access};
 use crate::history::{History, Store};
 use crate::machine::{self, Follower, Sampler};
 use crate::message::{ClientMessage, ServerMessage};
@@ -32,7 +33,7 @@ const CONNECTIONS_APPEND: Duration = Duration::from_secs(5 * 60);
 const CONNECTIONS_REWRITE: Duration = Duration::from_secs(60 * 60);
 
 /// Says what went wrong, and goes on.
-fn report(what: &str, result: Result<(), impl Display>) {
+pub fn report(what: &str, result: Result<(), impl Display>) {
     if let Err(e) = result {
         writeln!(io::stderr(), "spo2: can't {what}: {e}").ok();
     }
@@ -92,13 +93,15 @@ struct Server {
     home: PathBuf,
     config: PathBuf,
     exe: PathBuf,
-    hello: String,
+    built: u64,
+    power_step: Option<&'static str>,
     settings: Settings,
     store: Store,
     history: History,
     connections: Connections,
     tracker: Tracker,
     follower: Option<Follower>,
+    direct: Option<direct::Listener>,
     recorder: Recorder,
     sampler: Sampler,
     started: Instant,
@@ -125,6 +128,20 @@ impl Server {
         self.quitting || unused && (self.had_client || self.started.elapsed() >= IDLE_EXIT)
     }
 
+    fn hello(&self) -> String {
+        ServerMessage::Hello {
+            protocol: 1,
+            exe: &self.exe.to_string_lossy(),
+            built: self.built,
+            version: env!("CARGO_PKG_VERSION"),
+            interval_secs: self.settings.interval_secs,
+            history: self.settings.save_history,
+            history_hours: self.settings.history_hours,
+            power_step: self.power_step,
+        }
+        .line()
+    }
+
     fn broadcast(&mut self, line: &str) {
         for c in &mut self.clients {
             c.send(line);
@@ -137,7 +154,7 @@ impl Server {
                 continue;
             }
             let mut c = Client { stream, unread: Vec::new(), unsent: Vec::new(), watching: false, gone: false };
-            c.send(&self.hello);
+            c.send(&self.hello());
             c.send(&ServerMessage::Minutes { minutes: &self.history.minutes }.line());
             c.send(&ServerMessage::record(&self.recorder.record()).line());
             if let Some(s) = &self.latest {
@@ -145,6 +162,15 @@ impl Server {
             }
             self.had_client = true;
             self.clients.push(c);
+        }
+    }
+
+    /// Keeps the port for paired computers open only while there are any, or a code to pair with.
+    fn listen_direct(&mut self) {
+        if !Access::load(&machine::data_dir(&self.home)).is_ok_and(|access| access.expects_anyone()) {
+            self.direct = None;
+        } else if self.direct.is_none() {
+            self.direct = direct::Listener::open();
         }
     }
 
@@ -201,6 +227,8 @@ impl Server {
             report("save runs and incidents", self.store.save_events(&self.recorder.events));
         }
         machine::start_at_login(&self.home, &self.exe, new.save_history);
+        self.listen_direct();
+        self.broadcast(&self.hello());
         if self.history.minutes.len() != count {
             self.broadcast(&ServerMessage::Minutes { minutes: &self.history.minutes }.line());
         }
@@ -276,6 +304,10 @@ impl Server {
             self.broadcast(&ServerMessage::Sample(&s).line());
         }
         self.latest = Some(s);
+        if self.direct.is_some() {
+            // The code may have expired.
+            self.listen_direct();
+        }
         // Time asleep or stalled is skipped, not caught up on.
         self.due = (self.due + interval).max(Instant::now() + interval / 2);
     }
@@ -290,11 +322,13 @@ impl Server {
                 wake = wake.min(net_wake);
             }
             let ready = |fd: &dyn AsRawFd, events| libc::pollfd { fd: fd.as_raw_fd(), events, revents: 0 };
+            let direct_fd = self.direct.as_ref().map_or(-1, |d| d.socket.as_raw_fd());
             let net_fd = self.follower.as_ref().and_then(Follower::fd).unwrap_or(-1);
             let mut fds = vec![
                 ready(signals, libc::POLLIN),
                 ready(listener, libc::POLLIN),
                 libc::pollfd { fd: net_fd, events: libc::POLLIN, revents: 0 },
+                libc::pollfd { fd: direct_fd, events: libc::POLLIN, revents: 0 },
             ];
             fds.extend(self.clients.iter().map(|c| {
                 ready(&c.stream, if c.unsent.is_empty() { libc::POLLIN } else { libc::POLLIN | libc::POLLOUT })
@@ -306,7 +340,7 @@ impl Server {
                 if fds[0].revents != 0 {
                     return;
                 }
-                for (i, fd) in fds[3..].iter().enumerate() {
+                for (i, fd) in fds[4..].iter().enumerate() {
                     if fd.revents & libc::POLLOUT != 0 {
                         self.clients[i].flush();
                     }
@@ -318,6 +352,9 @@ impl Server {
                 }
                 if fds[1].revents != 0 {
                     self.accept(listener);
+                }
+                if fds[3].revents != 0 && let Some(direct) = &self.direct {
+                    direct.accept(&machine::data_dir(&self.home), direct::is_near);
                 }
             }
             self.sync_connections();
@@ -417,10 +454,11 @@ pub fn serve() -> u8 {
         f.poll(&mut tracker, &mut connections);
     }
     let mut sampler = Sampler::new();
-    sampler.sample_with_net(true, follower.is_some().then(|| tracker.by_pid()));
+    let primed = sampler.sample_with_net(true, follower.is_some().then(|| tracker.by_pid()));
     let started = Instant::now();
     let mut server = Server {
-        hello: ServerMessage::Hello { protocol: 1, exe: &exe.to_string_lossy(), built }.line(),
+        built,
+        power_step: machine::power_step_needed(&primed),
         home,
         config,
         exe,
@@ -430,6 +468,7 @@ pub fn serve() -> u8 {
         connections,
         tracker,
         follower,
+        direct: None,
         recorder,
         sampler,
         started,
@@ -446,6 +485,7 @@ pub fn serve() -> u8 {
         clients: Vec::new(),
         quitting: false,
     };
+    server.listen_direct();
     server.run(&listener, &signals);
     if server.settings.save_history {
         server.sync_connections();

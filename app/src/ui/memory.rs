@@ -1219,10 +1219,10 @@ pub fn page(ui: &Ui, skin: &Skin, frame: &Frame, s: &Snapshot) -> El {
     let has_pressure = frame.has_pressure_percent();
     let show_pressure = has_pressure && ui.config.memory_graph == MemoryGraph::Pressure;
 
-    let history = if remote {
+    let history = if !ui.has_history() {
         if skin.framed() { aqua_pages::server_history(ui, skin) } else { server_history_note(ui, skin, false) }
     } else if show_pressure {
-        let title = format!("Memory pressure, last {}", hours(ui.config.history_hours));
+        let title = format!("Memory pressure, last {}", hours(ui.history_hours()));
         pages::day_for(
             ui,
             skin,
@@ -1236,7 +1236,7 @@ pub fn page(ui: &Ui, skin: &Skin, frame: &Frame, s: &Snapshot) -> El {
             },
         )
     } else {
-        let title = format!("Memory used, last {}", hours(ui.config.history_hours));
+        let title = format!("Memory used, last {}", hours(ui.history_hours()));
         pages::day_for(
             ui,
             skin,

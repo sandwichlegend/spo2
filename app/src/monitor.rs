@@ -21,7 +21,7 @@ use crate::connections::{Connection, Period};
 use crate::engine::Snapshot;
 use crate::fleet::{Fleet, FleetEvent, FleetSnapshot};
 use crate::frame::{Frame, HISTORY};
-use crate::history::{Minute, minute_of};
+use crate::history::{Minute, keep_minute, minute_of};
 use crate::recorder::{self, Incident, Record};
 use crate::strip::{self, Strip};
 
@@ -51,11 +51,14 @@ pub enum Command {
     /// The Network page is on screen for this period, or has left the screen.
     Connections(Option<Period>),
     TestServer(String),
+    /// With the code that `spo2 pair` printed there.
+    PairServer(String),
     TrustServer(String),
     InstallServer { name: String, enable_history: bool },
     RefreshSuggestions,
     SystemSleep,
     SystemWake,
+    SystemUnlock,
     MenuBarAppearance,
     /// The app is ending. The sender is dropped once every `ssh` has been stopped.
     Quit(Sender<()>),
@@ -114,6 +117,8 @@ pub enum Event {
     Message(u64, Message),
     Closed(u64),
     Fleet(FleetEvent),
+    /// Pairing ended, for this reason if it failed.
+    Paired(Option<String>),
     Quit,
 }
 
@@ -431,13 +436,16 @@ fn run_with(
                 }
             }
             Event::Command(Command::TestServer(name)) => fleet.connect(&name),
+            Event::Command(Command::PairServer(code)) => fleet.pair(&code),
             Event::Command(Command::TrustServer(name)) => fleet.trust(&name),
             Event::Command(Command::InstallServer { name, enable_history }) => fleet.install(&name, enable_history),
             Event::Command(Command::RefreshSuggestions) => fleet.refresh_suggestions(&config),
             Event::Command(Command::SystemSleep) => fleet.on_sleep(),
             Event::Command(Command::SystemWake) => fleet.on_wake(),
+            Event::Command(Command::SystemUnlock) => fleet.on_unlock(),
             Event::Command(Command::MenuBarAppearance) => (strip, redraw) = (None, true),
             Event::Fleet(event) => fleet.handle(event),
+            Event::Paired(failure) => fleet.paired(failure),
             Event::Closed(id) => {
                 let Some(replacing) = link.conn.as_ref().filter(|c| c.id == id).map(|c| c.replacing) else { continue };
                 link.close();
@@ -474,11 +482,7 @@ fn run_with(
                         minutes = Arc::new(all);
                     }
                     Message::Minute { minute } => {
-                        let secs = u64::from(config.history_hours) * 3600;
-                        let list = Arc::make_mut(&mut minutes);
-                        // If the clock was set back, what it says now replaces what it said before.
-                        list.retain(|m| m.at < minute.at && m.at + secs > minute.at);
-                        list.push(minute);
+                        keep_minute(&mut minutes, minute, config.history_hours);
                         if let Some(period) = network_period
                             && surfaces.window_visible()
                         {

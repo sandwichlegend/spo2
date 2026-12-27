@@ -10,7 +10,7 @@ use std::process::{Child, Command, Stdio};
 use std::{fmt, thread};
 
 use serde::Deserialize;
-use serde::de::DeserializeOwned;
+use serde::de::{DeserializeOwned, IgnoredAny};
 
 /// What `spo2 stream` speaks.
 pub const PROTOCOL: u32 = 1;
@@ -76,6 +76,7 @@ impl HostKey {
 /// Copies the new `spo2` of `size` bytes from stdin into place. A lost connection ends stdin just as
 /// the end of the file does, so only the size tells that all of it came. Each copy has its own file,
 /// as one cut off here may still be writing there when the next starts.
+/// A server that records under systemd starts over with it.
 pub fn install_script(size: usize) -> String {
     format!(r#"dir="$HOME/.local/bin"
 part="$dir/spo2.part.$$"
@@ -85,7 +86,8 @@ cat > "$part" &&
 chmod 0755 "$part" &&
 version=$("$part" --version) &&
 mv -f "$part" "$dir/spo2" || {{ rm -f "$part"; exit 1; }}
-printf '%s\n' "$version""#)
+printf '%s\n' "$version"
+systemctl --user try-restart spo2.service >/dev/null 2>&1 || true"#)
 }
 
 /// What to pass to `ssh` so that `sh` runs `script`, whatever the login shell is. In single quotes,
@@ -147,7 +149,7 @@ fn program(variable: &str, default: &str) -> Command {
 
 fn ssh(home: &Path) -> Command {
     let mut ssh = program("SPO2_SSH", "ssh");
-    ssh.args(["-T", "-oBatchMode=yes", "-oStrictHostKeyChecking=yes", "-oServerAliveInterval=5", "-oServerAliveCountMax=3"]);
+    ssh.args(["-T", "-C", "-oBatchMode=yes", "-oStrictHostKeyChecking=yes", "-oServerAliveInterval=5", "-oServerAliveCountMax=3"]);
     ssh.arg(format!("-oConnectTimeout={}", crate::CONNECT_SECS));
     if is_stand_in(home) {
         let config = Some(home.join(".ssh/config")).filter(|file| file.is_file());
@@ -167,25 +169,33 @@ pub fn remote(home: &Path, target: &str, script: &str) -> Command {
 }
 
 /// `ssh`, to run `spo2 stream` for [`follow`] or [`probe`].
-pub fn stream(home: &Path, target: &str, args: &[&str]) -> Command {
-    let spo2 = spo2_script("", &[&["stream"], args].concat());
+/// `first` runs before it, as in [`spo2_script`].
+pub fn stream(home: &Path, target: &str, first: &str, args: &[&str]) -> Command {
+    let spo2 = spo2_script(first, &[&["stream"], args].concat());
     remote(home, target, &format!("printf '{SYSTEM}%s\\t%s\\n' \"$(uname -s)\" \"$(uname -m)\"; {spo2}"))
 }
 
 /// A line that `spo2 stream` prints.
 #[derive(Deserialize)]
 #[serde(tag = "type", rename_all = "lowercase")]
-pub enum StreamLine<S> {
+pub enum StreamLine<S, M = IgnoredAny> {
     Hello(Hello),
     Sample(S),
+    #[serde(untagged)]
+    Other(M),
 }
 
-#[derive(Deserialize)]
+#[derive(Clone, Default, Deserialize)]
+#[allow(dead_code, reason = "only the app reads some of it")]
 pub struct Hello {
-    protocol: u32,
+    pub protocol: u32,
     #[serde(default)]
     pub version: String,
     pub power_step: Option<String>,
+    /// Missing when the server doesn't send its history, as are the two after it.
+    pub history: Option<bool>,
+    pub history_hours: Option<u32>,
+    pub interval_secs: Option<u32>,
     #[serde(skip)]
     pub system: System,
 }
@@ -202,11 +212,11 @@ fn is_older(version: &str, than: &str) -> bool {
 
 /// Passes on each line of `spo2 stream` until `ssh` ends, then says why it did. That is `None` when the
 /// server's key isn't trusted yet. `once` is for a `spo2` that should stop after one reading.
-pub fn follow<S: DeserializeOwned>(
+pub fn follow<S: DeserializeOwned, M: DeserializeOwned>(
     target: &str,
     mut ssh: Child,
     once: bool,
-    mut each: impl FnMut(StreamLine<S>),
+    mut each: impl FnMut(StreamLine<S, M>),
 ) -> Option<Trouble> {
     let (stdout, stderr) = (ssh.stdout.take().expect("piped"), ssh.stderr.take().expect("piped"));
     let stderr = thread::spawn(move || {
@@ -263,9 +273,10 @@ pub fn follow<S: DeserializeOwned>(
 /// The server's one reading, from `spo2 stream --once`.
 pub fn probe<S: DeserializeOwned>(home: &Path, target: &str, ssh: Child) -> Result<(Hello, Option<S>), Trouble> {
     let (mut hello, mut sample) = (None, None);
-    let ended = follow(target, ssh, true, |line| match line {
+    let ended = follow(target, ssh, true, |line: StreamLine<S>| match line {
         StreamLine::Hello(said) => hello = Some(said),
         StreamLine::Sample(taken) => sample = Some(taken),
+        StreamLine::Other(_) => {}
     });
     match hello {
         Some(hello) => Ok((hello, sample)),

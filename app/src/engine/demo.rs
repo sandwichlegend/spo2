@@ -373,7 +373,7 @@ pub fn apply_fleet(ui: &mut crate::ui::Ui) {
         ("mac-mini".into(), demo_mini()),
         ("staging".into(), stg),
     ]);
-    ui.receive_fleet(Arc::new(FleetSnapshot { servers, suggestions: vec!["gpu-box".into(), "nas".into()] }));
+    ui.receive_fleet(Arc::new(FleetSnapshot { servers, suggestions: vec!["gpu-box".into(), "nas".into()], pairing: None }));
 }
 
 /// 120-sample history for `prod-linux` (Linux server: 64% CPU, 71°, 41 of 64 GB, no GPU, load 6.8, 43 days).
@@ -455,11 +455,12 @@ fn demo_prod() -> ServerSnapshot {
             })
         })
         .collect();
-    let frame = Frame::new(past, Record::default(), Arc::default(), None);
+    let frame = Frame::new(past, Record::default(), Arc::new(day()), None);
     ServerSnapshot {
         state: ServerState::Online,
         frame: Some(Arc::new(frame)),
         last_reading: Some(SystemTime::now()),
+        hello: ssh::Hello { history: Some(true), ..ssh::Hello::default() },
         ..ServerSnapshot::default()
     }
 }

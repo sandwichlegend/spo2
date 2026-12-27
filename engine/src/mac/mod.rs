@@ -15,10 +15,14 @@ pub use process::{Watch, pipes, process, processes};
 pub use sample::Sampler;
 
 use crate::settings::{remove_if_exists, replace};
+use crate::snapshot::Snapshot;
 
 const LOGIN_LABEL: &str = "dev.spo2.server";
 /// The app's `CFBundleIdentifier`. Without it, Login Items names the signing certificate's owner.
 const APP_ID: &str = "dev.spo2.SpO2";
+
+/// Reading the power takes no permission here.
+pub fn power_step_needed(_: &Snapshot) -> Option<&'static str> { None }
 
 pub fn data_dir(home: &Path) -> PathBuf { home.join("Library/Application Support/SpO2") }
 

@@ -72,10 +72,12 @@ Quiet components stay hidden until a reading crosses a threshold. When a server 
 
 Open **Servers** to add, test, and remove Macs and Linux servers over SSH. SpO2 suggests aliases from `~/.ssh/config` without adding any automatically, and shares the server list with the CLI in `config.json`.
 
+- To connect without SSH, run `spo2 pair` on the server and paste its code here. The app then reads it over your local network or tailnet, with nothing to log in to. The server needs history on. Updating `spo2` there and commands such as `spo2 run --on` still need SSH.
 - Each server has a marker with a label, an icon, and an optional color.
 - SpO2 runs the system `ssh` with keys and agents only, never passwords. On first contact, it displays the server's host key fingerprint and asks whether to trust it.
 - If `spo2` is missing or out of date on a server, SpO2 offers to copy the binary over SSH into `~/.local/bin/spo2` and, on Linux, optionally turn on 24-hour history recording. Nothing is installed without your confirmation.
-- A server with menu bar items keeps one shared SSH connection and reconnects after sleep, a network change, or a server reboot without showing stale numbers. If login is declined or times out, reconnection pauses until you click **Reconnect**.
+- A server with menu bar items keeps one shared SSH connection and reconnects after sleep, a network change, or a server reboot without showing stale numbers. If login is declined or times out, reconnection pauses until the Mac wakes, is unlocked or changes networks, or you click **Reconnect**.
+- When history is on at a server, its pages show all of it as soon as you connect.
 - Client machines never write another server's readings or history to disk.
 
 ### Find out what slowed down your Mac
@@ -98,11 +100,11 @@ SpO2 asks whether to save history on first launch. You can change your choice an
 
 With history on, the server starts at login and keeps recording after you quit the app, including each app's connections. **Turning history off deletes the saved history.**
 
-SpO2 keeps your data on your Mac. Only your account can read the history files in `~/Library/Application Support/SpO2/`.
+SpO2 keeps your data on your Mac unless you let another computer read it. Only your account can read the history files in `~/Library/Application Support/SpO2/`.
 
 | File | Contents |
 | --- | --- |
-| `config.json` | Settings that SpO2 reads at launch |
+| `config.json` | Settings that SpO2 reads at launch, your servers, and the private keys for paired ones. Don't share this file. |
 | `history.jsonl` | One record per minute with average readings, peak CPU use, and the busiest process |
 | `events.json` | The 30 most recent runs and incidents |
 | `connections.jsonl` | Each app's connections by hour, including server addresses, ports, times, and byte counts |

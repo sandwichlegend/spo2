@@ -304,7 +304,7 @@ mod tests {
         click(&mut rt, "server-prod/marker-editor/color-row/colors/Orange");
         click(&mut rt, "server-prod/hide-offline-row/hide-when-offline");
         let marker = Marker { label: "prod".into(), icon: MarkerIcon::Cloud, color: Some(MarkerColor::Orange) };
-        assert_eq!(last_saved(&inbox).servers, [ServerEntry { name: "prod".into(), marker, hide_when_offline: true }]);
+        assert_eq!(last_saved(&inbox).servers, [ServerEntry { name: "prod".into(), marker, hide_when_offline: true, direct: None }]);
 
         let down = |trouble| {
             let server = ServerSnapshot { state: ServerState::Down(trouble), ..ServerSnapshot::default() };

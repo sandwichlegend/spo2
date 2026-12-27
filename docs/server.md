@@ -11,6 +11,7 @@ Everything lives in one folder: `~/Library/Application Support/SpO2` on macOS, `
 | `config.json` | the app, `spo2 servers add` and `remove`, or `spo2 history on` and `off` on Linux | The server reads `interval_secs`, `save_history` and `history_hours`, and ignores the rest. The app and CLI share `servers` here, so both lock `config.lock` while they read, change and write it. No remote server's readings are saved on a client. |
 | `history.jsonl`, `events.json` | the server | Mode 0600. Commands read them. |
 | `connections.jsonl` | the server | Mode 0600. See [Connections](#connections). |
+| `paired.json` | the server and `spo2 pair` | Mode 0600. This server's key, the code under way and who paired. Both lock `config.lock` to change it. |
 | `server.sock` | the server | Mode 0600. |
 | `server.lock` | the server | Held for its whole life, so there is one server per user. |
 
@@ -33,7 +34,7 @@ The client sends:
 | --- | --- |
 | `{"type":"watch","on":true}` | Something is on screen, so rank processes in every sample. Off until said, and forgotten when the client leaves. |
 | `{"type":"measure","on":true}` | Start a run, or stop it with `false`. The server samples at once, which ends the stretch before the change. |
-| `{"type":"reload"}` | `config.json` changed. With `save_history` now off, the server stops saving but keeps the files. |
+| `{"type":"reload"}` | `config.json` or `paired.json` changed. With `save_history` now off, the server stops saving but keeps the files. |
 | `{"type":"connections","since":1800000000}` | Send the connections from the hour that `since` falls in up to now, to this client only. |
 | `{"type":"forget"}` | The user switched history off, so delete the saved files. Sent after `reload`, and ignored while `save_history` is on. |
 | `{"type":"quit"}` | Exit now. An app uses it to replace a server from another build. |
@@ -42,7 +43,7 @@ The server sends `hello`, `minutes` and `record` when a client connects, then th
 
 | Message | Fields |
 | --- | --- |
-| `hello` | `protocol` (1), `exe` (its own path, links resolved), `built` (that file's modification time when the server started, seconds since 1970) |
+| `hello` | `protocol` (1), `exe` (its own path, links resolved), `built` (that file's modification time when the server started, seconds since 1970), `version`, `interval_secs`, `history` (whether it saves any), `history_hours`, and on Linux `power_step`, the command that lets it read the power. Sent again after `reload`. |
 | `minutes` | `minutes`: every saved minute, oldest first, each as in `history.jsonl`. Sent again when `reload` changes them. |
 | `minute` | `minute`: the one that just ended. The client drops what is older than `history_hours`. |
 | `connections` | `since`, as asked; `connections`: the rows described under [Connections](#connections). Sent only when asked for. |
@@ -114,11 +115,21 @@ A client reaches another server by running the system's `ssh` with `BatchMode=ye
 1. `{"type":"hello","protocol":1,"version":"0.1.0","os":"linux","arch":"x86_64"}` (plus `"power_step"` on Linux when processor power readings need the optional one-time `sudo` udev rule).
 2. `{"type":"sample", ...}` with the same `Snapshot` fields as `server.sock`, after a 500 ms priming delay and then every `interval` seconds (clamped to 1..=60).
 
-`spo2 stream` exits with 0 when stdout closes or on `SIGTERM`, `SIGINT`, or `SIGHUP`. If a server and client speak different `protocol` or JSON `schema` versions, the client stops with an error stating which side to update.
+`spo2 stream --history` passes on all that `server.sock` says instead, so the client gets the saved minutes each time it connects, and readings at the server's own pace. It starts `spo2 serve` if none runs. That one exits with its last client unless history is on. The app asks for this first, and falls back to readings only on a `spo2` that is too old or can't start its server, which exits with 2.
 
-The app keeps one `ssh` connection per server that has menu bar items or that a visible window or popover shows, and shares it across them. Other servers connect only when tested. If a login is declined or times out, automatic reconnect stops until the user clicks **Reconnect**. On sleep, network drop, server reboot, or a stalled stream, live samples clear immediately so no old reading appears as live.
+`spo2 stream` exits with 0 when stdout closes, and without `--history` also on `SIGTERM`, `SIGINT`, or `SIGHUP`. If a server and client speak different `protocol` or JSON `schema` versions, the client stops with an error stating which side to update.
+
+The app keeps one `ssh` connection per server that has menu bar items or that a visible window or popover shows, and shares it across them. Other servers connect only when tested. If a login is declined or times out, automatic reconnect stops until the Mac wakes, is unlocked or changes networks, or the user clicks **Reconnect**. On sleep, network drop, server reboot, or a stalled stream, live samples clear immediately so no old reading appears as live.
 
 Installing `spo2` on a server, with history if asked, uses one `ssh` connection. The app stops it after two minutes, or when the server is tested or removed or the app quits. A copy that is cut off, from the app or the CLI, leaves the `spo2` already there in place.
+
+## Direct connections
+
+`spo2 pair` prints a code: `spo2-pair/KEY/SECRET/PORT/ADDRESSES/NAME`, with the server's public key and a secret in hex. It works once, for ten minutes. `spo2 pair list` and `spo2 pair remove NAME` manage who paired. The server listens on TCP port 47762 only while a computer is paired or a code can still be used. See [ADR-0004](adr/0004-paired-clients-connect-directly.md).
+
+Both sides speak `Noise_XK_25519_ChaChaPoly_BLAKE2s` with the prologue `spo2 direct 1`, each message after its length in two bytes, big-endian. The third message carries `{"name": …, "secret": …}`, where only a client that isn't paired yet needs the secret. From then on the server sends all that `server.sock` says, and reads nothing.
+
+On the client, `spo2 servers add CODE` pairs and saves the server in `config.json` with `direct`: this computer's private key for it, the server's public key, the port and the addresses. `spo2 stream --from NAME [--once]` connects and prints what the server says. The app runs both, and never uses SSH for such a server.
 
 ## Running over SSH
 

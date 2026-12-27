@@ -29,6 +29,8 @@ pub fn data_dir(home: &Path) -> PathBuf { home.join(".local/share/spo2") }
 /// `spo2 history on` does this, as systemd starts the server there.
 pub fn start_at_login(_: &Path, _: &Path, _: bool) {}
 
+pub use super::service::power_step_needed;
+
 /// One process, or nothing when it's gone. An exited child still has its totals.
 pub fn process(pid: i32) -> Option<Process> {
     let stat = fs::read(format!("/proc/{pid}/stat")).ok()?;

@@ -34,6 +34,7 @@ use crate::config::{Config, Item, Look, MarkerShow, MemoryGraph, Metric, Theme};
 use crate::connections::Period;
 use crate::engine::{Snapshot, known};
 use crate::fleet::{FleetSnapshot, ServerState};
+use crate::ssh::Hello;
 use crate::frame::Frame;
 use crate::mac;
 use crate::monitor::{Command, Surface};
@@ -279,6 +280,16 @@ impl Ui {
         }
     }
 
+    /// What the server on show said about itself.
+    fn hello(&self) -> Option<&Hello> { Some(&self.fleet.servers.get(self.viewed.as_ref()?)?.hello) }
+
+    pub fn interval_secs(&self) -> u32 { self.hello().and_then(|h| h.interval_secs).unwrap_or(self.config.interval_secs) }
+
+    pub fn history_hours(&self) -> u32 { self.hello().and_then(|h| h.history_hours).unwrap_or(self.config.history_hours) }
+
+    /// Whether the computer on show has more to tell than its latest readings.
+    pub fn has_history(&self) -> bool { self.hello().is_none_or(|h| h.history == Some(true)) }
+
     /// Switches which computer is on show (`None` is this Mac).
     pub fn view(&mut self, server: Option<String>) {
         let server = server.filter(|name| self.config.server(name).is_some());
@@ -349,7 +360,7 @@ impl Ui {
 
     /// How long ago the sample on show was taken, when it isn't the latest.
     fn ago_secs(&self) -> Option<u32> {
-        self.back_pos().filter(|&b| b > 0).map(|b| b as u32 * self.config.interval_secs)
+        self.back_pos().filter(|&b| b > 0).map(|b| b as u32 * self.interval_secs())
     }
 
     fn measure(&self, on: bool) { self.commands.send(Command::Measure(on)).ok(); }
@@ -408,7 +419,9 @@ impl Ui {
         } else {
             self.config.server(name).map(|_| format!("{name} is already in your servers."))
         };
-        if self.server_error.is_none() {
+        if self.server_error.is_none() && name.starts_with("spo2-pair/") {
+            self.commands.send(Command::PairServer(name.to_owned())).ok();
+        } else if self.server_error.is_none() {
             self.edit(|c| c.servers.push(ServerEntry::new(name)));
             self.commands.send(Command::TestServer(name.to_owned())).ok();
         }

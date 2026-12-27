@@ -95,6 +95,7 @@ mod tests {
                 ("staging".into(), ServerSnapshot { state: ServerState::Down(Trouble::Unreachable("Connection refused".into())), ..ServerSnapshot::default() }),
             ]),
             suggestions: Vec::new(),
+            pairing: None,
         };
         ui.receive_fleet(Arc::new(fleet));
 

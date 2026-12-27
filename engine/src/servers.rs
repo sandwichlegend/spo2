@@ -10,6 +10,7 @@ use serde_json::{Value, json};
 
 use crate::command::{Args, Failure, say, say_json, unknown};
 use crate::install::own_path;
+use crate::pair_command::{CODE, join};
 use crate::server_list::{MarkerColor, MarkerIcon, ServerEntry, check_name, lock, ssh_config_names};
 use crate::settings::{config_path, home_dir, read_config, save_config};
 use crate::ssh::{self, System, Trouble, short_reason, spo2_script};
@@ -182,8 +183,10 @@ fn list(rest: &[String]) -> Result<u8, Failure> {
         }
     }
     let home = home_dir();
-    let servers = load_list(&home);
+    let mut servers = load_list(&home);
     if json {
+        // Holds a private key.
+        servers.iter_mut().for_each(|s| s.direct = None);
         say_json(&ServersJson { schema: 1, servers });
         return Ok(0);
     }
@@ -197,7 +200,7 @@ fn list(rest: &[String]) -> Result<u8, Failure> {
         return Ok(0);
     }
     let wide = servers.iter().map(|s| s.name.len()).max().unwrap_or(0).max(6);
-    for ServerEntry { name, marker, hide_when_offline } in servers {
+    for ServerEntry { name, marker, hide_when_offline, .. } in servers {
         let color = marker.color.map_or_else(String::new, |c| format!(", {}", word(c)));
         let hide = if hide_when_offline { " · hide quiet when offline" } else { "" };
         say(format!("{name:<wide$}  {} ({}{color}){hide}", marker.label, word(marker.icon)));
@@ -245,12 +248,21 @@ fn add(rest: &[String]) -> Result<u8, Failure> {
     check_name(name).map_err(Failure::misuse)?;
 
     let home = home_dir();
+    let known = |name: &str| load_list(&home).into_iter().find(|s| s.name == name);
+    let (name, direct) = match name.strip_prefix(CODE) {
+        Some(code) => join(code, known).map(|(name, direct)| (name, Some(direct)))?,
+        None => (name.to_owned(), known(name).and_then(|s| s.direct)),
+    };
+    let name = &*name;
     let version = env!("CARGO_PKG_VERSION");
     let interactive = io::stdin().is_terminal() && io::stdout().is_terminal();
     let (mut trusted, mut installed, mut setup_said) = (false, false, String::new());
     let (hello, sample) = loop {
+        if direct.is_some() {
+            break Default::default();
+        }
         let may_install = interactive && !installed;
-        let ssh = ssh::stream(&home, name, &["--once"]).spawn();
+        let ssh = ssh::stream(&home, name, "", &["--once"]).spawn();
         let ssh = ssh.map_err(|e| Failure::nothing(format!("{name}: can't run ssh: {e}")))?;
         match ssh::probe::<Value>(&home, name, ssh) {
             Ok((hello, sample)) => {
@@ -311,8 +323,8 @@ fn add(rest: &[String]) -> Result<u8, Failure> {
         }
     };
 
-    let known = load_list(&home).into_iter().find(|s| s.name == name);
-    let mut entry = known.unwrap_or_else(|| ServerEntry::new(name));
+    let mut entry = known(name).unwrap_or_else(|| ServerEntry::new(name));
+    entry.direct = direct;
     let marker = &mut entry.marker;
     if let Some(label) = label {
         marker.label = label.to_owned();

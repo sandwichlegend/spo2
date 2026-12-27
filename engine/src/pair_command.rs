@@ -1,0 +1,123 @@
+//! `spo2 pair`: lets another computer read this one's server without SSH.
+
+use std::io::{self, Write};
+use std::net::{Shutdown, TcpStream};
+use std::os::unix::net::UnixStream;
+use std::path::Path;
+use std::time::Duration;
+
+use crate::command::{Failure, say, unknown};
+use crate::direct::{Access, Greeting, PORT, hex, is_near, new_key, open};
+use crate::machine;
+use crate::server_list::{Direct, ServerEntry, check_name};
+use crate::settings::{Settings, config_path, home_dir};
+
+pub const CODE: &str = "spo2-pair/";
+const CODE_LIFE: Duration = Duration::from_secs(10 * 60);
+
+pub fn main(args: &[String]) -> Result<u8, Failure> {
+    let home = home_dir();
+    let folder = machine::data_dir(&home);
+    match &args.iter().map(String::as_str).collect::<Vec<_>>()[..] {
+        [] if Settings::load(&config_path(&home)).save_history => pair(&folder),
+        [] => {
+            let how = if cfg!(target_os = "macos") { "in SpO2, under General" } else { "with: spo2 history on" };
+            Err(Failure::nothing(format!("pairing needs history, so that the server keeps running. Switch it on {how}")))
+        }
+        ["list"] => {
+            let clients = Access::load(&folder).map_err(cant)?.clients;
+            clients.iter().for_each(|c| say(&c.name));
+            if clients.is_empty() { Err(Failure::nothing("no computer is paired")) } else { Ok(0) }
+        }
+        ["remove", name] => {
+            Access::change(&folder, |access| {
+                let before = access.clients.len();
+                access.clients.retain(|c| c.name != *name);
+                if access.clients.len() == before {
+                    return Err(Failure::nothing(format!("no computer named \"{name}\" is paired. Try: spo2 pair list")));
+                }
+                say(format!("Removed {name}."));
+                Ok(())
+            })?;
+            // Without a server, no port is open either.
+            tell_server(&folder).ok();
+            Ok(0)
+        }
+        [other, ..] => Err(unknown(other)),
+    }
+}
+
+fn cant(e: impl std::fmt::Display) -> Failure { Failure::nothing(format!("can't use paired.json: {e}")) }
+
+impl From<std::io::Error> for Failure {
+    fn from(e: std::io::Error) -> Self { cant(e) }
+}
+
+/// Has the server open or close its port, and waits until it has.
+fn tell_server(folder: &Path) -> io::Result<()> {
+    let mut server = UnixStream::connect(folder.join("server.sock"))?;
+    server.write_all(b"{\"type\":\"reload\"}\n")?;
+    server.shutdown(Shutdown::Write)?;
+    // It hangs up once it has done what it was told.
+    io::copy(&mut server, &mut io::sink()).map(drop)
+}
+
+fn pair(folder: &Path) -> Result<u8, Failure> {
+    let (public, secret) = Access::change(folder, |access| {
+        let secret = access.make_code(CODE_LIFE).map_err(cant)?.secret.clone();
+        Ok::<_, Failure>((access.public.clone(), secret))
+    })?;
+    tell_server(folder).map_err(|_| Failure::nothing("SpO2's server isn't running, so nobody could connect"))?;
+    if TcpStream::connect(("127.0.0.1", PORT)).is_err() {
+        return Err(Failure::nothing(format!("SpO2's server doesn't listen on port {PORT}. Is it older than this spo2?")));
+    }
+    let host = machine::host_name();
+    let addresses = machine::active_interfaces().into_iter().flat_map(|(_, all)| all);
+    let near = addresses.filter(|a| a.parse().is_ok_and(is_near)).chain([format!("{host}.local")]);
+    let near = near.collect::<Vec<_>>().join(",");
+    say("Paste this into SpO2 on the other computer within ten minutes. It works once:\n");
+    say(format!("{CODE}{public}/{secret}/{PORT}/{near}/{host}"));
+    say("\nThat computer can then see this one's readings and history, and nothing else.");
+    Ok(0)
+}
+
+/// Pairs this computer with the server that a code, given here without its start, is from.
+/// `known` finds a server that was added before.
+pub fn join(code: &str, known: impl FnOnce(&str) -> Option<ServerEntry>) -> Result<(String, Direct), Failure> {
+    let parts: Vec<&str> = code.split('/').collect();
+    let &[server, secret, port, addresses, name] = &parts[..] else {
+        return Err(Failure::misuse("this pairing code isn't complete"));
+    };
+    check_name(name).map_err(Failure::misuse)?;
+    // Checked before connecting, which would spend the code.
+    if known(name).and_then(|s| s.direct).is_some_and(|paired| paired.server != server) {
+        return Err(Failure::nothing(format!("another server named {name} is already paired. To replace it, remove that one first")));
+    }
+    let direct = Direct {
+        private: hex(&new_key().map_err(cant)?.private),
+        server: server.to_owned(),
+        port: port.parse().map_err(|_| Failure::misuse("this pairing code isn't valid"))?,
+        addresses: addresses.split(',').map(str::to_owned).collect(),
+    };
+    let greeting = Greeting { name: machine::host_name(), secret: Some(secret.to_owned()) };
+    open(&direct, &greeting).map_err(|why| Failure::nothing(format!("{name}: {why}")))?;
+    Ok((name.to_owned(), direct))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_code_never_replaces_another_paired_server() {
+        let (code, added) = ("aa/00/1/127.0.0.1/raspberrypi", ServerEntry::new("raspberrypi"));
+        let paired = |server: &str| {
+            let direct = Direct { private: String::new(), server: server.into(), port: 1, addresses: Vec::new() };
+            ServerEntry { direct: Some(direct), ..added.clone() }
+        };
+        let refused = |known| join(code, |_| known).err().unwrap().words.contains("already paired");
+        assert!(refused(Some(paired("bb"))), "another server");
+        assert!(!refused(Some(paired("aa"))), "the same server");
+        assert!(!refused(Some(added.clone())), "one read over SSH");
+    }
+}

@@ -1,5 +1,6 @@
 //! History by the minute, as sent by the server and plotted on graphs.
 
+use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Deserializer};
@@ -73,6 +74,13 @@ impl Minute {
 /// The start of the minute `at` falls in, in seconds since 1970.
 pub fn minute_of(at: SystemTime) -> u64 {
     at.duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs()) / 60 * 60
+}
+
+/// Adds the minute that just ended. If the clock was set back, it replaces what was said before.
+pub fn keep_minute(minutes: &mut Arc<Vec<Minute>>, minute: Minute, hours: u32) {
+    let list = Arc::make_mut(minutes);
+    list.retain(|m| m.at < minute.at && m.at + u64::from(hours) * 3600 > minute.at);
+    list.push(minute);
 }
 
 pub fn time_of(minute: u64) -> SystemTime { UNIX_EPOCH + Duration::from_secs(minute) }

@@ -23,8 +23,8 @@ use objc2_core_foundation::{CFAttributedString, CFDictionary, CFRetained, CFStri
 use objc2_core_graphics::{CGBitmapContextCreate, CGColorSpace, CGContext, CGImageAlphaInfo, kCGColorSpaceSRGB};
 use objc2_core_text::{CTLine, kCTFontAttributeName, kCTForegroundColorFromContextAttributeName};
 use objc2_foundation::{
-    NSArray, NSBundle, NSCalendar, NSDate, NSDateFormatter, NSDateFormatterStyle, NSError, NSNotification, NSNotificationCenter,
-    NSNotificationName, NSNumber, NSPoint, NSRect, NSSize, NSString, NSTimeZone,
+    NSArray, NSBundle, NSCalendar, NSDate, NSDateFormatter, NSDateFormatterStyle, NSDistributedNotificationCenter, NSError,
+    NSNotification, NSNotificationCenter, NSNotificationName, NSNumber, NSPoint, NSRect, NSSize, NSString, NSTimeZone,
 };
 use objc2_io_kit::{IOPSCopyPowerSourcesInfo, IOPSCopyPowerSourcesList, IOPSGetPowerSourceDescription};
 use objc2_user_notifications::{
@@ -362,14 +362,15 @@ pub fn check_menu_bar(changed: fn()) {
     });
 }
 
-/// Calls these when the Mac goes to sleep, when it wakes, and when the menu bar turns dark or light.
-pub fn watch_system(on_sleep: fn(), on_wake: fn(), on_menu_bar: fn()) {
+/// Calls these when the Mac goes to sleep, wakes and is unlocked, and when the menu bar turns dark or light.
+pub fn watch_system(on_sleep: fn(), on_wake: fn(), on_unlock: fn(), on_menu_bar: fn()) {
     fn observe(center: &NSNotificationCenter, name: &NSNotificationName, then: impl Fn() + 'static) {
         let then = RcBlock::new(move |_: NonNull<NSNotification>| then());
         // SAFETY: the center keeps the block, and AppKit posts all of these on the main thread.
         unsafe { center.addObserverForName_object_queue_usingBlock(Some(name), None, None, &then) };
     }
     check_menu_bar(on_menu_bar);
+    observe(&NSDistributedNotificationCenter::defaultCenter(), &NSString::from_str("com.apple.screenIsUnlocked"), on_unlock);
     let (workspace, app) = (NSWorkspace::sharedWorkspace().notificationCenter(), NSNotificationCenter::defaultCenter());
     // SAFETY: AppKit's constants never change.
     unsafe {

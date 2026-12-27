@@ -12,6 +12,10 @@ _Avoid_: Host, agent, daemon, collector, remote
 The part of SpO2 that a person or agent is using. It asks one or more **Servers**, including the one on its own computer, and keeps nothing they send.
 _Avoid_: Viewer, controller
 
+**Pairing**:
+Letting one **Client** read a **Server** without SSH, by giving it a one-time code. The **Server** remembers that **Client** until someone removes it.
+_Avoid_: Login, enrolling, registering
+
 **History**:
 A **Server**'s record of its own computer's past readings. Only that **Server** keeps it.
 _Avoid_: Log, archive

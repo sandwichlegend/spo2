@@ -174,7 +174,7 @@ fn top_line(ui: &Ui, skin: &Skin, readings: bool) -> El {
         .gap(16.0)
         .child(text("SpO₂").key("brand").font(skin.font(13.0, 700.0)).color(hex(INK)))
         .child(el().key("space").grow(1.0))
-        .children(readings.then(|| said("rate", format!("{} s / sample", ui.config.interval_secs))))
+        .children(readings.then(|| said("rate", format!("{} s / sample", ui.interval_secs()))))
         .children(readings.then(|| said("time", clock_time(sample_time(ui, ui.back_pos().unwrap_or(0)), true))))
 }
 

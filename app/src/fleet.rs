@@ -6,7 +6,7 @@ use std::ffi::{CStr, CString};
 use std::io::Write;
 use std::mem;
 use std::net::IpAddr;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::ptr::null_mut;
 use std::sync::Arc;
@@ -17,13 +17,16 @@ use std::time::{Duration, Instant, SystemTime};
 use crate::config::{Config, Item};
 use crate::engine::Snapshot;
 use crate::frame::{Frame, HISTORY};
-use crate::monitor::Event;
+use crate::history::{Minute, keep_minute};
+use crate::monitor::{Event, Message};
 use crate::recorder::Record;
-use crate::server_list::ssh_config_names;
+use crate::server_list::{ServerEntry, ssh_config_names};
 use crate::ssh::{self, Hello, StreamLine, Trouble};
 
 const LONGEST_BACKOFF: u64 = 30;
 const LOGIN_LIMIT: Duration = Duration::from_secs(25);
+/// Asks for the history too. A `spo2` that can't exits with 2, and then sends readings only.
+const WITH_HISTORY: &str = r#""$SPO2" stream --history; [ $? -eq 2 ] || exit 1; "#;
 /// Enough to copy the 2 MB binary at 20 KB/s.
 const INSTALL_LIMIT: Duration = Duration::from_secs(120);
 
@@ -44,6 +47,8 @@ impl ServerState {
             Self::Online | Self::Idle => update,
             _ => None,
         }
+        // Unknown for a paired server, which there may be no SSH login for.
+        .filter(|system| !system.os.is_empty())
     }
 }
 
@@ -59,6 +64,8 @@ pub struct ServerSnapshot {
     pub power_step: Option<String>,
     pub note: Option<String>,
     pub update: Option<ssh::System>,
+    /// What it said when it last connected.
+    pub hello: Hello,
 }
 
 #[derive(Clone, Default)]
@@ -66,6 +73,8 @@ pub struct FleetSnapshot {
     pub servers: BTreeMap<String, ServerSnapshot>,
     /// Names from the user's SSH config that aren't added yet.
     pub suggestions: Vec<String>,
+    /// How the pairing under way goes, or why the last one failed.
+    pub pairing: Option<String>,
 }
 
 impl FleetSnapshot {
@@ -85,7 +94,7 @@ pub struct FleetEvent {
 }
 
 enum News {
-    Line(StreamLine<Box<Snapshot>>),
+    Line(StreamLine<Box<Snapshot>, Message>),
     /// The server isn't trusted yet, and its key is being fetched for the user to check.
     Untrusted,
     Ended(Trouble),
@@ -98,6 +107,8 @@ enum News {
 struct Server {
     /// Whether the menu bar reads from it.
     watched: bool,
+    /// Whether `spo2` reads it without SSH.
+    paired: bool,
     state: ServerState,
     /// Which connection's events count. 0 when none do.
     epoch: u64,
@@ -110,6 +121,8 @@ struct Server {
     retry_at: Option<Instant>,
     retries: u32,
     past: VecDeque<Arc<Snapshot>>,
+    minutes: Arc<Vec<Minute>>,
+    hello: Hello,
     power_step: Option<String>,
     note: Option<String>,
     update: Option<(ssh::System, String)>,
@@ -121,14 +134,25 @@ struct Starter {
     events: Sender<Event>,
     interval_secs: u32,
     last_epoch: u64,
+    /// The `spo2` that comes with the app.
+    helper: Option<PathBuf>,
+}
+
+impl Starter {
+    fn spo2(&self, args: &[&str]) -> Command {
+        let mut spo2 = Command::new(self.helper.as_deref().unwrap_or(Path::new("spo2")));
+        spo2.args(args).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
+        spo2
+    }
 }
 
 impl Server {
-    /// Whether only the user can get it out of its state, or an install that is still running.
+    /// Whether only the user can get it out of its state, or an install that is still running. A login
+    /// that failed isn't, as its key may have been locked, but no timer tries it again.
     fn is_blocked(&self) -> bool {
         match &self.state {
             ServerState::Installing => true,
-            ServerState::Down(trouble) => !matches!(trouble, Trouble::Unreachable(_)),
+            ServerState::Down(trouble) => !matches!(trouble, Trouble::Unreachable(_) | Trouble::AuthFailed(_)),
             _ => false,
         }
     }
@@ -176,7 +200,11 @@ impl Server {
         self.update = None;
         let (home, target) = (starter.home.clone(), name.to_owned());
         if self.watched {
-            let ssh = ssh::stream(&home, name, &["--interval", &starter.interval_secs.to_string()]);
+            let ssh = if self.paired {
+                starter.spo2(&["stream", "--from", name])
+            } else {
+                ssh::stream(&home, name, WITH_HISTORY, &["--interval", &starter.interval_secs.to_string()])
+            };
             self.start(name, starter, ServerState::Connecting, ssh, move |ssh, tell| {
                 let trouble = ssh::follow(&target, ssh, false, |line| tell(News::Line(line)));
                 News::Ended(trouble.unwrap_or_else(|| {
@@ -185,7 +213,11 @@ impl Server {
                 }))
             });
         } else {
-            let ssh = ssh::stream(&home, name, &["--once"]);
+            let ssh = if self.paired {
+                starter.spo2(&["stream", "--from", name, "--once"])
+            } else {
+                ssh::stream(&home, name, "", &["--once"])
+            };
             self.start(name, starter, ServerState::Connecting, ssh, move |ssh, _| {
                 match ssh::probe(&home, &target, ssh) {
                     Ok((hello, sample)) => News::Tested(hello, sample),
@@ -213,14 +245,15 @@ impl Server {
     }
 
     fn snapshot(&self) -> ServerSnapshot {
-        let frame = || Arc::new(Frame::new(self.past.clone(), Record::default(), Arc::default(), None));
+        let frame = || Arc::new(Frame::new(self.past.clone(), Record::default(), self.minutes.clone(), None));
         ServerSnapshot {
             state: self.state.clone(),
-            frame: (self.state == ServerState::Online).then(frame),
+            frame: (self.state == ServerState::Online && !self.past.is_empty()).then(frame),
             last_reading: self.last_reading,
             power_step: self.power_step.clone(),
             note: self.note.clone().or_else(|| self.update.as_ref().map(|(_, note)| note.clone())),
             update: self.update.as_ref().map(|(system, _)| system.clone()),
+            hello: self.hello.clone(),
         }
     }
 }
@@ -230,9 +263,8 @@ pub struct Fleet {
     /// Servers currently on show in a visible window or popover.
     viewed: HashSet<String>,
     suggestions: Vec<String>,
+    pairing: Option<String>,
     starter: Starter,
-    /// The `spo2` that comes with the app.
-    helper: Option<PathBuf>,
     networks: BTreeSet<(CString, IpAddr)>,
     asleep: bool,
     /// Whether there is anything new since [`Fleet::news`].
@@ -245,8 +277,8 @@ impl Fleet {
             servers: BTreeMap::new(),
             viewed: HashSet::new(),
             suggestions: Vec::new(),
-            starter: Starter { home, events, interval_secs: config.interval_secs, last_epoch: 0 },
-            helper,
+            starter: Starter { home, events, interval_secs: config.interval_secs, last_epoch: 0, helper },
+            pairing: None,
             networks: networks(),
             asleep: false,
             changed: true,
@@ -259,7 +291,7 @@ impl Fleet {
     pub fn news(&mut self) -> Option<Arc<FleetSnapshot>> {
         mem::take(&mut self.changed).then(|| {
             let servers = self.servers.iter().map(|(name, server)| (name.clone(), server.snapshot())).collect();
-            Arc::new(FleetSnapshot { servers, suggestions: self.suggestions.clone() })
+            Arc::new(FleetSnapshot { servers, suggestions: self.suggestions.clone(), pairing: self.pairing.clone() })
         })
     }
 
@@ -292,14 +324,16 @@ impl Fleet {
         });
         let mut watched: HashSet<&str> = config.items.iter().filter_map(|i| i.server.as_deref()).collect();
         watched.extend(self.viewed.iter().map(String::as_str));
-        for name in config.servers.iter().map(|s| &s.name) {
+        for ServerEntry { name, direct, .. } in &config.servers {
             self.changed |= !self.servers.contains_key(name);
             let server = self.servers.entry(name.clone()).or_default();
+            let newly_paired = !mem::replace(&mut server.paired, direct.is_some()) && server.paired;
             let was_watched = mem::replace(&mut server.watched, watched.contains(&**name));
-            if server.is_blocked() {
+            if newly_paired {
+                server.connect(name, &mut self.starter);
+            } else if server.is_blocked() {
                 continue;
-            }
-            if was_watched && !server.watched {
+            } else if was_watched && !server.watched {
                 server.disconnect();
                 server.state = ServerState::Idle;
             } else if server.watched && !self.asleep && (!was_watched || new_interval && server.ssh.is_some()) {
@@ -320,6 +354,22 @@ impl Fleet {
         self.changed = true;
     }
 
+    /// Has `spo2` pair with a server and add it to `config.json`, where the app finds it.
+    pub fn pair(&mut self, code: &str) {
+        self.paired(Some("Pairing…".to_owned()));
+        let (mut spo2, events) = (self.starter.spo2(&["servers", "add", code]), self.starter.events.clone());
+        thread::spawn(move || {
+            let failure = match spo2.output() {
+                Ok(out) if out.status.success() => None,
+                Ok(out) => Some(ssh::short_reason(&String::from_utf8_lossy(&out.stderr), "Pairing failed")),
+                Err(e) => Some(format!("Can't run spo2: {e}")),
+            };
+            events.send(Event::Paired(failure)).ok();
+        });
+    }
+
+    pub fn paired(&mut self, news: Option<String>) { (self.pairing, self.changed) = (news, true); }
+
     pub fn trust(&mut self, name: &str) {
         let Some(server) = self.servers.get_mut(name) else { return };
         let ServerState::Down(Trouble::Untrusted(key)) = &server.state else { return };
@@ -336,7 +386,7 @@ impl Fleet {
         let Some(system) = server.state.install_target(server.update.as_ref().map(|(system, _)| system)) else { return };
         let enable_history = enable_history && system.is_linux();
         let data = self.starter.home.join("Library/Application Support/SpO2");
-        let binary = ssh::binary_for(system, self.helper.clone(), &data);
+        let binary = ssh::binary_for(system, self.starter.helper.clone(), &data);
         server.note = None;
         self.changed = true;
         let binary = match binary {
@@ -375,6 +425,13 @@ impl Fleet {
         self.reconnect(|_| true);
     }
 
+    /// A login that began before the screen was unlocked may wait for a key that was locked, so it starts over.
+    pub fn on_unlock(&mut self) {
+        if !self.asleep {
+            self.reconnect(|server| server.state != ServerState::Online);
+        }
+    }
+
     fn on_network_change(&mut self, up: bool) {
         if up {
             return self.reconnect(|server| server.ssh.is_none());
@@ -402,8 +459,9 @@ impl Fleet {
             return;
         }
         let passed = |since: Option<Instant>, limit| since.is_some_and(|at| now >= at + limit);
-        let stale = Duration::from_secs(u64::from(self.starter.interval_secs * 3).max(10));
         for (name, server) in &mut self.servers {
+            let interval = server.hello.interval_secs.unwrap_or(self.starter.interval_secs);
+            let stale = Duration::from_secs((u64::from(interval) * 3).max(10));
             let installing = server.state == ServerState::Installing;
             if passed(server.waiting, if installing { INSTALL_LIMIT } else { LOGIN_LIMIT }) {
                 server.disconnect();
@@ -445,9 +503,14 @@ impl Fleet {
         let greeting = |server: &mut Server, hello: Hello| {
             if hello.is_outdated() {
                 let note = format!("spo2 {} on {name} is older than this app.", hello.version);
-                server.update = Some((hello.system, note));
+                server.update = Some((hello.system.clone(), note));
             }
-            server.power_step = hello.power_step;
+            // A graph can't mix samples taken at two paces.
+            if hello.interval_secs != server.hello.interval_secs {
+                server.past.clear();
+            }
+            server.power_step = hello.power_step.clone();
+            server.hello = hello;
         };
         match news {
             News::Line(StreamLine::Hello(hello)) => {
@@ -455,6 +518,11 @@ impl Fleet {
                 greeting(server, hello);
             }
             News::Line(StreamLine::Sample(sample)) => server.read(sample),
+            News::Line(StreamLine::Other(Message::Minutes { minutes })) => server.minutes = Arc::new(minutes),
+            News::Line(StreamLine::Other(Message::Minute { minute })) => {
+                keep_minute(&mut server.minutes, minute, server.hello.history_hours.unwrap_or(24));
+            }
+            News::Line(StreamLine::Other(_)) => {}
             News::Untrusted => server.state = offline("Checking server fingerprint…"),
             News::Ended(trouble) => {
                 // Fetching a key again finds no more than it did.
@@ -586,7 +654,8 @@ mod tests {
     fn a_compatible_old_server_still_offers_an_update() {
         let (mut fleet, _) = one_server(false);
         let reading = || {
-            let hello = serde_json::from_str(r#"{"protocol":1,"version":"0.0.1"}"#).unwrap();
+            let mut hello: Hello = serde_json::from_str(r#"{"protocol":1,"version":"0.0.1"}"#).unwrap();
+            hello.system.os = "Linux".into();
             News::Tested(hello, Some(Box::default()))
         };
         answer(&mut fleet, reading());
@@ -627,14 +696,57 @@ mod tests {
     }
 
     #[test]
-    fn a_refused_login_is_not_tried_again_until_reconnect() {
+    fn a_servers_saved_history_shows_and_grows() {
         let (mut fleet, _) = one_server(true);
-        let refused = Trouble::AuthFailed("Permission denied (publickey).".into());
-        answer(&mut fleet, News::Ended(refused.clone()));
-        fleet.on_wake();
-        fleet.on_network_change(true);
-        fleet.tick(Instant::now() + LOGIN_LIMIT);
-        assert_eq!(state(&fleet), &ServerState::Down(refused));
+        for line in [
+            r#"{"type":"hello","protocol":1,"history":true,"history_hours":2,"interval_secs":5}"#,
+            r#"{"type":"minutes","minutes":[{"at":0},{"at":3600}]}"#,
+            r#"{"type":"sample"}"#,
+            r#"{"type":"minute","minute":{"at":7200}}"#,
+        ] {
+            answer(&mut fleet, News::Line(serde_json::from_str(line).unwrap()));
+        }
+        let shown = fleet.servers[BOX].snapshot();
+        assert_eq!(shown.frame.unwrap().day.iter().map(|m| m.at).collect::<Vec<_>>(), [3600, 7200]);
+        fleet.tick(Instant::now() + Duration::from_secs(14));
+        assert!(is_live(&fleet), "a server that samples slower than this Mac isn't stalled");
+    }
+
+    #[test]
+    fn a_spo2_without_history_still_sends_readings() {
+        let home = std::env::temp_dir().join(format!("spo2-old-{}", std::process::id()));
+        fs::create_dir_all(home.join(".local/bin")).unwrap();
+        let old = "#!/bin/sh\n[ \"$2\" = --history ] && exit 2\necho \"$@\"\n";
+        crate::sshd::write(&home.join(".local/bin/spo2"), old, 0o755);
+        let script = ssh::spo2_script(WITH_HISTORY, &["stream", "--interval", "5"]);
+        let out = Command::new("sh").args(["-c", &script]).env("HOME", &home).output().unwrap();
+        fs::remove_dir_all(&home).unwrap();
+        assert_eq!(String::from_utf8_lossy(&out.stdout), "stream --interval 5\n");
+    }
+
+    #[test]
+    fn a_failed_login_is_tried_again_on_wake_and_unlock_but_not_on_a_timer() {
+        for again in [Fleet::on_wake, Fleet::on_unlock] {
+            let (mut fleet, _) = one_server(true);
+            let refused = Trouble::AuthFailed("Permission denied (publickey).".into());
+            answer(&mut fleet, News::Ended(refused.clone()));
+            fleet.tick(Instant::now() + LOGIN_LIMIT + Duration::from_secs(LONGEST_BACKOFF));
+            assert_eq!(state(&fleet), &ServerState::Down(refused));
+            again(&mut fleet);
+            assert_eq!(state(&fleet), &ServerState::Connecting);
+        }
+    }
+
+    #[test]
+    fn unlocking_restarts_a_login_under_way_but_not_a_live_stream() {
+        let (mut fleet, _) = one_server(true);
+        let waiting = fleet.servers[BOX].epoch;
+        fleet.on_unlock();
+        let live = fleet.servers[BOX].epoch;
+        assert_ne!(live, waiting);
+        answer(&mut fleet, News::Line(StreamLine::Sample(Box::default())));
+        fleet.on_unlock();
+        assert_eq!(fleet.servers[BOX].epoch, live);
     }
 
     #[test]
@@ -670,7 +782,7 @@ mod tests {
     }
 
     #[test]
-    fn a_login_nobody_answers_stops_until_reconnect() {
+    fn a_login_nobody_answers_stops() {
         for watched in [true, false] {
             let (mut fleet, _) = one_server(watched);
             if !watched {

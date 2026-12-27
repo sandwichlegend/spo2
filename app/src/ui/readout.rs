@@ -9,7 +9,7 @@ use super::servers::trouble_reason;
 use super::{Channel, Page, Ui, menu};
 use crate::engine::{Snapshot, known};
 use crate::fleet::ServerState;
-use crate::frame::{Frame, HISTORY, Series, degrees, duration, memory, percent, rpm, uptime, watts};
+use crate::frame::{Frame, HISTORY, Series, degrees, duration, hours, memory, percent, rpm, uptime, watts};
 use crate::mac::{axis_time, clock_time, short_time};
 use crate::monitor::Command;
 use crate::recorder::Incident;
@@ -29,7 +29,7 @@ pub fn viewed_label(ui: &Ui) -> String {
 
 /// Live window span in plain words ("4 minutes", "2 minutes", "60 seconds").
 pub fn span_words(ui: &Ui) -> String {
-    let secs = (HISTORY - 1) as u32 * ui.config.interval_secs;
+    let secs = (HISTORY - 1) as u32 * ui.interval_secs();
     if secs < 90 {
         format!("{secs} seconds")
     } else {
@@ -38,11 +38,18 @@ pub fn span_words(ui: &Ui) -> String {
     }
 }
 
-/// "Last 4 minutes. Earlier history stays on prod."
-pub fn server_history(ui: &Ui) -> String { format!("Last {}. Earlier history stays on {}.", span_words(ui), viewed_label(ui)) }
+/// "Last 4 minutes. History is off on prod."
+pub fn server_history(ui: &Ui) -> String {
+    let (span, label) = (span_words(ui), viewed_label(ui));
+    match ui.hello().and_then(|h| h.history) {
+        Some(true) => format!("Last {span}. Each page has the last {}.", hours(ui.history_hours())),
+        Some(false) => format!("Last {span}. History is off on {label}."),
+        None => format!("Last {span}. Update SpO2 on {label} to see its history."),
+    }
+}
 
 pub fn sample_time(ui: &Ui, back: usize) -> SystemTime {
-    SystemTime::now() - Duration::from_secs(back as u64 * u64::from(ui.config.interval_secs))
+    SystemTime::now() - Duration::from_secs(back as u64 * u64::from(ui.interval_secs()))
 }
 
 /// The channel on the display: the chosen one, if this computer has it.
@@ -240,7 +247,7 @@ impl Leads {
             Leads::Recorder => recorder(ui),
             Leads::Incident(began, secs) => {
                 let middle = began.elapsed().map_or(f32::INFINITY, |ago| (ago.as_secs_f32() - secs * 0.5).max(0.0));
-                let back = (middle / ui.config.interval_secs as f32).round() as usize;
+                let back = (middle / ui.interval_secs() as f32).round() as usize;
                 if ui.source().is_some_and(|f| back < f.samples()) { ui.hold(Some(back)) } else { recorder(ui) }
             }
         }
