@@ -54,8 +54,7 @@ pub enum Look {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Theme {
-    // Saved as "native" because older versions set the config file aside on an unknown theme, and
-    // the `blood` branch shares this file.
+    // Saved as "native" because older versions set the config file aside on an unknown theme.
     #[serde(rename = "native", alias = "instrument", alias = "bondi", alias = "glass", alias = "mono")]
     Instrument,
     Aqua,
