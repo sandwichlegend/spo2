@@ -18,7 +18,7 @@ spo2: what this computer is doing, and what a command costs. Needs no root and n
   spo2 now --on NAME                Check an added server over SSH.
   spo2 now --all                    Check this computer and every added server.
   spo2 servers                      List added servers.
-  spo2 servers add NAME             Add a server (SSH alias or user@address).
+  spo2 servers add NAME             Add a server (SSH alias, user@address or pairing code).
   spo2 servers remove NAME          Remove an added server.
   spo2 run -- cargo build           Run a command, then report its time, CPU, memory and energy.
   spo2 run --on NAME -- make test   Run a command on a server; --report writes on this computer.

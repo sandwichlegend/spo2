@@ -1,4 +1,4 @@
-//! The Servers page: adding, testing and removing SSH servers, trusting their keys, installing `spo2`
+//! The Servers page: adding, testing and removing servers, trusting their keys, installing `spo2`
 //! there, and what marks each in the menu bar.
 
 use rune::{Color, El, TextEdit, Tx, col, el, row, text, text_input};
@@ -15,7 +15,7 @@ use crate::ssh::Trouble;
 pub fn page(ui: &Ui, skin: &Skin) -> El {
     let page = col().key("servers").w_full().gap(skin.gap()).child(adding(ui, skin));
     if ui.config.servers.is_empty() {
-        let words = "No servers added yet. Add an SSH alias or user@address above, or run spo2 servers add NAME.";
+        let words = "No servers added yet. Add an SSH alias or user@address above, or run spo2 pair on the server and paste its code.";
         return page.child(section(skin, "servers-empty", "Servers", "", vec![note(skin, "empty", words)]));
     }
     page.children(ui.config.servers.iter().map(|server| card(ui, skin, server)))
@@ -42,10 +42,10 @@ fn boxed(skin: &Skin, field: El) -> El {
 fn adding(ui: &Ui, skin: &Skin) -> El {
     let field = text_input(&ui.server_draft, skin.body())
         .key("server-input")
-        .label("SSH alias or user@address")
+        .label("SSH alias, user@address or pairing code")
         .single_line()
         .color(skin.text)
-        .placeholder("SSH alias or user@address", skin.dim)
+        .placeholder("SSH alias, user@address or pairing code", skin.dim)
         .on_edit(|ui: &mut Ui| &mut ui.server_draft)
         .on_submit(|ui: &mut Ui, _: &mut Tx| ui.add_drafted_server());
     let entry = row()
@@ -57,6 +57,7 @@ fn adding(ui: &Ui, skin: &Skin) -> El {
         .child(main_button(skin, "add-server", "Add", |ui: &mut Ui, _: &mut Tx| ui.add_drafted_server()));
     let mut rows = vec![entry];
     rows.extend(ui.server_error.as_ref().map(|error| note(skin, "add-error", error).color(skin.bad)));
+    rows.extend(ui.fleet.pairing.as_ref().map(|news| note(skin, "pairing", news)));
     if !ui.fleet.suggestions.is_empty() {
         let pills = ui.fleet.suggestions.iter().take(12).cloned().map(|name| {
             button(skin, format!("suggest-{name}"), &name.clone(), move |ui: &mut Ui, _: &mut Tx| ui.add_server(&name))

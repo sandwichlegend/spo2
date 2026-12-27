@@ -419,7 +419,9 @@ impl Ui {
         } else {
             self.config.server(name).map(|_| format!("{name} is already in your servers."))
         };
-        if self.server_error.is_none() {
+        if self.server_error.is_none() && name.starts_with("spo2-pair/") {
+            self.commands.send(Command::PairServer(name.to_owned())).ok();
+        } else if self.server_error.is_none() {
             self.edit(|c| c.servers.push(ServerEntry::new(name)));
             self.commands.send(Command::TestServer(name.to_owned())).ok();
         }

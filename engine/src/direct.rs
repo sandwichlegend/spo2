@@ -1,9 +1,10 @@
 //! Lets paired computers read what this server says over the network, without SSH. See `docs/server.md`.
 //! Nothing is read from them once the handshake is over, so watching is all they can do.
+//! `open` is the client's side.
 
 use std::error::Error;
-use std::io::{self, ErrorKind, Read, Write};
-use std::net::{IpAddr, TcpListener, TcpStream};
+use std::io::{self, BufRead, BufReader, ErrorKind, Read, Write};
+use std::net::{IpAddr, TcpListener, TcpStream, ToSocketAddrs};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -11,20 +12,21 @@ use std::thread;
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
-use snow::Builder;
+use snow::{Builder, Keypair, TransportState};
 
 use crate::serve::report;
-use crate::server_list::lock;
+use crate::server_list::{Direct, lock};
 use crate::settings::{PRIVATE, replace, wall_secs};
 
 pub const PORT: u16 = 47762;
 const PATTERN: &str = "Noise_XK_25519_ChaChaPoly_BLAKE2s";
 const PROLOGUE: &[u8] = b"spo2 direct 1";
-const LONGEST_HANDSHAKE: usize = 512;
 /// What a frame of 65,535 bytes holds.
 const LONGEST_PLAIN: usize = 65535 - 16;
 const MOST_CONNECTIONS: usize = 32;
 const PATIENCE: Duration = Duration::from_secs(10);
+/// For each address of a server, as some belong to networks this computer has left.
+const REACH: Duration = Duration::from_secs(2);
 
 /// What `paired.json` holds: this server's own key, and who may connect. Keys are in hex.
 #[derive(Default, Serialize, Deserialize)]
@@ -50,9 +52,9 @@ pub struct PairedClient {
 
 /// What a client sends with its key.
 #[derive(Serialize, Deserialize)]
-struct Greeting {
-    name: String,
-    secret: Option<String>,
+pub struct Greeting {
+    pub name: String,
+    pub secret: Option<String>,
 }
 
 impl Access {
@@ -77,12 +79,11 @@ impl Access {
 
     /// Makes a code in place of any earlier one, and this server's key if it has none.
     pub fn make_code(&mut self, life: Duration) -> Result<&Code, snow::Error> {
-        let random = || Builder::new(PATTERN.parse()?).generate_keypair();
         if self.private.is_empty() {
-            let own = random()?;
+            let own = new_key()?;
             (self.private, self.public) = (hex(&own.private), hex(&own.public));
         }
-        Ok(self.code.insert(Code { secret: hex(&random()?.private), expires: wall_secs() + life.as_secs() }))
+        Ok(self.code.insert(Code { secret: hex(&new_key()?.private), expires: wall_secs() + life.as_secs() }))
     }
 
     /// Whether a client is paired, or may still pair.
@@ -104,7 +105,9 @@ impl Access {
     }
 }
 
-fn hex(bytes: &[u8]) -> String { bytes.iter().map(|b| format!("{b:02x}")).collect() }
+pub fn new_key() -> Result<Keypair, snow::Error> { Builder::new(PATTERN.parse()?).generate_keypair() }
+
+pub fn hex(bytes: &[u8]) -> String { bytes.iter().map(|b| format!("{b:02x}")).collect() }
 
 fn unhex(text: &str) -> Vec<u8> {
     text.as_bytes().chunks(2).filter_map(|two| u8::from_str_radix(std::str::from_utf8(two).ok()?, 16).ok()).collect()
@@ -185,17 +188,58 @@ fn serve(mut stream: TcpStream, folder: &Path) -> Result<(), Box<dyn Error>> {
 fn read_frame(stream: &mut TcpStream) -> io::Result<Vec<u8>> {
     let mut len = [0; 2];
     stream.read_exact(&mut len)?;
-    let len = usize::from(u16::from_be_bytes(len));
-    if len > LONGEST_HANDSHAKE {
-        return Err(ErrorKind::InvalidData.into());
-    }
-    let mut frame = vec![0; len];
+    let mut frame = vec![0; usize::from(u16::from_be_bytes(len))];
     stream.read_exact(&mut frame)?;
     Ok(frame)
 }
 
 fn write_frame(stream: &mut TcpStream, frame: &[u8]) -> io::Result<()> {
     stream.write_all(&[&(frame.len() as u16).to_be_bytes(), frame].concat())
+}
+
+/// What a paired server says, once decrypted.
+pub struct Incoming {
+    stream: TcpStream,
+    noise: TransportState,
+}
+
+impl Read for Incoming {
+    /// Needs room for a whole frame.
+    fn read(&mut self, plain: &mut [u8]) -> io::Result<usize> {
+        let frame = read_frame(&mut self.stream)?;
+        self.noise.read_message(&frame, plain).map_err(io::Error::other)
+    }
+}
+
+/// Connects to a server at the first of its addresses that lets this computer in.
+pub fn open(server: &Direct, greeting: &Greeting) -> Result<BufReader<Incoming>, &'static str> {
+    let mut why = "no answer. Is it on, and on this network or tailnet?";
+    for address in server.addresses.iter().filter_map(|a| (a.as_str(), server.port).to_socket_addrs().ok()).flatten() {
+        let Ok(stream) = TcpStream::connect_timeout(&address, REACH) else { continue };
+        match greet(stream, server, greeting) {
+            Ok(incoming) => return Ok(incoming),
+            Err(_) => why = "it refused this computer. Pair again with a new code from: spo2 pair",
+        }
+    }
+    Err(why)
+}
+
+fn greet(mut stream: TcpStream, server: &Direct, greeting: &Greeting) -> Result<BufReader<Incoming>, Box<dyn Error>> {
+    stream.set_read_timeout(Some(PATIENCE))?;
+    let (own, theirs) = (unhex(&server.private), unhex(&server.server));
+    let builder = Builder::new(PATTERN.parse()?).prologue(PROLOGUE)?.local_private_key(&own)?.remote_public_key(&theirs)?;
+    let mut noise = builder.build_initiator()?;
+    let mut buffer = [0; 1024];
+    let len = noise.write_message(&[], &mut buffer)?;
+    write_frame(&mut stream, &buffer[..len])?;
+    noise.read_message(&read_frame(&mut stream)?, &mut buffer)?;
+    let len = noise.write_message(&serde_json::to_vec(greeting)?, &mut buffer)?;
+    write_frame(&mut stream, &buffer[..len])?;
+    let mut incoming = BufReader::with_capacity(65535, Incoming { stream, noise: noise.into_transport_mode()? });
+    // Only a server that let this computer in says anything.
+    incoming.fill_buf()?;
+    incoming.get_ref().stream.set_read_timeout(None)?;
+    Ok(incoming)
 }
 
 #[cfg(test)]
@@ -206,22 +250,11 @@ mod tests {
 
     use super::*;
 
-    /// Connects as a client would, and returns the first thing the server says.
-    fn connect(port: u16, server: &str, own: &str, secret: Option<&str>) -> Result<Vec<u8>, Box<dyn Error>> {
-        let (own, server) = (unhex(own), unhex(server));
-        let builder = Builder::new(PATTERN.parse()?).prologue(PROLOGUE)?.local_private_key(&own)?.remote_public_key(&server)?;
-        let mut noise = builder.build_initiator()?;
-        let mut stream = TcpStream::connect(("127.0.0.1", port))?;
-        let mut buffer = [0; 1024];
-        let len = noise.write_message(&[], &mut buffer)?;
-        write_frame(&mut stream, &buffer[..len])?;
-        noise.read_message(&read_frame(&mut stream)?, &mut buffer)?;
+    /// The first thing the server says to a client.
+    fn connect(port: u16, server: &str, own: &str, secret: Option<&str>) -> Result<Vec<u8>, &'static str> {
+        let server = Direct { private: own.into(), server: server.into(), port, addresses: vec!["127.0.0.1".into()] };
         let greeting = Greeting { name: "$(rm) laptop".into(), secret: secret.map(Into::into) };
-        let len = noise.write_message(&serde_json::to_vec(&greeting)?, &mut buffer)?;
-        write_frame(&mut stream, &buffer[..len])?;
-        let frame = read_frame(&mut stream)?;
-        let len = noise.into_transport_mode()?.read_message(&frame, &mut buffer)?;
-        Ok(buffer[..len].to_vec())
+        open(&server, &greeting).map(|incoming| incoming.buffer().to_vec())
     }
 
     #[test]
@@ -241,7 +274,7 @@ mod tests {
         let code = |life| {
             Access::change(&folder, |access| Ok::<_, io::Error>(access.make_code(life).unwrap().secret.clone())).unwrap()
         };
-        let own = || hex(&Builder::new(PATTERN.parse().unwrap()).generate_keypair().unwrap().private);
+        let own = || hex(&new_key().unwrap().private);
         let (laptop, other) = (own(), own());
 
         let late = code(Duration::ZERO);

@@ -73,11 +73,23 @@ pub struct ServerEntry {
     /// Whether the app hides this server's quiet menu bar items while it is offline.
     #[serde(default)]
     pub hide_when_offline: bool,
+    /// For a paired server, which is read without SSH.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub direct: Option<Direct>,
+}
+
+/// This computer's private key for a paired server, and where to find that. Keys are in hex.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct Direct {
+    pub private: String,
+    pub server: String,
+    pub port: u16,
+    pub addresses: Vec<String>,
 }
 
 impl ServerEntry {
     pub fn new(name: &str) -> Self {
-        Self { name: name.to_owned(), marker: Marker::default(), hide_when_offline: false }.repaired()
+        Self { name: name.to_owned(), marker: Marker::default(), hide_when_offline: false, direct: None }.repaired()
     }
 
     /// With a label, which is the start of the host's name when the user gave none.

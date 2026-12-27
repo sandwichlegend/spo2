@@ -6,7 +6,7 @@ use std::ffi::{CStr, CString};
 use std::io::Write;
 use std::mem;
 use std::net::IpAddr;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::ptr::null_mut;
 use std::sync::Arc;
@@ -20,7 +20,7 @@ use crate::frame::{Frame, HISTORY};
 use crate::history::{Minute, keep_minute};
 use crate::monitor::{Event, Message};
 use crate::recorder::Record;
-use crate::server_list::ssh_config_names;
+use crate::server_list::{ServerEntry, ssh_config_names};
 use crate::ssh::{self, Hello, StreamLine, Trouble};
 
 const LONGEST_BACKOFF: u64 = 30;
@@ -47,6 +47,8 @@ impl ServerState {
             Self::Online | Self::Idle => update,
             _ => None,
         }
+        // Unknown for a paired server, which there may be no SSH login for.
+        .filter(|system| !system.os.is_empty())
     }
 }
 
@@ -71,6 +73,8 @@ pub struct FleetSnapshot {
     pub servers: BTreeMap<String, ServerSnapshot>,
     /// Names from the user's SSH config that aren't added yet.
     pub suggestions: Vec<String>,
+    /// How the pairing under way goes, or why the last one failed.
+    pub pairing: Option<String>,
 }
 
 impl FleetSnapshot {
@@ -103,6 +107,8 @@ enum News {
 struct Server {
     /// Whether the menu bar reads from it.
     watched: bool,
+    /// Whether `spo2` reads it without SSH.
+    paired: bool,
     state: ServerState,
     /// Which connection's events count. 0 when none do.
     epoch: u64,
@@ -128,6 +134,16 @@ struct Starter {
     events: Sender<Event>,
     interval_secs: u32,
     last_epoch: u64,
+    /// The `spo2` that comes with the app.
+    helper: Option<PathBuf>,
+}
+
+impl Starter {
+    fn spo2(&self, args: &[&str]) -> Command {
+        let mut spo2 = Command::new(self.helper.as_deref().unwrap_or(Path::new("spo2")));
+        spo2.args(args).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
+        spo2
+    }
 }
 
 impl Server {
@@ -184,7 +200,11 @@ impl Server {
         self.update = None;
         let (home, target) = (starter.home.clone(), name.to_owned());
         if self.watched {
-            let ssh = ssh::stream(&home, name, WITH_HISTORY, &["--interval", &starter.interval_secs.to_string()]);
+            let ssh = if self.paired {
+                starter.spo2(&["stream", "--from", name])
+            } else {
+                ssh::stream(&home, name, WITH_HISTORY, &["--interval", &starter.interval_secs.to_string()])
+            };
             self.start(name, starter, ServerState::Connecting, ssh, move |ssh, tell| {
                 let trouble = ssh::follow(&target, ssh, false, |line| tell(News::Line(line)));
                 News::Ended(trouble.unwrap_or_else(|| {
@@ -193,7 +213,11 @@ impl Server {
                 }))
             });
         } else {
-            let ssh = ssh::stream(&home, name, "", &["--once"]);
+            let ssh = if self.paired {
+                starter.spo2(&["stream", "--from", name, "--once"])
+            } else {
+                ssh::stream(&home, name, "", &["--once"])
+            };
             self.start(name, starter, ServerState::Connecting, ssh, move |ssh, _| {
                 match ssh::probe(&home, &target, ssh) {
                     Ok((hello, sample)) => News::Tested(hello, sample),
@@ -239,9 +263,8 @@ pub struct Fleet {
     /// Servers currently on show in a visible window or popover.
     viewed: HashSet<String>,
     suggestions: Vec<String>,
+    pairing: Option<String>,
     starter: Starter,
-    /// The `spo2` that comes with the app.
-    helper: Option<PathBuf>,
     networks: BTreeSet<(CString, IpAddr)>,
     asleep: bool,
     /// Whether there is anything new since [`Fleet::news`].
@@ -254,8 +277,8 @@ impl Fleet {
             servers: BTreeMap::new(),
             viewed: HashSet::new(),
             suggestions: Vec::new(),
-            starter: Starter { home, events, interval_secs: config.interval_secs, last_epoch: 0 },
-            helper,
+            starter: Starter { home, events, interval_secs: config.interval_secs, last_epoch: 0, helper },
+            pairing: None,
             networks: networks(),
             asleep: false,
             changed: true,
@@ -268,7 +291,7 @@ impl Fleet {
     pub fn news(&mut self) -> Option<Arc<FleetSnapshot>> {
         mem::take(&mut self.changed).then(|| {
             let servers = self.servers.iter().map(|(name, server)| (name.clone(), server.snapshot())).collect();
-            Arc::new(FleetSnapshot { servers, suggestions: self.suggestions.clone() })
+            Arc::new(FleetSnapshot { servers, suggestions: self.suggestions.clone(), pairing: self.pairing.clone() })
         })
     }
 
@@ -301,14 +324,16 @@ impl Fleet {
         });
         let mut watched: HashSet<&str> = config.items.iter().filter_map(|i| i.server.as_deref()).collect();
         watched.extend(self.viewed.iter().map(String::as_str));
-        for name in config.servers.iter().map(|s| &s.name) {
+        for ServerEntry { name, direct, .. } in &config.servers {
             self.changed |= !self.servers.contains_key(name);
             let server = self.servers.entry(name.clone()).or_default();
+            let newly_paired = !mem::replace(&mut server.paired, direct.is_some()) && server.paired;
             let was_watched = mem::replace(&mut server.watched, watched.contains(&**name));
-            if server.is_blocked() {
+            if newly_paired {
+                server.connect(name, &mut self.starter);
+            } else if server.is_blocked() {
                 continue;
-            }
-            if was_watched && !server.watched {
+            } else if was_watched && !server.watched {
                 server.disconnect();
                 server.state = ServerState::Idle;
             } else if server.watched && !self.asleep && (!was_watched || new_interval && server.ssh.is_some()) {
@@ -329,6 +354,22 @@ impl Fleet {
         self.changed = true;
     }
 
+    /// Has `spo2` pair with a server and add it to `config.json`, where the app finds it.
+    pub fn pair(&mut self, code: &str) {
+        self.paired(Some("Pairing…".to_owned()));
+        let (mut spo2, events) = (self.starter.spo2(&["servers", "add", code]), self.starter.events.clone());
+        thread::spawn(move || {
+            let failure = match spo2.output() {
+                Ok(out) if out.status.success() => None,
+                Ok(out) => Some(ssh::short_reason(&String::from_utf8_lossy(&out.stderr), "Pairing failed")),
+                Err(e) => Some(format!("Can't run spo2: {e}")),
+            };
+            events.send(Event::Paired(failure)).ok();
+        });
+    }
+
+    pub fn paired(&mut self, news: Option<String>) { (self.pairing, self.changed) = (news, true); }
+
     pub fn trust(&mut self, name: &str) {
         let Some(server) = self.servers.get_mut(name) else { return };
         let ServerState::Down(Trouble::Untrusted(key)) = &server.state else { return };
@@ -345,7 +386,7 @@ impl Fleet {
         let Some(system) = server.state.install_target(server.update.as_ref().map(|(system, _)| system)) else { return };
         let enable_history = enable_history && system.is_linux();
         let data = self.starter.home.join("Library/Application Support/SpO2");
-        let binary = ssh::binary_for(system, self.helper.clone(), &data);
+        let binary = ssh::binary_for(system, self.starter.helper.clone(), &data);
         server.note = None;
         self.changed = true;
         let binary = match binary {
@@ -613,7 +654,8 @@ mod tests {
     fn a_compatible_old_server_still_offers_an_update() {
         let (mut fleet, _) = one_server(false);
         let reading = || {
-            let hello = serde_json::from_str(r#"{"protocol":1,"version":"0.0.1"}"#).unwrap();
+            let mut hello: Hello = serde_json::from_str(r#"{"protocol":1,"version":"0.0.1"}"#).unwrap();
+            hello.system.os = "Linux".into();
             News::Tested(hello, Some(Box::default()))
         };
         answer(&mut fleet, reading());

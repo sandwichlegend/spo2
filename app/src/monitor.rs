@@ -51,6 +51,8 @@ pub enum Command {
     /// The Network page is on screen for this period, or has left the screen.
     Connections(Option<Period>),
     TestServer(String),
+    /// With the code that `spo2 pair` printed there.
+    PairServer(String),
     TrustServer(String),
     InstallServer { name: String, enable_history: bool },
     RefreshSuggestions,
@@ -115,6 +117,8 @@ pub enum Event {
     Message(u64, Message),
     Closed(u64),
     Fleet(FleetEvent),
+    /// Pairing ended, for this reason if it failed.
+    Paired(Option<String>),
     Quit,
 }
 
@@ -432,6 +436,7 @@ fn run_with(
                 }
             }
             Event::Command(Command::TestServer(name)) => fleet.connect(&name),
+            Event::Command(Command::PairServer(code)) => fleet.pair(&code),
             Event::Command(Command::TrustServer(name)) => fleet.trust(&name),
             Event::Command(Command::InstallServer { name, enable_history }) => fleet.install(&name, enable_history),
             Event::Command(Command::RefreshSuggestions) => fleet.refresh_suggestions(&config),
@@ -440,6 +445,7 @@ fn run_with(
             Event::Command(Command::SystemUnlock) => fleet.on_unlock(),
             Event::Command(Command::MenuBarAppearance) => (strip, redraw) = (None, true),
             Event::Fleet(event) => fleet.handle(event),
+            Event::Paired(failure) => fleet.paired(failure),
             Event::Closed(id) => {
                 let Some(replacing) = link.conn.as_ref().filter(|c| c.id == id).map(|c| c.replacing) else { continue };
                 link.close();

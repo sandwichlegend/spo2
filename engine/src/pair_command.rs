@@ -7,10 +7,12 @@ use std::path::Path;
 use std::time::Duration;
 
 use crate::command::{Failure, say, unknown};
-use crate::direct::{Access, PORT, is_near};
+use crate::direct::{Access, Greeting, PORT, hex, is_near, new_key, open};
 use crate::machine;
+use crate::server_list::{Direct, check_name};
 use crate::settings::{Settings, config_path, home_dir};
 
+pub const CODE: &str = "spo2-pair/";
 const CODE_LIFE: Duration = Duration::from_secs(10 * 60);
 
 pub fn main(args: &[String]) -> Result<u8, Failure> {
@@ -74,7 +76,25 @@ fn pair(folder: &Path) -> Result<u8, Failure> {
     let near = addresses.filter(|a| a.parse().is_ok_and(is_near)).chain([format!("{host}.local")]);
     let near = near.collect::<Vec<_>>().join(",");
     say("Paste this into SpO2 on the other computer within ten minutes. It works once:\n");
-    say(format!("spo2-pair/{public}/{secret}/{PORT}/{near}/{host}"));
+    say(format!("{CODE}{public}/{secret}/{PORT}/{near}/{host}"));
     say("\nThat computer can then see this one's readings and history, and nothing else.");
     Ok(0)
+}
+
+/// Pairs this computer with the server that a code, given here without its start, is from.
+pub fn join(code: &str) -> Result<(String, Direct), Failure> {
+    let parts: Vec<&str> = code.split('/').collect();
+    let &[server, secret, port, addresses, name] = &parts[..] else {
+        return Err(Failure::misuse("this pairing code isn't complete"));
+    };
+    check_name(name).map_err(Failure::misuse)?;
+    let direct = Direct {
+        private: hex(&new_key().map_err(cant)?.private),
+        server: server.to_owned(),
+        port: port.parse().map_err(|_| Failure::misuse("this pairing code isn't valid"))?,
+        addresses: addresses.split(',').map(str::to_owned).collect(),
+    };
+    let greeting = Greeting { name: machine::host_name(), secret: Some(secret.to_owned()) };
+    open(&direct, &greeting).map_err(|why| Failure::nothing(format!("{name}: {why}")))?;
+    Ok((name.to_owned(), direct))
 }

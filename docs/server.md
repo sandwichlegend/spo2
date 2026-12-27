@@ -128,6 +128,8 @@ Installing `spo2` on a server, with history if asked, uses one `ssh` connection.
 
 Both sides speak `Noise_XK_25519_ChaChaPoly_BLAKE2s` with the prologue `spo2 direct 1`, each message after its length in two bytes, big-endian. The third message carries `{"name": …, "secret": …}`, where only a client that isn't paired yet needs the secret. From then on the server sends all that `server.sock` says, and reads nothing.
 
+On the client, `spo2 servers add CODE` pairs and saves the server in `config.json` with `direct`: this computer's private key for it, the server's public key, the port and the addresses. `spo2 stream --from NAME [--once]` connects and prints what the server says. The app runs both, and never uses SSH for such a server.
+
 ## Running over SSH
 
 `spo2 run --on NAME` starts `spo2 run --stdio-v1 --report-tag TAG [...] -- COMMAND` on the server. The private `--stdio-v1` flag lets older servers reject an incompatible client before starting the command.
