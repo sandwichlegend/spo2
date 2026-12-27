@@ -20,7 +20,7 @@ use crate::config::Config;
 use crate::connections::{Connection, Period};
 use crate::engine::Snapshot;
 use crate::fleet::{Fleet, FleetEvent, FleetSnapshot};
-use crate::frame::{Frame, HISTORY};
+use crate::frame::{Frame, HISTORY, recent};
 use crate::history::{Minute, keep_minute, minute_of};
 use crate::recorder::{self, Incident, Record};
 use crate::strip::{self, Strip};
@@ -107,6 +107,11 @@ pub enum Message {
         connections: Vec<Connection>,
     },
     Record(Record),
+    /// The samples before the one that follows, oldest first.
+    Recent {
+        #[serde(default)]
+        samples: Vec<Snapshot>,
+    },
     Sample(Box<Snapshot>),
     #[serde(other)]
     Other,
@@ -514,6 +519,8 @@ fn run_with(
                         }
                         record = Some(new);
                     }
+                    // In place of what there was, as after a reconnect it holds the same samples.
+                    Message::Recent { samples } => past = recent(samples),
                     Message::Sample(now) => {
                         if past.len() == HISTORY {
                             past.pop_front();
@@ -635,6 +642,7 @@ mod tests {
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
     use super::*;
+    use crate::frame::Series;
 
     struct TempDir(PathBuf);
 
@@ -847,7 +855,18 @@ mod tests {
                     "{\"type\":\"sample\",\"cpu_usage\":77.0}\n",
                 ).as_bytes())
                 .unwrap();
-            let mut reader = BufReader::new(second);
+            drop_rx.recv_timeout(WAIT).unwrap();
+            drop(second);
+
+            let (mut third, _) = listener.accept().unwrap();
+            third
+                .write_all(concat!(
+                    "{\"type\":\"hello\",\"protocol\":1,\"exe\":\"/fake\",\"built\":1}\n",
+                    "{\"type\":\"recent\",\"samples\":[{\"cpu_usage\":11.0},{\"cpu_usage\":77.0},{\"cpu_usage\":80.0}]}\n",
+                    "{\"type\":\"sample\",\"cpu_usage\":88.0}\n",
+                ).as_bytes())
+                .unwrap();
+            let mut reader = BufReader::new(third);
             let mut discard = String::new();
             while reader.read_line(&mut discard).unwrap_or(0) > 0 {
                 discard.clear();
@@ -865,6 +884,10 @@ mod tests {
 
         let second = frames.recv_timeout(WAIT).expect("reconnected frame");
         assert_eq!((second.now().cpu_usage, second.samples()), (77.0, 2));
+        drop_tx.send(()).unwrap();
+
+        let third = frames.recv_timeout(WAIT).expect("a frame with what was missed");
+        assert_eq!(third.line(Series::Cpu, HISTORY), [11.0, 77.0, 80.0, 88.0]);
 
         drop(commands);
         client.join().unwrap();

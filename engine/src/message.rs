@@ -36,6 +36,7 @@ pub enum ServerMessage<'a> {
     Minute { minute: &'a Minute },
     Connections { since: u64, connections: &'a [ConnectionRow] },
     Record { incidents: &'a [WireIncident], runs: &'a [Run], run: Option<&'a Run> },
+    Recent { samples: Vec<&'a Snapshot> },
     Sample(&'a Snapshot),
 }
 

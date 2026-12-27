@@ -305,7 +305,7 @@ fn now_history_and_all_work_over_ssh_without_saving_remote_history_locally() {
 }
 
 #[test]
-fn a_stream_with_history_starts_the_server_and_sends_what_is_saved() {
+fn a_stream_with_history_starts_the_server_and_sends_what_is_saved_and_recent() {
     let Some(fx) = new_server("stream") else { return };
     let data = fx.remote.join(DATA_REL);
     fs::create_dir_all(&data).unwrap();
@@ -318,16 +318,41 @@ fn a_stream_with_history_starts_the_server_and_sends_what_is_saved() {
         .stdout(Stdio::piped())
         .spawn()
         .unwrap();
-    let lines = BufReader::new(stream.stdout.take().unwrap()).lines();
-    let said: Vec<Value> = lines.take(5).map(|line| serde_json::from_str(&line.unwrap()).unwrap()).collect();
+    /// What it says up to its sample number `last`.
+    fn hear(from: impl Read, last: usize) -> Vec<Value> {
+        let (mut said, mut samples) = (Vec::<Value>::new(), 0);
+        for line in BufReader::new(from).lines() {
+            said.push(serde_json::from_str(&line.unwrap()).unwrap());
+            samples += usize::from(said.last().unwrap()["type"] == "sample");
+            if samples == last {
+                break;
+            }
+        }
+        said
+    }
+    let types = |said: &[Value]| said.iter().map(|line| line["type"].as_str().unwrap().to_owned()).collect::<Vec<_>>();
+    let said = hear(stream.stdout.take().unwrap(), 3);
     // Its output is closed by now, so it ends.
     stream.wait().unwrap();
-    let mut server = UnixStream::connect(data.join("server.sock")).expect("the server outlives the stream");
+    let connect = || UnixStream::connect(data.join("server.sock")).expect("the server outlives the stream");
+    let again = hear(connect(), 1);
+    fs::write(data.join("config.json"), r#"{"save_history":true,"interval_secs":60}"#).unwrap();
+    let mut server = connect();
+    server.write_all(b"{\"type\":\"reload\"}\n").unwrap();
+    // One was taken before the change, and one right after it.
+    hear(&server, 2);
+    let slower = hear(connect(), 1);
     server.write_all(b"{\"type\":\"quit\"}\n").unwrap();
     server.read_to_end(&mut Vec::new()).unwrap();
     assert_eq!((&said[0]["type"], &said[0]["history"]), (&json!("hello"), &json!(true)));
     assert_eq!(said[1]["minutes"][0]["at"], at);
-    assert!(said.iter().any(|line| line["type"] == "sample"));
+
+    assert_eq!(types(&again), ["hello", "minutes", "record", "recent", "sample"]);
+    let mut taken: Vec<Value> = said.into_iter().filter(|line| line["type"] == "sample").collect();
+    taken.iter_mut().for_each(|sample| drop(sample.as_object_mut().unwrap().remove("type")));
+    let recent = again[3]["samples"].as_array().unwrap();
+    assert!(recent.windows(2).any(|two| *two == taken[..2]), "the samples that were sent, oldest first");
+    assert_eq!(types(&slower), ["hello", "minutes", "record", "sample"], "a graph can't mix two paces");
 }
 
 #[test]

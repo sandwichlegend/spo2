@@ -2,6 +2,7 @@
 //!
 //! One thread does it all: it waits in `poll` for a client, a signal or the next sample.
 
+use std::collections::VecDeque;
 use std::fmt::Display;
 use std::fs::{self, OpenOptions, Permissions, TryLockError};
 use std::io::{self, ErrorKind, Read, Write};
@@ -23,6 +24,8 @@ use crate::snapshot::Snapshot;
 
 /// With nothing on screen, processes are ranked once in this many samples.
 const IDLE_TASK_SAMPLES: u64 = 5;
+/// How many samples a client's live graph shows.
+const RECENT: usize = 120;
 /// Clients that stop reading are dropped once this many bytes wait for them.
 const MOST_WAITING: usize = 64 << 20;
 const LONGEST_MESSAGE: usize = 1 << 20;
@@ -106,12 +109,15 @@ struct Server {
     sampler: Sampler,
     started: Instant,
     sampled: Instant,
+    /// By the clock on the wall, as `Instant` stands still while the computer sleeps.
+    sampled_at: u64,
     due: Instant,
     connections_appended: Instant,
     connections_rewritten: Instant,
     last_hour: u64,
     samples: u64,
-    latest: Option<Snapshot>,
+    /// The last few samples, oldest first and evenly spaced. Never saved.
+    recent: VecDeque<Snapshot>,
     /// The `record` message clients have.
     record: String,
     /// What the next sample does to the run: starts it, or stops it.
@@ -157,11 +163,29 @@ impl Server {
             c.send(&self.hello());
             c.send(&ServerMessage::Minutes { minutes: &self.history.minutes }.line());
             c.send(&ServerMessage::record(&self.recorder.record()).line());
-            if let Some(s) = &self.latest {
-                c.send(&ServerMessage::Sample(s).line());
+            let mut samples: Vec<_> = self.recent.iter().collect();
+            if let Some(latest) = samples.pop() {
+                if !samples.is_empty() {
+                    c.send(&ServerMessage::Recent { samples }.line());
+                }
+                c.send(&ServerMessage::Sample(latest).line());
             }
             self.had_client = true;
             self.clients.push(c);
+        }
+    }
+
+    /// Drops the recent samples, for a graph that can't go on from them, and takes a new one at once.
+    fn start_over(&mut self) {
+        self.recent.clear();
+        self.due = Instant::now();
+    }
+
+    /// Starts over after time asleep or stalled, if it was longer than the app waits for a silent server.
+    fn check_gap(&mut self) {
+        let longest = (u64::from(self.settings.interval_secs) * 3).max(10);
+        if !self.recent.is_empty() && wall_secs().saturating_sub(self.sampled_at) > longest {
+            self.start_over();
         }
     }
 
@@ -206,7 +230,7 @@ impl Server {
         let old = std::mem::replace(&mut self.settings, Settings::load(&self.config));
         let new = self.settings;
         if new.interval_secs != old.interval_secs {
-            self.due = Instant::now();
+            self.start_over();
         }
         let count = self.history.minutes.len();
         let now = wall_secs();
@@ -237,12 +261,13 @@ impl Server {
     fn tick(&mut self) {
         let with_tasks = self.clients.iter().any(|c| c.watching)
             || self.recorder.curious()
+            || self.recent.is_empty()
             || self.samples.is_multiple_of(IDLE_TASK_SAMPLES);
         self.samples += 1;
         self.sync_connections();
         let net = self.follower.is_some().then(|| self.tracker.by_pid());
         let mut s = self.sampler.sample_with_net(with_tasks, net);
-        if let Some(latest) = self.latest.take().filter(|_| !with_tasks) {
+        if let Some(latest) = self.recent.back().filter(|_| !with_tasks).cloned() {
             (s.task_memory, s.top_cpu, s.top_memory, s.top_gpu, s.top_disk, s.top_network) =
                 (latest.task_memory, latest.top_cpu, latest.top_memory, latest.top_gpu, latest.top_disk, latest.top_network);
         }
@@ -251,6 +276,7 @@ impl Server {
         let secs = self.sampled.elapsed().min(interval * 2).as_secs_f32();
         self.sampled = Instant::now();
         let now = wall_secs();
+        self.sampled_at = now;
         let mut ended = self.recorder.add(&s, secs, now);
         let minute_done = self.history.add(&s, secs, now, |at| self.tracker.take_minute_apps(at));
         let hour = hour_of(now);
@@ -303,7 +329,10 @@ impl Server {
             // Always last, so a client that has the sample has everything.
             self.broadcast(&ServerMessage::Sample(&s).line());
         }
-        self.latest = Some(s);
+        if self.recent.len() == RECENT {
+            self.recent.pop_front();
+        }
+        self.recent.push_back(s);
         if self.direct.is_some() {
             // The code may have expired.
             self.listen_direct();
@@ -336,7 +365,10 @@ impl Server {
             // Rounded up, or the last millisecond would spin.
             let wait = wake.saturating_duration_since(Instant::now()).as_micros().div_ceil(1000) as i32;
             // SAFETY: `fds` holds `fds.len()` descriptors, all open (or -1, which `poll` skips).
-            if unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, wait) } > 0 {
+            let any_ready = unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, wait) } > 0;
+            // First, so that a client that comes just after the computer woke gets nothing from before.
+            self.check_gap();
+            if any_ready {
                 if fds[0].revents != 0 {
                     return;
                 }
@@ -473,12 +505,13 @@ pub fn serve() -> u8 {
         sampler,
         started,
         sampled: started,
+        sampled_at: now,
         due: started + PRIMING_DELAY,
         connections_appended: started,
         connections_rewritten: started,
         last_hour: hour_of(now),
         samples: 0,
-        latest: None,
+        recent: VecDeque::new(),
         record: String::new(),
         measure: None,
         had_client: false,

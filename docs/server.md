@@ -39,7 +39,7 @@ The client sends:
 | `{"type":"forget"}` | The user switched history off, so delete the saved files. Sent after `reload`, and ignored while `save_history` is on. |
 | `{"type":"quit"}` | Exit now. An app uses it to replace a server from another build. |
 
-The server sends `hello`, `minutes` and `record` when a client connects, then the latest `sample` if it has one. After that it sends what each tick changed, with `sample` always last.
+The server sends `hello`, `minutes` and `record` when a client connects, then `recent` and the latest `sample` if it has them. After that it sends what each tick changed, with `sample` always last.
 
 | Message | Fields |
 | --- | --- |
@@ -48,7 +48,10 @@ The server sends `hello`, `minutes` and `record` when a client connects, then th
 | `minute` | `minute`: the one that just ended. The client drops what is older than `history_hours`. |
 | `connections` | `since`, as asked; `connections`: the rows described under [Connections](#connections). Sent only when asked for. |
 | `record` | `incidents`, `runs` as in `events.json`, newest first, each incident with `ongoing`; `run`: the one under way, or null. Sent when any of it changed. |
+| `recent` | `samples`: up to 119 samples from before the `sample` that follows, oldest first, so that a live graph is full at once. A client puts them in place of those it has. Left out when there are none. Sent only when a client connects. |
 | `sample` | See below. |
+
+The server keeps its last 120 samples in memory and never saves them. A graph takes them to be evenly spaced, so the server drops them when `interval_secs` changes, and after a gap of more than three intervals and more than ten seconds, such as time asleep.
 
 A `sample` has the fields of `Snapshot` in `engine/src/snapshot.rs`, by the same names. Among them:
 

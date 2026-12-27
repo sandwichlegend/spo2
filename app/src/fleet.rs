@@ -16,7 +16,7 @@ use std::time::{Duration, Instant, SystemTime};
 
 use crate::config::{Config, Item};
 use crate::engine::Snapshot;
-use crate::frame::{Frame, HISTORY};
+use crate::frame::{Frame, HISTORY, recent};
 use crate::history::{Minute, keep_minute};
 use crate::monitor::{Event, Message};
 use crate::recorder::Record;
@@ -522,6 +522,7 @@ impl Fleet {
             News::Line(StreamLine::Other(Message::Minute { minute })) => {
                 keep_minute(&mut server.minutes, minute, server.hello.history_hours.unwrap_or(24));
             }
+            News::Line(StreamLine::Other(Message::Recent { samples })) => server.past = recent(samples),
             News::Line(StreamLine::Other(_)) => {}
             News::Untrusted => server.state = offline("Checking server fingerprint…"),
             News::Ended(trouble) => {
@@ -614,6 +615,7 @@ mod tests {
 
     use super::*;
     use crate::config::{Look, Metric};
+    use crate::frame::Series;
     use crate::server_list::ServerEntry;
     use crate::ssh::System;
 
@@ -701,13 +703,16 @@ mod tests {
         for line in [
             r#"{"type":"hello","protocol":1,"history":true,"history_hours":2,"interval_secs":5}"#,
             r#"{"type":"minutes","minutes":[{"at":0},{"at":3600}]}"#,
-            r#"{"type":"sample"}"#,
+            r#"{"type":"recent","samples":[{"cpu_usage":1},{"cpu_usage":2}]}"#,
             r#"{"type":"minute","minute":{"at":7200}}"#,
         ] {
             answer(&mut fleet, News::Line(serde_json::from_str(line).unwrap()));
         }
-        let shown = fleet.servers[BOX].snapshot();
-        assert_eq!(shown.frame.unwrap().day.iter().map(|m| m.at).collect::<Vec<_>>(), [3600, 7200]);
+        assert!(!is_live(&fleet), "only a sample says how the server is now");
+        answer(&mut fleet, News::Line(serde_json::from_str(r#"{"type":"sample","cpu_usage":3}"#).unwrap()));
+        let frame = fleet.servers[BOX].snapshot().frame.unwrap();
+        assert_eq!(frame.day.iter().map(|m| m.at).collect::<Vec<_>>(), [3600, 7200]);
+        assert_eq!(frame.line(Series::Cpu, HISTORY), [1.0, 2.0, 3.0]);
         fleet.tick(Instant::now() + Duration::from_secs(14));
         assert!(is_live(&fleet), "a server that samples slower than this Mac isn't stalled");
     }
