@@ -325,6 +325,46 @@ mod tests {
     }
 
     #[test]
+    fn servers_page_lets_another_computer_watch_this_mac() {
+        use crate::access::{Access, Code};
+
+        for theme in Theme::ALL {
+            let (mut rt, inbox) = window(Config { theme, ..Config::default() }, Page::Servers);
+            let hear = |rt: &mut Runtime<Ui>, code: Code, clients: &[&str]| {
+                let access = Access { code, clients: clients.iter().map(|&c| c.into()).collect() };
+                rt.update(move |ui, _| ui.receive_fleet(Arc::new(FleetSnapshot { access, ..FleetSnapshot::default() })));
+                settle(rt);
+            };
+            let says = |rt: &Runtime<Ui>, words: &str| rt.elements().iter().any(|e| e.text.as_deref().is_some_and(|t| t.contains(words)));
+
+            // Only the user turns history on, and nothing makes a code before that.
+            assert!(rt.find("watchers/code-actions/make-code").is_none());
+            assert!(inbox.try_iter().all(|c| matches!(c, Command::RefreshSuggestions)));
+            click(&mut rt, "watchers/history-actions/history-on");
+            assert_eq!(last_saved(&inbox).save_history, Some(true));
+            click(&mut rt, "watchers/code-actions/make-code");
+            assert!(matches!(inbox.try_recv(), Ok(Command::MakeCode)));
+
+            hear(&mut rt, Code::Ready { code: "spo2-pair/fake".into(), expires: 1 }, &[]);
+            click(&mut rt, "watchers/code/code-actions/copy-code");
+            assert_eq!(rt.take_copy_request().as_deref(), Some("spo2-pair/fake"));
+            assert!(says(&rt, "Copied"));
+            hear(&mut rt, Code::Ready { code: "spo2-pair/another".into(), expires: 2 }, &[]);
+            assert!(!says(&rt, "Copied"), "another code");
+
+            hear(&mut rt, Code::Used("laptop".into()), &["laptop"]);
+            assert!(rt.find("watchers/code").is_none() && says(&rt, "laptop used the code"));
+            click(&mut rt, "watchers/client-laptop/remove");
+            assert!(matches!(inbox.try_recv(), Ok(Command::RemoveClient(name)) if name == "laptop"));
+
+            hear(&mut rt, Code::Expired, &[]);
+            assert!(says(&rt, "expired"));
+            click(&mut rt, "watchers/code-actions/make-code");
+            assert!(matches!(inbox.try_recv(), Ok(Command::MakeCode)));
+        }
+    }
+
+    #[test]
     fn menu_bar_adds_remote_item_and_toggles_marker_parts() {
         let mut prod = ServerEntry::new("prod");
         prod.marker.color = Some(MarkerColor::Blue);

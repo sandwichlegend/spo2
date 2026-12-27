@@ -1,11 +1,14 @@
 //! The Servers page: adding, testing and removing servers, trusting their keys, installing `spo2`
 //! there, and what marks each in the menu bar.
 
-use rune::{Color, El, TextEdit, Tx, col, el, row, text, text_input};
+use std::time::Duration;
+
+use rune::{Color, El, LiveRegion, TextEdit, Tx, col, el, row, text, text_input};
 
 use super::parts::{Mark, button, main_button, mark, note, section, toggle};
 use super::skin::Skin;
 use super::{Ui, icons};
+use crate::access::Code;
 use crate::fleet::ServerState;
 use crate::frame::{degrees, memory_percent, percent};
 use crate::monitor::Command;
@@ -13,9 +16,9 @@ use crate::server_list::{MarkerColor, MarkerIcon, ServerEntry};
 use crate::ssh::Trouble;
 
 pub fn page(ui: &Ui, skin: &Skin) -> El {
-    let page = col().key("servers").w_full().gap(skin.gap()).child(adding(ui, skin));
+    let page = col().key("servers").w_full().gap(skin.gap()).child(adding(ui, skin)).child(watchers(ui, skin));
     if ui.config.servers.is_empty() {
-        let words = "No servers added yet. Add an SSH alias or user@address above, or run spo2 pair on the server and paste its code.";
+        let words = "No servers added yet. Add an SSH alias, user@address or pairing code above. To get a code, open Servers in SpO2 on the other Mac, or run spo2 pair on Linux.";
         return page.child(section(skin, "servers-empty", "Servers", "", vec![note(skin, "empty", words)]));
     }
     page.children(ui.config.servers.iter().map(|server| card(ui, skin, server)))
@@ -66,6 +69,63 @@ fn adding(ui: &Ui, skin: &Skin) -> El {
         rows.push(row().key("suggestions-list").w_full().flex_wrap().gap(6.0).children(pills));
     }
     section(skin, "add-server-section", "Add a server", "", rows)
+}
+
+/// Lets another computer watch this Mac, and lists those that may.
+fn watchers(ui: &Ui, skin: &Skin) -> El {
+    let access = &ui.fleet.access;
+    let status = |words: &str| note(skin, "code-status", words).live_region(LiveRegion::Polite);
+    let make = |words| row().key("code-actions").child(button(skin, "make-code", words, |ui: &mut Ui, _: &mut Tx| _ = ui.commands.send(Command::MakeCode)));
+    let mut rows = match &access.code {
+        _ if ui.config.save_history != Some(true) => {
+            let on = button(skin, "history-on", "Turn on history", |ui: &mut Ui, _: &mut Tx| ui.edit(|c| c.save_history = Some(true)));
+            let words = "Pairing needs history on, which keeps SpO2 running after you quit the app. History is saved on this Mac, and nothing leaves it unless you let another computer read it.";
+            vec![note(skin, "needs-history", words), row().key("history-actions").child(on)]
+        }
+        Code::None => vec![status("Make a code here, then paste it into Servers in SpO2 on the other computer. That computer can then see this Mac's readings and history, and nothing else."), make("Make a code")],
+        Code::Making => vec![status("Making a code…")],
+        Code::Ready { code, expires } => {
+            let (copied, expires) = (ui.copied == Some(*expires), *expires);
+            let secret = code.clone();
+            let copy = main_button(skin, "copy-code", if copied { "Copied" } else { "Copy" }, move |ui: &mut Ui, tx: &mut Tx| {
+                // Off the clipboard again once it no longer works.
+                tx.copy_secret(secret.clone(), Duration::from_secs(10 * 60));
+                tx.announce("Copied", LiveRegion::Polite);
+                ui.copied = Some(expires);
+            });
+            let words = "Paste this code into Servers in SpO2 on the other computer. It works once, within ten minutes. That computer can only watch.";
+            // A word joiner after each hyphen, or the first line would end at "spo2-".
+            let shown = monospace(skin, "words", &code.replace('-', "-\u{2060}")).wrap_anywhere();
+            vec![prompt(skin, "code", 8.0).child(status(words)).child(shown.label("Pairing code")).child(row().key("code-actions").child(copy))]
+        }
+        Code::Used(name) => vec![status(&format!("{name} used the code and can now watch this Mac.")), make("Make another code")],
+        Code::Expired => vec![status("The code expired before anyone used it."), make("Make a new code")],
+        Code::Failed(why) => vec![status(why).color(skin.bad), make("Make a code")],
+    };
+    if !access.clients.is_empty() {
+        rows.push(note(skin, "clients-about", "These computers can watch this Mac:"));
+    }
+    rows.extend(access.clients.iter().map(|name| {
+        let gone = name.clone();
+        let remove = button(skin, "remove", "Remove", move |ui: &mut Ui, _: &mut Tx| _ = ui.commands.send(Command::RemoveClient(gone.clone())));
+        row()
+            .key(format!("client-{name}"))
+            .w_full()
+            .center_y()
+            .gap(12.0)
+            .child(text(name.clone()).key("name").grow(1.0).flex_basis(0.0).min_w(0.0).truncate().font(skin.body()).color(skin.text))
+            .child(remove.label(format!("Remove {name}")))
+    }));
+    section(skin, "watchers", "Let another computer watch this Mac", "", rows)
+}
+
+/// A box for something that asks the user to act.
+fn prompt(skin: &Skin, key: &'static str, gap: f32) -> El {
+    col().key(key).w_full().padding(10.0).gap(gap).radius(skin.corner().min(8.0)).fill(skin.track)
+}
+
+fn monospace(skin: &Skin, key: &'static str, words: &str) -> El {
+    text(words.to_owned()).key(key).w_full().wrap().font(skin.small().mono()).color(skin.text)
 }
 
 /// Human-readable reason for a server's trouble, shared with the Instrument offline screen.
@@ -136,17 +196,11 @@ fn card(ui: &Ui, skin: &Skin, server: &ServerEntry) -> El {
         .child(button(skin, "remove", "Remove", move |ui: &mut Ui, _: &mut Tx| ui.remove_server(&gone)));
     let mut rows = vec![row().key("top").w_full().center_y().gap(10.0).child(marker).child(info).child(actions)];
 
-    let prompt = |key: &'static str, gap: f32| {
-        col().key(key).w_full().padding(10.0).gap(gap).radius(skin.corner().min(8.0)).fill(skin.track)
-    };
-    let code = |key: &'static str, words: &str| {
-        text(words.to_owned()).key(key).w_full().wrap().font(skin.small().mono()).color(skin.text)
-    };
     if let ServerState::Down(Trouble::Untrusted(key)) = &live.state {
         rows.push(
-            prompt("trust-prompt", 6.0)
+            prompt(skin, "trust-prompt", 6.0)
                 .child(note(skin, "trust-about", "First contact. Verify this fingerprint before trusting the server:"))
-                .child(code("fingerprint", &key.fingerprint))
+                .child(monospace(skin, "fingerprint", &key.fingerprint))
                 .child(row().key("trust-actions").gap(8.0).child(
                     main_button(skin, "trust-button", "Trust", send(server, Command::TrustServer)),
                 )),
@@ -170,7 +224,7 @@ fn card(ui: &Ui, skin: &Skin, server: &ServerEntry) -> El {
             ui.commands.send(command).ok();
         });
         rows.push(
-            prompt("install-prompt", 6.0)
+            prompt(skin, "install-prompt", 6.0)
                 .child(note(skin, "install-about", about))
                 .children(history)
                 .child(row().key("install-actions").gap(8.0).child(install)),
@@ -178,7 +232,7 @@ fn card(ui: &Ui, skin: &Skin, server: &ServerEntry) -> El {
     }
     if let Some(step) = &live.power_step {
         let about = format!("Optional one-time sudo step on {name} for processor power readings:");
-        rows.push(prompt("power-step", 4.0).child(note(skin, "power-about", about)).child(code("power-cmd", step)));
+        rows.push(prompt(skin, "power-step", 4.0).child(note(skin, "power-about", about)).child(monospace(skin, "power-cmd", step)));
     }
     rows.extend(live.note.map(|words| note(skin, "server-note", words)));
     rows.push(marker_editor(ui, skin, server));

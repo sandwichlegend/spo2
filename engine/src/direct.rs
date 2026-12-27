@@ -235,7 +235,7 @@ pub fn open(server: &Direct, greeting: &Greeting) -> Result<BufReader<Incoming>,
             Err(e) if e.kind() == ErrorKind::ConnectionRefused => {}
             Err(_) => continue,
         }
-        why = "it didn't let this computer in. If that goes on, pair again with a new code from: spo2 pair";
+        why = "it didn't let this computer in. If that goes on, pair again with a new code: on a Mac from Servers in SpO2, on Linux from spo2 pair";
     }
     Err(why)
 }

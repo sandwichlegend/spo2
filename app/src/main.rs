@@ -1,6 +1,7 @@
 //! SpO2: a system monitor for the menu bar and the desktop. A client thread talks to the `spo2`
 //! server, and Rune draws the results.
 
+mod access;
 mod config;
 mod connections;
 mod engine;

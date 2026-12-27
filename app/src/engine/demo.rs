@@ -373,7 +373,7 @@ pub fn apply_fleet(ui: &mut crate::ui::Ui) {
         ("mac-mini".into(), demo_mini()),
         ("staging".into(), stg),
     ]);
-    ui.receive_fleet(Arc::new(FleetSnapshot { servers, suggestions: vec!["gpu-box".into(), "nas".into()], pairing: None }));
+    ui.receive_fleet(Arc::new(FleetSnapshot { servers, suggestions: vec!["gpu-box".into(), "nas".into()], ..FleetSnapshot::default() }));
 }
 
 /// 120-sample history for `prod-linux` (Linux server: 64% CPU, 71°, 41 of 64 GB, no GPU, load 6.8, 43 days).

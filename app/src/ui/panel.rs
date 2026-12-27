@@ -94,8 +94,7 @@ mod tests {
                 ("prod-linux".into(), ServerSnapshot { state: ServerState::Online, frame: Some(prod_frame), ..ServerSnapshot::default() }),
                 ("staging".into(), ServerSnapshot { state: ServerState::Down(Trouble::Unreachable("Connection refused".into())), ..ServerSnapshot::default() }),
             ]),
-            suggestions: Vec::new(),
-            pairing: None,
+            ..FleetSnapshot::default()
         };
         ui.receive_fleet(Arc::new(fleet));
 
