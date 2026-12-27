@@ -71,9 +71,9 @@ pub fn verdict(frame: &Frame) -> (bool, String, String) {
 pub fn glance(page: Page, s: &Snapshot) -> (String, [String; 2]) {
     match page {
         Page::Cpu => (percent(s.cpu_usage), [format!("User {}", percent(s.cpu_user)), format!("System {}", percent(s.cpu_system))]),
-        // An idle GPU is powered off and has no clock.
-        Page::Gpu => (percent(s.gpu_usage), [
-            if s.gpu_usage == 0.0 { "Idle".into() } else { ghz(s.gpu_mhz) },
+        // The share of time it was on, not of what it can do. Watts show how hard it worked.
+        Page::Gpu => (format!("{} active", percent(s.gpu_usage)), [
+            known(s.gpu_watts).map_or(String::new(), watts),
             format!("{} in use", memory(s.gpu_memory)),
         ]),
         Page::Memory => (percent(memory_percent(s)), [
