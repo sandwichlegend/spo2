@@ -215,11 +215,17 @@ impl Read for Incoming {
 pub fn open(server: &Direct, greeting: &Greeting) -> Result<BufReader<Incoming>, &'static str> {
     let mut why = "no answer. Is it on, and on this network or tailnet?";
     for address in server.addresses.iter().filter_map(|a| (a.as_str(), server.port).to_socket_addrs().ok()).flatten() {
-        let Ok(stream) = TcpStream::connect_timeout(&address, REACH) else { continue };
-        match greet(stream, server, greeting) {
-            Ok(incoming) => return Ok(incoming),
-            Err(_) => why = "it refused this computer. Pair again with a new code from: spo2 pair",
+        match TcpStream::connect_timeout(&address, REACH) {
+            Ok(stream) => {
+                if let Ok(incoming) = greet(stream, server, greeting) {
+                    return Ok(incoming);
+                }
+            }
+            // A server that has nobody paired closes its port.
+            Err(e) if e.kind() == ErrorKind::ConnectionRefused => {}
+            Err(_) => continue,
         }
+        why = "it didn't let this computer in. If that goes on, pair again with a new code from: spo2 pair";
     }
     Err(why)
 }
