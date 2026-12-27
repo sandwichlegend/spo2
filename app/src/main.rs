@@ -349,6 +349,21 @@ fn demo_six_servers(_ui: &mut Ui) {
     engine::demo::apply_six_servers(_ui);
 }
 
+fn demo_code(_ui: &mut Ui) {
+    #[cfg(feature = "snapshots")]
+    engine::demo::apply_access(_ui, engine::demo::fake_code());
+}
+
+fn demo_code_used(_ui: &mut Ui) {
+    #[cfg(feature = "snapshots")]
+    engine::demo::apply_access(_ui, access::Code::Used("mac-mini".into()));
+}
+
+fn demo_code_failed(_ui: &mut Ui) {
+    #[cfg(feature = "snapshots")]
+    engine::demo::apply_access(_ui, access::Code::Failed("SpO2's server isn't running, so nobody could connect".into()));
+}
+
 fn demo_battery(_ui: &mut Ui) {
     #[cfg(feature = "snapshots")]
     engine::demo::apply_battery(_ui);
@@ -407,6 +422,11 @@ const SCENES: &[Scene] = &[
     ("disk", |ui| ui.go(Page::Disk)),
     ("recorder", |ui| ui.go(Page::Recorder)),
     ("servers", |ui| { demo_fleet(ui); ui.go(Page::Servers) }),
+    ("servers-none", |ui| ui.go(Page::Servers)),
+    ("servers-code", |ui| { demo_code(ui); ui.go(Page::Servers) }),
+    ("servers-code-used", |ui| { demo_code_used(ui); ui.go(Page::Servers) }),
+    ("servers-code-failed", |ui| { demo_code_failed(ui); ui.go(Page::Servers) }),
+    ("servers-no-history", |ui| { ui.config.save_history = Some(false); ui.go(Page::Servers) }),
     ("menu-bar", |ui| ui.go(Page::MenuBar)),
     ("menu-bar-pressure", |ui| {
         let items = [Look::GraphValue, Look::Stacked, Look::Bar, Look::Ring, Look::Gauge, Look::Pie, Look::Bars];
@@ -448,6 +468,10 @@ const SCENES: &[Scene] = &[
     ("aqua-network", |ui| { theme(ui, Theme::Aqua); ui.go(Page::Network) }),
     ("aqua-recorder", |ui| { theme(ui, Theme::Aqua); ui.go(Page::Recorder) }),
     ("aqua-servers", |ui| { theme(ui, Theme::Aqua); demo_fleet(ui); ui.go(Page::Servers) }),
+    ("aqua-servers-none", |ui| { theme(ui, Theme::Aqua); ui.go(Page::Servers) }),
+    ("aqua-servers-code", |ui| { theme(ui, Theme::Aqua); demo_code(ui); ui.go(Page::Servers) }),
+    ("aqua-servers-code-used", |ui| { theme(ui, Theme::Aqua); demo_code_used(ui); ui.go(Page::Servers) }),
+    ("aqua-servers-no-history", |ui| { theme(ui, Theme::Aqua); ui.config.save_history = Some(false); ui.go(Page::Servers) }),
     ("aqua-menu-bar", |ui| { theme(ui, Theme::Aqua); ui.go(Page::MenuBar) }),
     ("aqua-general", |ui| { theme(ui, Theme::Aqua); ui.go(Page::General) }),
     ("aqua-welcome", |ui| { theme(ui, Theme::Aqua); ui.config.save_history = None }),
@@ -484,6 +508,10 @@ const SCENES: &[Scene] = &[
     ("classic-disk", |ui| { theme(ui, Theme::Classic); ui.go(Page::Disk) }),
     ("classic-recorder", |ui| { theme(ui, Theme::Classic); ui.go(Page::Recorder) }),
     ("classic-servers", |ui| { theme(ui, Theme::Classic); demo_fleet(ui); ui.go(Page::Servers) }),
+    ("classic-servers-none", |ui| { theme(ui, Theme::Classic); ui.go(Page::Servers) }),
+    ("classic-servers-code", |ui| { theme(ui, Theme::Classic); demo_code(ui); ui.go(Page::Servers) }),
+    ("classic-servers-code-used", |ui| { theme(ui, Theme::Classic); demo_code_used(ui); ui.go(Page::Servers) }),
+    ("classic-servers-no-history", |ui| { theme(ui, Theme::Classic); ui.config.save_history = Some(false); ui.go(Page::Servers) }),
     ("classic-menu-bar", |ui| { theme(ui, Theme::Classic); ui.go(Page::MenuBar) }),
     ("classic-general", |ui| { theme(ui, Theme::Classic); ui.go(Page::General) }),
     ("welcome", |ui| ui.config.save_history = None),

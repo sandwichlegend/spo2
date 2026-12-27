@@ -5,6 +5,7 @@ use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use super::{Core, Interface, Snapshot, Task, Temp, known};
+use crate::access::{Access, Code};
 use crate::config::{Item, Look, Metric};
 use crate::connections::Connection;
 use crate::fleet::{FleetSnapshot, ServerSnapshot, ServerState};
@@ -374,6 +375,20 @@ pub fn apply_fleet(ui: &mut crate::ui::Ui) {
         ("staging".into(), stg),
     ]);
     ui.receive_fleet(Arc::new(FleetSnapshot { servers, suggestions: vec!["gpu-box".into(), "nas".into()], ..FleetSnapshot::default() }));
+}
+
+/// A computer that may watch this Mac, and what became of a code for another.
+pub fn apply_access(ui: &mut crate::ui::Ui, code: Code) {
+    let mut fleet = FleetSnapshot::clone(&ui.fleet);
+    fleet.access = Access { code, clients: ["mac-mini".to_owned()].into() };
+    ui.receive_fleet(Arc::new(fleet));
+}
+
+/// As long as a real one, and no key to anything.
+pub fn fake_code() -> Code {
+    let fake = "fake".repeat(16);
+    let code = format!("spo2-pair/{fake}/{fake}/47762/192.168.1.5,100.101.102.103,studio.local/studio");
+    Code::Ready { code, expires: 0 }
 }
 
 /// 120-sample history for `prod-linux` (Linux server: 64% CPU, 71°, 41 of 64 GB, no GPU, load 6.8, 43 days).
