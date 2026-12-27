@@ -7,7 +7,6 @@ use std::net::{IpAddr, TcpListener, TcpStream};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 use std::time::Duration;
 
@@ -86,6 +85,11 @@ impl Access {
         Ok(self.code.insert(Code { secret: hex(&random()?.private), expires: wall_secs() + life.as_secs() }))
     }
 
+    /// Whether a client is paired, or may still pair.
+    pub fn expects_anyone(&self) -> bool {
+        !self.clients.is_empty() || self.code.as_ref().is_some_and(|c| wall_secs() < c.expires)
+    }
+
     fn knows(&self, key: &str) -> bool { self.clients.iter().any(|c| c.key == key) }
 
     /// Adds a client that has the code, and so spends it.
@@ -114,35 +118,29 @@ pub fn is_near(ip: IpAddr) -> bool {
     }
 }
 
-/// Starts to listen, once `spo2 pair` has run on this computer, and until the program ends.
-pub fn listen(folder: &Path) {
-    static LISTENING: AtomicBool = AtomicBool::new(false);
-    let wanted = Access::load(folder).is_ok_and(|access| !access.private.is_empty());
-    if !wanted || LISTENING.swap(true, Ordering::Relaxed) {
-        return;
-    }
-    // The first takes IPv4 too. A computer without IPv6 needs the second.
-    match TcpListener::bind(("::", PORT)).or_else(|_| TcpListener::bind(("0.0.0.0", PORT))) {
-        Ok(listener) => {
-            let folder = folder.to_owned();
-            thread::spawn(move || accept(&listener, &folder, is_near));
-        }
-        Err(e) => {
-            LISTENING.store(false, Ordering::Relaxed);
-            report(&format!("listen on port {PORT}"), Err(e));
-        }
-    }
+/// The open port, and a slot for each connection.
+pub struct Listener {
+    pub socket: TcpListener,
+    slots: Arc<()>,
 }
 
-fn accept(listener: &TcpListener, folder: &Path, welcome: fn(IpAddr) -> bool) {
-    let slots = Arc::new(());
-    loop {
-        let Ok((stream, from)) = listener.accept() else {
-            thread::sleep(Duration::from_secs(1));
-            continue;
-        };
-        if welcome(from.ip()) && Arc::strong_count(&slots) <= MOST_CONNECTIONS {
-            let (folder, slot): (PathBuf, _) = (folder.to_owned(), Arc::clone(&slots));
+impl Listener {
+    pub fn open() -> Option<Self> {
+        // The first takes IPv4 too. A computer without IPv6 needs the second.
+        let bound = TcpListener::bind(("::", PORT)).or_else(|_| TcpListener::bind(("0.0.0.0", PORT)));
+        match bound.and_then(|socket| socket.set_nonblocking(true).map(|()| socket)) {
+            Ok(socket) => Some(Self { socket, slots: Arc::default() }),
+            Err(e) => {
+                report(&format!("listen on port {PORT}"), Err(e));
+                None
+            }
+        }
+    }
+
+    pub fn accept(&self, folder: &Path, welcome: fn(IpAddr) -> bool) {
+        let Ok((stream, from)) = self.socket.accept() else { return };
+        if welcome(from.ip()) && Arc::strong_count(&self.slots) <= MOST_CONNECTIONS {
+            let (folder, slot): (PathBuf, _) = (folder.to_owned(), Arc::clone(&self.slots));
             thread::spawn(move || {
                 // Whatever went wrong, all there is to do is hang up.
                 serve(stream, &folder).ok();
@@ -154,6 +152,8 @@ fn accept(listener: &TcpListener, folder: &Path, welcome: fn(IpAddr) -> bool) {
 
 /// Gets nowhere with someone who doesn't know this server's public key, which only the code tells.
 fn serve(mut stream: TcpStream, folder: &Path) -> Result<(), Box<dyn Error>> {
+    // On macOS it takes after the listener.
+    stream.set_nonblocking(false)?;
     stream.set_read_timeout(Some(PATIENCE))?;
     stream.set_write_timeout(Some(PATIENCE))?;
     let own = unhex(&Access::load(folder)?.private);
@@ -234,9 +234,10 @@ mod tests {
                 client.write_all(b"hello\n").unwrap();
             }
         });
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let (port, at) = (listener.local_addr().unwrap().port(), folder.clone());
-        thread::spawn(move || accept(&listener, &at, |_| true));
+        let listener = Listener { socket: TcpListener::bind("127.0.0.1:0").unwrap(), slots: Arc::default() };
+        let (port, at) = (listener.socket.local_addr().unwrap().port(), folder.clone());
+        thread::spawn(move || loop { listener.accept(&at, |_| true) });
+        let expects_anyone = || Access::load(&folder).unwrap().expects_anyone();
         let code = |life| {
             Access::change(&folder, |access| Ok::<_, io::Error>(access.make_code(life).unwrap().secret.clone())).unwrap()
         };
@@ -246,7 +247,9 @@ mod tests {
         let late = code(Duration::ZERO);
         let server = Access::load(&folder).unwrap().public;
         assert!(connect(port, &server, &laptop, Some(&late)).is_err(), "expired");
+        assert!(!expects_anyone(), "only an expired code");
         let secret = code(Duration::from_secs(60));
+        assert!(expects_anyone(), "a code waits");
         assert!(connect(port, &server, &laptop, None).is_err(), "no code");
         assert!(connect(port, &server, &laptop, Some(&late)).is_err(), "an earlier code");
         assert_eq!(connect(port, &server, &laptop, Some(&secret)).unwrap(), b"hello\n");
@@ -259,12 +262,14 @@ mod tests {
 
         assert_eq!(fs::metadata(folder.join("paired.json")).unwrap().permissions().mode() & 0o777, 0o600);
         assert_eq!(Access::load(&folder).unwrap().clients[0].name, "rm laptop");
+        assert!(expects_anyone(), "a client is paired");
         Access::change(&folder, |access| {
             access.clients.clear();
             Ok::<_, io::Error>(())
         })
         .unwrap();
         assert!(connect(port, &server, &laptop, None).is_err(), "removed");
+        assert!(!expects_anyone(), "nobody is left");
         fs::remove_dir_all(folder).unwrap();
     }
 

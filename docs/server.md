@@ -34,7 +34,7 @@ The client sends:
 | --- | --- |
 | `{"type":"watch","on":true}` | Something is on screen, so rank processes in every sample. Off until said, and forgotten when the client leaves. |
 | `{"type":"measure","on":true}` | Start a run, or stop it with `false`. The server samples at once, which ends the stretch before the change. |
-| `{"type":"reload"}` | `config.json` changed. With `save_history` now off, the server stops saving but keeps the files. |
+| `{"type":"reload"}` | `config.json` or `paired.json` changed. With `save_history` now off, the server stops saving but keeps the files. |
 | `{"type":"connections","since":1800000000}` | Send the connections from the hour that `since` falls in up to now, to this client only. |
 | `{"type":"forget"}` | The user switched history off, so delete the saved files. Sent after `reload`, and ignored while `save_history` is on. |
 | `{"type":"quit"}` | Exit now. An app uses it to replace a server from another build. |
@@ -124,7 +124,7 @@ Installing `spo2` on a server, with history if asked, uses one `ssh` connection.
 
 ## Direct connections
 
-`spo2 pair` prints a code: `spo2-pair/KEY/SECRET/PORT/ADDRESSES/NAME`, with the server's public key and a secret in hex. It works once, for ten minutes. `spo2 pair list` and `spo2 pair remove NAME` manage who paired. The server listens on TCP port 47762 from the first code on. See [ADR-0004](adr/0004-paired-clients-connect-directly.md).
+`spo2 pair` prints a code: `spo2-pair/KEY/SECRET/PORT/ADDRESSES/NAME`, with the server's public key and a secret in hex. It works once, for ten minutes. `spo2 pair list` and `spo2 pair remove NAME` manage who paired. The server listens on TCP port 47762 only while a computer is paired or a code can still be used. See [ADR-0004](adr/0004-paired-clients-connect-directly.md).
 
 Both sides speak `Noise_XK_25519_ChaChaPoly_BLAKE2s` with the prologue `spo2 direct 1`, each message after its length in two bytes, big-endian. The third message carries `{"name": …, "secret": …}`, where only a client that isn't paired yet needs the secret. From then on the server sends all that `server.sock` says, and reads nothing.
 

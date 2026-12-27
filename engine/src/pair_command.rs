@@ -1,10 +1,9 @@
 //! `spo2 pair`: lets another computer read this one's server without SSH.
 
-use std::io::Write;
-use std::net::TcpStream;
+use std::io::{self, Write};
+use std::net::{Shutdown, TcpStream};
 use std::os::unix::net::UnixStream;
 use std::path::Path;
-use std::thread::sleep;
 use std::time::Duration;
 
 use crate::command::{Failure, say, unknown};
@@ -28,15 +27,20 @@ pub fn main(args: &[String]) -> Result<u8, Failure> {
             clients.iter().for_each(|c| say(&c.name));
             if clients.is_empty() { Err(Failure::nothing("no computer is paired")) } else { Ok(0) }
         }
-        ["remove", name] => Access::change(&folder, |access| {
-            let before = access.clients.len();
-            access.clients.retain(|c| c.name != *name);
-            if access.clients.len() == before {
-                return Err(Failure::nothing(format!("no computer named \"{name}\" is paired. Try: spo2 pair list")));
-            }
-            say(format!("Removed {name}."));
+        ["remove", name] => {
+            Access::change(&folder, |access| {
+                let before = access.clients.len();
+                access.clients.retain(|c| c.name != *name);
+                if access.clients.len() == before {
+                    return Err(Failure::nothing(format!("no computer named \"{name}\" is paired. Try: spo2 pair list")));
+                }
+                say(format!("Removed {name}."));
+                Ok(())
+            })?;
+            // Without a server, no port is open either.
+            tell_server(&folder).ok();
             Ok(0)
-        }),
+        }
         [other, ..] => Err(unknown(other)),
     }
 }
@@ -47,17 +51,22 @@ impl From<std::io::Error> for Failure {
     fn from(e: std::io::Error) -> Self { cant(e) }
 }
 
+/// Has the server open or close its port, and waits until it has.
+fn tell_server(folder: &Path) -> io::Result<()> {
+    let mut server = UnixStream::connect(folder.join("server.sock"))?;
+    server.write_all(b"{\"type\":\"reload\"}\n")?;
+    server.shutdown(Shutdown::Write)?;
+    // It hangs up once it has done what it was told.
+    io::copy(&mut server, &mut io::sink()).map(drop)
+}
+
 fn pair(folder: &Path) -> Result<u8, Failure> {
     let (public, secret) = Access::change(folder, |access| {
         let secret = access.make_code(CODE_LIFE).map_err(cant)?.secret.clone();
         Ok::<_, Failure>((access.public.clone(), secret))
     })?;
-    // It listens from its first code on, which this has it look for.
-    let mut server = UnixStream::connect(folder.join("server.sock"))
-        .map_err(|_| Failure::nothing("SpO2's server isn't running, so nobody could connect"))?;
-    server.write_all(b"{\"type\":\"reload\"}\n").ok();
-    let listens = || TcpStream::connect(("127.0.0.1", PORT)).is_ok();
-    if !(0..30).any(|_| listens() || { sleep(Duration::from_millis(100)); false }) {
+    tell_server(folder).map_err(|_| Failure::nothing("SpO2's server isn't running, so nobody could connect"))?;
+    if TcpStream::connect(("127.0.0.1", PORT)).is_err() {
         return Err(Failure::nothing(format!("SpO2's server doesn't listen on port {PORT}. Is it older than this spo2?")));
     }
     let host = machine::host_name();

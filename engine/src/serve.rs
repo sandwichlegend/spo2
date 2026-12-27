@@ -13,7 +13,7 @@ use std::sync::atomic::{AtomicI32, Ordering};
 use std::time::{Duration, Instant};
 
 use crate::connections::{Connections, Tracker, hour_of};
-use crate::direct;
+use crate::direct::{self, Access};
 use crate::history::{History, Store};
 use crate::machine::{self, Follower, Sampler};
 use crate::message::{ClientMessage, ServerMessage};
@@ -101,6 +101,7 @@ struct Server {
     connections: Connections,
     tracker: Tracker,
     follower: Option<Follower>,
+    direct: Option<direct::Listener>,
     recorder: Recorder,
     sampler: Sampler,
     started: Instant,
@@ -164,6 +165,15 @@ impl Server {
         }
     }
 
+    /// Keeps the port for paired computers open only while there are any, or a code to pair with.
+    fn listen_direct(&mut self) {
+        if !Access::load(&machine::data_dir(&self.home)).is_ok_and(|access| access.expects_anyone()) {
+            self.direct = None;
+        } else if self.direct.is_none() {
+            self.direct = direct::Listener::open();
+        }
+    }
+
     fn sync_connections(&mut self) {
         if let Some(follower) = &mut self.follower {
             follower.poll(&mut self.tracker, &mut self.connections);
@@ -217,7 +227,7 @@ impl Server {
             report("save runs and incidents", self.store.save_events(&self.recorder.events));
         }
         machine::start_at_login(&self.home, &self.exe, new.save_history);
-        direct::listen(&machine::data_dir(&self.home));
+        self.listen_direct();
         self.broadcast(&self.hello());
         if self.history.minutes.len() != count {
             self.broadcast(&ServerMessage::Minutes { minutes: &self.history.minutes }.line());
@@ -294,6 +304,10 @@ impl Server {
             self.broadcast(&ServerMessage::Sample(&s).line());
         }
         self.latest = Some(s);
+        if self.direct.is_some() {
+            // The code may have expired.
+            self.listen_direct();
+        }
         // Time asleep or stalled is skipped, not caught up on.
         self.due = (self.due + interval).max(Instant::now() + interval / 2);
     }
@@ -308,11 +322,13 @@ impl Server {
                 wake = wake.min(net_wake);
             }
             let ready = |fd: &dyn AsRawFd, events| libc::pollfd { fd: fd.as_raw_fd(), events, revents: 0 };
+            let direct_fd = self.direct.as_ref().map_or(-1, |d| d.socket.as_raw_fd());
             let net_fd = self.follower.as_ref().and_then(Follower::fd).unwrap_or(-1);
             let mut fds = vec![
                 ready(signals, libc::POLLIN),
                 ready(listener, libc::POLLIN),
                 libc::pollfd { fd: net_fd, events: libc::POLLIN, revents: 0 },
+                libc::pollfd { fd: direct_fd, events: libc::POLLIN, revents: 0 },
             ];
             fds.extend(self.clients.iter().map(|c| {
                 ready(&c.stream, if c.unsent.is_empty() { libc::POLLIN } else { libc::POLLIN | libc::POLLOUT })
@@ -324,7 +340,7 @@ impl Server {
                 if fds[0].revents != 0 {
                     return;
                 }
-                for (i, fd) in fds[3..].iter().enumerate() {
+                for (i, fd) in fds[4..].iter().enumerate() {
                     if fd.revents & libc::POLLOUT != 0 {
                         self.clients[i].flush();
                     }
@@ -336,6 +352,9 @@ impl Server {
                 }
                 if fds[1].revents != 0 {
                     self.accept(listener);
+                }
+                if fds[3].revents != 0 && let Some(direct) = &self.direct {
+                    direct.accept(&machine::data_dir(&self.home), direct::is_near);
                 }
             }
             self.sync_connections();
@@ -449,6 +468,7 @@ pub fn serve() -> u8 {
         connections,
         tracker,
         follower,
+        direct: None,
         recorder,
         sampler,
         started,
@@ -465,7 +485,7 @@ pub fn serve() -> u8 {
         clients: Vec::new(),
         quitting: false,
     };
-    direct::listen(&folder);
+    server.listen_direct();
     server.run(&listener, &signals);
     if server.settings.save_history {
         server.sync_connections();
