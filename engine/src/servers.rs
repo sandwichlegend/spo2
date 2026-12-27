@@ -250,7 +250,7 @@ fn add(rest: &[String]) -> Result<u8, Failure> {
     let home = home_dir();
     let known = |name: &str| load_list(&home).into_iter().find(|s| s.name == name);
     let (name, direct) = match name.strip_prefix(CODE) {
-        Some(code) => join(code).map(|(name, direct)| (name, Some(direct)))?,
+        Some(code) => join(code, known).map(|(name, direct)| (name, Some(direct)))?,
         None => (name.to_owned(), known(name).and_then(|s| s.direct)),
     };
     let name = &*name;

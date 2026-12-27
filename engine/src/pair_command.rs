@@ -9,7 +9,7 @@ use std::time::Duration;
 use crate::command::{Failure, say, unknown};
 use crate::direct::{Access, Greeting, PORT, hex, is_near, new_key, open};
 use crate::machine;
-use crate::server_list::{Direct, check_name};
+use crate::server_list::{Direct, ServerEntry, check_name};
 use crate::settings::{Settings, config_path, home_dir};
 
 pub const CODE: &str = "spo2-pair/";
@@ -82,12 +82,17 @@ fn pair(folder: &Path) -> Result<u8, Failure> {
 }
 
 /// Pairs this computer with the server that a code, given here without its start, is from.
-pub fn join(code: &str) -> Result<(String, Direct), Failure> {
+/// `known` finds a server that was added before.
+pub fn join(code: &str, known: impl FnOnce(&str) -> Option<ServerEntry>) -> Result<(String, Direct), Failure> {
     let parts: Vec<&str> = code.split('/').collect();
     let &[server, secret, port, addresses, name] = &parts[..] else {
         return Err(Failure::misuse("this pairing code isn't complete"));
     };
     check_name(name).map_err(Failure::misuse)?;
+    // Checked before connecting, which would spend the code.
+    if known(name).and_then(|s| s.direct).is_some_and(|paired| paired.server != server) {
+        return Err(Failure::nothing(format!("another server named {name} is already paired. To replace it, remove that one first")));
+    }
     let direct = Direct {
         private: hex(&new_key().map_err(cant)?.private),
         server: server.to_owned(),
@@ -97,4 +102,22 @@ pub fn join(code: &str) -> Result<(String, Direct), Failure> {
     let greeting = Greeting { name: machine::host_name(), secret: Some(secret.to_owned()) };
     open(&direct, &greeting).map_err(|why| Failure::nothing(format!("{name}: {why}")))?;
     Ok((name.to_owned(), direct))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_code_never_replaces_another_paired_server() {
+        let (code, added) = ("aa/00/1/127.0.0.1/raspberrypi", ServerEntry::new("raspberrypi"));
+        let paired = |server: &str| {
+            let direct = Direct { private: String::new(), server: server.into(), port: 1, addresses: Vec::new() };
+            ServerEntry { direct: Some(direct), ..added.clone() }
+        };
+        let refused = |known| join(code, |_| known).err().unwrap().words.contains("already paired");
+        assert!(refused(Some(paired("bb"))), "another server");
+        assert!(!refused(Some(paired("aa"))), "the same server");
+        assert!(!refused(Some(added.clone())), "one read over SSH");
+    }
 }
