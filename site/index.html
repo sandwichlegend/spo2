@@ -63,6 +63,7 @@ try { if (["aqua", "classic"].includes(localStorage.theme)) document.documentEle
             <button type="button" id="remove">Remove</button>
           </div>
           <div class="looks" id="looks" role="group" aria-label="Look"></div>
+          <div class="namings" id="namings" role="group" aria-label="Named by"><span>Named by</span></div>
         </div>
         <div class="group"><h3>Add a component</h3><div class="adds" id="adds"></div></div>
         <p class="sr" id="said" aria-live="polite"></p>
@@ -150,8 +151,9 @@ open dist/SpO2.app</code></pre>
     </section>
   </div>
 
-  <footer><p>SpO2 is free under the MIT license. It is written in Rust, with an interface in <a href="https://github.com/anomalyco/rune">Rune</a>. SpO₂ is the oxygen in your blood, the number a pulse oximeter shows.</p><p>It monitors Macs. It isn’t a medical device.</p></footer>
+  <footer><p>SpO2 is free under the MIT license. Its menu bar icons are from <a href="https://lunicons.app">LunIcons</a>, under their own license. It is written in Rust, with an interface in <a href="https://github.com/anomalyco/rune">Rune</a>. SpO₂ is the oxygen in your blood, the number a pulse oximeter shows.</p><p>It monitors Macs. It isn’t a medical device.</p></footer>
 </main>
+<script src="icons.js"></script>
 <script src="app.js"></script>
 </body>
 </html>

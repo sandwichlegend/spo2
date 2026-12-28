@@ -32,7 +32,7 @@ use rune::{
     Titlebar, Tray, TrayEvent, TrayIcon, TrayItem, TraySpec, Tx,
 };
 
-use config::{Config, Item, Look, MemoryGraph, MemoryView, Metric, Theme};
+use config::{Config, Item, Look, MemoryGraph, MemoryView, Metric, Naming, Theme};
 use frame::Frame;
 use monitor::{Command, Surface, Surfaces};
 use recorder::Incident;
@@ -329,6 +329,20 @@ fn record(ui: &mut Ui, change: impl FnOnce(&mut recorder::Record)) {
     change(&mut frame.record);
 }
 
+/// Every metric, each called what it is by `naming`.
+fn named(ui: &mut Ui, naming: Naming) {
+    demo_battery(ui);
+    let look = |metric| match metric {
+        Metric::Cpu | Metric::Pressure => Look::Graph,
+        Metric::Memory => Look::Ring,
+        Metric::Network | Metric::Disk => Look::Stacked,
+        _ => Look::Value,
+    };
+    let items = Metric::ALL.map(|metric| Item { naming, ..Item::new(metric, look(metric), None) }).into();
+    ui.configure(Config { items, ..ui.config.clone() });
+    ui.go(Page::MenuBar);
+}
+
 /// A quiet component with a threshold of its own.
 fn quiet(ui: &mut Ui) {
     demo_fleet(ui);
@@ -443,6 +457,8 @@ const SCENES: &[Scene] = &[
         ui.configure(Config { items, ..ui.config.clone() });
         ui.go(Page::MenuBar);
     }),
+    ("menu-bar-icons", |ui| named(ui, Naming::Icon)),
+    ("menu-bar-captions", |ui| named(ui, Naming::Caption)),
     ("menu-bar-fleet", |ui| { demo_fleet(ui); ui.go(Page::MenuBar) }),
     ("menu-bar-quiet", quiet),
     ("general", |ui| ui.go(Page::General)),

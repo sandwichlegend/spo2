@@ -1,9 +1,12 @@
 //! Draws the menu bar's components as one image. It has the ink of the bar, but for the items of
 //! servers that have a color, which sit on a pill of it.
 
+use std::cell::RefCell;
+use std::collections::HashMap;
 use std::ops::Range;
+use std::rc::Rc;
 
-use crate::config::{Config, Item, Look, MarkerShow, Metric};
+use crate::config::{Config, Item, Look, MarkerShow, Metric, Naming};
 use crate::engine::{Core, Snapshot, known};
 use crate::fleet::FleetSnapshot;
 use crate::frame::{Frame, Series, rate, scale};
@@ -12,22 +15,38 @@ use crate::server_list::{Marker, MarkerColor, MarkerIcon};
 
 pub const HEIGHT: f32 = 22.0;
 const SCALE: f32 = 2.0;
-const GAP: f32 = 9.0;
-const GROUP_GAP: f32 = 12.0;
+const GAP: f32 = 12.0;
+const GROUP_GAP: f32 = 16.0;
 const MARKER_GAP: f32 = 5.0;
 /// The room a pill has at each end, and above and below it.
 const PILL_PAD: f32 = 7.0;
 const PILL_INSET: f32 = 1.0;
-const MARKER_ICON: f32 = 13.0;
+/// The side of an icon, whether a marker's or a metric's.
+const ICON: f32 = 14.0;
 /// How much of a server's pill, marker and dashes shows while it is offline.
 pub const OFFLINE: f32 = 0.45;
 const TOP: f32 = 4.0;
 const BOTTOM: f32 = 18.0;
-const GRAPH_WIDTH: f32 = 34.0;
+const GRAPH_WIDTH: f32 = 32.0;
+/// The room between a graph and the outside of its frame.
+const FRAME: f32 = 2.0;
 /// The radius of round looks, centred on the bar.
 const DIAL: f32 = 7.5;
+/// Words beside or above a value.
+const SMALL: f32 = 0.75;
 /// The empty part of a shape.
 const TRACK: f32 = 0.25;
+
+thread_local! {
+    /// The coverage of each SVG, by where it is in the program. There are only a few.
+    static GLYPHS: RefCell<HashMap<*const u8, Rc<[u8]>>> = RefCell::default();
+}
+
+/// How much of each pixel an SVG covers, `ICON` points square.
+fn glyph(svg: &'static str) -> Rc<[u8]> {
+    let draw = || mac::glyph(svg, (ICON * SCALE) as usize).as_chunks::<4>().0.iter().map(|px| px[3]).collect();
+    GLYPHS.with_borrow_mut(|drawn| drawn.entry(svg.as_ptr()).or_insert_with(draw).clone())
+}
 
 /// Coverage only: one byte per pixel, `HEIGHT` points tall.
 #[derive(Clone, PartialEq)]
@@ -205,19 +224,10 @@ impl Pen<'_> {
     }
 
     fn marker(&mut self, marker: &Marker, show: MarkerShow) {
-        let start = (self.x * SCALE).ceil() as usize;
-        self.x = start as f32 / SCALE;
+        self.x = (self.x * SCALE).ceil() / SCALE;
         if show.icon {
-            if let Some(strip) = &mut self.strip {
-                let side = (MARKER_ICON * SCALE) as usize;
-                let first = ((HEIGHT - MARKER_ICON) / 2.0 * SCALE) as usize * strip.width + start;
-                let picture = mac::symbol(marker.icon.symbol(), 10.5, [side; 2], SCALE);
-                for (at, [.., alpha]) in picture.as_chunks::<4>().0.iter().enumerate() {
-                    let pixel = first + at / side * strip.width + at % side;
-                    strip.coverage[pixel] = (f32::from(*alpha) * self.opacity).round() as u8;
-                }
-            }
-            self.x += MARKER_ICON + if show.label { 2.5 } else { 0.0 };
+            self.icon(marker.icon.glyph());
+            self.x += if show.label { 3.0 } else { 0.0 };
         }
         if show.label {
             self.text(system(10.5, true), 14.8, &marker.label, 0.9);
@@ -225,9 +235,57 @@ impl Pen<'_> {
         self.x += MARKER_GAP;
     }
 
+    /// An SVG, from a whole pixel on.
+    fn icon(&mut self, svg: &'static str) {
+        if let Some(strip) = &mut self.strip {
+            let side = (ICON * SCALE) as usize;
+            let first = ((HEIGHT - ICON) / 2.0 * SCALE) as usize * strip.width + (self.x * SCALE) as usize;
+            for (at, alpha) in glyph(svg).iter().enumerate() {
+                strip.coverage[first + at / side * strip.width + at % side] = (f32::from(*alpha) * self.opacity).round() as u8;
+            }
+        }
+        self.x += ICON;
+    }
+
+    /// Draws what says which metric an item is, if anything does. `charge` is how full a battery is.
+    fn name(&mut self, item: &Item, charge: f32) -> bool {
+        if !item.takes_naming() {
+            return false;
+        }
+        match (item.naming, item.metric.glyph()) {
+            (Naming::Nothing, _) => return false,
+            // Its arrows say it already.
+            (Naming::Icon, _) if (item.metric, item.look) == (Metric::Network, Look::Stacked) => return false,
+            (Naming::Icon, Some(svg)) => self.icon(svg),
+            (Naming::Icon, None) => self.battery(charge),
+            (Naming::Caption, _) => {
+                let font = system(6.5, true);
+                let letters = item.metric.letters().split_terminator("").skip(1);
+                let width = letters.clone().map(|letter| font.width(letter)).fold(0.0, f32::max);
+                for (letter, baseline) in letters.zip([7.4, 13.4, 19.4]) {
+                    self.centred(font, baseline, letter, 0.9, width);
+                }
+                self.x += width;
+            }
+        }
+        self.x = ((self.x + 3.0) * SCALE).ceil() / SCALE;
+        true
+    }
+
+    /// A battery as macOS draws it, full to `charge`.
+    fn battery(&mut self, charge: f32) {
+        let (left, width) = (self.x, 22.0);
+        self.round([left, 5.0, width, 12.0], 3.5, Some(1.0), 0.6);
+        self.round([left + 2.0, 7.0, (width - 4.0) * charge, 8.0], 1.5, None, 1.0);
+        self.rect(left + width + 0.5, 9.0, 1.5, 4.0, 0.6);
+        self.x += width + 2.0;
+    }
+
     /// Dashes, so that a server that is offline never shows an old reading or a zero.
     fn offline(&mut self, item: &Item) {
+        let named = self.name(item, 0.0);
         match item.look {
+            _ if named => self.value("–", "–"),
             Look::Value => self.value("–", "–"),
             Look::Labelled => self.labelled(item.metric, "–", "–"),
             Look::Stacked => self.stacked(item.metric, system(10.5, true), "–", "–", 0.0),
@@ -235,8 +293,9 @@ impl Pen<'_> {
         }
     }
 
-    fn item(&mut self, &Item { metric, look, .. }: &Item, frame: &Frame) {
-        let s = frame.now();
+    fn item(&mut self, item: &Item, frame: &Frame) {
+        let (s, &Item { metric, look, naming, .. }) = (frame.now(), item);
+        self.name(item, metric.fraction(s));
         let (value, widest) = metric.value(s);
         match look {
             Look::Value => self.value(&value, widest),
@@ -250,7 +309,7 @@ impl Pen<'_> {
                 let small = system(7.5, true);
                 let caption = self.caption(metric);
                 let width = small.width(&caption).max(26.0);
-                self.centred(small, 9.6, &caption, 0.6, width);
+                self.centred(small, 9.6, &caption, SMALL, width);
                 self.rect(self.x, 13.0, width, 4.0, TRACK);
                 self.rect(self.x, 13.0, width * metric.fraction(s), 4.0, 1.0);
                 self.x += width;
@@ -261,9 +320,9 @@ impl Pen<'_> {
                 self.rect(self.x, BOTTOM - fill, 6.0, fill, 1.0);
                 self.x += 6.0;
             }
-            Look::Ring => self.ring(metric, s),
+            Look::Ring => self.ring(metric, naming, s),
             Look::RingValue => {
-                self.ring(metric, s);
+                self.ring(metric, naming, s);
                 self.x += 4.0;
                 self.value(&value, widest);
             }
@@ -271,7 +330,7 @@ impl Pen<'_> {
                 // Three quarters of a turn, from lower left to lower right.
                 self.sector([DIAL - 2.5, DIAL], [-0.375, 0.375], TRACK);
                 self.sector([DIAL - 2.5, DIAL], [-0.375, 0.75 * metric.fraction(s) - 0.375], 1.0);
-                self.initial(metric);
+                self.initial(metric, naming);
                 self.x += DIAL * 2.0;
             }
             Look::Pie => {
@@ -305,16 +364,17 @@ impl Pen<'_> {
         self.x += font.width(text);
     }
 
-    /// Right-aligned in room for the widest value, so the bar doesn't shuffle as digits change.
+    /// In room for the widest value, so the bar doesn't shuffle as digits change. It keeps to the
+    /// left, by what names it.
     fn value(&mut self, value: &str, widest: &str) {
         let font = system(12.0, false);
         let width = font.width(widest).max(font.width(value));
-        self.draw(font, self.x + width - font.width(value), 15.2, value, 1.0);
+        self.draw(font, self.x, 15.2, value, 1.0);
         self.x += width;
     }
 
     fn labelled(&mut self, metric: Metric, value: &str, widest: &str) {
-        self.text(system(12.0, false), 15.2, &self.caption(metric), 0.6);
+        self.text(system(12.0, false), 15.2, &self.caption(metric), SMALL);
         self.x += 4.0;
         self.value(value, widest);
     }
@@ -323,7 +383,7 @@ impl Pen<'_> {
     fn stacked(&mut self, metric: Metric, font: Font, value: &str, widest: &str, room: f32) {
         let (small, caption) = (system(7.5, true), self.caption(metric));
         let width = small.width(&caption).max(font.width(widest)).max(room);
-        self.centred(small, 8.6, &caption, 0.6, width);
+        self.centred(small, 8.6, &caption, SMALL, width);
         self.centred(font, 18.4, value, 1.0, width);
         self.x += width;
     }
@@ -334,7 +394,7 @@ impl Pen<'_> {
         let width = mark + font.width("888 MB");
         for ((sign, v), baseline) in marks.into_iter().zip(rates).zip([9.4, 18.8]) {
             let value = rate(v);
-            self.draw(font, self.x, baseline, sign, 0.6);
+            self.draw(font, self.x, baseline, sign, SMALL);
             self.draw(font, self.x + width - font.width(&value), baseline, &value, 1.0);
         }
         self.x += width;
@@ -364,15 +424,18 @@ impl Pen<'_> {
         }
     }
 
-    fn ring(&mut self, metric: Metric, s: &Snapshot) {
+    fn ring(&mut self, metric: Metric, naming: Naming, s: &Snapshot) {
         self.sector([DIAL - 2.5, DIAL], [0.0, 1.0], TRACK);
         self.shares(DIAL - 2.5, metric, s);
-        self.initial(metric);
+        self.initial(metric, naming);
         self.x += DIAL * 2.0;
     }
 
-    /// The metric's first letter, inside a ring.
-    fn initial(&mut self, metric: Metric) {
+    /// The metric's first letter, inside a ring that nothing else names.
+    fn initial(&mut self, metric: Metric, naming: Naming) {
+        if naming != Naming::Nothing {
+            return;
+        }
         let letter = &self.caption(metric)[..1];
         self.centred(system(7.5, true), 13.7, letter, 0.9, DIAL * 2.0);
     }
@@ -431,30 +494,50 @@ impl Pen<'_> {
         self.x += (COUNT * 4 - 1) as f32;
     }
 
-    /// One sample per point. The first series is a filled area, the second a line.
+    /// One sample per point, in a frame. The first series is a filled area, the second a line.
     fn graph(&mut self, series: &[Series], frame: &Frame) {
         let columns = GRAPH_WIDTH as usize;
         let lines: Vec<Vec<f32>> = series.iter().map(|&s| frame.line(s, columns)).collect();
         let (low, high) = scale(series, lines.iter().flatten().copied());
-        self.rect(self.x, BOTTOM - 0.5, GRAPH_WIDTH, 0.5, 0.4);
+        self.round([self.x, TOP - 0.5, GRAPH_WIDTH + FRAME * 2.0, BOTTOM - TOP + 1.0], 3.5, Some(1.0), 0.45);
+        let (left, base) = (self.x + FRAME, BOTTOM - FRAME + 0.5);
         for (n, line) in lines.iter().enumerate() {
-            let start = self.x + (columns - line.len()) as f32;
+            let start = left + (columns - line.len()) as f32;
             let mut before = None;
             for (i, v) in line.iter().enumerate() {
                 if !v.is_finite() {
                     before = None;
                     continue;
                 }
-                let height = ((v - low) / (high - low)).clamp(0.0, 1.0) * (BOTTOM - TOP - 1.0);
+                let height = ((v - low) / (high - low)).clamp(0.0, 1.0) * (base - TOP - FRAME - 0.5);
                 let x = start + i as f32;
                 let last = before.replace(height).unwrap_or(height);
                 if n == 0 {
-                    self.rect(x, BOTTOM - height, 1.0, height, 0.45);
+                    self.rect(x, base - height, 1.0, height, 0.45);
                 }
-                self.rect(x, BOTTOM - height.max(last) - 1.0, 1.0, (height - last).abs().max(1.0), 1.0);
+                self.rect(x, base - height.max(last) - 1.0, 1.0, (height - last).abs().max(1.0), 1.0);
             }
         }
-        self.x += GRAPH_WIDTH;
+        self.x += GRAPH_WIDTH + FRAME * 2.0;
+    }
+
+    /// A box in points with round corners, or only the `line` around the inside of its edge.
+    fn round(&mut self, [x, y, w, h]: [f32; 4], radius: f32, line: Option<f32>, opacity: f32) {
+        let Some(strip) = &mut self.strip else { return };
+        let [left, top, w, h] = [x, y, w, h].map(|v| v * SCALE);
+        let radius = (radius * SCALE).min(w / 2.0).min(h / 2.0);
+        for row in top as usize..(top + h).ceil() as usize {
+            for column in left as usize..((left + w).ceil() as usize).min(strip.width) {
+                let from_middle = [(column as f32 + 0.5 - left - w / 2.0).abs() - w / 2.0, (row as f32 + 0.5 - top - h / 2.0).abs() - h / 2.0];
+                let [dx, dy] = from_middle.map(|d| d + radius);
+                // How far inside the edge the pixel's middle is.
+                let inside = radius - dx.max(0.0).hypot(dy.max(0.0)) - dx.max(dy).min(0.0);
+                let cover = |inside: f32| (inside + 0.5).clamp(0.0, 1.0);
+                let cover = (cover(inside) - line.map_or(0.0, |line| cover(inside - line * SCALE))) * opacity * self.opacity;
+                let pixel = &mut strip.coverage[row * strip.width + column];
+                *pixel = (*pixel).max((cover * 255.0).round() as u8);
+            }
+        }
     }
 
     /// A box in points. Edges that fall inside a pixel cover part of it.
@@ -464,7 +547,7 @@ impl Pen<'_> {
         let overlap = |pixel: usize, from: f32, to: f32| (to.min(pixel as f32 + 1.0) - from.max(pixel as f32)).max(0.0);
         for row in top as usize..(bottom.ceil() as usize).min((HEIGHT * SCALE) as usize) {
             for column in left as usize..(right.ceil() as usize).min(strip.width) {
-                let cover = overlap(column, left, right) * overlap(row, top, bottom) * opacity;
+                let cover = overlap(column, left, right) * overlap(row, top, bottom) * opacity * self.opacity;
                 let pixel = &mut strip.coverage[row * strip.width + column];
                 *pixel = (*pixel).max((cover * 255.0).round() as u8);
             }
@@ -525,6 +608,16 @@ mod tests {
             render(&config, &frame(), &FleetSnapshot::default()).width
         };
         assert!(width(false) > width(true));
+    }
+
+    #[test]
+    fn an_offline_item_says_what_it_is_even_without_its_arrows() {
+        let width = |metric| {
+            let item = Item { marker: MarkerShow::default(), ..Item::new(metric, Look::Stacked, Some("prod".into())) };
+            render_item(&config(), &item, &frame(), &FleetSnapshot::default()).width as f32
+        };
+        let dash = system(12.0, false).width("–") * SCALE;
+        assert!(width(Metric::Network) > dash.ceil() && width(Metric::Disk) > dash.ceil());
     }
 
     #[test]

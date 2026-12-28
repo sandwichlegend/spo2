@@ -172,7 +172,7 @@ fn card(ui: &Ui, skin: &Skin, server: &ServerEntry) -> El {
         .radius(skin.corner().min(6.0))
         .fill(if skin.framed() { Color::WHITE } else { skin.track })
         .border(if skin.classic_look() { 1.0 } else { 0.0 }, Color::BLACK)
-        .child(icons::symbol(server.marker.icon.symbol(), 12.0, ink))
+        .child(icons::glyph(server.marker.icon.glyph(), 14.0, ink))
         .child(text(server.marker.label.clone()).key("label").font(skin.strong()).color(ink));
     let status = note(skin, "status", status).grow(1.0).flex_basis(0.0).min_w(0.0).color(if dot == skin.bad { dot } else { skin.dim });
     let info = col()
@@ -282,7 +282,7 @@ fn marker_editor(ui: &Ui, skin: &Skin, server: &ServerEntry) -> El {
             .fill(if on { skin.accent.alpha(0.2) } else { skin.track })
             .border(width, color)
             .on_press(change(server, move |s| s.marker.icon = icon))
-            .child(icons::symbol(icon.symbol(), 12.0, if on { skin.accent } else { skin.text }))
+            .child(icons::glyph(icon.glyph(), 14.0, if on { skin.accent } else { skin.text }))
     });
     let (width, color) = edge(marker.color.is_none());
     let none = radio(row(), "None", "No color", marker.color.is_none())

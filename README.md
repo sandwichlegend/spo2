@@ -29,6 +29,8 @@ In every theme, the Memory page can show a map of all your memory, blocks of col
 | --- | --- |
 | ![The menu bar popover](docs/popover.png) | ![The Network page with an app's servers open](docs/network.png) |
 
+![The Menu Bar page, where you put components in order and pick how each looks](docs/menu-bar.png)
+
 SpO2 drew these screenshots from sample data.
 
 ## Install
@@ -65,6 +67,8 @@ Click the menu bar item to open the popover. Right-click for the menu. You can o
 SpO2 tracks CPU use per core, GPU use, memory, clock speeds, temperatures, power, fan speeds, network and disk activity, and battery status.
 
 In **Menu bar**, drag components into order and preview each style. Choose a Mac or Linux machine for each component. SpO2 groups readings from the same machine behind a marker. You can choose which parts of the marker to show. If you give it a color, that machine's readings sit on a pill of that color.
+
+**Named by** sets what tells a component from its neighbors: an icon, a small caption or nothing. **Use for all** gives every component the same. Styles that already spell out the name, such as **Label**, don't have it.
 
 Quiet components stay hidden until a reading crosses a threshold. Select a quiet component to change its threshold. When a server goes offline, its readings dim and show a dash. Quiet components also appear unless you enable **Hide quiet menu bar items when offline** for that server.
 
@@ -232,3 +236,5 @@ See [docs/releasing.md](docs/releasing.md).
 [MIT](LICENSE)
 
 The Classic theme uses ChicagoFLF, which its author put in the public domain.
+
+The icons in `app/assets/lunicons/` and `site/icons.js` are from [LunIcons](https://lunicons.app) and are not covered by this project's license. You may use them as part of this project and its forks. To use them anywhere else, get a license at https://lunicons.app/license.
