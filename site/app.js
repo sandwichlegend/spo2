@@ -11,7 +11,9 @@ const METRICS = {
   disk: { name: "Disk", short: "DISK", looks: ["stacked", "value", "graph", "bars"], widest: "R 888 MB W 888 MB" },
 };
 const LOOKS = { value: "Value", label: "Label", stacked: "Stacked", bar: "Bar", column: "Column", ring: "Doughnut", ringValue: "Doughnut + value", gauge: "Gauge", pie: "Pie", disc: "Circle", bars: "Bar chart", graph: "Graph", graphValue: "Graph + value", cores: "Cores" };
-const POINTS = 34;
+const NAMINGS = { icon: "Icon", caption: "Caption", nothing: "Nothing" };
+const LETTERS = { temperature: "TMP", disk: "DSK" };
+const POINTS = 32;
 const KEPT = 120;
 
 // Simulated readings
@@ -69,9 +71,10 @@ function graph(metric) {
   const lines = pair ? [0, 1].map(i => past.slice(-POINTS).map(s => s[metric][i])) : [past.slice(-POINTS).map(s => s[metric])];
   const [low, least] = { clock: [0, 4], temperature: [20, 100], power: [0, 20], network: [0, .1], disk: [0, 1] }[metric] || [0, 100];
   const high = Math.max(least, ...lines.flat());
-  return rect(0, 17.5, POINTS, .5, .4) + lines.map((line, n) => {
-    const path = line.map((v, i) => `${i + .5},${(17.5 - (v - low) / (high - low) * 13).toFixed(2)}`).join(" ");
-    return (n ? "" : `<polygon points="0.5,18 ${path} ${POINTS - .5},18" opacity=".45"/>`)
+  const frame = `<rect x=".5" y="4" width="${POINTS + 3}" height="14" rx="3" fill="none" stroke="currentColor" opacity=".45"/>`;
+  return frame + lines.map((line, n) => {
+    const path = line.map((v, i) => `${i + 2.5},${(16 - (v - low) / (high - low) * 10).toFixed(2)}`).join(" ");
+    return (n ? "" : `<polygon points="2.5,16.5 ${path} ${POINTS + 1.5},16.5" opacity=".45"/>`)
       + `<polyline points="${path}" fill="none" stroke="currentColor" stroke-linejoin="round"/>`;
   }).join("");
 }
@@ -94,7 +97,7 @@ function shares(inner, metric, s) {
   return parts.map((part, i) => { from += part; return sector(inner, DIAL, from - part, from, [1, .72, .5][i]); }).join("");
 }
 const initial = caption => text(DIAL, 13.7, caption[0], 7.5, 600, .9, "middle");
-const ring = (metric, s, caption) => sector(5, DIAL, 0, 1, .3) + shares(5, metric, s) + initial(caption);
+const ring = (metric, s, letter) => sector(5, DIAL, 0, 1, .3) + shares(5, metric, s) + letter;
 
 // The newest samples as separate bars. Two series grow apart from a shared middle.
 function bars(metric) {
@@ -108,16 +111,30 @@ function bars(metric) {
   }).join("")).join("");
 }
 
-function draw({ metric, look }) {
+// Looks that don't write out the metric leave room for what names it.
+const takesNaming = ({ metric, look }) => look === "stacked" ? Array.isArray(latest()[metric]) : look !== "label" && look !== "bar";
+function named(it) {
+  if (!takesNaming(it) || it.naming === "nothing") return [0, ""];
+  if (it.naming === "icon") {
+    // Its arrows say it already.
+    if (it.metric === "network" && it.look === "stacked") return [0, ""];
+    return [17, `<svg y="4" width="14" height="14" viewBox="0 0 24 24">${ICONS[it.metric]}</svg>`];
+  }
+  const letters = [...(LETTERS[it.metric] || METRICS[it.metric].short)], w = Math.max(...letters.map(l => width(l, 6.5, 600)));
+  return [w + 3, letters.map((l, i) => text(w / 2, 7.4 + i * 6, l, 6.5, 600, .9, "middle")).join("")];
+}
+
+function draw(it) {
+  const { metric, look, naming } = it;
   const s = latest(), m = METRICS[metric], value = words(metric, s);
-  const caption = m.short;
+  const caption = m.short, letter = naming === "nothing" ? initial(caption) : "";
   const room = Math.max(width(m.widest, 12, plain), width(value, 12, plain));
   let w, body;
   if (look === "value") {
-    w = room; body = text(w, 15.2, value, 12, plain, 1, "end");
+    w = room; body = text(0, 15.2, value, 12);
   } else if (look === "label") {
     w = width(caption, 12, plain) + 4 + room;
-    body = text(0, 15.2, caption, 12, plain, .7) + text(w, 15.2, value, 12, plain, 1, "end");
+    body = text(0, 15.2, caption, 12, plain, .7) + text(w - room, 15.2, value, 12);
   } else if (look === "stacked" && Array.isArray(s[metric])) {
     const rows = metric === "network" ? [["↑", s.network[1]], ["↓", s.network[0]]] : [["R", s.disk[0]], ["W", s.disk[1]]];
     w = Math.max(...rows.map(r => width(r[0], 9, plain))) + 3 + width("888 MB", 9, plain);
@@ -132,12 +149,12 @@ function draw({ metric, look }) {
     const h = 14 * fraction(metric, s);
     w = 6; body = rect(0, 4, 6, 14, .3) + rect(0, 18 - h, 6, h);
   } else if (look === "ring") {
-    w = DIAL * 2; body = ring(metric, s, caption);
+    w = DIAL * 2; body = ring(metric, s, letter);
   } else if (look === "ringValue") {
-    w = DIAL * 2 + 4 + room; body = ring(metric, s, caption) + text(w, 15.2, value, 12, plain, 1, "end");
+    w = DIAL * 2 + 4 + room; body = ring(metric, s, letter) + text(w - room, 15.2, value, 12);
   } else if (look === "gauge") {
     w = DIAL * 2;
-    body = sector(5, DIAL, -.375, .375, .3) + sector(5, DIAL, -.375, .75 * fraction(metric, s) - .375, 1) + initial(caption);
+    body = sector(5, DIAL, -.375, .375, .3) + sector(5, DIAL, -.375, .75 * fraction(metric, s) - .375, 1) + letter;
   } else if (look === "pie") {
     w = DIAL * 2; body = sector(0, DIAL, 0, 1, .3) + shares(0, metric, s);
   } else if (look === "disc") {
@@ -154,9 +171,11 @@ function draw({ metric, look }) {
     }).join("");
     w = x;
   } else {
-    w = POINTS; body = graph(metric);
-    if (look === "graphValue") { w += 4 + room; body += text(w, 15.2, value, 12, plain, 1, "end"); }
+    w = POINTS + 4; body = graph(metric);
+    if (look === "graphValue") { w += 4 + room; body += text(w - room, 15.2, value, 12); }
   }
+  const [lead, name] = named(it);
+  if (lead) { w += lead; body = `${name}<g transform="translate(${lead})">${body}</g>`; }
   w = Math.ceil(w * 2) / 2;
   return `<svg viewBox="0 0 ${w} 22" style="aspect-ratio:${w}/22" fill="currentColor" font-family="${family}" aria-hidden="true">${body}</svg>`;
 }
@@ -164,7 +183,7 @@ function draw({ metric, look }) {
 // Composer
 const $ = id => document.getElementById(id);
 let serial = 0;
-const item = (metric, look) => ({ metric, look, id: ++serial });
+const item = (metric, look, naming = "icon") => ({ metric, look, naming, id: ++serial });
 let items = [item("cpu", "graphValue"), item("memory", "ringValue"), item("temperature", "stacked"), item("network", "stacked")];
 let picked = items[0].id;
 const nodes = new Map();
@@ -174,7 +193,7 @@ function tick() {
   $("tray").innerHTML = items.map(draw).join("");
   for (const it of items) nodes.get(it.id).innerHTML = draw(it);
   const chosen = items.find(it => it.id === picked);
-  for (const button of $("looks").children) button.innerHTML = draw({ metric: chosen.metric, look: button.dataset.look });
+  for (const button of $("looks").children) button.innerHTML = draw({ ...chosen, look: button.dataset.look });
 }
 
 function layout() {
@@ -206,6 +225,8 @@ function layout() {
     }));
   }
   for (const button of $("looks").children) button.setAttribute("aria-pressed", button.dataset.look === chosen.look);
+  $("namings").hidden = !takesNaming(chosen);
+  for (const button of $("namings").querySelectorAll("button")) button.setAttribute("aria-pressed", button.dataset.naming === chosen.naming);
   tick();
 }
 
@@ -259,12 +280,20 @@ $("remove").onclick = () => {
   layout();
   say(`${METRICS[gone.metric].name} removed`);
 };
+for (const [naming, name] of Object.entries(NAMINGS)) {
+  const button = document.createElement("button");
+  button.type = "button";
+  button.textContent = name;
+  button.dataset.naming = naming;
+  button.onclick = () => { items.find(it => it.id === picked).naming = naming; layout(); };
+  $("namings").append(button);
+}
 for (const [metric, m] of Object.entries(METRICS)) {
   const button = document.createElement("button");
   button.type = "button";
   button.textContent = m.name;
   button.onclick = () => {
-    const added = item(metric, m.looks.includes("stacked") ? "stacked" : "value");
+    const added = item(metric, m.looks.includes("stacked") ? "stacked" : "value", items.at(-1).naming);
     items.push(added);
     picked = added.id;
     layout();

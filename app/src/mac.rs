@@ -23,7 +23,7 @@ use objc2_core_foundation::{CFAttributedString, CFDictionary, CFRetained, CFStri
 use objc2_core_graphics::{CGBitmapContextCreate, CGColorSpace, CGContext, CGImageAlphaInfo, kCGColorSpaceSRGB};
 use objc2_core_text::{CTLine, kCTFontAttributeName, kCTForegroundColorFromContextAttributeName};
 use objc2_foundation::{
-    NSArray, NSBundle, NSCalendar, NSDate, NSDateFormatter, NSDateFormatterStyle, NSDistributedNotificationCenter, NSError,
+    NSArray, NSBundle, NSCalendar, NSData, NSDate, NSDateFormatter, NSDateFormatterStyle, NSDistributedNotificationCenter, NSError,
     NSNotification, NSNotificationCenter, NSNotificationName, NSNumber, NSPoint, NSRect, NSSize, NSString, NSTimeZone,
 };
 use objc2_io_kit::{IOPSCopyPowerSourcesInfo, IOPSCopyPowerSourcesList, IOPSGetPowerSourceDescription};
@@ -197,6 +197,14 @@ pub fn symbol(name: &str, size: f32, pixels: [usize; 2], scale: f32) -> Vec<u8> 
             CGContext::scale_ctm(Some(context), scale, scale);
             symbol.drawInRect(NSRect::new(NSPoint::new((width - is.width) / 2.0, (height - is.height) / 2.0), is));
         })
+    })
+}
+
+/// An SVG as RGBA, `side` pixels square.
+pub fn glyph(svg: &str, side: usize) -> Vec<u8> {
+    autoreleasepool(|_| match NSImage::initWithData(NSImage::alloc(), &NSData::with_bytes(svg.as_bytes())) {
+        Some(image) => square(&image, side),
+        None => vec![0; side * side * 4],
     })
 }
 

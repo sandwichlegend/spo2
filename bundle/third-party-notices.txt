@@ -1,6 +1,14 @@
 SpO2 contains the code below, whose licenses ask for these notices in anything built from it.
 
 ========================================================================
+LunIcons: https://lunicons.app
+========================================================================
+
+The menu bar icons in the SpO2 app are from LunIcons and are not covered by
+SpO2's license. You may use them as part of SpO2 and its forks. To use them
+anywhere else, get a license at https://lunicons.app/license.
+
+========================================================================
 curve25519-dalek: https://crates.io/crates/curve25519-dalek
 ========================================================================
 

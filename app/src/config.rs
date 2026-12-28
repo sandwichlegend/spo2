@@ -108,23 +108,32 @@ pub enum MemoryGraph {
 }
 
 impl MarkerIcon {
-    /// Its name, and the SF Symbol that draws it.
-    fn words(self) -> [&'static str; 2] {
+    pub fn name(self) -> &'static str {
         match self {
-            MarkerIcon::Server => ["Server", "server.rack"],
-            MarkerIcon::Desktop => ["Desktop", "desktopcomputer"],
-            MarkerIcon::Laptop => ["Laptop", "laptopcomputer"],
-            MarkerIcon::Terminal => ["Terminal", "terminal"],
-            MarkerIcon::Cpu => ["Chip", "cpu"],
-            MarkerIcon::Cloud => ["Cloud", "cloud"],
-            MarkerIcon::Globe => ["Globe", "globe"],
-            MarkerIcon::Drive => ["Drive", "externaldrive"],
+            MarkerIcon::Server => "Server",
+            MarkerIcon::Desktop => "Desktop",
+            MarkerIcon::Laptop => "Laptop",
+            MarkerIcon::Terminal => "Terminal",
+            MarkerIcon::Cpu => "Chip",
+            MarkerIcon::Cloud => "Cloud",
+            MarkerIcon::Globe => "Globe",
+            MarkerIcon::Drive => "Drive",
         }
     }
 
-    pub fn name(self) -> &'static str { self.words()[0] }
-
-    pub fn symbol(self) -> &'static str { self.words()[1] }
+    /// The SVG that draws it.
+    pub fn glyph(self) -> &'static str {
+        match self {
+            MarkerIcon::Server => include_str!("../assets/lunicons/server.svg"),
+            MarkerIcon::Desktop => include_str!("../assets/lunicons/monitor.svg"),
+            MarkerIcon::Laptop => include_str!("../assets/lunicons/laptop-code.svg"),
+            MarkerIcon::Terminal => include_str!("../assets/lunicons/terminal.svg"),
+            MarkerIcon::Cpu => include_str!("../assets/lunicons/cpu.svg"),
+            MarkerIcon::Cloud => include_str!("../assets/lunicons/cloud.svg"),
+            MarkerIcon::Globe => include_str!("../assets/lunicons/globe.svg"),
+            MarkerIcon::Drive => include_str!("../assets/lunicons/hard-drive.svg"),
+        }
+    }
 }
 
 impl MarkerColor {
@@ -159,6 +168,29 @@ impl MarkerColor {
     }
 }
 
+/// What says which metric an item is, for looks that don't write it out.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Naming {
+    #[default]
+    Icon,
+    /// Three letters, one above another.
+    Caption,
+    Nothing,
+}
+
+impl Naming {
+    pub const ALL: [Self; 3] = [Self::Icon, Self::Caption, Self::Nothing];
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Naming::Icon => "Icon",
+            Naming::Caption => "Caption",
+            Naming::Nothing => "Nothing",
+        }
+    }
+}
+
 /// Which parts of its server's marker an item shows. The color is a pill behind the item.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(default)]
@@ -178,6 +210,8 @@ impl MarkerShow {
 pub struct Item {
     pub metric: Metric,
     pub look: Look,
+    #[serde(default)]
+    pub naming: Naming,
     /// Hidden until the metric needs attention.
     #[serde(default)]
     pub quiet: bool,
@@ -194,7 +228,17 @@ pub struct Item {
 impl Item {
     pub fn new(metric: Metric, look: Look, server: Option<String>) -> Self {
         let marker = if server.is_some() { MarkerShow::ALL } else { MarkerShow::default() };
-        Self { metric, look, quiet: false, threshold: None, server, marker }
+        Self { metric, look, naming: Naming::default(), quiet: false, threshold: None, server, marker }
+    }
+
+    /// Whether its look leaves room for a [`Naming`], instead of writing out the metric itself.
+    pub fn takes_naming(&self) -> bool {
+        match self.look {
+            Look::Labelled | Look::Bar => false,
+            // These two show a pair of rates there, with no caption.
+            Look::Stacked => matches!(self.metric, Metric::Network | Metric::Disk),
+            _ => true,
+        }
     }
 }
 
@@ -266,6 +310,33 @@ impl Metric {
             Metric::Battery => "BAT",
             Metric::Cpu | Metric::Gpu => self.name(),
         }
+    }
+
+    /// The three letters of [`Naming::Caption`].
+    pub fn letters(self) -> &'static str {
+        match self {
+            Metric::Pressure => "PRS",
+            Metric::Temperature => "TMP",
+            Metric::Disk => "DSK",
+            _ => self.short(),
+        }
+    }
+
+    /// The SVG that stands for it. The battery's is drawn instead, as full as it is.
+    pub fn glyph(self) -> Option<&'static str> {
+        Some(match self {
+            Metric::Cpu => include_str!("../assets/lunicons/cpu.svg"),
+            Metric::Gpu => include_str!("../assets/gpu.svg"),
+            Metric::Memory => include_str!("../assets/lunicons/memory.svg"),
+            Metric::Pressure => include_str!("../assets/lunicons/gauge.svg"),
+            Metric::Clock => include_str!("../assets/lunicons/frequency.svg"),
+            Metric::Temperature => include_str!("../assets/lunicons/thermometer.svg"),
+            Metric::Power => include_str!("../assets/lunicons/flash.svg"),
+            Metric::Fan => include_str!("../assets/lunicons/fan.svg"),
+            Metric::Network => include_str!("../assets/lunicons/arrow-up-down.svg"),
+            Metric::Disk => include_str!("../assets/lunicons/hard-drive.svg"),
+            Metric::Battery => return None,
+        })
     }
 
     pub fn looks(self) -> &'static [Look] {

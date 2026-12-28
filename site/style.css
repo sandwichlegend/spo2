@@ -48,7 +48,7 @@ button { font: inherit; color: inherit; background: none; border: 0; padding: 0;
 .go nav { position: absolute; top: calc(var(--bar) - 1px); left: 0; flex-direction: column; min-width: 170px; background: var(--menu); border: 1px solid var(--line); box-shadow: 0 8px 24px rgb(0 0 0 / .3); }
 .go nav a { min-height: 44px; padding: 0 18px; }
 .tray { margin-left: auto; min-width: 0; display: flex; align-items: center; gap: 14px; }
-#tray { display: flex; gap: 9px; min-width: 0; overflow: hidden; }
+#tray { display: flex; gap: 12px; min-width: 0; overflow: hidden; }
 #tray svg { height: 22px; flex: none; }
 .pick { flex: none; }
 .pick select { height: 24px; padding: 0 24px 0 9px; font: inherit; color: inherit; appearance: none; border: 1px solid var(--line); border-radius: min(var(--round), 6px); background: linear-gradient(45deg, #0000 50%, currentColor 0) right 12px top 10px / 4px 4px no-repeat, linear-gradient(-45deg, #0000 50%, currentColor 0) right 8px top 10px / 4px 4px no-repeat, var(--control); }
@@ -77,8 +77,8 @@ button { font: inherit; color: inherit; background: none; border: 0; padding: 0;
 .shade { position: absolute; left: 29px; top: 6px; width: 24px; height: 24px; border-radius: 50%; }
 
 /* Controls */
-.button, .moves button, .adds button { display: inline-flex; align-items: center; justify-content: center; min-height: 34px; padding: 0 18px; color: inherit; text-decoration: none; font: var(--strong) 14px/1 var(--display); background: var(--control); border: 1px solid var(--line); border-radius: var(--pill); }
-.button:active, .moves button:active:not(:disabled), .adds button:active { filter: brightness(.85); }
+.button, .moves button, .adds button, .namings button { display: inline-flex; align-items: center; justify-content: center; min-height: 34px; padding: 0 18px; color: inherit; text-decoration: none; font: var(--strong) 14px/1 var(--display); background: var(--control); border: 1px solid var(--line); border-radius: var(--pill); }
+.button:active, .moves button:active:not(:disabled), .adds button:active, .namings button:active { filter: brightness(.85); }
 .default { background: var(--select); color: var(--on-select); border-color: #0000; }
 .actions { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: 20px; padding: 4px; }
 .group { position: relative; min-width: 0; margin-inline: 0; padding: 40px 14px 14px; background: var(--card); border: 1px solid var(--line); border-radius: calc(var(--round) * .8); }
@@ -133,8 +133,10 @@ input[type=radio] { flex: none; width: 16px; height: 16px; margin: 0; accent-col
 .moves button:disabled { opacity: .4; }
 .looks { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 14px; }
 .looks button { height: 46px; padding: 0 13px; border: 1px solid var(--line); border-radius: min(var(--round), 8px); background: var(--control); }
-.looks button[aria-pressed=true] { background: var(--picked); border-color: var(--select); }
+.looks button[aria-pressed=true], .namings button[aria-pressed=true] { background: var(--picked); border-color: var(--select); }
 .looks svg { display: block; height: 26px; }
+.namings { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin-top: 14px; }
+.namings[hidden] { display: none; }
 .adds { display: flex; flex-wrap: wrap; gap: 8px; }
 
 /* Themes */
@@ -257,10 +259,10 @@ footer p { padding: 4px 10px; background: var(--note); border-radius: min(var(--
   .white > .pane { background: #fff; }
   .group { background: #e6e6e6; border-color: #b2b2b2; border-radius: 5px; }
   .well { border-radius: 0; }
-  .button, .moves button, .adds button { border-color: #777; box-shadow: 0 1px 1px #0003; }
+  .button, .moves button, .adds button, .namings button { border-color: #777; box-shadow: 0 1px 1px #0003; }
   .default { background: var(--blue); color: #000; border-color: #2a3f8f; }
   .looks button { border-color: #999; }
-  .looks button[aria-pressed=true], .strip button[aria-pressed=true] { background: var(--blue); }
+  .looks button[aria-pressed=true], .namings button[aria-pressed=true], .strip button[aria-pressed=true] { background: var(--blue); }
   .trough { height: 13px; gap: 0; border: 1px solid #8e8e8e; border-radius: 0; background: linear-gradient(#d2d2d2, #fafafa); }
   .trough i { background: linear-gradient(#fffb, #fff3 48%, #0001 52%, #fff9), var(--one); }
   .trough .tone1 { background: linear-gradient(#fffb, #fff3 48%, #0001 52%, #fff9), var(--two); }
@@ -317,8 +319,8 @@ footer p { padding: 4px 10px; background: var(--note); border-radius: min(var(--
   .shade:active::before { filter: brightness(.6); }
   .pane { background: var(--face); border: 1px solid #000; box-shadow: -1px -1px var(--shadow), 1px 1px #fff; }
   .white > .pane { background: #fff; }
-  .button, .moves button, .adds button { box-shadow: var(--etched); }
-  .button:active, .moves button:active:not(:disabled), .adds button:active { background: #777; color: #fff; box-shadow: inset 1px 1px #444, inset -1px -1px #999; filter: none; }
+  .button, .moves button, .adds button, .namings button { box-shadow: var(--etched); }
+  .button:active, .moves button:active:not(:disabled), .adds button:active, .namings button:active { background: #777; color: #fff; box-shadow: inset 1px 1px #444, inset -1px -1px #999; filter: none; }
   .default { color: #000; background: var(--face); border-color: #000; outline: 1px solid #000; outline-offset: 3px; box-shadow: var(--etched), 0 0 0 3px #bbb; }
   .default:focus-visible { outline: 2px solid var(--select); }
   .group { padding-top: 22px; background: none; border-color: var(--shadow); box-shadow: inset 1px 1px #fff, 1px 1px #fff; }
@@ -376,7 +378,7 @@ footer p { padding: 4px 10px; background: var(--note); border-radius: min(var(--
   .usage > div { grid-template-columns: 16px 1fr auto; padding: 8px 0; }
   .usage .trough { grid-column: 1 / -1; }
   .title { font-size: 13px; }
-  .button, .moves button, .adds button { min-height: 42px; }
+  .button, .moves button, .adds button, .namings button { min-height: 42px; }
   .wide { display: none; }
   .phone { display: block; }
   .phone img { max-width: min(332px, 100%); margin: 0 auto; }

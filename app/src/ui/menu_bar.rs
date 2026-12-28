@@ -7,7 +7,7 @@ use super::general::setting;
 use super::parts::{button, choice, choices, note, section, toggle};
 use super::skin::{Skin, hex};
 use super::{Preview, Ui, aqua, aqua_pages, menu};
-use crate::config::{Item, Look, MarkerShow, MemoryGraph, Metric, Theme};
+use crate::config::{Item, Look, MarkerShow, MemoryGraph, Metric, Naming, Theme};
 use crate::server_list::MarkerColor;
 use crate::strip;
 
@@ -49,6 +49,13 @@ fn glance(ui: &Ui, skin: &Skin) -> El {
 }
 
 fn picture(skin: &Skin, preview: &Preview) -> El { inked(preview, skin.text) }
+
+/// The same, made smaller if it is too wide for a swatch.
+fn swatch_picture(skin: &Skin, preview: &Preview) -> El {
+    let (width, height) = preview.size;
+    let scale = (84.0 / width).min(1.0);
+    picture(skin, preview).size(width * scale, height * scale)
+}
 
 fn inked(preview: &Preview, ink: Color) -> El {
     el().key("picture").size(preview.size.0, preview.size.1).a11y_hidden().pixels(&preview.pixels).pixels_tint(ink)
@@ -277,7 +284,9 @@ fn on_offer(ui: &Ui, metric: &Metric) -> bool {
 fn add(ui: &mut Ui, metric: Metric) {
     let (items, server) = (&ui.config.items, ui.add_target.clone());
     let at = items.iter().rposition(|i| i.server == server).map_or(items.len(), |last| last + 1);
-    ui.edit(|config| config.items.insert(at, Item::new(metric, metric.looks()[0], server)));
+    // Named as the one before it, so a bar of captions stays one.
+    let naming = at.checked_sub(1).map_or_else(Naming::default, |before| items[before].naming);
+    ui.edit(|config| config.items.insert(at, Item { naming, ..Item::new(metric, metric.looks()[0], server) }));
     ui.pick(at);
 }
 
@@ -327,6 +336,29 @@ fn origin(ui: &Ui, skin: &Skin, item: &Item) -> [El; 2] {
     ]
 }
 
+/// What says which metric the picked component is.
+fn naming(ui: &Ui, skin: &Skin, item: &Item) -> El {
+    let at = ui.picked;
+    let set = move |ui: &mut Ui, naming: Naming| ui.edit(|config| config.items[at].naming = naming);
+    let control = if skin.aqua_look() {
+        let on = Naming::ALL.iter().position(|n| *n == item.naming).unwrap_or(0);
+        aqua::segments(skin, "namings", "Named by", &Naming::ALL.map(Naming::name), on, move |ui, to, _| set(ui, Naming::ALL[to]))
+    } else {
+        Naming::ALL.into_iter().fold(choices(skin, "namings", "Named by"), |group, naming| {
+            group.child(choice(skin, naming.name(), naming.name(), naming == item.naming, move |ui: &mut Ui, _: &mut Tx| set(ui, naming)))
+        })
+    };
+    let title = text("Named by").key("title").font(skin.body()).color(skin.dim);
+    let naming = item.naming;
+    let differs = ui.config.items.iter().any(|i| i.takes_naming() && i.naming != naming);
+    let all = differs.then(|| {
+        button(skin, "naming-all", "Use for all", move |ui: &mut Ui, _: &mut Tx| {
+            ui.edit(|config| config.items.iter_mut().for_each(|i| i.naming = naming));
+        })
+    });
+    row().key("naming").w_full().center_y().flex_wrap().gap(8.0).child(title).child(control).children(all)
+}
+
 /// The reading at which the picked component stops being quiet.
 fn threshold(ui: &Ui, skin: &Skin, item: &Item) -> El {
     let (at, metric, limit) = (ui.picked, item.metric, item.threshold);
@@ -372,6 +404,7 @@ fn looks(ui: &Ui, skin: &Skin, item: &Item) -> El {
         body.extend(origin(ui, skin, item));
     }
     body.push(gallery);
+    body.extend(item.takes_naming().then(|| naming(ui, skin, item)));
     if let Some(until) = item.metric.quiet_until(item.threshold) {
         let now = match ui.fleet.frame_for(item, ui.frame.as_deref()) {
             Some(frame) if frame.matters(item) => "It is showing now.",
@@ -414,7 +447,7 @@ fn swatch(skin: &Skin, at: usize, look: Look, on: bool, preview: &Preview) -> El
             .center()
             .gap(3.0)
             .on_press(move |ui: &mut Ui, _: &mut Tx| ui.edit(|config| config.items[at].look = look))
-            .child(row().key("picture-cell").h(32.0).px(6.0).center().radius(4.0).fill(tinted(on, 0xcfcfcf)).child(picture(skin, preview)))
+            .child(row().key("picture-cell").h(32.0).px(6.0).center().radius(4.0).fill(tinted(on, 0xcfcfcf)).child(swatch_picture(skin, preview)))
             .child(row().key("name-cell").h(15.0).px(6.0).center().radius(7.5).fill(tinted(on, aqua::CHOSEN)).child(name));
     }
     let made = col()
@@ -430,7 +463,7 @@ fn swatch(skin: &Skin, at: usize, look: Look, on: bool, preview: &Preview) -> El
         .fill(picked(skin, on))
         .hover(skin.hover)
         .on_press(move |ui: &mut Ui, _: &mut Tx| ui.edit(|config| config.items[at].look = look))
-        .child(picture(skin, preview))
+        .child(swatch_picture(skin, preview))
         .child(text(look.name()).key("name").font(if on { skin.font(10.5, 600.0) } else { skin.font(10.5, 400.0) }).color(if on { skin.text } else { skin.dim }).a11y_hidden());
     match skin.theme {
         Theme::Classic => made.border(1.0, Color::BLACK),

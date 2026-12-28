@@ -1,4 +1,4 @@
-//! Pictures drawn once and kept: SF Symbols, Classic's pixel icons and the icons of processes.
+//! Pictures drawn once and kept: SF Symbols, our own SVGs, Classic's pixel icons and the icons of processes.
 
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -20,6 +20,8 @@ const MOST_PROCESSES: usize = 128;
 #[derive(Default)]
 struct Drawn {
     symbols: HashMap<(&'static str, u32), Pixels>,
+    /// By where the SVG is in the program.
+    glyphs: HashMap<(*const u8, u32), Pixels>,
     art: HashMap<u8, Pixels>,
     /// `None` where this macOS has no such picture.
     system: HashMap<(&'static str, u32), Option<Pixels>>,
@@ -43,6 +45,15 @@ pub fn symbol(name: &'static str, size: f32, color: Color) -> El {
         drawn.symbols.entry((name, size.to_bits())).or_insert_with(draw).clone()
     });
     el().key("symbol").size(wide, tall).pixels(&pixels).pixels_tint(color).a11y_hidden()
+}
+
+/// An SVG in `color`, `side` points square.
+pub fn glyph(svg: &'static str, side: f32, color: Color) -> El {
+    let pixels = DRAWN.with_borrow_mut(|drawn| {
+        let wide = (side * SCALE) as u32;
+        drawn.glyphs.entry((svg.as_ptr(), wide)).or_insert_with(|| Pixels::from_rgba(wide, wide, mac::glyph(svg, wide as usize))).clone()
+    });
+    el().key("glyph").size(side, side).pixels(&pixels).pixels_tint(color).a11y_hidden()
 }
 
 /// A page's pixel icon, `side` points square: 16, or 32 with every pixel doubled.

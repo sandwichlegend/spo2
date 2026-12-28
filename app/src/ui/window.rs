@@ -110,7 +110,7 @@ mod tests {
     use rune::{Env, Key, KeyEvent, Runtime};
 
     use super::*;
-    use crate::config::{Config, Look, MarkerShow, Metric, Theme};
+    use crate::config::{Config, Look, MarkerShow, Metric, Naming, Theme};
     use crate::fleet::{FleetSnapshot, ServerSnapshot, ServerState};
     use crate::monitor::Command;
     use crate::server_list::{Marker, MarkerColor, MarkerIcon, ServerEntry};
@@ -387,6 +387,21 @@ mod tests {
         click(&mut rt, "inspector/marker-parts/marker-color/marker-color-sw");
         let changed = last_saved(&inbox).items.pop().unwrap();
         assert_eq!(changed.marker, MarkerShow { icon: true, ..MarkerShow::default() });
+    }
+
+    #[test]
+    fn a_naming_is_for_one_component_until_it_is_used_for_all() {
+        let (mut rt, inbox) = window(Config::default(), Page::MenuBar);
+        let captions = |config: &Config| config.items.iter().filter(|i| i.naming == Naming::Caption).count();
+        click(&mut rt, "inspector/naming/namings/Caption");
+        assert_eq!(captions(&last_saved(&inbox)), 1);
+        click(&mut rt, "inspector/naming/naming-all");
+        let all = last_saved(&inbox);
+        assert_eq!(captions(&all), all.items.len());
+        // One added later is like the rest.
+        click(&mut rt, "adding/add/GPU");
+        let more = last_saved(&inbox);
+        assert_eq!((captions(&more), more.items.len()), (all.items.len() + 1, all.items.len() + 1));
     }
 
     #[test]
