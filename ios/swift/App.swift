@@ -40,7 +40,7 @@ private actor Asker {
             Task { for await _ in activity.pushTokenUpdates { await ask(activity) } }
         }
         let shared = Shared.load()
-        guard !stopped.contains(activity.id) else { return }
+        guard !stopped.contains(activity.id), running.contains(where: { $0.id == activity.id }) else { return }
         guard let new = Asked(activity, look: shared.look), let computer = shared.computers.first(where: { $0.name == activity.attributes.name }) else { return }
         guard asked[new].map({ $0 < .now }) ?? true else { return }
         asked[new] = .now + 15
