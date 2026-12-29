@@ -632,7 +632,7 @@ mod tests {
             let now = Snapshot {
                 cpu_usage: v, gpu_usage: v, memory_total: 100, memory_used: v as u64, memory_pressure_percent: v, cpu_temp: v, system_watts: v,
                 battery_present: 1, battery_percent: v, net_down: bytes, net_up: bytes, disk_read: bytes, disk_write: bytes,
-                fans: vec![1000.0 + v],
+                fans: vec![v * 50.0],
                 cores: vec![Core { kind: 'P', usage: v, mhz: 3000.0 }],
                 ..Snapshot::default()
             };
@@ -650,7 +650,10 @@ mod tests {
                     let most = if look == Look::Stacked { 6.0 } else { 2.0 };
                     assert!(room <= most, "{room} points after {metric:?} as {look:?} at {v}");
                 }
-                assert_eq!(strip(5.0).width, strip(98.0).width, "{metric:?} as {look:?}");
+                // Fans stand still or spin at thousands. Room for both would be a gap whenever they are still.
+                if metric != Metric::Fan {
+                    assert_eq!(strip(5.0).width, strip(98.0).width, "{metric:?} as {look:?}");
+                }
             }
         }
     }

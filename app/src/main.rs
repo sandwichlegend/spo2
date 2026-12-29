@@ -56,8 +56,6 @@ struct Live {
     hidden_at: Mutex<Option<Instant>>,
     /// What the menu bar shows.
     strip: Mutex<Option<Strip>>,
-    /// The server whose readings were last pressed there. `None` is this Mac.
-    pressed: Mutex<Option<String>>,
     commands: Sender<Command>,
 }
 
@@ -82,18 +80,6 @@ impl Live {
         refresh_notifications();
     }
 
-    /// Shows the computer whose readings are at `x` in the popover. Returns whether another's were pressed last.
-    fn press(&self, x: f32) -> bool {
-        let strip = self.strip.lock().unwrap_or_else(PoisonError::into_inner);
-        let server = strip.as_ref().and_then(|s| s.server_at(x)).map(str::to_owned);
-        let viewed = server.clone();
-        self.panel.update(move |ui, _| ui.view(viewed));
-        let mut pressed = self.pressed.lock().unwrap_or_else(PoisonError::into_inner);
-        let another = *pressed != server;
-        *pressed = server;
-        another
-    }
-
     fn hide_panel(&self) {
         if self.panel_open.swap(false, Ordering::Relaxed) {
             self.panel.hide();
@@ -103,30 +89,38 @@ impl Live {
         }
     }
 
-    /// The popover shows the computer whose readings were pressed. Pressing them again closes it.
-    fn toggle_panel(&self) {
+    /// The popover shows the computer whose readings were pressed. If it already does, it closes.
+    fn toggle_panel(&'static self) {
         // The press that lands on the status item also counts as a press outside the popover, so
         // by now that press may already have closed it.
         let hidden_at = *self.hidden_at.lock().unwrap_or_else(PoisonError::into_inner);
         let just_hidden = hidden_at.is_some_and(|at| at.elapsed() < Duration::from_millis(400));
         let place = mac::status_item_place();
         // VoiceOver presses the item without the pointer, so it can't tell which readings it means.
-        let another = place.as_ref().and_then(|p| p.pointer).is_some_and(|x| self.press(x));
-        let open = self.panel_open.load(Ordering::Relaxed);
-        if open && !another {
-            self.hide_panel();
-        } else if another || !just_hidden {
-            if !open {
+        let pressed = place.as_ref().and_then(|p| p.pointer).and_then(|x| {
+            let strip = self.strip.lock().unwrap_or_else(PoisonError::into_inner);
+            strip.as_ref().map(|s| s.server_at(x).map(str::to_owned))
+        });
+        self.panel.update(move |ui, _| {
+            let before = ui.viewed.clone();
+            if let Some(server) = pressed {
+                ui.view(server);
+            }
+            let another = ui.viewed != before;
+            let open = self.panel_open.load(Ordering::Relaxed);
+            if open && !another {
+                self.hide_panel();
+            } else if !open && (another || !just_hidden) {
                 if let Some(place) = place {
                     self.panel.set_placement(Some(under(&place)));
                 }
                 self.panel_open.store(true, Ordering::Relaxed);
                 self.commands.send(Command::Shown).ok();
                 self.panel.show();
+                self.panel.request_keys();
+                self.with_tray(|t| t.set_highlighted(true));
             }
-            self.panel.request_keys();
-            self.with_tray(|t| t.set_highlighted(true));
-        }
+        });
     }
 }
 
@@ -682,7 +676,6 @@ fn main() {
         panel_open: AtomicBool::new(false),
         hidden_at: Mutex::new(None),
         strip: Mutex::new(None),
-        pressed: Mutex::new(None),
         commands,
     };
     LIVE.set(live).ok().expect("main runs once");
