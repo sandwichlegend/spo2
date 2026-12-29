@@ -1,20 +1,21 @@
 //! The iPhone app: every paired server at once, or one of them as the popover shows it, the app's settings,
 //! and pairing. What the finger presses is at least 44 of the screen's points each way.
 
+use std::time::{Duration, Instant};
+
 use rune::{Align, Color, Cx, Drag, Edge, El, LiveRegion, Phase, ScrollSpec, Shape, Side, SwipeEdge, Transition, Tx, col, el, row, text, text_input};
 
 use super::aqua_lcd::{self, INK, MUTED, Place};
 use super::instrument::{self, display::{self, Trace, mono, screen_box}, glyphs};
 use super::pages::{DaySpec, day_for, series};
-use super::parts::{note, press, switch_face, quiet_fill, section};
-use super::readout::{self, DISK, NET, Reach, TOUCH};
-use super::servers::trouble_reason;
+use super::parts::{note, press, quiet_fill, section};
+use super::readout::{self, DISK, NET, Reach, Silence, TOUCH};
 use super::skin::{Skin, hex};
 use super::{Channel, Page, Ui, aqua, aqua_pages, charts, icons, platinum, platinum_pages};
 use crate::config::{Activity, Alert, Metric, Theme};
 use crate::engine::Snapshot;
 use crate::fleet::{ServerSnapshot, ServerState};
-use crate::frame::{Frame, HISTORY, MISSING, hours, per_second, scale};
+use crate::frame::{Frame, HISTORY, MISSING, Series, hours, per_second, scale};
 use crate::monitor::Command;
 use crate::times::short_time;
 
@@ -24,12 +25,26 @@ pub const SIZE: (f32, f32) = (402.0, 874.0);
 pub const ACROSS: f32 = 335.0;
 const PAD: f32 = 12.0;
 const WIDE: f32 = ACROSS - 2.0 * PAD;
+/// How much of its strength an old reading keeps.
+const OLD: f32 = 0.55;
+/// How long the user is told what the phone button did.
+const TOLD: Duration = Duration::from_secs(4);
+
+/// What a menu on the phone is about.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Down {
+    Computers,
+    AddAlert,
+    /// The Live Activity's large reading, or one of the small ones by its place.
+    Main,
+    Small(usize),
+}
 
 pub fn view(ui: &Ui, cx: &mut Cx<Ui>) -> El {
     cx.zoom(ui.zoom);
     let [top, _, bottom, _] = cx.safe_area().map(|inset| inset / ui.zoom);
     let keyboard = cx.keyboard_inset() / ui.zoom;
-    let skin = ui.skin(cx);
+    let skin = Skin { text_size: cx.system_text_scale().clamp(0.85, 1.6), ..ui.skin(cx) };
     let skin = if skin.framed() { skin } else { skin.floating() };
     let root = col().key("phone").w_full().h_full();
     let root = match skin.theme {
@@ -44,8 +59,8 @@ pub fn view(ui: &Ui, cx: &mut Cx<Ui>) -> El {
         _ => ("all", all(ui, &skin)),
     };
     // Each keeps its own scroll position.
-    let list = col().key(place).w_full().grow(1.0).flex_basis(0.0).min_h(0.0).scroll(ScrollSpec::default()).px(PAD).pb(10.0).children(inside);
-    let foot = el().key("foot").h(bottom.max(keyboard));
+    let list = col().key(place).w_full().grow(1.0).flex_basis(0.0).min_h(0.0).scroll(ScrollSpec::default()).px(PAD).pb(10.0 + if keyboard > 0.0 { 0.0 } else { bottom }).children(inside);
+    let foot = el().key("foot").h(keyboard);
     let way = if ui.pulled == 0.0 { ui.slid } else { ui.pulled };
     let body = col().key(format!("{place} {}", ui.viewed.as_deref().unwrap_or_default())).pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0)).pt(top)
         .offset(ui.pulled, 0.0)
@@ -56,7 +71,7 @@ pub fn view(ui: &Ui, cx: &mut Cx<Ui>) -> El {
         .on_drag(|ui: &mut Ui, drag, _: &mut Tx| pull(ui, drag)).claims_drag_axis(true).touch_drag_axis(true)
         .on_edge_drag(SwipeEdge::Left, 20.0, |ui: &mut Ui, drag, _: &mut Tx| pull(ui, drag))
         .child(body);
-    root.child(screens).children(ui.choosing.then(|| computers(ui, &skin)))
+    root.child(screens).children(follow_told(ui, &skin, top + 52.0)).children(ui.let_down.and_then(|down| menu(ui, &skin, down)))
 }
 
 /// The screen that a swipe to the right (`back`) or left leads to: the settings lead back, and the servers follow each
@@ -97,7 +112,7 @@ fn pull(ui: &mut Ui, drag: &Drag) {
 pub fn opened(ui: &mut Ui, link: &str) {
     if let Some(name) = link.strip_prefix("spo2://computer/").map(unescaped) {
         if ui.config.server(&name).is_some() {
-            ui.choosing = false;
+            ui.let_down = None;
             ui.view(Some(name));
             ui.go(Page::Overview);
         }
@@ -149,7 +164,7 @@ fn title(ui: &Ui, skin: &Skin) -> El {
         _ if ui.config.servers.is_empty() => "SpO2".to_owned(),
         (_, viewed) => viewed.clone().unwrap_or_else(|| ALL.to_owned()),
     };
-    let font = if skin.classic_look() { skin.display(18.0, 400.0) } else { skin.font(18.0, 700.0) };
+    let font = if skin.classic_look() { skin.display(skin.sized_in_line(18.0), 400.0) } else { skin.font(skin.sized_in_line(18.0), 700.0) };
     let status = (!about_app(ui) && ui.viewed.is_some()).then(|| match skin.theme {
         Theme::Instrument => instrument::status(ui, skin, true),
         Theme::Aqua => aqua_pages::status(ui, skin, true),
@@ -167,7 +182,7 @@ fn title(ui: &Ui, skin: &Skin) -> El {
         Some(press(skin, "done", "Done", false, |ui, _| ui.go(Page::Overview)))
     } else if on_one {
         // There is nothing to put there of one that is offline.
-        (ui.source().is_some() || is_followed(ui)).then(|| follow(ui, skin))
+        (is_online(ui) || is_followed(ui)).then(|| follow(ui, skin))
     } else {
         let sign = |ink| match skin.theme {
             Theme::Instrument => glyphs::glyph(&glyphs::GEAR, 19.0, ink),
@@ -186,7 +201,7 @@ fn title(ui: &Ui, skin: &Skin) -> El {
             _ => arrow.shape(Shape::new().fill(vec![[0.0, 0.5], [11.0, 0.5], [5.5, 6.5]], hex(0x333333))),
         };
         row().key("computer").role("button").label(format!("Computer: {words}")).focusable(true).h(TOUCH).max_w_full().center_y().gap(7.0)
-            .on_press(|ui: &mut Ui, _: &mut Tx| ui.choosing = true)
+            .on_press(|ui: &mut Ui, _: &mut Tx| ui.let_down = Some(Down::Computers))
             .child(name.a11y_hidden()).child(arrow)
     };
     let name = row().key("whose").grow(1.0).flex_basis(0.0).min_w(0.0).child(name);
@@ -211,7 +226,7 @@ fn choices(skin: &Skin, key: &'static str, label: &str, all: Vec<Choice>, acts: 
             Theme::Instrument => dot_of(color, skin.dim),
         });
         let ink = if skin.classic_look() { platinum_pages::segment_ink(on) } else if on || skin.framed() { skin.text } else { skin.dim };
-        let said = text(words).key("words").truncate().font(skin.font(13.0, if on && !skin.framed() { 600.0 } else { 400.0 })).color(ink).a11y_hidden();
+        let said = text(words).key("words").truncate().font(skin.font(skin.sized_in_line(13.0).min(14.0), if on && !skin.framed() { 600.0 } else { 400.0 })).color(ink).a11y_hidden();
         let made = row().key(format!("seg-{i}")).h(TOUCH).grow(1.0).flex_basis(0.0).min_w(0.0).px(4.0).center().gap(6.0);
         let made = match skin.theme {
             Theme::Instrument if on => made.radius(16.0).fill(if skin.dark { hex(0x636368) } else { Color::WHITE }),
@@ -237,10 +252,60 @@ fn dot_of(color: Option<Color>, ring: Color) -> El {
 /// The title of the page about every server.
 const ALL: &str = "All computers";
 
-/// The list that the title lets down, to go to another computer.
-fn computers(ui: &Ui, skin: &Skin) -> El {
+/// One thing to choose in a menu.
+struct Line {
+    key: String,
+    words: String,
+    /// A light before the words, and its colour if it is lit.
+    lamp: Option<Option<Color>>,
+    state: String,
+    on: bool,
+    act: Box<dyn Fn(&mut Ui)>,
+}
+
+/// The menu that is let down.
+fn menu(ui: &Ui, skin: &Skin, down: Down) -> Option<El> {
+    let choice = |metric: Metric, on: bool, state: String, act: Box<dyn Fn(&mut Ui)>| Line { key: metric.name().to_owned(), words: metric.name().to_owned(), lamp: None, state, on, act };
+    let activity = &ui.config.activity;
+    let (anchor, label, lines, foot) = match down {
+        Down::Computers => {
+            let (seats, _) = readout::seats(ui, usize::MAX);
+            let to = |server: Option<String>| -> Box<dyn Fn(&mut Ui)> { Box::new(move |ui| ui.view(server.clone())) };
+            let all = Line { key: "all".to_owned(), words: ALL.to_owned(), lamp: None, state: String::new(), on: ui.viewed.is_none(), act: to(None) };
+            let lines = [all].into_iter().chain(seats.into_iter().map(|seat| {
+                let (lamp, state) = match seat.reach {
+                    Reach::Online => (Some(seat.color.unwrap_or(skin.dim)), ""),
+                    Reach::Offline => (None, "Offline"),
+                    Reach::Connecting => (None, "Connecting…"),
+                };
+                Line { key: format!("to-{}", seat.name), words: seat.name.clone(), lamp: Some(lamp), state: state.to_owned(), on: seat.on, act: to(Some(seat.name)) }
+            }));
+            ("computer".to_owned(), "Computer", lines.collect(), Some("Pair with a computer"))
+        }
+        Down::AddAlert => {
+            let server = ui.viewed.clone()?;
+            let lines = alerts_left(ui).into_iter().map(|metric| {
+                let (server, limit) = (server.clone(), metric.alert_limit());
+                choice(metric, false, limit_words(metric, limit), Box::new(move |ui| set_alert(ui, &server, metric, Some(limit))))
+            });
+            ("add-alert".to_owned(), "Reading", lines.collect::<Vec<_>>(), None)
+        }
+        Down::Main => {
+            let lines = Activity::MAINS.map(|metric| choice(metric, metric == activity.main, String::new(), Box::new(move |ui| ui.edit(|c| c.activity.lead(metric)))));
+            ("activity-main".to_owned(), "Main reading", lines.into(), None)
+        }
+        Down::Small(at) => {
+            let now = activity.others.get(at).copied();
+            let none = now.map(|_| Line { key: "none".to_owned(), words: "None".to_owned(), lamp: None, state: String::new(), on: false, act: Box::new(move |ui| ui.edit(|c| c.activity.put(at, None))) });
+            let free = activity.choices().filter(|m| Some(*m) == now || !activity.others.contains(m));
+            let lines = free.map(|metric| choice(metric, Some(metric) == now, String::new(), Box::new(move |ui| ui.edit(|c| c.activity.put(at, Some(metric))))));
+            (format!("activity-{at}"), "Small reading", none.into_iter().chain(lines).collect(), None)
+        }
+    };
+    let choosing = lines.iter().any(|line| line.on);
     let framed = skin.framed();
-    let item = |server: Option<String>, words: String, lamp: Option<Option<Color>>, state: &'static str, on: bool| {
+    let tall = skin.sized(TOUCH + 2.0).max(TOUCH + 2.0);
+    let lines = lines.into_iter().map(|Line { key, words, lamp, state, on, act }| {
         let ink = if on && framed { Color::WHITE } else { skin.text };
         let lamp = lamp.map(|color| match skin.theme {
             Theme::Aqua => aqua::orb(10.0, color),
@@ -249,89 +314,101 @@ fn computers(ui: &Ui, skin: &Skin) -> El {
         });
         let check = el().key("check").size(11.0, 11.0).a11y_hidden();
         let check = if on { check.shape(Shape::new().stroke(vec![[1.0, 6.0], [4.0, 9.5], [10.0, 1.0]], 1.8, if framed { ink } else { skin.accent })) } else { check };
-        let line = row().key(format!("to-{}", server.as_deref().unwrap_or_default())).role("menuitemradio").label(format!("{words} {state}").trim_end().to_owned()).checked(on).focusable(true)
-            .w_full().h(TOUCH + 2.0).px(12.0).center_y().gap(9.0);
+        let line = row().key(key).role("menuitemradio").label(format!("{words} {state}").trim_end().to_owned()).checked(on).focusable(true).w_full().h(tall).px(12.0).center_y().gap(9.0);
         let line = match skin.theme {
             Theme::Aqua if on => line.fill(hex(aqua::CHOSEN)),
             Theme::Classic if on => line.fill(hex(0x333399)),
             _ => line,
         };
-        line.child(check).children(lamp)
-            .child(text(words).key("words").truncate().grow(1.0).flex_basis(0.0).min_w(0.0).font(skin.font(14.0, if on && !framed { 600.0 } else { 400.0 })).color(ink).a11y_hidden())
-            .child(text(state).key("state").font(skin.font(11.0, 400.0)).color(if on && framed { ink } else { skin.dim }).a11y_hidden())
+        line.children(choosing.then_some(check)).children(lamp)
+            .child(text(words).key("words").truncate().grow(1.0).flex_basis(0.0).min_w(0.0).font(skin.font(skin.sized(14.0), if on && !framed { 600.0 } else { 400.0 })).color(ink).a11y_hidden())
+            .child(text(state).key("state").font(skin.font(skin.sized_in_line(11.0), 400.0)).color(if on && framed { ink } else { skin.dim }).a11y_hidden())
             .on_press(move |ui: &mut Ui, _: &mut Tx| {
-                ui.choosing = false;
-                ui.view(server.clone());
+                ui.let_down = None;
+                act(ui);
             })
-    };
-    let (seats, _) = readout::seats(ui, usize::MAX);
-    let servers = seats.into_iter().map(|seat| {
-        let (lamp, state) = match seat.reach {
-            Reach::Online => (Some(seat.color.unwrap_or(skin.dim)), ""),
-            Reach::Offline => (None, "Offline"),
-            Reach::Connecting => (None, "Connecting…"),
-        };
-        item(Some(seat.name.clone()), seat.name, Some(lamp), state, seat.on)
     });
-    let list = col().key("list").w_full().max_h(440.0).scroll(ScrollSpec::default()).child(item(None, ALL.to_owned(), None, "", ui.viewed.is_none())).children(servers);
-    let plus = el().key("plus").size(11.0, 11.0).a11y_hidden().shape(Shape::new().rect([5.0, 0.5, 1.5, 10.0], skin.text).rect([0.75, 4.75, 10.0, 1.5], skin.text));
-    let add = row().key("add").role("menuitem").label("Pair with a computer").focusable(true).w_full().h(TOUCH + 2.0).px(12.0).center_y().gap(9.0)
-        .border_sides([1.0, 0.0, 0.0, 0.0], if skin.classic_look() { Color::BLACK } else { skin.hairline })
-        .child(plus).child(text("Pair with a computer").key("words").font(skin.font(14.0, 400.0)).color(skin.text).a11y_hidden())
-        .on_press(|ui: &mut Ui, _: &mut Tx| {
-            ui.choosing = false;
-            ui.go(Page::Servers);
-        });
-    let list = col().key("all").w_full().child(list).child(add);
-    let menu = col().key("computers").role("menu").label("Computer").w(230.0);
+    let list = col().key("list").w_full().max_h(440.0).min_h(0.0).shrink().scroll(ScrollSpec::default()).children(lines);
+    let foot = foot.map(|words| {
+        let plus = el().key("plus").size(11.0, 11.0).a11y_hidden().shape(Shape::new().rect([5.0, 0.5, 1.5, 10.0], skin.text).rect([0.75, 4.75, 10.0, 1.5], skin.text));
+        row().key("add").role("menuitem").label(words).focusable(true).w_full().h(tall).px(12.0).center_y().gap(9.0)
+            .border_sides([1.0, 0.0, 0.0, 0.0], if skin.classic_look() { Color::BLACK } else { skin.hairline })
+            .child(plus).child(text(words).key("words").truncate().font(skin.font(skin.sized(14.0), 400.0)).color(skin.text).a11y_hidden())
+            .on_press(|ui: &mut Ui, _: &mut Tx| {
+                ui.let_down = None;
+                ui.go(Page::Servers);
+            })
+    });
+    let list = col().key("all").w_full().min_h(0.0).shrink().child(list).children(foot);
+    let menu = col().key("menu").role("menu").label(label).w(if skin.text_size > 1.2 { 280.0 } else { 230.0 });
     let menu = match skin.theme {
         Theme::Instrument => menu.py(4.0).radius(14.0).fill(hex(if skin.dark { 0x2c2c2f } else { 0xffffff })).border(0.6, skin.hairline).shadow(6.0, 24.0, Color::BLACK.alpha(0.35)).child(list),
         Theme::Aqua => aqua::menu(menu.child(list), true),
         Theme::Classic => platinum::menu(menu.child(list)),
     };
-    menu.anchored("computer", Side::Bottom, Align::Start, 2.0).modal(true, |ui: &mut Ui| ui.choosing = false).hit()
+    Some(menu.anchored_fit(anchor, Side::Bottom, Align::Start, 2.0).modal(true, |ui: &mut Ui| ui.let_down = None).hit())
 }
 
-/// One server: the popover's display and lists, and its saved history.
+fn is_online(ui: &Ui) -> bool { ui.viewed.as_ref().is_some_and(|name| ui.fleet.online_frame(name).is_some()) }
+
+/// Why a server that has old readings has no new ones. One that only takes a moment to answer needs no words.
+fn gone(ui: &Ui, skin: &Skin) -> Option<El> {
+    let Silence { title, reason, action, last } = readout::silence(ui);
+    let action = action?;
+    let again = press(skin, "again", if matches!(action, readout::Remedy::TryAgain(_)) { "Try again" } else { action.words() }, false, move |ui, _| action.act(ui, true));
+    let body = reason.map(|why| note(skin, "why", format!("{}.", why.trim_end_matches('.')))).into_iter().chain(last.map(|last| note(skin, "last", format!("{last}.")))).chain([row().key("again-row").w_full().child(again)]);
+    Some(el().key("gone-cell").w_full().pb(12.0).child(section(skin, "gone", &title, "", body.collect())))
+}
+
+/// One server: the popover's display, its saved history right under it, the busiest processes and the alerts.
 fn server(ui: &Ui, skin: &Skin) -> Vec<El> {
-    let told = follow_told(ui, skin);
+    let refused = ui.follow_refused.then(|| el().key("refused-cell").w_full().pb(8.0).child(banner(skin, "refused", "Live Activities are off for SpO2. Turn them on in Settings, under Apps.")));
     let (Some(frame), Some(s)) = (ui.source(), ui.shown()) else {
         let quiet = match skin.theme {
-            Theme::Instrument => display::offline_display(ui, skin, true, 560.0),
-            Theme::Aqua => aqua_lcd::quiet(ui, skin, 560.0, true),
-            Theme::Classic => platinum_pages::quiet(ui, skin, 560.0, true),
+            Theme::Instrument => display::offline_display(ui, skin, true, 260.0),
+            Theme::Aqua => aqua_lcd::quiet(ui, skin, 260.0, true),
+            Theme::Classic => platinum_pages::quiet(ui, skin, 260.0, true),
         };
-        return told.into_iter().chain([quiet]).chain(alerts(ui, skin, None)).collect();
+        return refused.into_iter().chain([quiet]).chain(alerts(ui, skin, None)).collect();
     };
-    let mut all = match skin.theme {
+    let live = is_online(ui);
+    let page = readout::day_page(ui, s);
+    // The one whose history is under them.
+    let lit = |part: El, of: Page| {
+        let part = part.px(7.0).py(5.0);
+        let part = if of == page { part.fill(skin.accent.alpha(0.13)) } else { part };
+        if skin.classic_look() { part } else { part.radius(8.0) }
+    };
+    let [screen, traffic, busiest] = match skin.theme {
         Theme::Instrument => {
             let half = |key: &'static str, series, tags: [&'static str; 2], v: [f32; 2]| {
                 let speed = |k: &'static str, tag: &'static str, v: f32, ink| row().key(k).gap(3.0).child(text(tag).key("t").font(skin.font(10.5, 550.0)).color(ink)).child(text(per_second(v)).key("v").font(skin.font(10.5, 550.0)).color(skin.text));
                 let icon = if key == "Network" { &glyphs::NETWORK } else { &glyphs::DISK };
                 let name = row().key("title").center_y().gap(6.0).child(glyphs::glyph(icon, 16.0, skin.dim)).child(text(key).key("w").font(skin.font(12.0, 600.0)).color(skin.text));
-                col().key(key).label(key).role("button").focusable(true).on_press(move |ui: &mut Ui, _: &mut Tx| ui.open_in_window(if key == "Network" { Page::Network } else { Page::Disk })).grow(1.0).flex_basis(0.0).min_w(0.0).gap(5.0).child(name).child(instrument::tracer(ui, skin, "tracer", series, 28.0))
+                lit(col(), if key == "Network" { Page::Network } else { Page::Disk }).key(key).label(key).role("button").focusable(true).on_press(move |ui: &mut Ui, _: &mut Tx| ui.open_in_window(if key == "Network" { Page::Network } else { Page::Disk })).grow(1.0).flex_basis(0.0).min_w(0.0).gap(5.0).child(name).child(instrument::tracer(ui, skin, "tracer", series, 28.0))
                     .child(row().key("speeds").w_full().justify_between().child(speed("a", tags[0], v[0], skin.series[0])).child(speed("b", tags[1], v[1], skin.series[1])))
             };
-            let io = row().key("io").w_full().gap(16.0).px(2.0).py(10.0).border_sides([0.0, 0.0, 1.0, 0.0], skin.hairline)
+            let io = row().key("io").w_full().gap(4.0).pt(8.0)
                 .child(half("Network", NET, ["↓", "↑"], [s.net_down, s.net_up])).child(half("Disk", DISK, ["R", "W"], [s.disk_read, s.disk_write]));
-            vec![display::overview_display(ui, skin, s, true), io, instrument::busiest_rows(ui, skin, s, true, 5)]
+            [display::overview_display(ui, skin, s, true), io, instrument::busiest_rows(ui, skin, s, true, 5)]
         }
         Theme::Aqua => {
-            let traffic = row().key("traffic").w_full().h(94.0).pt(10.0).gap(20.0)
-                .child(aqua_pages::traffic_part(ui, skin, Page::Network, NET, [("↓", s.net_down), ("↑", s.net_up)], true))
-                .child(aqua_pages::traffic_part(ui, skin, Page::Disk, DISK, [("R", s.disk_read), ("W", s.disk_write)], true));
-            vec![aqua_lcd::overview(ui, skin, s, WIDE, true), traffic, aqua_pages::busiest(ui, skin, s, 124.0)]
+            let traffic = row().key("traffic").w_full().h(94.0).pt(8.0).gap(6.0)
+                .child(lit(aqua_pages::traffic_part(ui, skin, Page::Network, NET, [("↓", s.net_down), ("↑", s.net_up)], true), Page::Network))
+                .child(lit(aqua_pages::traffic_part(ui, skin, Page::Disk, DISK, [("R", s.disk_read), ("W", s.disk_write)], true), Page::Disk));
+            [aqua_lcd::overview(ui, skin, s, WIDE, true), traffic, aqua_pages::busiest(ui, skin, s, 124.0)]
         }
         Theme::Classic => {
-            let traffic = row().key("traffic").w_full().h(94.0).pt(10.0).gap(18.0)
-                .child(platinum_pages::traffic_part(ui, skin, Page::Network, NET, [("↓", s.net_down), ("↑", s.net_up)], true))
-                .child(platinum_pages::traffic_part(ui, skin, Page::Disk, DISK, [("R", s.disk_read), ("W", s.disk_write)], true));
-            vec![platinum_pages::overview_box(ui, skin, s, WIDE, true), traffic, platinum_pages::busiest(ui, skin, s, 122.0)]
+            let traffic = row().key("traffic").w_full().h(94.0).pt(8.0).gap(4.0)
+                .child(lit(platinum_pages::traffic_part(ui, skin, Page::Network, NET, [("↓", s.net_down), ("↑", s.net_up)], true), Page::Network))
+                .child(lit(platinum_pages::traffic_part(ui, skin, Page::Disk, DISK, [("R", s.disk_read), ("W", s.disk_write)], true), Page::Disk));
+            [platinum_pages::overview_box(ui, skin, s, WIDE, true), traffic, platinum_pages::busiest(ui, skin, s, 122.0)]
         }
     };
-    all.push(el().key("day-cell").w_full().pt(12.0).child(day(ui, skin, s, frame)));
-    all.extend(alerts(ui, skin, Some(s)));
-    told.into_iter().chain(all).collect()
+    let day = el().key("day-cell").w_full().pt(8.0).pb(12.0).child(day(ui, skin, s, frame, page));
+    let readings = col().key("readings").w_full().opacity(if live { 1.0 } else { OLD }).children([screen, traffic, day, busiest]);
+    let gone = if live { None } else { gone(ui, skin) };
+    refused.into_iter().chain(gone).chain([readings]).chain(alerts(ui, skin, Some(s))).collect()
 }
 
 fn is_followed(ui: &Ui) -> bool { ui.followed.is_some() && ui.followed == ui.viewed }
@@ -341,86 +418,108 @@ fn follow(ui: &Ui, skin: &Skin) -> El {
     let on = is_followed(ui);
     let label = if on { "Remove from Lock Screen" } else { "Show on Lock Screen" };
     tool(skin, "follow", label, on, |ink| icons::symbol("lock.iphone", 17.0, ink), move |ui, _| {
-        ui.follow_told = !on;
+        ui.follow_told = (!on).then(Instant::now);
         ui.tell(Command::Follow(if on { None } else { ui.viewed.clone() }));
     })
 }
 
-/// What came of that button.
-fn follow_told(ui: &Ui, skin: &Skin) -> Option<El> {
-    let words = if ui.follow_refused {
-        "Live Activities are off for SpO2. Turn them on in Settings, under Apps."
-    } else if ui.follow_told && is_followed(ui) {
-        "On your Lock Screen for up to 8 hours."
-    } else {
-        return None;
-    };
-    let said = note(skin, "words", words).color(skin.text).live_region(LiveRegion::Polite);
-    let told = el().key("told").w_full().px(10.0).py(8.0).child(said);
-    let told = match skin.theme {
-        Theme::Instrument => told.radius(10.0).fill(skin.accent.alpha(0.18)),
-        Theme::Aqua => told.radius(6.0).fill(Color::WHITE.alpha(0.55)),
+fn banner(skin: &Skin, key: &'static str, words: &str) -> El {
+    let told = el().key(key).w_full().px(12.0).py(9.0).child(note(skin, "words", words).color(skin.text).live_region(LiveRegion::Polite));
+    match skin.theme {
+        Theme::Instrument => told.radius(12.0).fill(hex(if skin.dark { 0x24405f } else { 0xcfe4fb })),
+        Theme::Aqua => told.radius(6.0).fill(hex(0xf2f2f2)).border(0.5, hex(0x8e8e8e)),
         Theme::Classic => told.fill(Color::WHITE).border(1.0, Color::BLACK),
-    };
-    Some(el().key("told-cell").w_full().pb(8.0).child(told))
+    }
 }
 
-/// The saved history of what was pressed last, or else of the enlarged channel.
-fn day(ui: &Ui, skin: &Skin, s: &Snapshot, frame: &Frame) -> El {
+/// What to expect of that button, over the page for a moment. The next reading takes it away.
+fn follow_told(ui: &Ui, skin: &Skin, down: f32) -> Option<El> {
+    let shows = is_followed(ui) && !ui.follow_refused && ui.follow_told.is_some_and(|at| at.elapsed() < TOLD);
+    let said = || banner(skin, "told", "On your Lock Screen for up to 8 hours.").shadow(4.0, 16.0, Color::BLACK.alpha(0.25));
+    shows.then(|| el().key("told-cell").pin(Some(PAD), Some(down), Some(PAD), None).transition(Transition::opacity()).child(said()))
+}
+
+/// The saved history of `page`.
+fn day(ui: &Ui, skin: &Skin, s: &Snapshot, frame: &Frame, page: Page) -> El {
     if !ui.has_history() {
         return note(skin, "server-note", readout::server_history(ui));
     }
-    let page = if series(ui.page).is_empty() { readout::lead(ui, s).page() } else { ui.page };
-    let title = format!("{}, last {}", page.name(), hours(ui.history_hours()));
-    day_for(ui, skin, page, frame, DaySpec { plotted: series(page), label: title.clone(), title, point_color: None })
+    let page = if series(page).is_empty() { readout::lead(ui, s).page() } else { page };
+    let name = if page == Page::Sensors { Metric::Temperature.name() } else { page.name() };
+    let title = format!("{name}, last {}", hours(ui.history_hours()));
+    day_for(ui, skin, page, frame, DaySpec { plotted: series(page), label: title.clone(), title, point_color: None, stacked: true })
 }
 
-/// What the server on show sends a notification of. Those that are on have their limit under them, and are there even
-/// without a reading.
+/// What an alert can be about, the likeliest first.
+const ALERTS: [Metric; 10] = [
+    Metric::Temperature, Metric::Pressure, Metric::Cpu, Metric::Gpu, Metric::Memory, Metric::Battery, Metric::Power, Metric::Fan,
+    Metric::Network, Metric::Disk,
+];
+
+/// Those that the server on show has a reading of, and no alert yet.
+fn alerts_left(ui: &Ui) -> Vec<Metric> {
+    let Some(frame) = ui.source() else { return Vec::new() };
+    let (s, chosen) = (frame.now(), ui.config.alerts_of(ui.viewed.as_deref().unwrap_or_default()));
+    ALERTS.into_iter().filter(|m| !chosen.iter().any(|a| a.metric == *m) && m.present(s) && m.value(s).0 != MISSING).collect()
+}
+
+/// Changes a server's alert, or removes it.
+fn set_alert(ui: &mut Ui, server: &str, metric: Metric, limit: Option<u32>) {
+    ui.edit(|c| {
+        let alerts = c.alerts.entry(server.to_owned()).or_default();
+        match (alerts.iter_mut().find(|a| a.metric == metric), limit) {
+            (Some(alert), Some(limit)) => alert.limit = limit,
+            (None, Some(limit)) => alerts.push(Alert { metric, limit }),
+            (_, None) => alerts.retain(|a| a.metric != metric),
+        }
+        if alerts.is_empty() {
+            c.alerts.remove(server);
+        }
+    });
+}
+
+/// "Over 90%".
+fn limit_words(metric: Metric, limit: u32) -> String {
+    format!("{} {}", if metric == Metric::Battery { "Under" } else { "Over" }, metric.limit_words(Some(limit)).unwrap_or_default())
+}
+
+/// What the server on show sends a notification of, each with its limit, also without a reading.
 fn alerts(ui: &Ui, skin: &Skin, s: Option<&Snapshot>) -> Option<El> {
-    const ORDER: [Metric; 10] = [
-        Metric::Temperature, Metric::Pressure, Metric::Cpu, Metric::Gpu, Metric::Memory, Metric::Battery, Metric::Power, Metric::Fan,
-        Metric::Network, Metric::Disk,
-    ];
     let server = ui.viewed.clone().unwrap_or_default();
     let chosen = ui.config.alerts_of(&server);
     if s.is_none() && chosen.is_empty() {
         return None;
     }
-    let offered = |m: &Metric| chosen.iter().any(|a| a.metric == *m) || s.is_some_and(|s| m.present(s) && m.value(s).0 != MISSING);
-    let set = |metric: Metric, limit: Option<u32>| {
-        let server = server.clone();
-        move |ui: &mut Ui, _: &mut Tx| ui.edit(|c| {
-            let alerts = c.alerts.entry(server.clone()).or_default();
-            alerts.retain(|a| a.metric != metric);
-            alerts.extend(limit.map(|limit| Alert { metric, limit }));
-            if alerts.is_empty() {
-                c.alerts.remove(&server);
-            }
-        })
-    };
-    let lines = ORDER.into_iter().filter(offered).map(|metric| {
-        let limit = chosen.iter().find(|a| a.metric == metric).map(|a| a.limit);
-        let line = switch(skin, metric.name(), limit.is_some(), false, set(metric, limit.is_none().then(|| metric.alert_limit())));
-        let step = |key: &'static str, sign: &str, about: &str, up: bool| {
-            let to = metric.step_limit(limit, up).map(|to| to.or(metric.usual_limit()));
-            let button = press(skin, key, sign, false, set(metric, to.unwrap_or(limit))).label(format!("{about} the limit for {}", metric.name())).min_w(TOUCH);
-            button.opacity(if to.is_some() { 1.0 } else { 0.5 })
+    let lines = chosen.iter().map(|&Alert { metric, limit }| {
+        let set = |limit: Option<u32>| {
+            let server = server.clone();
+            move |ui: &mut Ui, _: &mut Tx| set_alert(ui, &server, metric, limit)
         };
-        let words = limit.and_then(|limit| metric.limit_words(Some(limit)));
-        let choice = words.map(|words| row().key("limit").w_full().pb(6.0).center_y().gap(6.0)
-            .child(text(if metric == Metric::Battery { "When under" } else { "When over" }).key("when").grow(1.0).font(skin.body()).color(skin.dim))
-            .child(step("lower", "−", "Lower", false))
-            .child(row().key("value").w(70.0).justify_center().child(text(words).key("words").font(skin.strong()).color(skin.text)))
-            .child(step("raise", "+", "Raise", true)));
-        col().key(format!("alert-{}", metric.name())).w_full().child(row().key("line").w_full().child(line)).children(choice)
+        let step = |key: &'static str, sign: &str, about: &str, up: bool| {
+            let to = metric.step_limit(Some(limit), up).map(|to| to.or(metric.usual_limit()));
+            press(skin, key, sign, false, set(to.unwrap_or(Some(limit)))).label(format!("{about} the limit for {}", metric.name())).px(0.0).w(TOUCH).opacity(if to.is_some() { 1.0 } else { 0.5 })
+        };
+        let words = col().key("words").grow(1.0).flex_basis(0.0).min_w(0.0).gap(1.0)
+            .child(text(metric.name()).key("name").truncate().font(skin.strong()).color(skin.text))
+            .child(text(limit_words(metric, limit)).key("limit").truncate().font(skin.body()).color(skin.dim).live_region(LiveRegion::Polite));
+        let cross = el().key("cross").size(10.0, 10.0).a11y_hidden().shape(Shape::new().stroke(vec![[1.0, 1.0], [9.0, 9.0]], 1.6, skin.dim).stroke(vec![[9.0, 1.0], [1.0, 9.0]], 1.6, skin.dim));
+        let remove = row().key("remove").role("button").label(format!("Remove the alert for {}", metric.name())).focusable(true).size(TOUCH, TOUCH).mr(-10.0).center().on_press(set(None)).child(cross);
+        row().key(format!("alert-{}", metric.name())).w_full().center_y().gap(8.0).child(words).child(step("lower", "−", "Lower", false)).child(step("raise", "+", "Raise", true)).child(remove)
     });
-    let trouble = ui.alert_troubles.get(&server).filter(|_| !chosen.is_empty());
-    let mut all: Vec<El> = trouble.map(|&why| note(skin, "trouble", why).color(skin.bad).live_region(LiveRegion::Polite)).into_iter().collect();
-    all.push(note(skin, "about", "Get a notification when the average over 30 seconds is past a limit. The next one comes only after the reading was back."));
-    all.push(col().key("lines").w_full().children(lines));
+    let mut all: Vec<El> = lines.collect();
+    if let Some(trouble) = ui.alert_troubles.get(&server).filter(|_| !chosen.is_empty()) {
+        all.push(note(skin, "trouble", trouble.words).color(if trouble.bad { skin.bad } else { skin.dim }).live_region(LiveRegion::Polite));
+    }
+    let about = if chosen.is_empty() { "Get a notification when a reading stays past a limit for about 30 seconds, also while SpO2 is closed." } else { "You get one when the average over 30 seconds is past the limit, then none until it is back." };
+    all.push(note(skin, "about", about));
+    if !alerts_left(ui).is_empty() {
+        all.push(row().key("add-row").w_full().child(press(skin, "add-alert", "Add alert", false, |ui, _| ui.let_down = Some(Down::AddAlert))));
+    }
     Some(el().key("alerts-cell").w_full().pt(12.0).child(section(skin, "alerts", "Alerts", "", all)))
 }
+
+/// A bell beside the name of a server that sends alerts.
+fn bell(ui: &Ui, name: &str, ink: Color) -> Option<El> { (!ui.config.alerts_of(name).is_empty()).then(|| el().key("bell").child(icons::symbol("bell.fill", 9.5, ink))) }
 
 /// Every server at once, each on a small display of its own.
 fn all(ui: &Ui, skin: &Skin) -> Vec<El> {
@@ -428,8 +527,12 @@ fn all(ui: &Ui, skin: &Skin) -> Vec<El> {
         let color = entry.marker.color.map(|c| Color::srgb(c.hex()));
         let name = entry.name.clone();
         let made = match ui.fleet.online_frame(&name) {
-            Some(frame) => card(skin, &name, color, frame),
-            None => silent(skin, entry.name.clone(), ui.fleet.servers.get(&name)),
+            Some(frame) => card(ui, skin, &name, color, frame),
+            None => match (ui.fleet.servers.get(&name), ui.last.get(&name)) {
+                // As after the app was away for a moment.
+                (Some(ServerSnapshot { state: ServerState::Connecting, .. }), Some(old)) => card(ui, skin, &name, color, old).opacity(OLD),
+                (server, _) => silent(skin, entry.name.clone(), server),
+            },
         };
         el().key(format!("card-{name}")).w_full().pb(12.0).role("button").label(name.clone()).focusable(true).on_press(move |ui: &mut Ui, _: &mut Tx| ui.view(Some(name.clone()))).child(made)
     }).collect();
@@ -448,7 +551,7 @@ fn facts(s: &Snapshot) -> String {
     [format!("{:.0}°", s.cpu_temp), watts, up].into_iter().filter(|w| !w.is_empty()).collect::<Vec<_>>().join(" · ")
 }
 
-fn card(skin: &Skin, name: &str, color: Option<Color>, frame: &Frame) -> El {
+fn card(ui: &Ui, skin: &Skin, name: &str, color: Option<Color>, frame: &Frame) -> El {
     let s = frame.now();
     let line = frame.line(Channel::Cpu.series(), HISTORY);
     let bounds = scale(&[Channel::Cpu.series()], line.iter().copied());
@@ -462,7 +565,7 @@ fn card(skin: &Skin, name: &str, color: Option<Color>, frame: &Frame) -> El {
             let mint = busy.unwrap_or(Channel::Cpu.color());
             let top = row().key("top").w_full().h(32.0).center_y().gap(7.0)
                 .child(el().key("dot").size(8.0, 8.0).radius(4.0).fill(color.unwrap_or(mute)))
-                .child(text(name.to_owned()).key("name").font(skin.font(13.5, 600.0)).color(ink)).child(space())
+                .child(text(name.to_owned()).key("name").truncate().min_w(0.0).font(skin.font(13.5, 600.0)).color(ink)).children(bell(ui, name, mute)).child(space())
                 .child(text(facts(s)).key("facts").font(mono(10.5, 400.0)).color(mute));
             let trace = Trace { line, bounds: (bounds.0, bounds.1), color: mint, colors: None, width: 1.4, fill: 0.08 };
             let end = trace.clone();
@@ -477,7 +580,7 @@ fn card(skin: &Skin, name: &str, color: Option<Color>, frame: &Frame) -> El {
         Theme::Aqua => {
             let tall = 134.0;
             let said = |k: &'static str, w: String, size: f32, ink: u32, weight: f32| text(w).key(k).font(skin.font(size, weight)).color(hex(ink));
-            let top = row().key("top").w_full().h(31.0).center_y().gap(6.0).child(aqua::orb(9.0, Some(color.unwrap_or(hex(0x9a9a9a))))).child(said("name", name.to_owned(), 12.0, INK, 700.0)).child(space()).child(said("facts", facts(s), 10.5, MUTED, 400.0));
+            let top = row().key("top").w_full().h(31.0).center_y().gap(6.0).child(aqua::orb(9.0, Some(color.unwrap_or(hex(0x9a9a9a))))).child(said("name", name.to_owned(), 12.0, INK, 700.0)).children(bell(ui, name, hex(MUTED))).child(space()).child(said("facts", facts(s), 10.5, MUTED, 400.0));
             let graph = el().key("graph").size(197.0, 53.0).shape_with(move |size, _| aqua_lcd::cells(size, &line, bounds, 3.0, None, Place { top: 32.0, tall }));
             let mid = row().key("mid").w_full().justify_between().items_start().child(graph).child(col().key("fig").w(78.0).child(aqua_lcd::caption(skin, "CPU", 10.0)).child(aqua_lcd::figure_in(skin, cpu, [39.0, 42.0, -2.5, 19.0, 4.0], busy.unwrap_or(hex(INK)))));
             let foot = row().key("foot").w_full().h(32.0).mt(11.0).center_y().justify_between().border_sides([1.0, 0.0, 0.0, 0.0], hex(0x5a6140).alpha(0.24)).children(small.into_iter().map(|(k, v)| {
@@ -487,7 +590,7 @@ fn card(skin: &Skin, name: &str, color: Option<Color>, frame: &Frame) -> El {
         }
         Theme::Classic => {
             let plain = |k: &'static str, w: String, size: f32, ink: Color| text(w).key(k).font(skin.font(size, 400.0)).color(ink);
-            let top = platinum_pages::bar("top", 25.0, false).px(9.0).gap(7.0).child(platinum_pages::lamp(color)).child(platinum_pages::title(skin, name.to_owned()).key("name")).child(space()).child(plain("facts", facts(s), 10.0, skin.dim));
+            let top = platinum_pages::bar("top", 25.0, false).px(9.0).gap(7.0).child(platinum_pages::lamp(color)).child(platinum_pages::title(skin, name.to_owned()).key("name")).children(bell(ui, name, skin.dim)).child(space()).child(plain("facts", facts(s), 10.0, skin.dim));
             let lines = [line];
             let graph = el().key("graph").size(196.0, 50.0).shape_with(move |[w, h], _| charts::stepped(Shape::new(), [1.0, 0.0, w - 1.0, h - 1.0], &lines, None, bounds, HISTORY, None).rect([0.0, 0.0, 1.0, h], Color::BLACK).rect([0.0, h - 1.0, w, 1.0], Color::BLACK));
             let mid = row().key("mid").w_full().px(9.0).pt(10.0).justify_between().items_start().child(graph).child(col().key("fig").w(80.0).child(platinum_pages::title(skin, "CPU").key("cap")).child(platinum_pages::figure_in(skin, cpu, [36.0, 40.0, 18.0, 3.0], busy.unwrap_or(skin.text))));
@@ -530,12 +633,85 @@ fn silent(skin: &Skin, name: String, server: Option<&ServerSnapshot>) -> El {
     }
 }
 
-/// A name and a switch, to press anywhere along the line. One that is `off_limits` can't be switched on now.
-fn switch(skin: &Skin, name: &'static str, on: bool, off_limits: bool, act: impl Fn(&mut Ui, &mut Tx) + 'static) -> El {
-    let words = text(name).key("words").grow(1.0).flex_basis(0.0).min_w(0.0).truncate().font(skin.body()).color(if off_limits { skin.dim } else { skin.text }).a11y_hidden();
-    let line = row().key(format!("switch-{name}")).role("switch").label(name).checked(on).focusable(true).h(TOUCH).grow(1.0).flex_basis(0.0).min_w(0.0).center_y().gap(8.0)
-        .child(words).child(switch_face(skin, "mark", on).a11y_hidden());
-    if off_limits { line.disabled(true).opacity(0.5) } else { line.on_press(act) }
+/// The series that the Live Activity's graph has for its large reading.
+fn series_of(main: Metric) -> Series {
+    match main {
+        Metric::Gpu => Series::Gpu,
+        Metric::Memory => Series::Memory,
+        Metric::Temperature => Series::Temperature,
+        _ => Series::Cpu,
+    }
+}
+
+/// A small reading as the Live Activity has it: `sign` and `words` in ios/swift.
+fn small_words(metric: Metric, s: Option<&Snapshot>) -> String {
+    let value = s.map_or_else(|| MISSING.to_owned(), |s| match metric {
+        Metric::Network => per_second(s.net_down),
+        Metric::Disk => per_second(s.disk_read + s.disk_write),
+        _ => metric.value(s).0,
+    });
+    match metric {
+        Metric::Temperature | Metric::Power | Metric::Fan => if value == MISSING { metric.name().to_owned() } else { value },
+        Metric::Network => format!("↓ {value}"),
+        Metric::Memory => format!("Mem {value}"),
+        _ => format!("{} {value}", metric.name()),
+    }
+}
+
+/// The Live Activity as it will look, with the readings of a computer that is online. Each part changes when pressed.
+fn preview(ui: &Ui, skin: &Skin) -> El {
+    let activity = &ui.config.activity;
+    let entry = ui.config.servers.iter().find(|s| ui.fleet.online_frame(&s.name).is_some());
+    let frame = entry.and_then(|s| ui.fleet.online_frame(&s.name));
+    let (name, s) = (entry.map_or("Computer", |s| &s.name).to_owned(), frame.map(Frame::now));
+    let color = entry.and_then(|s| s.marker.color).map(|c| Color::srgb(c.hex()));
+    let series = series_of(activity.main);
+    let line = frame.map(|f| f.line(series, HISTORY)).unwrap_or_default();
+    let bounds = scale(&[series], line.iter().copied());
+    let (ink, mute, mint) = match skin.theme {
+        Theme::Instrument => (hex(display::SCREEN_INK), hex(display::SCREEN_MUT), Channel::Cpu.color()),
+        Theme::Aqua => (hex(INK), hex(MUTED), hex(INK)),
+        Theme::Classic => (skin.text, skin.dim, skin.text),
+    };
+    // What can be pressed has a face of its own.
+    let part = |key: String, label: String, down: Down| {
+        let part = row().key(key).role("button").label(label).focusable(true).min_h(TOUCH).fill(ink.alpha(0.08)).on_press(move |ui: &mut Ui, _: &mut Tx| ui.let_down = Some(down));
+        if skin.classic_look() { part } else { part.radius(8.0) }
+    };
+    let said = |key: &'static str, words: String, size: f32, weight: f32, ink: Color| text(words).key(key).truncate().min_w(0.0).font(skin.font(size, weight)).color(ink).a11y_hidden();
+    let lamp = match skin.theme {
+        Theme::Instrument => dot_of(Some(color.unwrap_or(mute)), mute),
+        Theme::Aqua => aqua::orb(9.0, Some(color.unwrap_or(hex(0x9a9a9a)))),
+        Theme::Classic => platinum_pages::lamp(color),
+    };
+    let top = row().key("top").w_full().h(26.0).center_y().gap(7.0).child(lamp).child(said("name", name, 12.5, 600.0, ink)).child(el().key("space").grow(1.0)).child(said("live", "Live".to_owned(), 10.5, 400.0, mute));
+    let graph = el().key("graph").grow(1.0).flex_basis(0.0).min_w(0.0).h(44.0).a11y_hidden();
+    let graph = match skin.theme {
+        Theme::Instrument => {
+            let trace = Trace { line, bounds, color: mint, colors: None, width: 1.4, fill: 0.08 };
+            graph.shape_with(move |size, _| trace.draw(display::graticule(size), size))
+        }
+        Theme::Aqua => graph.shape_with(move |size, _| aqua_lcd::cells(size, &line, bounds, 3.0, None, Place { top: 34.0, tall: 124.0 })),
+        Theme::Classic => graph.shape_with(move |[w, h], _| charts::stepped(Shape::new(), [1.0, 0.0, w - 1.0, h - 1.0], std::slice::from_ref(&line), None, bounds, HISTORY, None).rect([0.0, 0.0, 1.0, h], Color::BLACK).rect([0.0, h - 1.0, w, 1.0], Color::BLACK)),
+    };
+    let value = s.map_or_else(|| MISSING.to_owned(), |s| activity.main.value(s).0);
+    let main = part("activity-main".to_owned(), format!("Main reading, {}", activity.main.name()), Down::Main).w(84.0).px(8.0).py(4.0)
+        .child(col().key("fig").child(said("cap", if activity.main == Metric::Temperature { "Temp".to_owned() } else { activity.main.name().to_owned() }, 10.0, 550.0, mint)).child(said("value", value, 23.0, 550.0, mint)));
+    let small = (0..Activity::MOST).map(|at| {
+        let metric = activity.others.get(at).copied();
+        // The next free place only, as they stand together.
+        let free = at == activity.others.len();
+        let label = metric.map_or_else(|| "Add a small reading".to_owned(), |m| format!("Small reading, {}", m.name()));
+        let words = metric.map(|m| small_words(m, s)).or(free.then(|| "+".to_owned()));
+        let place = el().key(format!("place-{at}")).grow(1.0).min_w(0.0);
+        place.children(words.map(|words| part(format!("activity-{at}"), label, Down::Small(at)).w_full().px(5.0).center().child(said("words", words, 10.5, 500.0, ink))))
+    });
+    let inside = col().key("inside").w_full().px(10.0).pb(10.0).child(top).child(row().key("mid").w_full().center_y().gap(12.0).child(graph).child(main)).child(row().key("small").w_full().pt(8.0).gap(5.0).children(small));
+    match skin.theme {
+        Theme::Instrument => screen_box(skin, "preview", 13.0, inside),
+        Theme::Aqua => aqua_lcd::screen(132.0, 7.0, inside).key("preview"),
+        Theme::Classic => platinum_pages::screen(136.0, col().key("padded").w_full().child(inside)).key("preview"),
+    }
 }
 
 fn settings(ui: &Ui, skin: &Skin) -> Vec<El> {
@@ -545,32 +721,12 @@ fn settings(ui: &Ui, skin: &Skin) -> Vec<El> {
     let themes = choices(skin, "themes", "Theme", themes, |segment, i| {
         segment.role("radio").label(THEMES[i].name()).checked(THEMES[i] == ui.config.theme).focusable(true).on_press(move |ui: &mut Ui, _: &mut Tx| ui.set_theme(THEMES[i]))
     });
-    let activity = &ui.config.activity;
-    let mains = Activity::MAINS.map(|m| Choice { dot: None, words: if m == Metric::Temperature { "Temp" } else { m.name() }.to_owned(), on: m == activity.main }).into();
-    let mains = choices(skin, "main", "Main reading", mains, |segment, i| {
-        let metric = Activity::MAINS[i];
-        segment.role("radio").label(metric.name()).checked(metric == ui.config.activity.main).focusable(true).on_press(move |ui: &mut Ui, _: &mut Tx| ui.edit(|c| {
-            c.activity.main = metric;
-            c.activity.repair();
-        }))
-    });
-    let full = activity.others.len() >= Activity::MOST;
-    let others: Vec<Metric> = activity.choices().collect();
-    let others = others.chunks(2).enumerate().map(|(i, pair)| {
-        let cells = pair.iter().map(|&metric| {
-            let on = activity.others.contains(&metric);
-            let name = if metric == Metric::Pressure { "Pressure" } else { metric.name() };
-            switch(skin, name, on, full && !on, move |ui, _| ui.edit(|c| c.activity.toggle(metric)))
-        });
-        row().key(format!("pair-{i}")).w_full().gap(16.0).children(cells).children((pair.len() == 1).then(|| el().key("space").grow(1.0).flex_basis(0.0)))
-    });
-    let mut shown = vec![mains, note(skin, "others-note", "Under it, up to four of these:")];
-    shown.extend(others);
+    let shown = vec![preview(ui, skin), note(skin, "activity-note", "This is how it looks on your Lock Screen. Tap a reading to change it.")];
     let servers = ui.config.servers.iter().map(|server| {
         let live = ui.fleet.servers.get(&server.name);
         let status = match live.map(|s| &s.state) {
             Some(ServerState::Online) => live.and_then(|s| s.note.clone()).unwrap_or_else(|| "Live".to_owned()),
-            Some(ServerState::Down(trouble)) => trouble_reason(trouble),
+            Some(ServerState::Down(trouble)) => readout::sentence(&super::servers::trouble_reason(trouble)),
             _ => "Connecting…".to_owned(),
         };
         let (name, sure) = (server.name.clone(), ui.removing.as_ref() == Some(&server.name));
@@ -659,7 +815,7 @@ mod tests {
     use crate::monitor::Surface;
     use crate::server_list::ServerEntry;
 
-    fn phone(theme: Theme, page: Page, viewed: Option<&str>, choosing: bool) -> Runtime<Ui> {
+    fn phone(theme: Theme, page: Page, viewed: Option<&str>, let_down: Option<Down>) -> Runtime<Ui> {
         let servers = ["studio", "box"].map(ServerEntry::new).into();
         let alerts = [("studio".to_owned(), vec![Alert { metric: Metric::Temperature, limit: 85 }])].into();
         let mut ui = Ui::new(Config { theme, servers, alerts, ..Config::default() }, channel().0, |_, _| {}).for_surface(Surface::Phone);
@@ -670,7 +826,7 @@ mod tests {
         ui.receive_fleet(std::sync::Arc::new(crate::fleet::FleetSnapshot { servers: [("studio".to_owned(), live), ("box".to_owned(), down)].into(), ..Default::default() }));
         ui.view(viewed.map(str::to_owned));
         ui.page = page;
-        ui.choosing = choosing;
+        ui.let_down = let_down;
         let mut rt = Runtime::new(ui, view, SIZE, Env::new(true, 3.0));
         for _ in 0..30 {
             rt.frame(1.0 / 60.0);
@@ -693,8 +849,11 @@ mod tests {
     #[test]
     fn a_finger_can_press_everything() {
         for theme in [Theme::Instrument, Theme::Aqua, Theme::Classic] {
-            for (page, viewed, choosing) in [(Page::Overview, None, false), (Page::Overview, None, true), (Page::Overview, Some("studio"), false), (Page::Overview, Some("box"), false), (Page::General, None, false), (Page::Servers, None, false)] {
-                let rt = phone(theme, page, viewed, choosing);
+            for (page, viewed, down) in [
+                (Page::Overview, None, None), (Page::Overview, None, Some(Down::Computers)), (Page::Overview, Some("studio"), None), (Page::Overview, Some("studio"), Some(Down::AddAlert)),
+                (Page::Overview, Some("box"), None), (Page::General, None, None), (Page::General, None, Some(Down::Small(1))), (Page::Servers, None, None),
+            ] {
+                let rt = phone(theme, page, viewed, down);
                 let pressed: Vec<_> = rt.elements().into_iter().filter(|e| e.focusable).collect();
                 assert!(pressed.len() >= 2, "{theme:?} {page:?} {viewed:?}");
                 for e in pressed {

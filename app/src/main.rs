@@ -331,7 +331,8 @@ fn sample() -> Ui {
 fn sample_phone() -> Ui {
     let mut ui = sample().for_surface(Surface::Phone);
     ui.zoom = ui::phone::SIZE.0 / ui::phone::ACROSS;
-    ui.choosing = std::env::args().any(|arg| arg == "--computers");
+    let given = |flag: &str| std::env::args().any(|arg| arg == flag);
+    ui.let_down = given("--computers").then_some(ui::phone::Down::Computers);
     ui
 }
 

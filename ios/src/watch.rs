@@ -38,6 +38,8 @@ pub fn run(mut config: Config, path: &Path, commands: Receiver<Command>, screen:
     };
     show_followed(&followed, false);
     let mut troubles = BTreeMap::new();
+    // Since when each has been in trouble.
+    let mut since: BTreeMap<String, Instant> = BTreeMap::new();
     loop {
         if leaves.is_some_and(|at| Instant::now() >= at) {
             leaves = None;
@@ -66,7 +68,11 @@ pub fn run(mut config: Config, path: &Path, commands: Receiver<Command>, screen:
             Err(RecvTimeoutError::Timeout) => {
                 next_tick = Instant::now() + TICK;
                 fleet.tick(Instant::now());
-                let new: BTreeMap<_, _> = config.alerts.keys().filter_map(|name| Some((name.clone(), live::alert_trouble(name)?))).collect();
+                let now = Instant::now();
+                let told = |name: &String| Some((name.clone(), live::alert_trouble(name, since.get(name).map_or(Duration::ZERO, |at| now - *at))?));
+                let new: BTreeMap<_, _> = config.alerts.keys().filter_map(told).collect();
+                since.retain(|name, _| new.contains_key(name));
+                new.keys().for_each(|name| _ = since.entry(name.clone()).or_insert(now));
                 if new != troubles {
                     troubles.clone_from(&new);
                     screen.update(move |ui, _| ui.alert_troubles = new);

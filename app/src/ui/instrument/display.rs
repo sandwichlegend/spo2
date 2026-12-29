@@ -428,7 +428,7 @@ pub fn overview_display(ui: &Ui, skin: &Skin, s: &Snapshot, compact: bool) -> El
         .center_y()
         .gap(if compact { 12.0 } else { 34.0 })
         .child(scope_panel_colored(ui, lead.plotted(), vec![lead_color], lead.inks(ui), compact, if compact { 63.0 } else { 117.0 }, compact.then_some(lead_page)))
-        .child(part(ui, big_figure, open_page(lead_page)));
+        .child(readout::lead_part(ui, big_figure, s, open_page(lead_page)));
 
     let others: Vec<Channel> = available.iter().copied().filter(|&c| c != lead).collect();
     let back = ui.back_pos();

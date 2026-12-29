@@ -219,7 +219,7 @@ pub fn overview(ui: &Ui, skin: &Skin, s: &Snapshot, wide: f32, compact: bool) ->
         .items_start()
         .justify_between()
         .child(scope(ui, skin, lead.series(), lead.plotted(), bounds, [graph_wide, plot_tall], rise, place, gutter, compact, compact.then_some(page)))
-        .child(part(ui, read, opens(page, compact)));
+        .child(readout::lead_part(ui, read, s, opens(page, compact)));
 
     let others: Vec<Channel> = Channel::available(ui, s).into_iter().filter(|&c| c != lead).collect();
     let under = if compact { 60.0 } else { 88.0 };
