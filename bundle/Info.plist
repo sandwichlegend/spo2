@@ -6,6 +6,8 @@
 	<string>SpO2</string>
 	<key>CFBundleIconFile</key>
 	<string>SpO2</string>
+	<key>CFBundleIconName</key>
+	<string>SpO2</string>
 	<key>CFBundleIdentifier</key>
 	<string>dev.spo2.SpO2</string>
 	<key>CFBundleName</key>
