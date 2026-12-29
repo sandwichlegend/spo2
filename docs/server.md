@@ -43,7 +43,7 @@ The server sends `hello`, `minutes` and `record` when a client connects, then `r
 
 | Message | Fields |
 | --- | --- |
-| `hello` | `protocol` (1), `exe` (its own path, links resolved), `built` (that file's modification time when the server started, seconds since 1970), `version`, `interval_secs`, `history` (whether it saves any), `history_hours`, `follows` (it can keep a Live Activity up to date), and on Linux `power_step`, the command that lets it read the power. Sent again after `reload`. |
+| `hello` | `protocol` (1), `exe` (its own path, links resolved), `built` (that file's modification time when the server started, seconds since 1970), `version`, `interval_secs`, `history` (whether it saves any), `history_hours`, `follows` (it can keep a Live Activity up to date), `alerts` (it can send alerts), and on Linux `power_step`, the command that lets it read the power. Sent again after `reload`. |
 | `minutes` | `minutes`: every saved minute, oldest first, each as in `history.jsonl`. Sent again when `reload` changes them. |
 | `minute` | `minute`: the one that just ended. The client drops what is older than `history_hours`. |
 | `connections` | `since`, as asked; `connections`: the rows described under [Connections](#connections). Sent only when asked for. |
@@ -128,11 +128,11 @@ Installing `spo2` on a server, with history if asked, uses one `ssh` connection.
 
 ## Direct connections
 
-`spo2 pair` prints a code: `spo2-pair/KEY/SECRET/PORT/ADDRESSES/NAME`, with the server's public key and a secret in hex. It works once, for ten minutes. `spo2 pair list` and `spo2 pair remove NAME` manage who paired. The server listens on TCP port 47762 only while a computer is paired or a code can still be used. When another program has that port, `spo2 pair` says so and gives no code. See [ADR-0004](adr/0004-paired-clients-connect-directly.md).
+`spo2 pair` prints a code: `spo2-pair/KEY/SECRET/PORT/ADDRESSES/NAME`, with the server's public key and a secret in hex. It works once, for ten minutes. `spo2 pair list` and `spo2 pair remove NAME` manage who paired. A second client with the same name gets a number after it. The server listens on TCP port 47762 only while a computer is paired or a code can still be used. When another program has that port, `spo2 pair` says so and gives no code. See [ADR-0004](adr/0004-paired-clients-connect-directly.md).
 
 In a terminal wide enough, `spo2 pair` also draws the code as a QR code, as the Mac app does. It holds the link `spo2-pair://KEY/…`, which an iPhone's camera opens in the iPhone app.
 
-Both sides speak `Noise_XK_25519_ChaChaPoly_BLAKE2s` with the prologue `spo2 direct 1`, each message after its length in two bytes, big-endian. The third message carries `{"name": …, "secret": …}`, where only a client that isn't paired yet needs the secret. The iPhone app may add `follow`, described under [Live Activities](#live-activities). From then on the server sends all that `server.sock` says, and reads nothing.
+Both sides speak `Noise_XK_25519_ChaChaPoly_BLAKE2s` with the prologue `spo2 direct 1`, each message after its length in two bytes, big-endian. The third message carries `{"name": …, "secret": …}`, where only a client that isn't paired yet needs the secret. The iPhone app may add `follow` or `alerts`, described under [Live Activities](#live-activities) and [Alerts](#alerts). From then on the server sends all that `server.sock` says, and reads nothing.
 
 On the client, `spo2 servers add CODE` pairs and saves the server in `config.json` with `direct`: this computer's private key for it, the server's public key, the port and the addresses. `spo2 stream --from NAME [--once]` connects and prints what the server says. The Mac app runs both, and never uses SSH for such a server. The iPhone app, which can't run programs, does the same itself while it is on screen. Its widgets connect on their own. They hang up after `minutes`, whose last one is their reading, as iOS allows them too little memory for `recent`. Only without saved history do they wait for the first `sample`.
 
@@ -147,6 +147,16 @@ The app connects and sends `"follow": {"token": …, "key": …, "graph": …, "
 About every 15 seconds the server posts `{"token": …, "sealed": …}` to the relay in `relay/`, with the system's `curl`. `sealed` is `{"reading": …, "look": …, "live": true}` under ChaCha20-Poly1305 with that key: a 12-byte nonce, the text and its tag, in hex. A `reading` has all that the user can choose, and the points of the graph. Without `curl` or a network nothing is sent.
 
 The relay hands it to Apple and answers with 200. 410 means that the activity has ended, so the server forgets the token. The server tries again after any other answer. `spo2 pair remove` forgets it too. After two minutes without a new reading, the activity says how old its last one is.
+
+## Alerts
+
+An iPhone gets a notification when a reading is past a limit. See [ADR-0008](adr/0008-alerts-are-opened-on-the-iphone.md).
+
+The app sends `"alerts": {"token": …, "key": …, "rules": [{"metric": …, "limit": …}]}` in its third message, when the user changes a limit and each time the app starts. `token` is the app's own address at Apple. `key` is the HMAC-SHA256 of `spo2 alerts` with the client's private key. The names of the readings are those in `config.json`, and limits are in percent, degrees, watts, rpm or bytes per second. The server saves them with the client in `paired.json`, in place of earlier ones. Without rules it forgets them. Only a server whose `hello` has `alerts` does this.
+
+About every 15 seconds the server compares the average of the last 30 seconds with each limit. Once it is past one, the server posts `{"token": …, "sealed": …, "alert": true}` to the relay. `sealed` is `{"metric": …, "value": …, "limit": …}`, sealed as above. If the relay can't be reached, the server tries again while the reading is still past the limit. It sends the next alert for that reading once the average of the last 60 seconds was back, and no sooner than ten minutes after the last. A server that restarts forgets what it sent.
+
+Apple holds an alert for up to an hour for an iPhone that is out of reach. 410 means that the app was removed, so the server forgets the rules.
 
 `SPO2_RELAY` in the server's environment names another relay.
 

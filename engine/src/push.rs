@@ -1,11 +1,11 @@
-//! Keeps a paired iPhone's Live Activity up to date once iOS has stopped the app. The readings go through SpO2's
-//! relay, which has the login that Apple wants, and through Apple. Neither can read them. See `docs/server.md`.
+//! Keeps a paired iPhone's Live Activity up to date once iOS has stopped the app, and sends its alerts. Both go through
+//! SpO2's relay, which has the login that Apple wants, and through Apple. Neither can read them. See `docs/server.md`.
 
 use std::collections::VecDeque;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -14,9 +14,10 @@ use serde_json::json;
 use snow::params::CipherChoice;
 use snow::resolvers::{CryptoResolver, DefaultResolver};
 
+use crate::alerts::{Told, due};
 use crate::direct::Access;
 use crate::direct_client::{Follow, hex, unhex};
-use crate::glance::{Glance, graphed};
+use crate::glance::{Glance, metric};
 use crate::serve::report;
 use crate::settings::wall_secs;
 use crate::snapshot::Snapshot;
@@ -38,10 +39,13 @@ pub struct Followed {
 impl Followed {
     /// None if Apple can't have given the token, or the key is no key.
     pub fn new(follow: Follow) -> Option<Self> {
-        let is_hex = |text: &str| text.bytes().all(|b| b.is_ascii_hexdigit());
-        let sound = (64..=512).contains(&follow.token.len()) && is_hex(&follow.token) && follow.key.len() == 64 && is_hex(&follow.key);
-        (sound && follow.graph.len() < 32 && follow.look.to_string().len() < 512).then(|| Self { follow, until: wall_secs() + LIFE })
+        (is_address(&follow.token, &follow.key) && follow.graph.len() < 32 && follow.look.to_string().len() < 512).then(|| Self { follow, until: wall_secs() + LIFE })
     }
+}
+
+pub fn is_address(token: &str, key: &str) -> bool {
+    let is_hex = |text: &str| text.bytes().all(|b| b.is_ascii_hexdigit());
+    (64..=512).contains(&token.len()) && is_hex(token) && key.len() == 64 && is_hex(key)
 }
 
 /// Gives the nonce, the sealed text and its tag in hex, as Apple's `CryptoKit` wants them.
@@ -56,11 +60,20 @@ fn seal(key: &str, plain: &[u8]) -> Option<String> {
     Some(format!("00000000{}{}", hex(&random), hex(&sealed)))
 }
 
+/// Something for one iPhone. Unless it is an alert, it is for a Live Activity.
+struct Post {
+    token: String,
+    key: String,
+    plain: String,
+    alert: Option<Told>,
+}
+
 /// Sends on a thread of its own, as sampling can't wait for a network.
 #[derive(Default)]
 pub struct Pusher {
     last: Option<Instant>,
     under_way: Arc<()>,
+    told: Arc<Mutex<Vec<Told>>>,
 }
 
 impl Pusher {
@@ -68,28 +81,43 @@ impl Pusher {
         if self.last.is_some_and(|last| last.elapsed() < PACE) || Arc::strong_count(&self.under_way) > 1 {
             return;
         }
+        self.last = Some(Instant::now());
         let Ok(access) = Access::load(folder) else { return };
-        let followed: Vec<Followed> = access.clients.into_iter().filter_map(|c| c.followed).filter(|f| wall_secs() < f.until).collect();
-        if followed.is_empty() {
+        let (Some(first), Some(now)) = (recent.front(), recent.back()) else { return };
+        let mut posts = Vec::new();
+        let mut told = self.told.lock().unwrap_or_else(PoisonError::into_inner);
+        for client in access.clients {
+            if let Some(phone) = client.alerts {
+                let started = Instant::now();
+                posts.extend(due(&phone, recent, &mut told, started).into_iter().map(|alert| Post {
+                    token: phone.token.clone(),
+                    key: phone.key.clone(),
+                    plain: json!(alert).to_string(),
+                    alert: Some(Told { token: phone.token.clone(), alert, at: started, is_back: false }),
+                }));
+            }
+            if let Some(Followed { follow, .. }) = client.followed.filter(|f| wall_secs() < f.until) {
+                let line: Vec<f32> = recent.iter().map(|s| metric(&follow.graph, s)).collect();
+                let reading = Glance::new(at, now, &line, now.uptime_secs.saturating_sub(first.uptime_secs));
+                let plain = json!({"reading": reading, "look": follow.look, "live": true}).to_string();
+                posts.push(Post { token: follow.token, key: follow.key, plain, alert: None });
+            }
+        }
+        drop(told);
+        if posts.is_empty() {
             return;
         }
-        let (Some(first), Some(now)) = (recent.front(), recent.back()) else { return };
-        let states: Vec<_> = followed.into_iter().map(|Followed { follow, .. }| {
-            let line: Vec<f32> = recent.iter().map(|s| graphed(&follow.graph, s)).collect();
-            let reading = Glance::new(at, now, &line, now.uptime_secs.saturating_sub(first.uptime_secs));
-            let state = json!({"reading": reading, "look": follow.look, "live": true}).to_string();
-            (follow, state)
-        }).collect();
-        self.last = Some(Instant::now());
-        let (folder, under_way): (PathBuf, _) = (folder.to_owned(), Arc::clone(&self.under_way));
+        let (folder, under_way, told): (PathBuf, _, _) = (folder.to_owned(), Arc::clone(&self.under_way), Arc::clone(&self.told));
         thread::spawn(move || {
             let relay = std::env::var("SPO2_RELAY").unwrap_or_else(|_| RELAY.to_owned());
-            for (Follow { token, key, .. }, state) in &states {
-                let Some(sealed) = seal(key, state.as_bytes()) else { continue };
-                let body = json!({"token": token, "sealed": sealed}).to_string();
+            for Post { token, key, plain, alert } in posts {
+                let Some(sealed) = seal(&key, plain.as_bytes()) else { continue };
+                let body = json!({"token": token, "sealed": sealed, "alert": alert.is_some()}).to_string();
                 // It is tried again soon, and without a network there is nothing to say.
-                if post(&relay, &body).is_ok_and(|status| status == "410") {
-                    report("forget a Live Activity that ended", forget(&folder, token));
+                match post(&relay, &body).as_deref() {
+                    Ok("200") => told.lock().unwrap_or_else(PoisonError::into_inner).extend(alert),
+                    Ok("410") => report("forget an iPhone that is gone", forget(&folder, &token)),
+                    _ => {}
                 }
             }
             drop(under_way);
@@ -97,10 +125,12 @@ impl Pusher {
     }
 }
 
-pub fn forget(folder: &Path, token: &str) -> io::Result<()> {
+/// Forgets a Live Activity that ended, or an app that was removed.
+fn forget(folder: &Path, token: &str) -> io::Result<()> {
     Access::change(folder, |access| {
         for client in &mut access.clients {
             client.followed.take_if(|f| f.follow.token == token);
+            client.alerts.take_if(|a| a.token == token);
         }
         Ok(())
     })

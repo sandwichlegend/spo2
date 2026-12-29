@@ -22,7 +22,7 @@ pub struct Glance {
     pub down: f32,
     pub up: f32,
     pub disk: f32,
-    /// CPU, or what [`graphed`] was asked for, until now, oldest first, and how many seconds that goes back.
+    /// CPU, or another [`metric`], until now, oldest first, and how many seconds that goes back.
     pub line: Vec<f32>,
     pub span: u64,
 }
@@ -37,24 +37,31 @@ impl Glance {
             pressure: s.memory_pressure_percent,
             temperature: s.cpu_temp,
             watts: s.system_watts,
-            fan: s.fans.iter().copied().fold(f32::NAN, f32::max),
-            battery: if s.battery_present == 0 { f32::NAN } else { s.battery_percent },
+            fan: metric("fan", s),
+            battery: metric("battery", s),
             down: s.net_down,
             up: s.net_up,
-            disk: s.disk_read.max(s.disk_write),
+            disk: metric("disk", s),
             line: thinned(line),
             span,
         }
     }
 }
 
-/// What a Live Activity graphs, by the name in the iPhone app's settings.
-pub fn graphed(name: &str, s: &Snapshot) -> f32 {
+/// By its name in the iPhone app, `Metric` in app/src/config.rs. NaN if there is none.
+pub fn metric(name: &str, s: &Snapshot) -> f32 {
     match name {
+        "cpu" => s.cpu_usage,
         "gpu" => s.gpu_usage,
         "memory" => percent(s.memory_used, s.memory_total),
+        "pressure" => s.memory_pressure_percent,
         "temperature" => s.cpu_temp,
-        _ => s.cpu_usage,
+        "power" => s.system_watts,
+        "fan" => s.fans.iter().copied().fold(f32::NAN, f32::max),
+        "network" => s.net_down.max(s.net_up),
+        "disk" => s.disk_read.max(s.disk_write),
+        "battery" if s.battery_present != 0 => s.battery_percent,
+        _ => f32::NAN,
     }
 }
 

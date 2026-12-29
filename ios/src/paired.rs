@@ -42,7 +42,7 @@ impl Line {
 /// Passes on all that a server says until the connection ends, then says why it did.
 pub fn follow(name: &str, server: &Direct, line: &Line, mut each: impl FnMut(StreamLine<Box<Snapshot>, Message>)) -> Trouble {
     let lost = || Trouble::Unreachable("Disconnected".to_owned());
-    let said = match open(server, &Greeting { name: NAME.to_owned(), secret: None, follow: None }) {
+    let said = match open(server, &Greeting { name: NAME.to_owned(), ..Greeting::default() }) {
         Ok(said) => said,
         Err(why) => return Trouble::Unreachable(why.to_owned()),
     };
@@ -72,7 +72,7 @@ pub fn pair(code: &str) -> Result<(), String> {
     if let Some(why) = name_taken(&name, known.as_ref(), &server) {
         return Err(why);
     }
-    let greeting = Greeting { name: NAME.to_owned(), secret: Some(secret), follow: None };
+    let greeting = Greeting { name: NAME.to_owned(), secret: Some(secret), ..Greeting::default() };
     let until = Instant::now() + ASKING;
     while let Err(why) = open(&server, &greeting) {
         // Nobody was reached, so the code still works.

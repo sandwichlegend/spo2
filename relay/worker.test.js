@@ -22,6 +22,7 @@ test("a server learns that an activity ended, and not of other trouble", async (
     return (await worker.fetch(new Request("https://relay", { method: "POST", body: text, headers: { "content-length": text.length } }), env)).status;
   };
   assert.equal(await post(), 200);
+  assert.equal(await post("Unregistered", { token: "ab".repeat(32), sealed: "00ff", alert: true }), 410);
   assert.equal(await post("Unregistered"), 410);
   assert.equal(await post("TooManyProviderTokenUpdates"), 502);
   assert.equal(await post(undefined, { token: "../x", sealed: "00ff" }), 400);

@@ -14,8 +14,8 @@ use std::time::Duration;
 use serde::{Deserialize, Serialize};
 use snow::Builder;
 
-use crate::direct_client::{Greeting, PATIENCE, PATTERN, PROLOGUE, hex, new_key, read_frame, unhex, write_frame};
-use crate::push::{Followed, forget};
+use crate::direct_client::{Alerts, Greeting, PATIENCE, PATTERN, PROLOGUE, hex, new_key, read_frame, unhex, write_frame};
+use crate::push::{Followed, is_address};
 use crate::serve::report;
 use crate::server_list::lock;
 use crate::settings::{PRIVATE, replace, wall_secs};
@@ -47,6 +47,8 @@ pub struct PairedClient {
     pub key: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub followed: Option<Followed>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub alerts: Option<Alerts>,
 }
 
 impl Access {
@@ -98,7 +100,7 @@ impl Access {
             count += 1;
             name = format!("{given} {count}");
         }
-        self.clients.push(PairedClient { name, key, followed: None });
+        self.clients.push(PairedClient { name, key, followed: None, alerts: None });
         Ok(())
     }
 }
@@ -159,18 +161,24 @@ fn serve(mut stream: TcpStream, folder: &Path) -> Result<(), Box<dyn Error>> {
     let len = noise.read_message(&read_frame(&mut stream)?, &mut plain)?;
     let key = hex(noise.get_remote_static().ok_or("no key")?);
     let mut greeting: Greeting = serde_json::from_slice(&plain[..len])?;
-    let follow = greeting.follow.take();
+    let (follow, alerts) = (greeting.follow.take(), greeting.alerts.take());
     if greeting.secret.is_some() || !Access::load(folder)?.knows(&key) {
         Access::change(folder, |access| access.admit(key.clone(), greeting))?;
     }
-    match follow {
-        Some(ended) if ended.ended => forget(folder, &ended.token)?,
-        Some(follow) => Access::change(folder, |access| {
-            let followed = Followed::new(follow);
-            access.clients.iter_mut().filter(|c| c.key == key).for_each(|c| c.followed.clone_from(&followed));
+    if follow.is_some() || alerts.is_some() {
+        Access::change(folder, |access| {
+            let client = access.clients.iter_mut().find(|c| c.key == key).ok_or(ErrorKind::PermissionDenied)?;
+            match follow {
+                Some(ended) if ended.ended => _ = client.followed.take_if(|f| f.follow.token == ended.token),
+                Some(follow) => client.followed = Followed::new(follow),
+                None => {}
+            }
+            if let Some(alerts) = alerts {
+                let sound = !alerts.rules.is_empty() && alerts.rules.len() <= 16 && is_address(&alerts.token, &alerts.key);
+                client.alerts = sound.then_some(alerts);
+            }
             Ok::<_, io::Error>(())
-        })?,
-        None => {}
+        })?;
     }
     let mut noise = noise.into_transport_mode()?;
     let mut server = UnixStream::connect(folder.join("server.sock"))?;
@@ -199,7 +207,7 @@ mod tests {
     /// The first thing the server says to a client.
     fn connect(port: u16, server: &str, own: &str, secret: Option<&str>) -> Result<Vec<u8>, &'static str> {
         let server = Direct { private: own.into(), server: server.into(), port, addresses: vec!["127.0.0.1".into()] };
-        let greeting = Greeting { name: "$(rm) laptop".into(), secret: secret.map(Into::into), follow: None };
+        let greeting = Greeting { name: "$(rm) laptop".into(), secret: secret.map(Into::into), ..Greeting::default() };
         open(&server, &greeting).map(|incoming| incoming.buffer().to_vec())
     }
 

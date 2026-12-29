@@ -133,15 +133,6 @@ struct Graph: View {
 
 func percent(_ value: Double?) -> String { value.map { "\(Int($0.rounded()))%" } ?? "–" }
 
-func perSecond(_ value: Double?) -> String {
-    guard var value else { return "–" }
-    for unit in ["KB/s", "MB/s"] {
-        value /= 1000
-        if value < 999.5 { return String(format: value < 9.95 && unit != "KB/s" ? "%.1f " : "%.0f ", value) + unit }
-    }
-    return String(format: "%.1f GB/s", value / 1000)
-}
-
 /// "3 h ago", where a graph begins.
 func ago(_ span: Double) -> String { span >= 3600 ? "\(Int(span / 3600)) h ago" : span >= 60 ? "\(Int(span / 60)) min ago" : "\(Int(span)) s ago" }
 
@@ -162,18 +153,6 @@ extension Metric {
         case .network: "↓"
         case .memory: "Mem"
         default: name
-        }
-    }
-
-    func words(_ value: Double?) -> String? {
-        guard let value else { return nil }
-        let whole = Int(value.rounded())
-        switch self {
-        case .temperature: return "\(whole)°"
-        case .power: return whole > 0 ? "\(whole) W" : nil
-        case .fan: return "\(whole) rpm"
-        case .network, .disk: return perSecond(value)
-        default: return "\(whole)%"
         }
     }
 }
@@ -199,9 +178,4 @@ extension Reading {
 func facts(_ reading: Reading) -> String {
     [reading.temperature.map { "\(Int($0.rounded()))°" }, reading.watts.flatMap { $0 > 0 ? "\(Int($0.rounded())) W" : nil }]
         .compactMap { $0 }.joined(separator: " · ")
-}
-
-/// Opens the app at one computer. See `opened` in app/src/ui/phone.rs.
-func link(_ name: String) -> URL? {
-    name.addingPercentEncoding(withAllowedCharacters: .alphanumerics).flatMap { URL(string: "spo2://computer/" + $0) }
 }

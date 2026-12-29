@@ -35,8 +35,9 @@ const LINUX: &str = "x86_64-unknown-linux-musl";
 const LINUX_BIN: &str = "dist/spo2-linux-x86_64";
 const PHONE_APP: &str = "dist/ios/Payload/SpO2.app";
 const WIDGETS: &str = "dist/ios/Payload/SpO2.app/PlugIns/SpO2Widgets.appex";
+const ALERTS: &str = "dist/ios/Payload/SpO2.app/PlugIns/SpO2Alerts.appex";
 const IPA: &str = "dist/SpO2.ipa";
-/// The widgets have this and a word more.
+/// The widgets and the alerts have this and a word more.
 const PHONE_ID: &str = "com.sandwichlegend.spo2";
 /// The oldest iOS that has all that the widgets use.
 const IOS: &str = "17.0";
@@ -211,7 +212,8 @@ fn swift(sdk: &Sdk, module: &str, files: &[&str], out: &str, link: &[&str], app:
     let xcode = output("xcodebuild", &["-version"])?;
     let toolchain = output("xcode-select", &["-p"])?.trim().to_owned() + "/Toolchains/XcodeDefault.xctoolchain";
     output("xcrun", &["appintentsmetadataprocessor", "--toolchain-dir", &toolchain, "--module-name", module, "--sdk-root", &sdk.path, "--xcode-version", xcode.split_whitespace().last().unwrap_or_default(), "--platform-family", "iOS", "--deployment-target", IOS, "--target-triple", &sdk.triple, "--source-file-list", &sources, "--swift-const-vals-list", &values, "--output", app, "--force"])?;
-    if Path::new(app).join("Metadata.appintents").is_dir() { Ok(()) } else { Err(format!("{module} has no App Intents metadata").into()) }
+    // Only the alerts have none.
+    if app == ALERTS || Path::new(app).join("Metadata.appintents").is_dir() { Ok(()) } else { Err(format!("{module} has no App Intents metadata").into()) }
 }
 
 /// What a profile allows, for a program that shares the app's keychain items.
@@ -225,21 +227,22 @@ fn entitlements(profile: &str, name: &str) -> Done<String> {
     Ok(allowed)
 }
 
-/// The iPhone app and its widgets. TestFlight takes ones signed for the App Store, so that needs the profiles
-/// that `IOS_PROFILE` and `IOS_WIDGETS_PROFILE` name.
+/// The iPhone app, its widgets and what words its alerts. TestFlight takes ones signed for the App Store, so that needs
+/// the profiles that `IOS_PROFILE`, `IOS_WIDGETS_PROFILE` and `IOS_ALERTS_PROFILE` name.
 fn ios(simulator: bool) -> Done {
     let (target, platform, name) =
         if simulator { ("aarch64-apple-ios-sim", "iphonesimulator", "iPhoneSimulator") } else { ("aarch64-apple-ios", "iphoneos", "iPhoneOS") };
     let profile = |name: &str| env::var(name).map_err(|_| format!("Set {name} to an App Store provisioning profile."));
-    let profiles = if simulator { None } else { Some((profile("IOS_PROFILE")?, profile("IOS_WIDGETS_PROFILE")?)) };
+    let profiles = if simulator { None } else { Some([profile("IOS_ALERTS_PROFILE")?, profile("IOS_WIDGETS_PROFILE")?, profile("IOS_PROFILE")?]) };
     let sdk = |what: &str| output("xcrun", &["--sdk", platform, what]).map(|value| value.trim().to_owned());
     let (version, sdk_build) = (sdk("--show-sdk-version")?, sdk("--show-sdk-build-version")?);
     let kit = Sdk { platform, triple: format!("arm64-apple-ios{IOS}{}", if simulator { "-simulator" } else { "" }), path: sdk("--show-sdk-path")? };
 
     remove("dist/ios")?;
     fs::create_dir_all(WIDGETS)?;
+    fs::create_dir_all(ALERTS)?;
     let (library, allowed) = ("dist/ios/libSpO2Swift.a", "dist/ios/simulated.plist");
-    swift(&kit, "SpO2Swift", &["Shared", "App"], library, &["-emit-library", "-static"], PHONE_APP)?;
+    swift(&kit, "SpO2Swift", &["Shared", "Follow", "App"], library, &["-emit-library", "-static"], PHONE_APP)?;
     let here = env::current_dir()?;
     let (library, home) = (here.join(library), env::var("HOME")?);
     let flags = format!("build.rustflags=['--remap-path-prefix={home}=~']");
@@ -257,13 +260,15 @@ fn ios(simulator: bool) -> Done {
     fs::copy(format!("{rust}/spo2-ios"), format!("{PHONE_APP}/SpO2"))?;
     let engine = format!("{rust}/libspo2_widgets.a");
     // iOS starts an extension at `_NSExtensionMain`, not at a `main`. `-S` leaves out where the source files were.
-    let mut link = vec![&*engine, "-application-extension", "-Xlinker", "-e", "-Xlinker", "_NSExtensionMain", "-Xlinker", "-dead_strip", "-Xlinker", "-x", "-Xlinker", "-S"];
+    let mut link = vec!["-application-extension", "-Xlinker", "-e", "-Xlinker", "_NSExtensionMain", "-Xlinker", "-dead_strip", "-Xlinker", "-x", "-Xlinker", "-S"];
     if simulator {
         for word in ["-sectcreate", "__TEXT", "__entitlements", allowed] {
             link.extend(["-Xlinker", word]);
         }
     }
-    swift(&kit, "SpO2Widgets", &["Shared", "Look", "Widget"], &format!("{WIDGETS}/SpO2Widgets"), &link, WIDGETS)?;
+    swift(&kit, "SpO2Alerts", &["Shared", "Alerts"], &format!("{ALERTS}/SpO2Alerts"), &link, ALERTS)?;
+    link.push(&engine);
+    swift(&kit, "SpO2Widgets", &["Shared", "Follow", "Look", "Widget"], &format!("{WIDGETS}/SpO2Widgets"), &link, WIDGETS)?;
 
     fs::copy(NOTICES, format!("{PHONE_APP}/third-party-notices.txt"))?;
     fs::copy("app/assets/ChicagoFLF.ttf", format!("{WIDGETS}/ChicagoFLF.ttf"))?;
@@ -281,7 +286,7 @@ fn ios(simulator: bool) -> Done {
     let mut part = || number.next().unwrap_or(0);
     let xcode_number = format!("{:02}{}{}", part(), part(), part());
     let (xcode_build, mac) = (words.last().unwrap_or_default(), output("sw_vers", &["-buildVersion"])?);
-    for (from, bundle) in [("ios/Info.plist", PHONE_APP), ("ios/Widgets-Info.plist", WIDGETS)] {
+    for (from, bundle) in [("ios/Info.plist", PHONE_APP), ("ios/Widgets-Info.plist", WIDGETS), ("ios/Alerts-Info.plist", ALERTS)] {
         fs::copy("ios/PrivacyInfo.xcprivacy", format!("{bundle}/PrivacyInfo.xcprivacy"))?;
         let plist = format!("{bundle}/Info.plist");
         let text = fs::read_to_string(from)?;
@@ -303,15 +308,16 @@ fn ios(simulator: bool) -> Done {
     }
     run("/usr/libexec/PlistBuddy", &["-c", &format!("Merge {partial}"), &format!("{PHONE_APP}/Info.plist")], ".")?;
 
-    // The inner one first, as the outer signature covers it.
-    let Some((app, widgets)) = profiles else {
-        for bundle in [WIDGETS, PHONE_APP] {
+    // The inner ones first, as the outer signature covers them.
+    let bundles = [(ALERTS, "alerts"), (WIDGETS, "widgets"), (PHONE_APP, "app")];
+    let Some(profiles) = profiles else {
+        for (bundle, _) in bundles {
             run("codesign", &["--force", "--sign", "-", bundle], ".")?;
         }
         eprintln!("Built {PHONE_APP}");
         return Ok(());
     };
-    for (bundle, profile, name) in [(WIDGETS, widgets, "widgets"), (PHONE_APP, app, "app")] {
+    for ((bundle, name), profile) in bundles.into_iter().zip(profiles) {
         fs::copy(&profile, format!("{bundle}/embedded.mobileprovision"))?;
         run("codesign", &["--force", "--entitlements", &entitlements(&profile, name)?, "--sign", &sign_identity("Apple Distribution"), bundle], ".")?;
     }

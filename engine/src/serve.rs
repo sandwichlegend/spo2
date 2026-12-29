@@ -147,6 +147,7 @@ impl Server {
             history_hours: self.settings.history_hours,
             power_step: self.power_step,
             follows: true,
+            alerts: true,
         }
         .line()
     }

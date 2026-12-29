@@ -65,7 +65,7 @@ If something is wrong with a draft, delete it with `gh release delete v0.3.0`, f
 
 ## Put the iPhone app on TestFlight
 
-1. Once, run `rustup target add aarch64-apple-ios aarch64-apple-ios-sim`, install an `Apple Distribution` certificate and download App Store provisioning profiles for `com.sandwichlegend.spo2` and `com.sandwichlegend.spo2.widgets`. Keep the profiles outside the repository. The app's own ID and profile need the Push Notifications capability.
+1. Once, run `rustup target add aarch64-apple-ios aarch64-apple-ios-sim`, install an `Apple Distribution` certificate and download App Store provisioning profiles for `com.sandwichlegend.spo2`, `com.sandwichlegend.spo2.widgets` and `com.sandwichlegend.spo2.alerts`. Keep the profiles outside the repository. The app's own ID and profile need the Push Notifications capability.
 2. Try the app in the simulator first. This builds `dist/ios/Payload/SpO2.app`:
 
    ```sh
@@ -77,7 +77,7 @@ If something is wrong with a draft, delete it with `gh release delete v0.3.0`, f
 3. Build `dist/SpO2.ipa` and upload it, with the App Store Connect key from above. Each build gets the time as its build number.
 
    ```sh
-   export IOS_PROFILE=/path/to/spo2.mobileprovision IOS_WIDGETS_PROFILE=/path/to/spo2-widgets.mobileprovision
+   export IOS_PROFILE=/path/to/spo2.mobileprovision IOS_WIDGETS_PROFILE=/path/to/spo2-widgets.mobileprovision IOS_ALERTS_PROFILE=/path/to/spo2-alerts.mobileprovision
    cargo run --manifest-path bundle/Cargo.toml -- ios
    xcrun altool --upload-app -f dist/SpO2.ipa -t ios --apiKey "$ASC_KEY_ID" --apiIssuer "$ASC_ISSUER_ID" --p8-file-path "$ASC_KEY_PATH"
    ```
@@ -86,7 +86,7 @@ If something is wrong with a draft, delete it with `gh release delete v0.3.0`, f
 
 ## Deploy the relay
 
-`relay/` is a Cloudflare Worker that passes readings on to Live Activities. Deploy it again only when it changes.
+`relay/` is a Cloudflare Worker that passes readings on to Live Activities, and alerts to iPhones. Deploy it again only when it changes.
 
 1. Once, create an Apple Push Notifications key for production in Apple's developer portal, limited to the topic `com.sandwichlegend.spo2`. Keep it outside the repository. Then, in `relay`:
 

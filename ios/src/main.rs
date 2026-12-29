@@ -76,6 +76,10 @@ fn main() {
         })
         // From the QR code that a Mac or `spo2 pair` shows, or from a widget.
         .on_open_url(|ui: &mut Ui, link, _: &mut Tx| phone::opened(ui, link))
+        .on_remote_notification_token(|_, token, _| match token {
+            Ok(token) => live::token(&token),
+            Err(e) => eprintln!("spo2: no address for alerts: {e}"),
+        })
         // iOS stops the app soon after it leaves the screen, and the connections with it.
         .on_visibility(|ui: &mut Ui, visible, _: &mut Tx| {
             if !visible {
@@ -89,5 +93,6 @@ fn main() {
         .name("watch".into())
         .spawn(move || watch::run(config, &path, inbox, &screen))
         .expect("the system can start a thread");
+    live::start();
     app.run();
 }
