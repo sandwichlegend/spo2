@@ -1,7 +1,7 @@
 //! The Instrument theme: switcher, window header, incident line, popover and overview.
 
 pub(super) mod display;
-mod glyphs;
+pub(super) mod glyphs;
 
 pub use display::{metric_display, offline_display};
 
@@ -14,7 +14,7 @@ use super::skin::{Skin, hex};
 use super::{Page, Ui, icons};
 use crate::engine::{Snapshot, Task};
 use crate::frame::{Frame, HISTORY, Series, duration, memory, per_second, scale};
-use crate::mac::clock_time;
+use crate::times::clock_time;
 use display::{Trace, cursor, overview_display};
 use glyphs::glyph;
 
@@ -283,7 +283,7 @@ fn incident_line(ui: &Ui, skin: &Skin, frame: &Frame, compact: bool) -> El {
     }
 }
 
-fn tracer(ui: &Ui, skin: &Skin, key: &'static str, series: &'static [Series], height: f32) -> El {
+pub fn tracer(ui: &Ui, skin: &Skin, key: &'static str, series: &'static [Series], height: f32) -> El {
     let lines: Vec<Vec<f32>> = ui.source().into_iter().flat_map(|f| series.iter().map(|&s| f.line(s, HISTORY))).collect();
     let bounds = scale(series, lines.iter().flatten().copied());
     let (back, colors) = (ui.back_pos(), [skin.series[0], skin.series[1]]);
@@ -296,7 +296,7 @@ fn tracer(ui: &Ui, skin: &Skin, key: &'static str, series: &'static [Series], he
     el().key(key).w_full().h(height).a11y_hidden().shape_with(move |size, _| cursor(traces.iter().rev().fold(Shape::new(), |shape, trace| trace.draw(shape, size)), back, size))
 }
 
-fn busiest_rows(ui: &Ui, skin: &Skin, s: &Snapshot, compact: bool, max: usize) -> El {
+pub fn busiest_rows(ui: &Ui, skin: &Skin, s: &Snapshot, compact: bool, max: usize) -> El {
     let by_mem = readout::lead(ui, s).page() == Page::Memory;
     let remote = ui.viewed.is_some();
     let tasks = if by_mem { s.top_memory() } else { s.top_cpu() };

@@ -8,7 +8,7 @@ use super::skin::hex;
 use super::{Ui, aqua, aqua_pages};
 use crate::engine::known;
 use crate::frame::{Frame, degrees, duration, energy, percent, storage};
-use crate::mac::short_time;
+use crate::times::short_time;
 use crate::recorder::{Incident, Record, Run};
 
 /// How two runs' readings of one kind differ.

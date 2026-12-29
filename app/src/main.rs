@@ -10,6 +10,8 @@ mod frame;
 mod history;
 mod mac;
 mod monitor;
+#[path = "../../engine/src/pair_qr.rs"]
+mod pair_qr;
 mod recorder;
 #[path = "../../engine/src/server_list.rs"]
 mod server_list;
@@ -19,6 +21,7 @@ mod ssh;
 #[path = "../../engine/tests/sshd/mod.rs"]
 mod sshd;
 mod strip;
+mod times;
 mod ui;
 
 use std::os::unix::process::CommandExt;
@@ -324,6 +327,14 @@ fn sample() -> Ui {
     ui
 }
 
+#[cfg(feature = "snapshots")]
+fn sample_phone() -> Ui {
+    let mut ui = sample().for_surface(Surface::Phone);
+    ui.zoom = ui::phone::SIZE.0 / ui::phone::ACROSS;
+    ui.choosing = std::env::args().any(|arg| arg == "--computers");
+    ui
+}
+
 type Scene = (&'static str, fn(&mut Ui));
 
 fn theme(ui: &mut Ui, theme: Theme) { ui.configure(Config { theme, ..ui.config.clone() }); }
@@ -613,7 +624,8 @@ fn main() {
     forward_to_helper(&args);
     rune::set_app_id("dev.spo2.SpO2");
     let has = |name: &str| args.iter().any(|a| a == name);
-    // Rune's own headless commands. `--panel` draws the popover instead of the window.
+    // Rune's own headless commands. `--panel` draws the popover instead of the window, and `--phone` the iPhone app,
+    // with its list of computers let down after `--computers`.
     let headless = cfg!(feature = "snapshots") && ["--snap", "--tree", "--script", "--list-scenes"].into_iter().any(has);
     let window = AppSpec {
         min_size: Some(window::MIN_SIZE),
@@ -624,6 +636,12 @@ fn main() {
     };
     if headless {
         let popover = AppSpec { scenes: SCENES, fonts: CHICAGO, ..AppSpec::new("SpO2", (panel::OUTER, 604.0), sample, panel::view) };
+        #[cfg(feature = "snapshots")]
+        if has("--phone") {
+            use ui::phone;
+            let spec = AppSpec { scenes: SCENES, fonts: CHICAGO, ..AppSpec::new("SpO2", phone::SIZE, sample_phone, phone::view) };
+            return App::new(spec).run();
+        }
         if has("--panel") { App::new(popover).fit_content_height().run() } else { App::new(window).titlebar(Titlebar::new(window::BAR)).run() }
         return;
     }

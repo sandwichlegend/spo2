@@ -262,12 +262,54 @@ pub struct Config {
     /// Whether to post a macOS notification when an incident begins.
     #[serde(default)]
     pub notify_trouble: bool,
+    /// What the iPhone's Live Activity shows.
+    #[serde(default, skip_serializing_if = "Activity::is_usual")]
+    pub activity: Activity,
     /// Added SSH servers, shared with the `spo2` command line.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub servers: Vec<ServerEntry>,
 }
 
 fn a_day() -> u32 { 24 }
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Activity {
+    /// The large reading, with the graph.
+    pub main: Metric,
+    /// The small ones under it.
+    pub others: Vec<Metric>,
+}
+
+impl Default for Activity {
+    fn default() -> Self { Self { main: Metric::Cpu, others: vec![Metric::Memory, Metric::Temperature, Metric::Power, Metric::Network] } }
+}
+
+impl Activity {
+    /// What a graph from 0 to 100 can show.
+    pub const MAINS: [Metric; 4] = [Metric::Cpu, Metric::Gpu, Metric::Memory, Metric::Temperature];
+    /// More don't fit on a line.
+    pub const MOST: usize = 4;
+
+    fn is_usual(&self) -> bool { *self == Self::default() }
+
+    /// All that can stand under the main one.
+    pub fn choices(&self) -> impl Iterator<Item = Metric> { Metric::ALL.into_iter().filter(|&m| m != Metric::Clock && m != self.main) }
+
+    /// Shows `metric` or stops showing it. They keep the order of the list.
+    #[cfg(any(test, feature = "snapshots", target_os = "ios"))]
+    pub fn toggle(&mut self, metric: Metric) {
+        let had = self.others.contains(&metric);
+        self.others = self.choices().filter(|m| if *m == metric { !had } else { self.others.contains(m) }).collect();
+    }
+
+    pub fn repair(&mut self) {
+        if !Self::MAINS.contains(&self.main) {
+            self.main = Metric::Cpu;
+        }
+        self.others = self.choices().filter(|m| self.others.contains(m)).take(Self::MOST).collect();
+    }
+}
 
 pub const INTERVALS: [u32; 4] = [1, 2, 5, 10];
 /// The lengths of history on offer. The file may ask for any up to [`LONGEST_HISTORY`].
@@ -395,6 +437,7 @@ impl Default for Config {
             save_history: None,
             history_hours: a_day(),
             notify_trouble: false,
+            activity: Activity::default(),
             servers: Vec::new(),
         }
     }
@@ -489,6 +532,7 @@ impl Config {
                 item.look = item.metric.looks()[0];
             }
         }
+        self.activity.repair();
         self.interval_secs = self.interval_secs.clamp(1, 60);
         self.history_hours = self.history_hours.clamp(1, LONGEST_HISTORY);
         self

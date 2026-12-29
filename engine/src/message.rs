@@ -31,6 +31,8 @@ pub enum ServerMessage<'a> {
         history_hours: u32,
         #[serde(skip_serializing_if = "Option::is_none")]
         power_step: Option<&'static str>,
+        /// Whether it keeps Live Activities up to date, for clients that would otherwise promise too much.
+        follows: bool,
     },
     Minutes { minutes: &'a [Minute] },
     Minute { minute: &'a Minute },

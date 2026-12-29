@@ -12,8 +12,8 @@ use crate::mac;
 /// Classic's icons, one after another in the order of [`Page::ALL`].
 const PIXEL_ART: &[u8] = include_bytes!("../../assets/classic-icons.rgba");
 const ART_SIDE: usize = 16;
-/// Symbols are drawn for a Retina screen, and scaled down on any other.
-const SCALE: f32 = 2.0;
+/// Symbols are drawn for a Retina screen, and scaled down on any other. An iPhone's is finer.
+const SCALE: f32 = if cfg!(target_os = "ios") { 4.0 } else { 2.0 };
 /// More processes than any page lists, but not every one that ever was.
 const MOST_PROCESSES: usize = 128;
 

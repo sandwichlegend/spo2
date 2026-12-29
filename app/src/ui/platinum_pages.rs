@@ -6,14 +6,14 @@ use rune::{Align, Color, Cx, El, Shape, Tx, col, el, row, text};
 use super::charts::{self, Fit};
 use super::memory::pressure_ink;
 use super::pages::{glance, series, waiting};
-use super::parts::{Mark, button, main_button, mark, meter};
+use super::parts::{Mark, button, main_button, mark, meter, press};
 use super::platinum::{BODY, TITLE, bevel, dent, group_box, list_head, push, sunken, windoid};
-use super::readout::{self, APP_PAGES, DISK, Kind, Leads, Line, Moment, NET, Reach, Seat, Sign, Silence, chooses, lets_down, moment, sample_time, seats, silence, that_fit, tracked, viewed_label};
+use super::readout::{self, APP_PAGES, DISK, Kind, Leads, Line, Moment, NET, Reach, Seat, Sign, Silence, chooses, lets_down, moment, sample_time, seats, silence, TOUCH, part, that_fit, tracked, viewed_label};
 use super::skin::{Skin, hex};
 use super::{Channel, Page, Ui, icons, menu};
 use crate::engine::{Snapshot, known};
 use crate::frame::{Frame, HISTORY, Series, duration, memory, per_second, scale};
-use crate::mac::clock_time;
+use crate::times::clock_time;
 
 /// The room at the sides of the window's pages and at their foot, and the air over them.
 pub const EDGE: f32 = 14.0;
@@ -40,10 +40,10 @@ fn plain(skin: &Skin, size: f32, words: impl Into<String>) -> El { text(words.in
 
 fn quieter(skin: &Skin, size: f32, words: impl Into<String>) -> El { plain(skin, size, words).color(skin.dim) }
 
-fn title(skin: &Skin, words: impl Into<String>) -> El { text(words.into()).font(skin.display(12.0, 400.0)).color(skin.text).a11y_hidden() }
+pub fn title(skin: &Skin, words: impl Into<String>) -> El { text(words.into()).font(skin.display(12.0, 400.0)).color(skin.text).a11y_hidden() }
 
 /// A small lamp. One that is `None` is only a ring.
-fn lamp(color: Option<Color>) -> El {
+pub fn lamp(color: Option<Color>) -> El {
     el().key("lamp").size(8.0, 8.0).radius(3.0).fill(color.unwrap_or(Color::TRANSPARENT)).border(1.0, Color::BLACK).a11y_hidden()
 }
 
@@ -111,7 +111,7 @@ fn app_pages(ui: &Ui, skin: &Skin) -> El {
     row().key("app-pages").role("tablist").label("App pages").center_y().children(all)
 }
 
-fn status(ui: &Ui, skin: &Skin, compact: bool) -> El {
+pub fn status(ui: &Ui, skin: &Skin, compact: bool) -> El {
     let words = |words: String| plain(skin, if compact { 11.0 } else { 12.0 }, words).key("words");
     let made = row().key("status").role("status").center_y().gap(6.0);
     match moment(ui) {
@@ -181,10 +181,10 @@ pub fn header(ui: &Ui, skin: &Skin, cx: &Cx<Ui>) -> El {
 }
 
 /// The box itself, `tall` points high with its frame.
-fn screen(tall: f32, inside: El) -> El { sunken(inside.key("inside").w_full().h_full()).key("screen").w_full().h(tall) }
+pub fn screen(tall: f32, inside: El) -> El { sunken(inside.key("inside").w_full().h_full()).key("screen").w_full().h(tall) }
 
 /// A grey bar across the box, lit along its top.
-fn bar(key: &'static str, tall: f32, foot: bool) -> El {
+pub fn bar(key: &'static str, tall: f32, foot: bool) -> El {
     row().key(key).w_full().h(tall).center_y().shape_with(move |[w, h], _| {
         let (rule, face) = if foot { (0.0, [0.0, 1.0, w, h - 1.0]) } else { (h - 1.0, [0.0, 0.0, w, h - 1.0]) };
         bevel(Shape::new().rect([0.0, rule, w, 1.0], Color::BLACK).rect(face, hex(0xdddddd)), face, Color::WHITE, hex(0x999999))
@@ -222,17 +222,19 @@ fn scope(ui: &Ui, skin: &Skin, all: &'static [Series], [w, h]: [f32; 2], gutter:
         charts::stepped(Shape::new(), [1.0, 0.0, w - 1.0, h], &lines, colors.as_deref(), bounds, HISTORY, back).rect([0.0, 0.0, 1.0, h], Color::BLACK)
     });
     let times = readout::times(ui, compact).into_iter().enumerate().map(|(i, words)| quieter(skin, size, words).key(format!("t{i}")));
-    col().key("scope-cell").pl(gutter).gap(if compact { 3.0 } else { 5.0 }).child(tracked(plot, all, opens)).child(row().key("times").w(w).justify_between().children(times))
+    col().key("scope-cell").pl(gutter).gap(if compact { 3.0 } else { 5.0 }).child(tracked(ui, plot, all, opens)).child(row().key("times").w(w).justify_between().children(times))
 }
 
 /// A reading in large figures, its sign smaller.
-fn figure(skin: &Skin, (number, unit): (String, &str), [size, line, small, gap]: [f32; 4]) -> El {
-    let words = |key: &'static str, words: &str, size: f32| text(words.to_owned()).key(key).font(skin.display(size, 400.0).lh(line)).color(skin.text).a11y_hidden();
+pub fn figure(skin: &Skin, (number, unit): (String, &str), sizes: [f32; 4]) -> El { figure_in(skin, (number, unit), sizes, skin.text) }
+
+pub fn figure_in(skin: &Skin, (number, unit): (String, &str), [size, line, small, gap]: [f32; 4], ink: Color) -> El {
+    let words = |key: &'static str, words: &str, size: f32| text(words.to_owned()).key(key).font(skin.display(size, 400.0).lh(line)).color(ink).a11y_hidden();
     row().key("value").h(line).ml(-size / 16.0).items_baseline().child(words("number", &number, size)).children((!unit.is_empty()).then(|| words("unit", unit, small).pl(gap)))
 }
 
 /// The overview's box: one channel large, the others as bars under it, and the sensors along its foot.
-fn overview_box(ui: &Ui, skin: &Skin, s: &Snapshot, wide: f32, compact: bool) -> El {
+pub fn overview_box(ui: &Ui, skin: &Skin, s: &Snapshot, wide: f32, compact: bool) -> El {
     let at = usize::from(compact);
     let lead = readout::lead(ui, s);
     let inner = wide - 4.0 - 2.0 * SIDE[at];
@@ -248,13 +250,10 @@ fn overview_box(ui: &Ui, skin: &Skin, s: &Snapshot, wide: f32, compact: bool) ->
     let bar_of = |key: &'static str, channel: Channel, tall: f32| meter(skin, key, vec![(channel.fraction(s), if channel == Channel::Pressure { pressure_ink(skin, s.memory_pressure) } else { skin.series[0] })]).h(tall);
     let read = col()
         .key("lead-figure")
-        .role("button")
         .label(format!("Open {} page, {} {}", lead.page().name(), lead.name(), lead.value(s)))
-        .focusable(true)
         .w(reading)
-        .on_press(opens(page, compact))
         .child(title(skin, lead.name()).key("caption"))
-        .child(figure(skin, lead.parts(s), sizes))
+        .child(figure_in(skin, lead.parts(s), sizes, readout::lead_busy(ui, s).unwrap_or(skin.text)))
         .child(bar_of("gauge", lead, if compact { 11.0 } else { 15.0 }).mt(if compact { 1.0 } else { 0.0 }));
     let (band, graph) = if compact { (98.0, 60.0) } else { (158.0, 122.0) };
     let primary = row()
@@ -266,20 +265,17 @@ fn overview_box(ui: &Ui, skin: &Skin, s: &Snapshot, wide: f32, compact: bool) ->
         .items_start()
         .justify_between()
         .child(scope(ui, skin, lead.plotted(), [inner - gutter - reading - air, graph], gutter, compact, compact.then_some(page)))
-        .child(read);
+        .child(part(ui, read, opens(page, compact)));
 
     let [name, value, gap, side] = if compact { [54.0, 34.0, 7.0, 16.0] } else { [200.0, 60.0, 10.0, 16.0] };
     let others = Channel::available(ui, s).into_iter().filter(|&c| c != lead).enumerate().map(|(n, channel)| {
         // The name and its number open the page. The bar makes this the one that leads.
         let open = row()
             .key("readout")
-            .role("button")
             .label(format!("Open {} page", channel.page().name()))
-            .focusable(true)
             .h_full()
             .center_y()
             .gap(gap)
-            .on_press(opens(channel.page(), compact))
             .child(icons::art(channel.page(), side))
             .child(plain(skin, 12.0, channel.name()).key("name").w(name))
             .child(row().key("value").w(value).justify_end().child(plain(skin, 12.0, channel.value(s)).key("words")));
@@ -294,15 +290,15 @@ fn overview_box(ui: &Ui, skin: &Skin, s: &Snapshot, wide: f32, compact: bool) ->
             .center_y()
             .gap(if compact { 11.0 } else { 24.0 })
             .on_press(move |ui: &mut Ui, _: &mut Tx| ui.set_lead(channel))
-            .child(open)
+            .child(part(ui, open, opens(channel.page(), compact)))
             .child(el().key("bar-cell").grow(1.0).flex_basis(0.0).min_w(0.0).child(bar_of("bar", channel, if compact { 12.0 } else { 15.0 })));
-        el().key(format!("half{n}")).w_full().h(if compact { 28.0 } else { 33.0 }).border_sides([if n > 0 { 1.0 } else { 0.0 }, 0.0, 0.0, 0.0], hex(0xdddddd)).child(line)
+        el().key(format!("half{n}")).w_full().h(if ui.touch() { TOUCH } else if compact { 28.0 } else { 33.0 }).border_sides([if n > 0 { 1.0 } else { 0.0 }, 0.0, 0.0, 0.0], hex(0xdddddd)).child(line)
     });
     let secondary = col().key("secondary").w_full().grow(1.0).justify_center().border_sides([1.0, 0.0, 0.0, 0.0], hex(0xbbbbbb)).children(others);
     let secondary = el().key("second-cell").w_full().grow(1.0).flex_basis(0.0).min_h(0.0).px(SIDE[at]).child(secondary.h_full());
 
     let inside = col().children((!compact).then(|| cap(ui, skin, true))).child(primary).child(secondary).children(strip(ui, skin, s, compact));
-    screen(TALL[at], inside)
+    screen(if ui.touch() { 224.0 } else { TALL[at] }, inside)
 }
 
 /// The sensors along the foot of the box.
@@ -322,25 +318,24 @@ fn strip(ui: &Ui, skin: &Skin, s: &Snapshot, compact: bool) -> Option<El> {
         };
         // In the popover a picture does for a name.
         let named = !compact || picture.is_none() || (!many && one.kind != Kind::Memory);
-        row()
+        let cell = row()
             .key(one.label.to_owned() + if one.kind == Kind::Heat { "-heat" } else { "" })
-            .role("button")
             .label(format!("{} {}, open {}", one.label, one.value, one.page.name()))
-            .focusable(true)
             .h(22.0)
             .center_y()
             .gap(if compact { 4.0 } else { 6.0 })
-            .on_press(opens(one.page, compact))
             .children(picture.map(|page| icons::art(page, 16.0)))
             .children(named.then(|| quieter(skin, size, one.label).key("name")))
-            .child(plain(skin, size, one.value).key("value"))
+            .child(plain(skin, size, one.value).key("value"));
+        part(ui, cell, opens(one.page, compact))
     });
     let at = usize::from(compact);
-    Some(bar("sensors-strip", STRIP[at], true).px(SIDE[at] - if compact { 2.0 } else { 0.0 }).pt(1.0).justify_between().children(cells))
+    let strip = readout::whole_strip(ui, bar("sensors-strip", if ui.touch() { TOUCH } else { STRIP[at] }, true));
+    Some(strip.px(SIDE[at] - if compact { 2.0 } else { 0.0 }).pt(1.0).justify_between().children(cells))
 }
 
 /// The box with nothing to show: a server that is off, connecting or shut to us.
-fn quiet(ui: &Ui, skin: &Skin, tall: f32, compact: bool) -> El {
+pub fn quiet(ui: &Ui, skin: &Skin, tall: f32, compact: bool) -> El {
     let Silence { title: head, reason, action, last } = silence(ui);
     let said = |key: &'static str, words: String| quieter(skin, if compact { 11.0 } else { 12.0 }, words).key(key).max_w(if compact { 250.0 } else { 420.0 }).wrap().align(Align::Center);
     let middle = col()
@@ -351,7 +346,11 @@ fn quiet(ui: &Ui, skin: &Skin, tall: f32, compact: bool) -> El {
         .gap(6.0)
         .child(text(head).key("title").font(skin.display(if compact { 12.0 } else { 18.0 }, 400.0)).color(skin.text))
         .children(reason.map(|words| said("reason", words)))
-        .children(action.map(|remedy| button(skin, "remedy", remedy.words(), move |ui: &mut Ui, _: &mut Tx| remedy.act(ui, compact)).mt(10.0)))
+        .children(action.map(|remedy| {
+            let (words, touch) = (remedy.words(), ui.touch());
+            let act = move |ui: &mut Ui, _: &mut Tx| remedy.act(ui, compact);
+            if touch { press(skin, "remedy", words, false, act) } else { button(skin, "remedy", words, act) }.mt(10.0)
+        }))
         .children(last.map(|words| said("last-reading", words).mt(10.0)));
     screen(tall, col().children((!compact).then(|| cap(ui, skin, false))).child(middle))
 }
@@ -444,7 +443,7 @@ fn line(ui: &Ui, skin: &Skin, frame: &Frame, compact: bool) -> El {
 }
 
 /// Network or disk: its last minutes, and both rates.
-fn traffic_part(ui: &Ui, skin: &Skin, page: Page, plotted: &'static [Series], [a, b]: [(&'static str, f32); 2], compact: bool) -> El {
+pub fn traffic_part(ui: &Ui, skin: &Skin, page: Page, plotted: &'static [Series], [a, b]: [(&'static str, f32); 2], compact: bool) -> El {
     let size = if compact { 11.0 } else { 12.0 };
     let rate = |key: &'static str, (sign, value): (&'static str, f32), ink: u32| {
         let made = row().key(key).center_y().gap(3.0).child(plain(skin, size, sign).key("sign").color(hex(ink))).child(plain(skin, size, per_second(value)).key("value"));
@@ -472,7 +471,7 @@ fn traffic_part(ui: &Ui, skin: &Skin, page: Page, plotted: &'static [Series], [a
 }
 
 /// The busiest processes, as many as there is room for.
-fn busiest(ui: &Ui, skin: &Skin, s: &Snapshot, tall: f32) -> El {
+pub fn busiest(ui: &Ui, skin: &Skin, s: &Snapshot, tall: f32) -> El {
     let by_memory = readout::lead(ui, s).page() == Page::Memory;
     let remote = ui.viewed.is_some();
     let tasks = if by_memory { s.top_memory() } else { s.top_cpu() };

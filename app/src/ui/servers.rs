@@ -3,7 +3,7 @@
 
 use std::time::Duration;
 
-use rune::{Color, El, LiveRegion, TextEdit, Tx, col, el, row, text, text_input};
+use rune::{Color, El, LiveRegion, Shape, TextEdit, Tx, col, el, row, text, text_input};
 
 use super::parts::{Mark, button, main_button, mark, note, section, toggle};
 use super::skin::Skin;
@@ -12,6 +12,7 @@ use crate::access::Code;
 use crate::fleet::ServerState;
 use crate::frame::{degrees, memory_percent, percent};
 use crate::monitor::Command;
+use crate::pair_qr::{MARGIN, qr};
 use crate::server_list::{MarkerColor, MarkerIcon, ServerEntry};
 use crate::ssh::Trouble;
 
@@ -93,10 +94,10 @@ fn watchers(ui: &Ui, skin: &Skin) -> El {
                 tx.announce("Copied", LiveRegion::Polite);
                 ui.copied = Some(expires);
             });
-            let words = "Paste this code into Servers in SpO2 on the other computer. It works once, within ten minutes. That computer can only watch.";
+            let words = "Point an iPhone's camera at this, or paste the code into Servers in SpO2 on the other computer. It works once, within ten minutes. Whoever uses it can only watch.";
             // A word joiner after each hyphen, or the first line would end at "spo2-".
             let shown = monospace(skin, "words", &code.replace('-', "-\u{2060}")).wrap_anywhere();
-            vec![prompt(skin, "code", 8.0).child(status(words)).child(shown.label("Pairing code")).child(row().key("code-actions").child(copy))]
+            vec![prompt(skin, "code", 8.0).child(status(words)).children(picture(code)).child(shown.label("Pairing code")).child(row().key("code-actions").child(copy))]
         }
         Code::Used(name) => vec![status(&format!("{name} used the code and can now watch this Mac.")), make("Make another code")],
         Code::Expired => vec![status("The code expired before anyone used it."), make("Make a new code")],
@@ -117,6 +118,21 @@ fn watchers(ui: &Ui, skin: &Skin) -> El {
             .child(remove.label(format!("Remove {name}")))
     }));
     section(skin, "watchers", "Let another computer watch this Mac", "", rows)
+}
+
+/// The code for an iPhone's camera, in whole points so that its squares stay sharp.
+fn picture(code: &str) -> Option<El> {
+    const SQUARE: f32 = 3.0;
+    let qr = qr(code)?;
+    let side = (qr.size() + 2 * MARGIN) as f32 * SQUARE;
+    let squares = move |_: [f32; 2], _: f32| {
+        let dark = (0..qr.size()).flat_map(|y| (0..qr.size()).map(move |x| (x, y))).filter(|&(x, y)| qr.get_module(x, y));
+        dark.fold(Shape::new(), |shape, (x, y)| {
+            let [left, top] = [x, y].map(|at| (at + MARGIN) as f32 * SQUARE);
+            shape.rect([left, top, SQUARE, SQUARE], Color::BLACK)
+        })
+    };
+    Some(el().key("qr").role("img").label("QR code for pairing an iPhone").size(side, side).fill(Color::WHITE).shape_with(squares))
 }
 
 /// A box for something that asks the user to act.

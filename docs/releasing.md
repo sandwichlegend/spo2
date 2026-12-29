@@ -13,7 +13,7 @@ A release is a pull request that raises the version, one command that drafts the
 
 ## Release
 
-1. On a branch, set the version. This changes all three crates and their lock files.
+1. On a branch, set the version. This changes all four crates and their lock files.
 
    ```sh
    cargo run --manifest-path bundle/Cargo.toml -- version 0.3.0
@@ -62,6 +62,54 @@ A release is a pull request that raises the version, one command that drafts the
    ```
 
 If something is wrong with a draft, delete it with `gh release delete v0.3.0`, fix `main` and start again from step 3. Once a release is public, leave it as it is and release a new version.
+
+## Put the iPhone app on TestFlight
+
+1. Once, run `rustup target add aarch64-apple-ios aarch64-apple-ios-sim`, install an `Apple Distribution` certificate and download App Store provisioning profiles for `com.sandwichlegend.spo2` and `com.sandwichlegend.spo2.widgets`. Keep the profiles outside the repository. The app's own ID and profile need the Push Notifications capability.
+2. Try the app in the simulator first. This builds `dist/ios/Payload/SpO2.app`:
+
+   ```sh
+   cargo run --manifest-path bundle/Cargo.toml -- ios --sim
+   ```
+
+   A widget that stays grey, or a button on one that does nothing, may be the simulator's fault. They need its `com.apple.linkd` and `com.apple.siriactionsd` services, which some tools turn off to save memory.
+
+3. Build `dist/SpO2.ipa` and upload it, with the App Store Connect key from above. Each build gets the time as its build number.
+
+   ```sh
+   export IOS_PROFILE=/path/to/spo2.mobileprovision IOS_WIDGETS_PROFILE=/path/to/spo2-widgets.mobileprovision
+   cargo run --manifest-path bundle/Cargo.toml -- ios
+   xcrun altool --upload-app -f dist/SpO2.ipa -t ios --apiKey "$ASC_KEY_ID" --apiIssuer "$ASC_ISSUER_ID" --p8-file-path "$ASC_KEY_PATH"
+   ```
+
+4. Testers get the build once Apple has processed it. `ios/Info.plist` declares the app's encryption exempt. Look at that again before an App Store release, or if the encryption changes.
+
+## Deploy the relay
+
+`relay/` is a Cloudflare Worker that passes readings on to Live Activities. Deploy it again only when it changes.
+
+1. Once, create an Apple Push Notifications key for production in Apple's developer portal, limited to the topic `com.sandwichlegend.spo2`. Keep it outside the repository. Then, in `relay`:
+
+   ```sh
+   npm ci && npx wrangler login
+   npx wrangler secret put APNS_KEY < /path/to/AuthKey.p8
+   npx wrangler secret put APNS_KEY_ID
+   npx wrangler secret put APNS_TEAM_ID
+   ```
+
+2. Test and deploy it:
+
+   ```sh
+   npm test && npx wrangler deploy
+   ```
+
+3. Send it a made-up token. `BadDeviceToken` means that Apple took the key:
+
+   ```sh
+   curl --json "{\"token\":\"$(printf 'ab%.0s' $(seq 32))\",\"sealed\":\"00\"}" https://relay.spo2.dev
+   ```
+
+The address is in `engine/src/push.rs`. Every installed `spo2` uses it, so keep it working.
 
 ## Keep private details out
 

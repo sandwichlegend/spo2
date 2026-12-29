@@ -17,7 +17,7 @@ use crate::frame::{
     Frame, HISTORY, Series, degrees, duration, ghz, hours, memory, memory_percent, per_second, percent, rpm, scale, storage, uptime, watts,
 };
 use crate::history::{AppRate, Minute, minute_of, points, time_of};
-use crate::mac::short_time;
+use crate::times::short_time;
 use crate::recorder::Trouble;
 
 /// The most apps and servers shown at once before summarizing the rest.

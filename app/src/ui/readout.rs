@@ -6,11 +6,13 @@ use rune::{Color, El, Tx};
 
 use super::pages::{glance, pressure, verdict};
 use super::servers::trouble_reason;
-use super::{Channel, Page, Ui, menu};
+use super::skin::hex;
+use super::{Channel, Page, Ui, charts, menu};
+use crate::config::Theme;
 use crate::engine::{Snapshot, known};
 use crate::fleet::ServerState;
 use crate::frame::{Frame, HISTORY, Series, degrees, duration, hours, memory, percent, rpm, uptime, watts};
-use crate::mac::{axis_time, clock_time, short_time};
+use crate::times::{axis_time, clock_time, short_time};
 use crate::monitor::Command;
 use crate::recorder::Incident;
 use crate::ssh::Trouble;
@@ -86,24 +88,43 @@ pub fn about(page: Page, s: &Snapshot) -> [String; 2] {
     }
 }
 
+/// Apple's 44 points for a finger, with a little over, at the phone's [`Ui::zoom`].
+pub const TOUCH: f32 = 38.0;
+
+/// The colour of a busy CPU's figure on the iPhone, for that theme's screens. As `busy` in ios/swift/Look.swift.
+pub fn busy(theme: Theme, s: &Snapshot) -> Option<Color> {
+    (s.cpu_usage >= 90.0).then(|| hex(if theme == Theme::Instrument { 0xffb256 } else { 0xae5108 }))
+}
+
+/// The same for whichever channel is enlarged.
+pub fn lead_busy(ui: &Ui, s: &Snapshot) -> Option<Color> {
+    (ui.touch() && lead(ui, s) == Channel::Cpu).then(|| busy(ui.config.theme, s)).flatten()
+}
+
+/// Makes a part of a tile act on its own. On a phone it is too small for that, and the whole tile acts.
+pub fn part(ui: &Ui, inside: El, act: impl Fn(&mut Ui, &mut Tx) + 'static) -> El {
+    if ui.touch() { inside } else { inside.role("button").focusable(true).on_press(act) }
+}
+
+/// On a phone the sensors are one target together.
+pub fn whole_strip(ui: &Ui, strip: El) -> El {
+    if !ui.touch() {
+        return strip;
+    }
+    strip.role("button").label("Sensors").focusable(true).on_press(|ui: &mut Ui, _: &mut Tx| ui.open_in_window(Page::Sensors))
+}
+
 /// Makes `plot` take every reading back to the moment under the pointer. A press opens a page, or holds that moment.
-pub fn tracked(plot: El, series: &'static [Series], opens: Option<Page>) -> El {
+pub fn tracked(ui: &Ui, plot: El, series: &'static [Series], opens: Option<Page>) -> El {
     let name = series.iter().map(|s| s.name()).collect::<Vec<_>>().join(" and ");
+    let opens = opens.filter(|_| !ui.touch());
     let plot = plot
         .role(if opens.is_some() { "button" } else { "img" })
-        .label(format!("{name} over the last {HISTORY} readings"))
-        .on_pointer_move_local(move |ui: &mut Ui, at, _: &mut Tx| {
-            ui.pointed = Some(series);
-            let b = ((1.0 - at.x / at.w.max(1.0)).clamp(0.0, 1.0) * (HISTORY - 1) as f32).round() as usize;
-            ui.rewind(Some(b));
-        })
-        .on_hover_change(move |ui: &mut Ui, inside, _: &mut Tx| {
-            if !inside && ui.pointed == Some(series) {
-                ui.rewind(None);
-            }
-        });
+        .label(format!("{name} over the last {HISTORY} readings"));
+    let plot = charts::pointing(ui, plot, HISTORY, move |ui, back| ui.point(series, back));
     match opens {
         Some(page) => plot.focusable(true).on_press(move |ui: &mut Ui, _: &mut Tx| ui.open_in_window(page)),
+        None if ui.touch() => plot,
         None => plot.on_press(|ui: &mut Ui, _: &mut Tx| {
             if let Some(b) = ui.back {
                 ui.hold(Some(b));

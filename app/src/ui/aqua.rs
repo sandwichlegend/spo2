@@ -75,7 +75,7 @@ fn grain() -> El {
 
 /// A sheet of metal for a window to be made of, under everything else in it: brightest down its
 /// middle, lit along its top edge and dark along its bottom.
-fn sheet(live: bool) -> [El; 3] {
+pub fn sheet(live: bool) -> [El; 3] {
     let all = |key: &'static str| el().key(key).pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0)).a11y_hidden();
     let light = SHEEN.with(|sheen| all("sheen").mt(1.0).mb(2.0).radius(CORNER).pixels(&sheen[usize::from(!live)]));
     let edges = all("edges").shape_with(|[w, h], _| {
@@ -324,10 +324,13 @@ pub fn window(skin: &Skin, head: El, inside: El) -> El {
 }
 
 /// One of a pill of joined segments, square but where it is the `first` or the `last`. The chosen one is blue.
-pub fn segment(body: El, [first, last]: [bool; 2], on: bool) -> El {
-    let (left, right) = (if first { 11.5 } else { 0.0 }, if last { 11.5 } else { 0.0 });
+pub fn segment(body: El, ends: [bool; 2], on: bool) -> El { segment_of(23.0, body, ends, on) }
+
+/// A [`segment`] that is `tall` points high.
+pub fn segment_of(tall: f32, body: El, [first, last]: [bool; 2], on: bool) -> El {
+    let (left, right) = (if first { tall / 2.0 } else { 0.0 }, if last { tall / 2.0 } else { 0.0 });
     let round = [left, right, right, left];
-    dent(body, round, DENT).h(23.0).center().ml(if first { 0.0 } else { -1.0 }).shape_with(move |[w, h], _| {
+    dent(body, round, DENT).h(tall).center().ml(if first { 0.0 } else { -1.0 }).shape_with(move |[w, h], _| {
         // Words end between points, and the outline must not. The next one covers what this leaves.
         let w = w.floor();
         let face = [1.0, 1.0, w - 2.0, h - 2.0];

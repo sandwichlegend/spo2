@@ -12,6 +12,8 @@ mod menu;
 mod menu_bar;
 pub mod panel;
 mod pages;
+#[cfg(any(test, feature = "snapshots", target_os = "ios"))]
+pub mod phone;
 mod parts;
 mod platinum;
 mod platinum_pages;
@@ -35,7 +37,7 @@ use crate::connections::Period;
 use crate::engine::{Snapshot, known};
 use crate::fleet::{FleetSnapshot, ServerState};
 use crate::ssh::Hello;
-use crate::frame::Frame;
+use crate::frame::{Frame, Series};
 use crate::mac;
 use crate::monitor::{Command, Surface};
 use crate::server_list::{ServerEntry, check_name};
@@ -151,6 +153,32 @@ pub struct Ui {
     /// The window's size, and what it was before it was rolled up to its title bar.
     size: Cell<(f32, f32)>,
     rolled_up: Option<(f32, f32)>,
+    /// How many of the screen's points one of ours takes on a phone, where the popover's small type is too small.
+    #[cfg(any(test, feature = "snapshots", target_os = "ios"))]
+    pub zoom: f32,
+    /// The server that a second press on the phone removes.
+    #[cfg(any(test, feature = "snapshots", target_os = "ios"))]
+    removing: Option<String>,
+    /// Whether the phone's list of computers is let down.
+    #[cfg(any(test, feature = "snapshots", target_os = "ios"))]
+    pub choosing: bool,
+    /// The server in the iPhone's Live Activity.
+    #[cfg(any(test, feature = "snapshots", target_os = "ios"))]
+    pub followed: Option<String>,
+    /// Whether iOS just refused one, as the user can turn them off.
+    #[cfg(any(test, feature = "snapshots", target_os = "ios"))]
+    pub follow_refused: bool,
+    /// Whether the user just put this server on the Lock Screen, and is told what to expect.
+    #[cfg(any(test, feature = "snapshots", target_os = "ios"))]
+    follow_told: bool,
+    /// How far a finger has pulled the screen sideways, and which way it left.
+    #[cfg(any(test, feature = "snapshots", target_os = "ios"))]
+    pulled: f32,
+    #[cfg(any(test, feature = "snapshots", target_os = "ios"))]
+    slid: f32,
+    /// Whether the steps to pair are those for Linux.
+    #[cfg(any(test, feature = "snapshots", target_os = "ios"))]
+    pair_linux: bool,
     /// The answer about saving history, until the welcome page is done with.
     save_choice: bool,
     order: SortableState,
@@ -227,6 +255,24 @@ impl Ui {
             memory_alt: false,
             size: Cell::new(window::SIZE),
             rolled_up: None,
+            #[cfg(any(test, feature = "snapshots", target_os = "ios"))]
+            zoom: 1.0,
+            #[cfg(any(test, feature = "snapshots", target_os = "ios"))]
+            removing: None,
+            #[cfg(any(test, feature = "snapshots", target_os = "ios"))]
+            choosing: false,
+            #[cfg(any(test, feature = "snapshots", target_os = "ios"))]
+            followed: None,
+            #[cfg(any(test, feature = "snapshots", target_os = "ios"))]
+            follow_refused: false,
+            #[cfg(any(test, feature = "snapshots", target_os = "ios"))]
+            follow_told: false,
+            #[cfg(any(test, feature = "snapshots", target_os = "ios"))]
+            pulled: 0.0,
+            #[cfg(any(test, feature = "snapshots", target_os = "ios"))]
+            slid: 0.0,
+            #[cfg(any(test, feature = "snapshots", target_os = "ios"))]
+            pair_linux: false,
             save_choice: true,
             order: SortableState::new(),
             picked: 0,
@@ -253,6 +299,12 @@ impl Ui {
         self.surface = surface;
         self
     }
+
+    /// Whether it is worked with a finger.
+    fn touch(&self) -> bool { self.surface == Surface::Phone }
+
+    #[cfg(any(test, feature = "snapshots", target_os = "ios"))]
+    pub fn tell(&self, command: Command) { self.commands.send(command).ok(); }
 
     pub fn receive(&mut self, frame: Arc<Frame>) {
         self.frame = Some(frame);
@@ -296,6 +348,11 @@ impl Ui {
         let server = server.filter(|name| self.config.server(name).is_some());
         if self.viewed != server {
             self.viewed = server;
+            #[cfg(any(test, feature = "snapshots", target_os = "ios"))]
+            {
+                (self.follow_told, self.follow_refused) = (false, false);
+                self.slid = 0.0;
+            }
             self.back = None;
             self.held = None;
             self.day_back = None;
@@ -343,10 +400,15 @@ impl Ui {
     pub fn set_lead(&mut self, channel: Channel) {
         self.lead = if channel == Channel::Pressure { Channel::Memory } else { channel };
         self.by_memory = self.lead == Channel::Memory;
+        if self.touch() {
+            self.page = channel.page();
+        }
     }
 
-    /// Opens `page` in the desktop window, carrying the viewed computer along.
-    pub fn open_in_window(&self, page: Page) { (self.open_window)(page, self.viewed.clone()); }
+    /// Opens `page` in the desktop window, carrying the viewed computer along. A phone has no other window.
+    pub fn open_in_window(&mut self, page: Page) {
+        if self.touch() { self.page = page } else { (self.open_window)(page, self.viewed.clone()) }
+    }
 
     /// The sample on show: the latest, or the one pointed at or held.
     fn shown(&self) -> Option<&Snapshot> { Some(self.source()?.back(self.back_pos().unwrap_or(0))) }
@@ -355,6 +417,16 @@ impl Ui {
     pub fn rewind(&mut self, back: Option<usize>) {
         let oldest = self.source().map_or(0, |f| f.samples() - 1);
         self.back = back.map(|b| b.min(oldest));
+    }
+
+    /// Points at a graph of `series`, or leaves it. The graph the pointer went to hears of it first.
+    fn point(&mut self, series: &'static [Series], back: Option<usize>) {
+        if back.is_some() {
+            self.pointed = Some(series);
+        } else if self.pointed != Some(series) {
+            return;
+        }
+        self.rewind(back);
     }
 
     pub fn rewind_day(&mut self, back: Option<usize>) { self.day_back = back; }
@@ -484,6 +556,10 @@ impl Ui {
 
     pub fn go(&mut self, page: Page) {
         let was_network = self.page == Page::Network;
+        #[cfg(any(test, feature = "snapshots", target_os = "ios"))]
+        {
+            self.slid = 0.0;
+        }
         self.page = page;
         self.menu = None;
         self.back = None;

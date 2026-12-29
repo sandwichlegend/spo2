@@ -38,6 +38,9 @@ const TICK: Duration = Duration::from_secs(1);
 pub enum Surface {
     Window,
     Popover,
+    #[allow(dead_code, reason = "only the iPhone app makes one")]
+    /// The iPhone app's one screen. `viewed` is `None` there while every server is on show.
+    Phone,
 }
 
 pub enum Command {
@@ -62,6 +65,10 @@ pub enum Command {
     InstallServer { name: String, enable_history: bool },
     /// The Servers page appeared.
     RefreshSuggestions,
+    /// Shows this server in a Live Activity on the iPhone, or none.
+    #[cfg(any(test, feature = "snapshots", target_os = "ios"))]
+    #[cfg_attr(not(target_os = "ios"), allow(dead_code, reason = "only the iPhone app can do it"))]
+    Follow(Option<String>),
     SystemSleep,
     SystemWake,
     SystemUnlock,
@@ -428,6 +435,7 @@ fn run_with(
                 match surface {
                     Surface::Window => viewed_window = server,
                     Surface::Popover => viewed_popover = server,
+                    Surface::Phone => {}
                 }
                 sync_viewed(&mut fleet, &config, &surfaces, &viewed_window, &viewed_popover, false);
             }
@@ -458,6 +466,8 @@ fn run_with(
                 fleet.refresh_suggestions(&config);
                 fleet.show_clients();
             }
+            #[cfg(any(test, feature = "snapshots", target_os = "ios"))]
+            Event::Command(Command::Follow(_)) => {}
             Event::Command(Command::SystemSleep) => fleet.on_sleep(),
             Event::Command(Command::SystemWake) => fleet.on_wake(),
             Event::Command(Command::SystemUnlock) => fleet.on_unlock(),

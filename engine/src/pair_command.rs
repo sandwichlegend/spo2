@@ -1,6 +1,6 @@
 //! `spo2 pair`: lets another computer read this one's server without SSH.
 
-use std::io::{self, Write};
+use std::io::{self, IsTerminal, Write};
 use std::net::{Shutdown, TcpStream};
 use std::os::unix::net::UnixStream;
 use std::path::Path;
@@ -9,12 +9,13 @@ use std::time::Duration;
 use serde_json::json;
 
 use crate::command::{Failure, say, say_json, unknown};
-use crate::direct::{Access, Code, Greeting, NO_ANSWER, PORT, hex, is_near, is_taken, new_key, open};
+use crate::direct::{Access, Code, PORT, is_near};
+use crate::direct_client::{CODE, Greeting, NO_ANSWER, hex, is_taken, name_taken, new_key, open, read_code};
 use crate::machine;
-use crate::server_list::{Direct, ServerEntry, check_name};
+use crate::pair_qr::{MARGIN, qr};
+use crate::server_list::{Direct, ServerEntry};
 use crate::settings::{Settings, config_path, home_dir};
 
-pub const CODE: &str = "spo2-pair/";
 const CODE_LIFE: Duration = Duration::from_secs(10 * 60);
 
 pub fn main(args: &[String]) -> Result<u8, Failure> {
@@ -94,38 +95,60 @@ fn pair(folder: &Path, json: bool) -> Result<u8, Failure> {
         say_json(&json!({"code": code, "expires": expires}));
         return Ok(0);
     }
+    if let Some(picture) = picture(&code) {
+        say("Point an iPhone's camera at this to pair SpO2 there:\n");
+        say(picture);
+    }
     say("Paste this into SpO2 on the other computer within ten minutes. It works once:\n");
     say(code);
     say("\nThat computer can then see this one's readings and history, and nothing else.");
     Ok(0)
 }
 
+/// The QR code, two squares to a character, if the terminal has room for it.
+fn picture(code: &str) -> Option<String> {
+    let qr = qr(code)?;
+    let across = -MARGIN..qr.size() + MARGIN;
+    if !io::stdout().is_terminal() || columns() < across.len() {
+        return None;
+    }
+    let line = |y: i32| {
+        let squares: String = across.clone().map(|x| match (qr.get_module(x, y), qr.get_module(x, y + 1)) {
+            (true, true) => '█',
+            (true, false) => '▀',
+            (false, true) => '▄',
+            (false, false) => ' ',
+        }).collect();
+        // Black on white, whatever the terminal's colors are.
+        format!("\x1b[38;5;16;48;5;231m{squares}\x1b[0m\n")
+    };
+    Some(across.clone().step_by(2).map(line).collect())
+}
+
+fn columns() -> usize {
+    // SAFETY: all zeros is a valid `winsize`, and `ioctl` only fills it in.
+    unsafe {
+        let mut size: libc::winsize = std::mem::zeroed();
+        libc::ioctl(libc::STDOUT_FILENO, libc::TIOCGWINSZ, &mut size);
+        size.ws_col.into()
+    }
+}
+
 /// Pairs this computer with the server that a code, given here without its start, is from.
 /// `known` finds a server that was added before.
 pub fn join(code: &str, known: impl FnOnce(&str) -> Option<ServerEntry>) -> Result<(String, Direct), Failure> {
-    let parts: Vec<&str> = code.split('/').collect();
-    let &[server, secret, port, addresses, name] = &parts[..] else {
-        return Err(Failure::misuse("this pairing code isn't complete"));
-    };
-    check_name(name).map_err(Failure::misuse)?;
-    // Checked before connecting, which would spend the code.
-    if known(name).and_then(|s| s.direct).is_some_and(|paired| paired.server != server) {
-        return Err(Failure::nothing(format!("another server named {name} is already paired. To replace it, remove that one first")));
+    let (name, direct, secret) = read_code(code).map_err(Failure::misuse)?;
+    if let Some(why) = name_taken(&name, known(&name).and_then(|s| s.direct).as_ref(), &direct) {
+        return Err(Failure::nothing(why));
     }
-    let direct = Direct {
-        private: hex(&new_key().map_err(cant)?.private),
-        server: server.to_owned(),
-        port: port.parse().map_err(|_| Failure::misuse("this pairing code isn't valid"))?,
-        addresses: addresses.split(',').map(str::to_owned).collect(),
-    };
-    let greeting = Greeting { name: machine::host_name(), secret: Some(secret.to_owned()) };
+    let greeting = Greeting { name: machine::host_name(), secret: Some(secret), follow: None };
     open(&direct, &greeting).map_err(|why| {
         // The attempt that makes macOS ask fails, whatever the answer.
         let asked = "If macOS asked about devices on your local network, click Allow and paste the same code again.";
         let hint = if cfg!(target_os = "macos") && why == NO_ANSWER { asked } else { "" };
         Failure::nothing(format!("{name}: {why} {hint}").trim_end().to_owned())
     })?;
-    Ok((name.to_owned(), direct))
+    Ok((name, direct))
 }
 
 #[cfg(test)]

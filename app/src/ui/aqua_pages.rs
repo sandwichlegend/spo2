@@ -14,7 +14,7 @@ use crate::config::{HISTORY_HOURS, INTERVALS, MemoryView, Theme};
 use crate::connections::{AppSummary, traffic};
 use crate::engine::{Snapshot, Task};
 use crate::frame::{Frame, Series, duration, hours, memory, per_second};
-use crate::mac::clock_time;
+use crate::times::clock_time;
 
 /// The room at the sides of the window's pages.
 const EDGE: f32 = 16.0;
@@ -30,7 +30,7 @@ const HEADING: f32 = 17.0;
 /// Words pressed into the metal.
 fn pressed(words: El) -> El { words.text_shadow(0.0, 1.0, 0.0, Color::WHITE.alpha(0.6)) }
 
-fn plain(skin: &Skin, words: &str) -> El { text(words.to_owned()).key("words").font(skin.font(11.0, 400.0)).color(Color::BLACK).a11y_hidden() }
+pub fn plain(skin: &Skin, words: &str) -> El { text(words.to_owned()).key("words").font(skin.font(11.0, 400.0)).color(Color::BLACK).a11y_hidden() }
 
 /// The computers to choose from: a pill of segments, or this Mac's name when it is the only one.
 fn switcher(ui: &Ui, skin: &Skin, compact: bool, room: f32) -> El {
@@ -79,7 +79,7 @@ fn app_pages(ui: &Ui, skin: &Skin) -> El {
     row().key("app-pages").role("tablist").label("App pages").center_y().children(all)
 }
 
-fn status(ui: &Ui, skin: &Skin, compact: bool) -> El {
+pub fn status(ui: &Ui, skin: &Skin, compact: bool) -> El {
     let words = |words: String| pressed(text(words).key("words").font(skin.font(11.0, 400.0)).color(Color::BLACK));
     let made = row().key("status").role("status").center_y().gap(6.0);
     match moment(ui) {
@@ -178,7 +178,7 @@ fn line(ui: &Ui, skin: &Skin, frame: &Frame, compact: bool) -> El {
 pub fn server_history(ui: &Ui, skin: &Skin) -> El { row().key("server-note").w_full().px(1.0).child(note(skin, "words", readout::server_history(ui))) }
 
 /// Network or disk: its last minutes on white, and both rates.
-fn traffic_part(ui: &Ui, skin: &Skin, page: Page, series: &'static [Series], [a, b]: [(&'static str, f32); 2], compact: bool) -> El {
+pub fn traffic_part(ui: &Ui, skin: &Skin, page: Page, series: &'static [Series], [a, b]: [(&'static str, f32); 2], compact: bool) -> El {
     let inks = [hex(0x1c5fb8), hex(0xa34a00)];
     let size = if compact { 10.0 } else { 12.0 };
     let rate = |key: &'static str, (sign, value): (&'static str, f32), ink: Color| {
@@ -212,7 +212,7 @@ fn traffic_part(ui: &Ui, skin: &Skin, page: Page, series: &'static [Series], [a,
 }
 
 /// The busiest processes, in rows of two colours to the foot of their pane.
-fn busiest(ui: &Ui, skin: &Skin, s: &Snapshot, tall: f32) -> El {
+pub fn busiest(ui: &Ui, skin: &Skin, s: &Snapshot, tall: f32) -> El {
     let by_memory = readout::lead(ui, s).page() == Page::Memory;
     let remote = ui.viewed.is_some();
     let tasks = if by_memory { s.top_memory() } else { s.top_cpu() };

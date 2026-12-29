@@ -4,6 +4,8 @@
 //! cargo run --manifest-path bundle/Cargo.toml -- mac            # dist/SpO2.app
 //! cargo run --manifest-path bundle/Cargo.toml -- mac --install  # and moves it to /Applications
 //! cargo run --manifest-path bundle/Cargo.toml -- linux          # dist/spo2-linux-x86_64
+//! cargo run --manifest-path bundle/Cargo.toml -- ios            # dist/SpO2.ipa, for TestFlight
+//! cargo run --manifest-path bundle/Cargo.toml -- ios --sim      # dist/ios/Payload/SpO2.app, for the simulator
 //! cargo run --manifest-path bundle/Cargo.toml -- version 0.2.0  # sets the version to release next
 //! cargo run --manifest-path bundle/Cargo.toml -- release        # tests, builds, signs, notarizes and drafts a release
 //! ```
@@ -31,11 +33,18 @@ const INSTALLED: &str = "/Applications/SpO2.app";
 const STAGED: &str = "/Applications/.SpO2-new.app";
 const LINUX: &str = "x86_64-unknown-linux-musl";
 const LINUX_BIN: &str = "dist/spo2-linux-x86_64";
+const PHONE_APP: &str = "dist/ios/Payload/SpO2.app";
+const WIDGETS: &str = "dist/ios/Payload/SpO2.app/PlugIns/SpO2Widgets.appex";
+const IPA: &str = "dist/SpO2.ipa";
+/// The widgets have this and a word more.
+const PHONE_ID: &str = "com.sandwichlegend.spo2";
+/// The oldest iOS that has all that the widgets use.
+const IOS: &str = "17.0";
 /// Goes with both downloads, as some licenses ask for.
 const NOTICES: &str = "bundle/third-party-notices.txt";
 const DEVELOPER_ID: &str = "Developer ID Application";
 /// Each crate's folder and package name.
-const CRATES: [(&str, &str); 3] = [("app", "spo2"), ("engine", "spo2-engine"), ("bundle", "spo2-bundle")];
+const CRATES: [(&str, &str); 4] = [("app", "spo2"), ("engine", "spo2-engine"), ("ios", "spo2-ios"), ("bundle", "spo2-bundle")];
 
 fn run(program: &str, args: &[&str], folder: &str) -> Done {
     let status = Command::new(program).args(args).current_dir(folder).status().map_err(|e| format!("can't run {program}: {e}"))?;
@@ -168,6 +177,153 @@ fn linux() -> Done {
     Ok(())
 }
 
+/// The SDK that a build is for.
+struct Sdk {
+    platform: &'static str,
+    /// As the App Intents tool calls it.
+    triple: String,
+    path: String,
+}
+
+/// Compiles some of `ios/swift` as one module, and writes what iOS reads about its App Intents beside the result.
+/// `out` is the program, or a library if it ends in `.a`.
+fn swift(sdk: &Sdk, module: &str, files: &[&str], out: &str, link: &[&str], app: &str) -> Done {
+    let files: Vec<String> = files.iter().map(|file| format!("ios/swift/{file}.swift")).collect();
+    let work = format!("dist/ios/{module}");
+    fs::create_dir_all(&work)?;
+    let (consts, protocols) = (format!("{work}/consts.json"), format!("{work}/protocols.json"));
+    // The App Intents tool learns the values of these types' constants from the compiler, as in Xcode.
+    let wanted = ["AppIntent", "EntityQuery", "AppEntity", "TransientAppEntity", "AppEnum", "AppShortcutProviding", "AppShortcutsProvider", "AnyResolverProviding", "AppIntentsPackage", "DynamicOptionsProvider"];
+    fs::write(&protocols, format!("{wanted:?}"))?;
+    let mut args = vec!["--sdk", sdk.platform, "swiftc", "-O", "-wmo", "-parse-as-library", "-swift-version", "5", "-target", &sdk.triple, "-module-name", module];
+    args.extend(["-import-objc-header", "ios/swift/spo2.h", "-emit-const-values-path", &consts, "-Xfrontend", "-const-gather-protocols-file", "-Xfrontend", &protocols, "-o", out]);
+    args.extend(link);
+    args.extend(files.iter().map(String::as_str));
+    run("xcrun", &args, ".")?;
+
+    let here = env::current_dir()?;
+    let list = |name: &str, paths: &[String]| -> Done<String> {
+        let list = format!("{work}/{name}");
+        fs::write(&list, paths.iter().map(|path| format!("{}\n", here.join(path).display())).collect::<String>())?;
+        Ok(list)
+    };
+    let (sources, values) = (list("sources", &files)?, list("values", &[consts])?);
+    let xcode = output("xcodebuild", &["-version"])?;
+    let toolchain = output("xcode-select", &["-p"])?.trim().to_owned() + "/Toolchains/XcodeDefault.xctoolchain";
+    output("xcrun", &["appintentsmetadataprocessor", "--toolchain-dir", &toolchain, "--module-name", module, "--sdk-root", &sdk.path, "--xcode-version", xcode.split_whitespace().last().unwrap_or_default(), "--platform-family", "iOS", "--deployment-target", IOS, "--target-triple", &sdk.triple, "--source-file-list", &sources, "--swift-const-vals-list", &values, "--output", app, "--force"])?;
+    if Path::new(app).join("Metadata.appintents").is_dir() { Ok(()) } else { Err(format!("{module} has no App Intents metadata").into()) }
+}
+
+/// What a profile allows, for a program that shares the app's keychain items.
+fn entitlements(profile: &str, name: &str) -> Done<String> {
+    let (whole, allowed) = (format!("dist/ios/{name}-profile.plist"), format!("dist/ios/{name}-entitlements.plist"));
+    run("security", &["cms", "-D", "-i", profile, "-o", &whole], ".")?;
+    run("plutil", &["-extract", "Entitlements", "xml1", "-o", &allowed, &whole], ".")?;
+    let team = output("plutil", &["-extract", "com\\.apple\\.developer\\.team-identifier", "raw", &allowed])?;
+    // The profile allows every group of the team. The first is where the app's own items go, so both have it.
+    run("plutil", &["-replace", "keychain-access-groups", "-json", &format!("[\"{}.{PHONE_ID}\"]", team.trim()), &allowed], ".")?;
+    Ok(allowed)
+}
+
+/// The iPhone app and its widgets. TestFlight takes ones signed for the App Store, so that needs the profiles
+/// that `IOS_PROFILE` and `IOS_WIDGETS_PROFILE` name.
+fn ios(simulator: bool) -> Done {
+    let (target, platform, name) =
+        if simulator { ("aarch64-apple-ios-sim", "iphonesimulator", "iPhoneSimulator") } else { ("aarch64-apple-ios", "iphoneos", "iPhoneOS") };
+    let profile = |name: &str| env::var(name).map_err(|_| format!("Set {name} to an App Store provisioning profile."));
+    let profiles = if simulator { None } else { Some((profile("IOS_PROFILE")?, profile("IOS_WIDGETS_PROFILE")?)) };
+    let sdk = |what: &str| output("xcrun", &["--sdk", platform, what]).map(|value| value.trim().to_owned());
+    let (version, sdk_build) = (sdk("--show-sdk-version")?, sdk("--show-sdk-build-version")?);
+    let kit = Sdk { platform, triple: format!("arm64-apple-ios{IOS}{}", if simulator { "-simulator" } else { "" }), path: sdk("--show-sdk-path")? };
+
+    remove("dist/ios")?;
+    fs::create_dir_all(WIDGETS)?;
+    let (library, allowed) = ("dist/ios/libSpO2Swift.a", "dist/ios/simulated.plist");
+    swift(&kit, "SpO2Swift", &["Shared", "App"], library, &["-emit-library", "-static"], PHONE_APP)?;
+    let here = env::current_dir()?;
+    let (library, home) = (here.join(library), env::var("HOME")?);
+    let flags = format!("build.rustflags=['--remap-path-prefix={home}=~']");
+    let mut cargo = Command::new("cargo");
+    cargo.args(["build", "--release", "--locked", "--config", &flags, "--target", target]).current_dir("ios");
+    cargo.env("IPHONEOS_DEPLOYMENT_TARGET", IOS).env("SPO2_SWIFT", &library).env("SDKROOT", &kit.path);
+    if simulator {
+        fs::write(allowed, format!(r#"<?xml version="1.0" encoding="UTF-8"?><plist version="1.0"><dict><key>aps-environment</key><string>development</string><key>keychain-access-groups</key><array><string>SIMULATED.{PHONE_ID}</string></array></dict></plist>"#))?;
+        cargo.env("SPO2_ENTITLEMENTS", here.join(allowed));
+    }
+    if !cargo.status().map_err(|e| format!("can't run cargo: {e}"))?.success() {
+        return Err("cargo failed".into());
+    }
+    let rust = format!("ios/target/{target}/release");
+    fs::copy(format!("{rust}/spo2-ios"), format!("{PHONE_APP}/SpO2"))?;
+    let engine = format!("{rust}/libspo2_widgets.a");
+    // iOS starts an extension at `_NSExtensionMain`, not at a `main`. `-S` leaves out where the source files were.
+    let mut link = vec![&*engine, "-application-extension", "-Xlinker", "-e", "-Xlinker", "_NSExtensionMain", "-Xlinker", "-dead_strip", "-Xlinker", "-x", "-Xlinker", "-S"];
+    if simulator {
+        for word in ["-sectcreate", "__TEXT", "__entitlements", allowed] {
+            link.extend(["-Xlinker", word]);
+        }
+    }
+    swift(&kit, "SpO2Widgets", &["Shared", "Look", "Widget"], &format!("{WIDGETS}/SpO2Widgets"), &link, WIDGETS)?;
+
+    fs::copy(NOTICES, format!("{PHONE_APP}/third-party-notices.txt"))?;
+    fs::copy("app/assets/ChicagoFLF.ttf", format!("{WIDGETS}/ChicagoFLF.ttf"))?;
+    let icons = "dist/ios/Assets.xcassets";
+    icon::write_phone(Path::new(icons))?;
+    let partial = "dist/ios/icon.plist";
+    let icon = ["actool", icons, "--compile", PHONE_APP, "--platform", platform, "--minimum-deployment-target", IOS, "--target-device", "iphone"];
+    output("xcrun", &[&icon[..], &["--app-icon", "AppIcon", "--output-partial-info-plist", partial]].concat())?;
+
+    // TestFlight wants each upload to have a higher build number, and to say what built it.
+    let build = output("date", &["-u", "+%Y%m%d%H%M"])?;
+    let xcode = output("xcodebuild", &["-version"])?;
+    let mut words = xcode.split_whitespace();
+    let mut number = words.nth(1).unwrap_or_default().split('.').map(|part| part.parse::<u32>().unwrap_or(0));
+    let mut part = || number.next().unwrap_or(0);
+    let xcode_number = format!("{:02}{}{}", part(), part(), part());
+    let (xcode_build, mac) = (words.last().unwrap_or_default(), output("sw_vers", &["-buildVersion"])?);
+    for (from, bundle) in [("ios/Info.plist", PHONE_APP), ("ios/Widgets-Info.plist", WIDGETS)] {
+        fs::copy("ios/PrivacyInfo.xcprivacy", format!("{bundle}/PrivacyInfo.xcprivacy"))?;
+        let plist = format!("{bundle}/Info.plist");
+        let text = fs::read_to_string(from)?;
+        fs::write(&plist, text.replace("<string>VERSION</string>", &format!("<string>{VERSION}</string>")).replace("<string>BUILD</string>", &format!("<string>{}</string>", build.trim())))?;
+        for (key, value) in [
+            ("DTPlatformName", platform),
+            ("DTPlatformVersion", &version),
+            ("DTPlatformBuild", &sdk_build),
+            ("DTSDKName", &format!("{platform}{version}")),
+            ("DTSDKBuild", &sdk_build),
+            ("DTXcode", &xcode_number),
+            ("DTXcodeBuild", xcode_build),
+            ("DTCompiler", "com.apple.compilers.llvm.clang.1_0"),
+            ("BuildMachineOSBuild", mac.trim()),
+        ] {
+            run("plutil", &["-insert", key, "-string", value, &plist], ".")?;
+        }
+        run("plutil", &["-insert", "CFBundleSupportedPlatforms", "-json", &format!("[\"{name}\"]"), &plist], ".")?;
+    }
+    run("/usr/libexec/PlistBuddy", &["-c", &format!("Merge {partial}"), &format!("{PHONE_APP}/Info.plist")], ".")?;
+
+    // The inner one first, as the outer signature covers it.
+    let Some((app, widgets)) = profiles else {
+        for bundle in [WIDGETS, PHONE_APP] {
+            run("codesign", &["--force", "--sign", "-", bundle], ".")?;
+        }
+        eprintln!("Built {PHONE_APP}");
+        return Ok(());
+    };
+    for (bundle, profile, name) in [(WIDGETS, widgets, "widgets"), (PHONE_APP, app, "app")] {
+        fs::copy(&profile, format!("{bundle}/embedded.mobileprovision"))?;
+        run("codesign", &["--force", "--entitlements", &entitlements(&profile, name)?, "--sign", &sign_identity("Apple Distribution"), bundle], ".")?;
+    }
+    run("codesign", &["--verify", "--strict", "--deep", PHONE_APP], ".")?;
+    if Path::new(IPA).exists() {
+        fs::remove_file(IPA)?;
+    }
+    run("zip", &["-qry", "../SpO2.ipa", "Payload"], "dist/ios")?;
+    eprintln!("Built {IPA}");
+    Ok(())
+}
+
 /// Sets the version of every crate, in `Cargo.toml` and `Cargo.lock`.
 fn set_version(new: &str) -> Done {
     if new.split('.').count() != 3 || !new.split('.').all(|part| part.parse::<u32>().is_ok()) {
@@ -283,10 +439,12 @@ fn main() -> ExitCode {
         ["mac"] => mac(&sign_identity("-")),
         ["mac", "--install"] => mac(&sign_identity("-")).and_then(|()| install()),
         ["linux"] => linux(),
+        ["ios"] => ios(false),
+        ["ios", "--sim"] => ios(true),
         ["version", new] => set_version(new),
         ["release"] => release(),
         _ => {
-            eprintln!("usage: cargo run --manifest-path bundle/Cargo.toml -- mac [--install] | linux | version <x.y.z> | release");
+            eprintln!("usage: cargo run --manifest-path bundle/Cargo.toml -- mac [--install] | linux | ios [--sim] | version <x.y.z> | release");
             return ExitCode::from(2);
         }
     };
