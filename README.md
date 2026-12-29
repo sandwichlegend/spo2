@@ -62,7 +62,7 @@ The build draws the icon, places the `spo2` helper in `Contents/Helpers/`, and s
 
 ## Use
 
-Click the menu bar item to open the popover. Right-click for the menu. You can open the main window from either one or by launching SpO2 again.
+Click the menu bar item to open the popover on the computer whose readings you clicked. Right-click for the menu. You can open the main window from either one or by launching SpO2 again.
 
 SpO2 tracks CPU use per core, GPU use, memory, clock speeds, temperatures, power, fan speeds, network and disk activity, and battery status.
 

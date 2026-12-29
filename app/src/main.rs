@@ -54,6 +54,8 @@ struct Live {
     tray: Mutex<Option<Tray>>,
     panel_open: AtomicBool,
     hidden_at: Mutex<Option<Instant>>,
+    /// What the menu bar shows.
+    strip: Mutex<Option<Strip>>,
     commands: Sender<Command>,
 }
 
@@ -87,23 +89,38 @@ impl Live {
         }
     }
 
-    fn toggle_panel(&self) {
+    /// The popover shows the computer whose readings were pressed. If it already does, it closes.
+    fn toggle_panel(&'static self) {
         // The press that lands on the status item also counts as a press outside the popover, so
         // by now that press may already have closed it.
         let hidden_at = *self.hidden_at.lock().unwrap_or_else(PoisonError::into_inner);
         let just_hidden = hidden_at.is_some_and(|at| at.elapsed() < Duration::from_millis(400));
-        if self.panel_open.load(Ordering::Relaxed) {
-            self.hide_panel();
-        } else if !just_hidden {
-            if let Some(place) = mac::status_item_place() {
-                self.panel.set_placement(Some(under(&place)));
+        let place = mac::status_item_place();
+        // VoiceOver presses the item without the pointer, so it can't tell which readings it means.
+        let pressed = place.as_ref().and_then(|p| p.pointer).and_then(|x| {
+            let strip = self.strip.lock().unwrap_or_else(PoisonError::into_inner);
+            strip.as_ref().map(|s| s.server_at(x).map(str::to_owned))
+        });
+        self.panel.update(move |ui, _| {
+            let before = ui.viewed.clone();
+            if let Some(server) = pressed {
+                ui.view(server);
             }
-            self.panel_open.store(true, Ordering::Relaxed);
-            self.commands.send(Command::Shown).ok();
-            self.panel.show();
-            self.panel.request_keys();
-            self.with_tray(|t| t.set_highlighted(true));
-        }
+            let another = ui.viewed != before;
+            let open = self.panel_open.load(Ordering::Relaxed);
+            if open && !another {
+                self.hide_panel();
+            } else if !open && (another || !just_hidden) {
+                if let Some(place) = place {
+                    self.panel.set_placement(Some(under(&place)));
+                }
+                self.panel_open.store(true, Ordering::Relaxed);
+                self.commands.send(Command::Shown).ok();
+                self.panel.show();
+                self.panel.request_keys();
+                self.with_tray(|t| t.set_highlighted(true));
+            }
+        });
     }
 }
 
@@ -154,6 +171,7 @@ impl Surfaces for Outputs {
 
     fn set_strip(&self, strip: &Strip) {
         let Some(live) = LIVE.get() else { return };
+        *live.strip.lock().unwrap_or_else(PoisonError::into_inner) = Some(strip.clone());
         if strip.has_color() {
             mac::check_menu_bar(on_menu_bar);
         }
@@ -657,6 +675,7 @@ fn main() {
         tray: Mutex::new(None),
         panel_open: AtomicBool::new(false),
         hidden_at: Mutex::new(None),
+        strip: Mutex::new(None),
         commands,
     };
     LIVE.set(live).ok().expect("main runs once");
