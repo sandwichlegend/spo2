@@ -1,7 +1,8 @@
 //! The thread that looks after the connections: the part of the Mac app's `monitor` that is about servers.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::sync::mpsc::{Receiver, RecvTimeoutError, channel};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -10,7 +11,9 @@ use rune::AppHandle;
 
 use crate::config::Config;
 use crate::fleet::Fleet;
+use crate::frame::Frame;
 use crate::live;
+use crate::mac;
 use crate::monitor::{Command, Event};
 use crate::ui::{Ui, phone};
 
@@ -30,13 +33,17 @@ pub fn run(mut config: Config, path: &Path, commands: Receiver<Command>, screen:
     live::share(&config);
     let mut followed = live::followed(&config);
     // Until a new one has its first reading.
-    let mut begins = false;
+    let mut begins = BTreeSet::new();
+    // What each shows, as news of one server comes with the last of all others.
+    let mut shown: BTreeMap<String, Arc<Frame>> = BTreeMap::new();
     let mut leaves: Option<Instant> = None;
-    let show_followed = |followed: &Option<String>, refused: bool| {
+    let show_followed = |followed: &BTreeSet<String>, refused: Option<&'static str>| {
         let followed = followed.clone();
         screen.update(move |ui, _| (ui.followed, ui.follow_refused) = (followed, refused));
     };
-    show_followed(&followed, false);
+    show_followed(&followed, None);
+    // iOS can't be asked before the app runs.
+    screen.update(|ui, _| ui.icon = mac::app_icon());
     let mut troubles = BTreeMap::new();
     // Since when each has been in trouble.
     let mut since: BTreeMap<String, Instant> = BTreeMap::new();
@@ -47,14 +54,17 @@ pub fn run(mut config: Config, path: &Path, commands: Receiver<Command>, screen:
             live::rest();
         }
         if let Some(news) = fleet.news() {
-            if let Some(name) = &followed
-                && news.online_frame(name).is_some()
-            {
-                if !live::follow(name, begins, &config, &news) {
-                    followed = None;
-                    show_followed(&followed, begins);
+            for name in followed.clone() {
+                let Some(frame) = news.servers.get(&name).and_then(|server| server.frame.as_ref()) else { continue };
+                let new = begins.remove(&name);
+                if !new && shown.get(&name).is_some_and(|last| Arc::ptr_eq(last, frame)) {
+                    continue;
                 }
-                begins = false;
+                shown.insert(name.clone(), frame.clone());
+                if let Err(refused) = live::follow(&name, new, &config, frame) {
+                    followed.remove(&name);
+                    show_followed(&followed, refused);
+                }
             }
             screen.update(move |ui, tx| {
                 ui.receive_fleet(news);
@@ -95,13 +105,24 @@ pub fn run(mut config: Config, path: &Path, commands: Receiver<Command>, screen:
                 }
                 Command::TestServer(name) => fleet.connect(&name),
                 Command::PairServer(code) => fleet.pair(&code),
-                Command::Follow(name) => {
-                    followed = name;
-                    begins = followed.is_some();
-                    show_followed(&followed, false);
-                    if followed.is_some() { fleet.repeat() } else { live::unfollow() }
+                Command::Follow { server, on } => {
+                    if on {
+                        begins.insert(server.clone());
+                        followed.insert(server);
+                        fleet.repeat();
+                    } else {
+                        begins.remove(&server);
+                        followed.remove(&server);
+                        live::unfollow(&server);
+                    }
+                    show_followed(&followed, None);
                 }
-                Command::SystemSleep => leaves = Some(Instant::now() + if followed.is_some() { LINGER } else { Duration::ZERO }),
+                Command::Icon(theme) => {
+                    let after = screen.clone();
+                    // On the main thread, which is where iOS wants it.
+                    screen.update(move |_, _| mac::set_app_icon(theme, move || after.update(|ui, _| ui.icon = mac::app_icon())));
+                }
+                Command::SystemSleep => leaves = Some(Instant::now() + if followed.is_empty() { Duration::ZERO } else { LINGER }),
                 Command::SystemWake => {
                     // The user may have allowed notifications.
                     live::share(&config);
@@ -110,11 +131,10 @@ pub fn run(mut config: Config, path: &Path, commands: Receiver<Command>, screen:
                     } else {
                         fleet.on_wake();
                     }
-                    // The user may have ended it meanwhile.
-                    if !begins {
-                        followed = live::followed(&config);
-                    }
-                    show_followed(&followed, false);
+                    // The user may have ended some meanwhile.
+                    followed = live::followed(&config);
+                    followed.extend(begins.iter().cloned());
+                    show_followed(&followed, None);
                 }
                 _ => {}
             },
@@ -124,9 +144,11 @@ pub fn run(mut config: Config, path: &Path, commands: Receiver<Command>, screen:
             config = new;
             fleet.reconcile(&config);
             // It can only be told to stop while it is still shared.
-            if followed.take_if(|name| config.server(name).is_none()).is_some() {
-                live::unfollow();
-                show_followed(&followed, false);
+            let gone: Vec<_> = followed.extract_if(.., |name| config.server(name).is_none()).collect();
+            if !gone.is_empty() {
+                gone.iter().for_each(|name| live::unfollow(name));
+                begins.retain(|name| followed.contains(name));
+                show_followed(&followed, None);
             }
             live::share(&config);
             fleet.set_viewed(&config, every(&config));

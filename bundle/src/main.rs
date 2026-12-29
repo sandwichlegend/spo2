@@ -91,11 +91,17 @@ fn build(folder: &str, extra: &[&str]) -> Done {
     run("cargo", &args, folder)
 }
 
-/// Puts `design/SpO2.icon` into an app, with all its looks. `partial` is where to write what Info.plist says of it.
-fn icon(folder: &str, platform: &str, oldest: &str, device: &str, partial: &str) -> Done {
-    let target = ["--platform", platform, "--minimum-deployment-target", oldest, "--target-device", device];
-    let what = ["actool", "design/SpO2.icon", "--compile", folder, "--app-icon", "SpO2", "--output-partial-info-plist", partial];
-    output("xcrun", &[&what[..], &target].concat()).map(drop)
+/// Puts `design/SpO2.icon` into an app, with all its looks, and `others` that the user can choose instead. `partial` is where to write what Info.plist says of it.
+fn icon(folder: &str, platform: &str, oldest: &str, device: &str, others: &[&str], partial: &str) -> Done {
+    // Whole paths, as actool leaves a helper running that takes others from where it was first started.
+    let here = env::current_dir()?;
+    let whole = |path: &str| here.join(path).display().to_string();
+    let (main, folder, partial) = (whole("design/SpO2.icon"), whole(folder), whole(partial));
+    let mut args = vec!["actool", &main, "--compile", &folder, "--app-icon", "SpO2", "--output-partial-info-plist", &partial];
+    args.extend(["--platform", platform, "--minimum-deployment-target", oldest, "--target-device", device]);
+    let files: Vec<String> = others.iter().map(|name| whole(&format!("design/{name}.icon"))).collect();
+    args.extend(files.iter().zip(others).flat_map(|(file, name)| [file, "--alternate-app-icon", name]));
+    output("xcrun", &args).map(drop)
 }
 
 fn mac(sign: &str) -> Done {
@@ -118,7 +124,7 @@ fn mac(sign: &str) -> Done {
 
     let resources = format!("{APP}/Contents/Resources");
     if output("xcrun", &["--find", "actool"]).is_ok() {
-        icon(&resources, "macosx", MACOS, "mac", "dist/icon.plist")?;
+        icon(&resources, "macosx", MACOS, "mac", &[], "dist/icon.plist")?;
         fs::remove_file("dist/icon.plist")?;
     } else {
         // Only Xcode has it, not its command line tools. This is the same icon without its dark, tinted and clear looks.
@@ -283,7 +289,12 @@ fn ios(simulator: bool) -> Done {
     fs::copy(NOTICES, format!("{PHONE_APP}/third-party-notices.txt"))?;
     fs::copy("app/assets/ChicagoFLF.ttf", format!("{WIDGETS}/ChicagoFLF.ttf"))?;
     let partial = "dist/ios/icon.plist";
-    icon(PHONE_APP, platform, IOS, "iphone", partial)?;
+    // `Theme::icon` in app/src/config.rs has the names too.
+    icon(PHONE_APP, platform, IOS, "iphone", &["SpO2-Aqua", "SpO2-Classic"], partial)?;
+    // To choose from in the app, as iOS doesn't give it its icons.
+    for picture in ["Default.png", "Aqua.png", "Classic.png"] {
+        fs::copy(format!("design/renders/{picture}"), format!("{PHONE_APP}/{picture}"))?;
+    }
 
     // TestFlight wants each upload to have a higher build number, and to say what built it.
     let build = output("date", &["-u", "+%Y%m%d%H%M"])?;

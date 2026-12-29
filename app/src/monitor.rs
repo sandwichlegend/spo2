@@ -18,6 +18,8 @@ use serde::{Deserialize, Deserializer};
 
 use crate::access::Said;
 use crate::config::Config;
+#[cfg(any(test, feature = "snapshots", target_os = "ios"))]
+use crate::config::Theme;
 use crate::connections::{Connection, Period};
 use crate::engine::Snapshot;
 use crate::fleet::{Fleet, FleetEvent, FleetSnapshot};
@@ -66,10 +68,14 @@ pub enum Command {
     InstallServer { name: String, enable_history: bool },
     /// The Servers page appeared.
     RefreshSuggestions,
-    /// Shows this server in a Live Activity on the iPhone, or none.
+    /// Gives this server a Live Activity on the iPhone, or ends it. Each server can have one.
     #[cfg(any(test, feature = "snapshots", target_os = "ios"))]
     #[cfg_attr(not(target_os = "ios"), allow(dead_code, reason = "only the iPhone app can do it"))]
-    Follow(Option<String>),
+    Follow { server: String, on: bool },
+    /// Puts this theme's icon on the Home Screen.
+    #[cfg(any(test, feature = "snapshots", target_os = "ios"))]
+    #[cfg_attr(not(target_os = "ios"), allow(dead_code, reason = "only the iPhone app can do it"))]
+    Icon(Theme),
     SystemSleep,
     SystemWake,
     SystemUnlock,
@@ -468,7 +474,7 @@ fn run_with(
                 fleet.show_clients();
             }
             #[cfg(any(test, feature = "snapshots", target_os = "ios"))]
-            Event::Command(Command::Follow(_)) => {}
+            Event::Command(Command::Follow { .. } | Command::Icon(_)) => {}
             Event::Command(Command::SystemSleep) => fleet.on_sleep(),
             Event::Command(Command::SystemWake) => fleet.on_wake(),
             Event::Command(Command::SystemUnlock) => fleet.on_unlock(),

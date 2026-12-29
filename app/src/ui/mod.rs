@@ -169,10 +169,13 @@ pub struct Ui {
     gone: HashMap<String, Trouble>,
     /// The server in the iPhone's Live Activity.
     #[cfg(any(test, feature = "snapshots", target_os = "ios"))]
-    pub followed: Option<String>,
-    /// Whether iOS just refused one, as the user can turn them off.
+    pub followed: std::collections::BTreeSet<String>,
+    /// Why iOS just refused one, as the user can turn them off.
     #[cfg(any(test, feature = "snapshots", target_os = "ios"))]
-    pub follow_refused: bool,
+    pub follow_refused: Option<&'static str>,
+    /// The theme whose icon the app has on the Home Screen.
+    #[cfg(any(test, feature = "snapshots", target_os = "ios"))]
+    pub icon: Theme,
     /// Why alerts from a server don't work, by its name.
     #[cfg(any(test, feature = "snapshots", target_os = "ios"))]
     pub alert_troubles: std::collections::BTreeMap<String, AlertTrouble>,
@@ -281,9 +284,11 @@ impl Ui {
             last: HashMap::new(),
             gone: HashMap::new(),
             #[cfg(any(test, feature = "snapshots", target_os = "ios"))]
-            followed: None,
+            followed: std::collections::BTreeSet::new(),
             #[cfg(any(test, feature = "snapshots", target_os = "ios"))]
-            follow_refused: false,
+            follow_refused: None,
+            #[cfg(any(test, feature = "snapshots", target_os = "ios"))]
+            icon: Theme::Instrument,
             #[cfg(any(test, feature = "snapshots", target_os = "ios"))]
             alert_troubles: std::collections::BTreeMap::new(),
             #[cfg(any(test, feature = "snapshots", target_os = "ios"))]
@@ -387,7 +392,7 @@ impl Ui {
             self.viewed = server;
             #[cfg(any(test, feature = "snapshots", target_os = "ios"))]
             {
-                (self.follow_told, self.follow_refused) = (None, false);
+                (self.follow_told, self.follow_refused) = (None, None);
                 self.slid = 0.0;
             }
             self.back = None;

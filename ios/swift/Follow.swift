@@ -17,7 +17,7 @@ struct Reading: Codable, Hashable {
 }
 
 extension Paired {
-    /// Its reading now, or nil without an answer. The graph goes back `hours`, or with 0 only a few minutes. Then it can be of something else than CPU.
+    /// Its reading now, or nil without an answer. The graph goes back `hours`, or with 0 only a few minutes.
     func read(hours: UInt32, graph: Metric = .cpu) async -> Reading? {
         guard let json = try? JSONEncoder().encode(server) else { return nil }
         let text = String(decoding: json, as: UTF8.self)
@@ -70,12 +70,16 @@ struct RefreshFollowed: LiveActivityIntent {
 
     func perform() async throws -> some IntentResult {
         let shared = Shared.load()
+        // At once, as one that is off takes a while.
+        var updates: [Task<Void, Never>] = []
         for activity in Activity<Follow>.activities {
             guard let computer = shared.computers.first(where: { $0.name == activity.attributes.name }) else { continue }
-            if let reading = await computer.read(hours: 0, graph: shared.look.main) {
+            updates.append(Task {
+                guard let reading = await computer.read(hours: 0, graph: shared.look.main) else { return }
                 await activity.update(activity.attributes.content(reading, shared.look, live: false))
-            }
+            })
         }
+        for update in updates { await update.value }
         return .result()
     }
 }
