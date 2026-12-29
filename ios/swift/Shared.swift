@@ -3,6 +3,7 @@
 
 import ActivityKit
 import AppIntents
+import CryptoKit
 import Foundation
 import Security
 
@@ -70,9 +71,46 @@ extension Paired {
     }
 }
 
-/// The Live Activity.
+/// `Follow` in engine/src/direct_client.rs.
+struct Asked: Encodable, Hashable {
+    var token: String, key: String, theme: Theme
+    /// The user removed the activity, so the computer can stop.
+    var ended = false
+
+    init?(_ activity: Activity<Follow>, theme: Theme, ended: Bool = false) {
+        guard let token = activity.pushToken else { return nil }
+        self.token = token.hex
+        (key, self.theme, self.ended) = (activity.attributes.key, theme, ended)
+    }
+}
+
+extension Paired {
+    /// Has the computer send its readings to a Live Activity itself, through Apple. Returns whether it will.
+    func ask(_ asked: Asked) async -> Bool {
+        guard let server = try? JSONEncoder().encode(server), let asked = try? JSONEncoder().encode(asked) else { return false }
+        return await withCheckedContinuation { done in
+            DispatchQueue.global().async { done.resume(returning: spo2_ask(String(decoding: server, as: UTF8.self), String(decoding: asked, as: UTF8.self))) }
+        }
+    }
+}
+
+extension Data {
+    var hex: String { map { String(format: "%02x", $0) }.joined() }
+
+    init?(hex: String) {
+        let digits = Array(hex.utf8)
+        let bytes = stride(from: 0, to: digits.count - 1, by: 2).compactMap { UInt8(String(decoding: digits[$0...$0 + 1], as: UTF8.self), radix: 16) }
+        guard bytes.count * 2 == digits.count else { return nil }
+        self.init(bytes)
+    }
+}
+
+/// The Live Activity. What it shows comes sealed, as most of it goes through SpO2's relay and Apple. Only the iPhone and
+/// the computer have the key.
 struct Follow: ActivityAttributes {
-    struct ContentState: Codable, Hashable {
+    struct ContentState: Codable, Hashable { var sealed: String }
+
+    struct Shown: Codable {
         var reading: Reading
         var theme: Theme
         /// Whether more readings follow by themselves.
@@ -81,10 +119,22 @@ struct Follow: ActivityAttributes {
 
     var name: String
     var color: UInt32?
+    var key = SymmetricKey(size: .bits256).withUnsafeBytes { Data($0).hex }
 
-    static func content(_ reading: Reading, _ theme: Theme, live: Bool) -> ActivityContent<ContentState> {
-        // The date is for when the app ends without a word. iOS may take a while to act on it.
-        ActivityContent(state: ContentState(reading: reading, theme: theme, live: live), staleDate: live ? reading.date + 15 : nil)
+    private var secret: SymmetricKey { SymmetricKey(data: Data(hex: key) ?? Data()) }
+
+    /// No figures at all if someone without the key made it.
+    func open(_ state: ContentState) -> Shown {
+        let plain = Data(hex: state.sealed).flatMap { try? ChaChaPoly.open(ChaChaPoly.SealedBox(combined: $0), using: secret) }
+        return plain.flatMap { try? JSONDecoder().decode(Shown.self, from: $0) }
+            ?? Shown(reading: Reading(at: Date.now.timeIntervalSince1970, line: []), theme: .instrument, live: false)
+    }
+
+    func content(_ reading: Reading, _ theme: Theme, live: Bool, patience: TimeInterval = 15) -> ActivityContent<ContentState> {
+        let plain = try? JSONEncoder().encode(Shown(reading: reading, theme: theme, live: live))
+        let sealed = plain.flatMap { try? ChaChaPoly.seal($0, using: secret).combined.hex } ?? ""
+        // The date is for when the readings stop without a word. iOS may take a while to act on it.
+        return ActivityContent(state: ContentState(sealed: sealed), staleDate: live ? reading.date + patience : nil)
     }
 }
 
@@ -98,7 +148,7 @@ struct RefreshFollowed: LiveActivityIntent {
         for activity in Activity<Follow>.activities {
             guard let computer = shared.computers.first(where: { $0.name == activity.attributes.name }) else { continue }
             if let reading = await computer.read(hours: 0) {
-                await activity.update(Follow.content(reading, shared.theme, live: false))
+                await activity.update(activity.attributes.content(reading, shared.theme, live: false))
             }
         }
         return .result()

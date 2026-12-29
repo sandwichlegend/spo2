@@ -307,7 +307,7 @@ fn follow_told(ui: &Ui, skin: &Skin) -> Option<El> {
     let words = if ui.follow_refused {
         "Live Activities are off for SpO2. Turn them on in Settings, under Apps."
     } else if ui.follow_told && is_followed(ui) {
-        "On your Lock Screen. It stays live while SpO2 is open."
+        "On your Lock Screen for up to 8 hours."
     } else {
         return None;
     };

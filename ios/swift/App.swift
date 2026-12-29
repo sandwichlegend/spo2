@@ -22,6 +22,36 @@ private func next(_ change: @escaping @Sendable () async -> Void) {
     }
 }
 
+/// Has the computer that an activity follows go on with it when iOS stops the app.
+private actor Asker {
+    private var asked: [Asked: Date] = [:]
+    private var watched: Set<String> = []
+    private var kept: Set<String> = []
+
+    /// Whether the computer will.
+    func keeps(_ activity: Activity<Follow>) -> Bool { kept.contains(activity.id) }
+
+    /// Asks again every few minutes, in case the computer forgot.
+    func ask(_ activity: Activity<Follow>) async {
+        if watched.insert(activity.id).inserted {
+            // iOS gives the token a moment after the activity begins, and may change it.
+            Task { for await _ in activity.pushTokenUpdates { await ask(activity) } }
+        }
+        let shared = Shared.load()
+        guard let new = Asked(activity, theme: shared.theme), let computer = shared.computers.first(where: { $0.name == activity.attributes.name }) else { return }
+        guard asked[new].map({ $0 < .now }) ?? true else { return }
+        asked[new] = .now + 15
+        if await computer.ask(new) {
+            asked[new] = .now + 5 * 60
+            kept.insert(activity.id)
+        } else {
+            kept.remove(activity.id)
+        }
+    }
+}
+
+private let asker = Asker()
+
 @_cdecl("spo2_share")
 public func share(_ text: UnsafePointer<CChar>) {
     guard let shared: Shared = decode(text), shared != Shared.load() else { return }
@@ -36,13 +66,16 @@ private struct Followed: Decodable {
 @_cdecl("spo2_follow")
 public func follow(_ text: UnsafePointer<CChar>) -> Bool {
     guard let new: Followed = decode(text) else { return true }
-    let content = Follow.content(new.reading, new.theme, live: true)
     if let activity = running.first(where: { $0.attributes.name == new.name }) {
-        next { await activity.update(content) }
+        next { await activity.update(activity.attributes.content(new.reading, new.theme, live: true)) }
+        Task { await asker.ask(activity) }
         return true
     }
     unfollow()
-    return (try? Activity.request(attributes: Follow(name: new.name, color: new.color), content: content)) != nil
+    let follow = Follow(name: new.name, color: new.color)
+    guard let activity = try? Activity.request(attributes: follow, content: follow.content(new.reading, new.theme, live: true), pushType: .token) else { return false }
+    Task { await asker.ask(activity) }
+    return true
 }
 
 @_cdecl("spo2_followed")
@@ -55,6 +88,9 @@ public func followed(_ name: UnsafePointer<CChar>) -> Bool {
 public func unfollow() {
     for activity in Activity<Follow>.activities {
         next { await activity.end(nil, dismissalPolicy: .immediate) }
+        let shared = Shared.load()
+        guard let ended = Asked(activity, theme: shared.theme, ended: true), let computer = shared.computers.first(where: { $0.name == activity.attributes.name }) else { continue }
+        Task { _ = await computer.ask(ended) }
     }
 }
 
@@ -77,8 +113,11 @@ public func linger() {
 public func rest() {
     WidgetCenter.shared.reloadAllTimelines()
     for activity in running {
-        let now = activity.content.state
-        next { await activity.update(Follow.content(now.reading, now.theme, live: false)) }
+        next {
+            let now = activity.attributes.open(activity.content.state)
+            // Long enough for the computer's own readings to arrive.
+            await activity.update(activity.attributes.content(now.reading, now.theme, live: await asker.keeps(activity), patience: 120))
+        }
     }
     next { await MainActor.run { if extra != .invalid { stop() } } }
 }

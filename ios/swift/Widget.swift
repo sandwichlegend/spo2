@@ -533,7 +533,8 @@ struct Ring: View {
 struct Followed: Widget {
     var body: some WidgetConfiguration {
         ActivityConfiguration(for: Follow.self) { context in
-            let look = Look(theme: context.state.theme), reading = context.state.reading, live = context.state.live && !context.isStale
+            let shown = context.attributes.open(context.state)
+            let look = Look(theme: shown.theme), reading = shown.reading, live = shown.live && !context.isStale
             Wide(name: context.attributes.name, color: context.attributes.color, reading: reading, look: look, old: !live, ends: live ? "Now" : nil) {
                 Age(reading: reading, live: live, look: look)
             }
@@ -542,7 +543,8 @@ struct Followed: Widget {
             .widgetURL(link(context.attributes.name))
         } dynamicIsland: { context in
             // The island is always black, so only one of the themes fits.
-            let look = Look(theme: .instrument), reading = context.state.reading, live = context.state.live && !context.isStale
+            let shown = context.attributes.open(context.state)
+            let look = Look(theme: .instrument), reading = shown.reading, live = shown.live && !context.isStale
             return DynamicIsland {
                 DynamicIslandExpandedRegion(.leading) {
                     HStack(spacing: 6) {

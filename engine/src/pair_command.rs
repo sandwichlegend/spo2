@@ -141,7 +141,7 @@ pub fn join(code: &str, known: impl FnOnce(&str) -> Option<ServerEntry>) -> Resu
     if let Some(why) = name_taken(&name, known(&name).and_then(|s| s.direct).as_ref(), &direct) {
         return Err(Failure::nothing(why));
     }
-    let greeting = Greeting { name: machine::host_name(), secret: Some(secret) };
+    let greeting = Greeting { name: machine::host_name(), secret: Some(secret), follow: None };
     open(&direct, &greeting).map_err(|why| {
         // The attempt that makes macOS ask fails, whatever the answer.
         let asked = "If macOS asked about devices on your local network, click Allow and paste the same code again.";

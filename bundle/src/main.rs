@@ -247,7 +247,7 @@ fn ios(simulator: bool) -> Done {
     cargo.args(["build", "--release", "--locked", "--config", &flags, "--target", target]).current_dir("ios");
     cargo.env("IPHONEOS_DEPLOYMENT_TARGET", IOS).env("SPO2_SWIFT", &library).env("SDKROOT", &kit.path);
     if simulator {
-        fs::write(allowed, format!(r#"<?xml version="1.0" encoding="UTF-8"?><plist version="1.0"><dict><key>keychain-access-groups</key><array><string>SIMULATED.{PHONE_ID}</string></array></dict></plist>"#))?;
+        fs::write(allowed, format!(r#"<?xml version="1.0" encoding="UTF-8"?><plist version="1.0"><dict><key>aps-environment</key><string>development</string><key>keychain-access-groups</key><array><string>SIMULATED.{PHONE_ID}</string></array></dict></plist>"#))?;
         cargo.env("SPO2_ENTITLEMENTS", here.join(allowed));
     }
     if !cargo.status().map_err(|e| format!("can't run cargo: {e}"))?.success() {

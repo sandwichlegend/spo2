@@ -18,6 +18,7 @@ use crate::direct::{self, Access};
 use crate::history::{History, Store};
 use crate::machine::{self, Follower, Sampler};
 use crate::message::{ClientMessage, ServerMessage};
+use crate::push::Pusher;
 use crate::recorder::{Events, Recorder};
 use crate::settings::{PRIVATE, Settings, config_path, home_dir, remove_if_exists, secs_of, wall_secs};
 use crate::snapshot::Snapshot;
@@ -105,6 +106,7 @@ struct Server {
     tracker: Tracker,
     follower: Option<Follower>,
     direct: Option<direct::Listener>,
+    pusher: Pusher,
     recorder: Recorder,
     sampler: Sampler,
     started: Instant,
@@ -144,6 +146,7 @@ impl Server {
             history: self.settings.save_history,
             history_hours: self.settings.history_hours,
             power_step: self.power_step,
+            follows: true,
         }
         .line()
     }
@@ -334,6 +337,7 @@ impl Server {
         }
         self.recent.push_back(s);
         if self.direct.is_some() {
+            self.pusher.push(&machine::data_dir(&self.home), &self.recent, now);
             // The code may have expired.
             self.listen_direct();
         }
@@ -501,6 +505,7 @@ pub fn serve() -> u8 {
         tracker,
         follower,
         direct: None,
+        pusher: Pusher::default(),
         recorder,
         sampler,
         started,

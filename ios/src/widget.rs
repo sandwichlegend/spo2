@@ -6,6 +6,8 @@
 mod direct_client;
 #[path = "../../app/src/engine.rs"]
 mod engine;
+#[path = "../../engine/src/glance.rs"]
+mod glance;
 mod reading;
 #[path = "../../engine/src/server_list.rs"]
 mod server_list;

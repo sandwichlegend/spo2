@@ -1,0 +1,21 @@
+name = "spo2-relay"
+main = "worker.js"
+compatibility_date = "2026-12-01"
+routes = [{ pattern = "relay.spo2.dev", custom_domain = true }]
+# The address there would have the name of the account.
+workers_dev = false
+preview_urls = false
+
+[vars]
+APNS_HOST = "api.push.apple.com"
+APNS_TOPIC = "com.sandwichlegend.spo2.push-type.liveactivity"
+
+# For each Live Activity. A server sends four a minute.
+[[ratelimits]]
+name = "PACE"
+namespace_id = "47762"
+simple = { limit = 12, period = 60 }
+
+# Nothing is kept of who sent what.
+[observability]
+enabled = false

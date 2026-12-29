@@ -19,6 +19,8 @@ mod fleet;
 mod frame;
 #[path = "../../app/src/history.rs"]
 mod history;
+#[path = "../../engine/src/glance.rs"]
+mod glance;
 mod live;
 #[path = "phone.rs"]
 mod mac;

@@ -29,6 +29,21 @@ pub const NO_ANSWER: &str = "no answer. Is it on, and on this network or tailnet
 pub struct Greeting {
     pub name: String,
     pub secret: Option<String>,
+    /// Asks the server to keep a Live Activity up to date.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub follow: Option<Follow>,
+}
+
+/// How to reach a Live Activity. Whoever has the token can change what it shows.
+#[derive(Clone, Serialize, Deserialize)]
+pub struct Follow {
+    pub token: String,
+    /// Seals the readings, so that nobody on the way can read or fake one.
+    pub key: String,
+    pub theme: String,
+    /// The user removed it, so the server can forget it.
+    #[serde(default)]
+    pub ended: bool,
 }
 
 /// What a pairing code holds, given here without its start: the server's name, how to reach it with a

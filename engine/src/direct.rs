@@ -15,6 +15,7 @@ use serde::{Deserialize, Serialize};
 use snow::Builder;
 
 use crate::direct_client::{Greeting, PATIENCE, PATTERN, PROLOGUE, hex, new_key, read_frame, unhex, write_frame};
+use crate::push::{Followed, forget};
 use crate::serve::report;
 use crate::server_list::lock;
 use crate::settings::{PRIVATE, replace, wall_secs};
@@ -44,6 +45,8 @@ pub struct Code {
 pub struct PairedClient {
     pub name: String,
     pub key: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub followed: Option<Followed>,
 }
 
 impl Access {
@@ -89,7 +92,7 @@ impl Access {
         self.code = None;
         let name: String = greeting.name.chars().filter(|c| c.is_alphanumeric() || " .-_".contains(*c)).take(64).collect();
         self.clients.retain(|c| c.key != key);
-        self.clients.push(PairedClient { name, key });
+        self.clients.push(PairedClient { name, key, followed: None });
         Ok(())
     }
 }
@@ -149,9 +152,19 @@ fn serve(mut stream: TcpStream, folder: &Path) -> Result<(), Box<dyn Error>> {
     write_frame(&mut stream, &sealed[..len])?;
     let len = noise.read_message(&read_frame(&mut stream)?, &mut plain)?;
     let key = hex(noise.get_remote_static().ok_or("no key")?);
-    let greeting: Greeting = serde_json::from_slice(&plain[..len])?;
+    let mut greeting: Greeting = serde_json::from_slice(&plain[..len])?;
+    let follow = greeting.follow.take();
     if greeting.secret.is_some() || !Access::load(folder)?.knows(&key) {
         Access::change(folder, |access| access.admit(key.clone(), greeting))?;
+    }
+    match follow {
+        Some(ended) if ended.ended => forget(folder, &ended.token)?,
+        Some(follow) => Access::change(folder, |access| {
+            let followed = Followed::new(follow);
+            access.clients.iter_mut().filter(|c| c.key == key).for_each(|c| c.followed.clone_from(&followed));
+            Ok::<_, io::Error>(())
+        })?,
+        None => {}
     }
     let mut noise = noise.into_transport_mode()?;
     let mut server = UnixStream::connect(folder.join("server.sock"))?;
@@ -180,7 +193,7 @@ mod tests {
     /// The first thing the server says to a client.
     fn connect(port: u16, server: &str, own: &str, secret: Option<&str>) -> Result<Vec<u8>, &'static str> {
         let server = Direct { private: own.into(), server: server.into(), port, addresses: vec!["127.0.0.1".into()] };
-        let greeting = Greeting { name: "$(rm) laptop".into(), secret: secret.map(Into::into) };
+        let greeting = Greeting { name: "$(rm) laptop".into(), secret: secret.map(Into::into), follow: None };
         open(&server, &greeting).map(|incoming| incoming.buffer().to_vec())
     }
 

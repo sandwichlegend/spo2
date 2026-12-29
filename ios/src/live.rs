@@ -7,7 +7,7 @@ use serde::Serialize;
 use crate::config::{Config, Theme};
 use crate::fleet::FleetSnapshot;
 use crate::frame::{HISTORY, Series};
-use crate::reading::Reading;
+use crate::glance::Glance;
 use crate::server_list::Direct;
 
 unsafe extern "C" {
@@ -37,7 +37,7 @@ struct Followed<'a> {
     name: &'a str,
     color: Option<u32>,
     theme: Theme,
-    reading: Reading,
+    reading: Glance,
 }
 
 fn text(what: &impl Serialize) -> CString { CString::new(serde_json::to_vec(what).unwrap_or_default()).unwrap_or_default() }
@@ -57,7 +57,7 @@ pub fn follow(name: &str, config: &Config, fleet: &FleetSnapshot) -> bool {
     let Some(frame) = fleet.online_frame(name) else { return true };
     let color = config.server(name).and_then(|s| s.marker.color).map(|c| c.hex());
     let (now, oldest) = (frame.now(), frame.back(HISTORY - 1));
-    let reading = Reading::new(now, &frame.line(Series::Cpu, HISTORY), now.uptime_secs.saturating_sub(oldest.uptime_secs));
+    let reading = Glance::new(now, &frame.line(Series::Cpu, HISTORY), now.uptime_secs.saturating_sub(oldest.uptime_secs));
     let followed = text(&Followed { name, color, theme: config.theme, reading });
     // SAFETY: as above.
     unsafe { spo2_follow(followed.as_ptr()) }

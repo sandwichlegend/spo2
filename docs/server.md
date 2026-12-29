@@ -11,7 +11,7 @@ Everything lives in one folder: `~/Library/Application Support/SpO2` on macOS, `
 | `config.json` | the app, `spo2 servers add` and `remove`, or `spo2 history on` and `off` on Linux | The server reads `interval_secs`, `save_history` and `history_hours`, and ignores the rest. The app and CLI share `servers` here, so both lock `config.lock` while they read, change and write it. No remote server's readings are saved on a client. |
 | `history.jsonl`, `events.json` | the server | Mode 0600. Commands read them. |
 | `connections.jsonl` | the server | Mode 0600. See [Connections](#connections). |
-| `paired.json` | the server and `spo2 pair` | Mode 0600. This server's key, the code under way and who paired. Both lock `config.lock` to change it. |
+| `paired.json` | the server and `spo2 pair` | Mode 0600. This server's key, the code under way, who paired and the Live Activity each of them asked for. Both lock `config.lock` to change it. |
 | `server.sock` | the server | Mode 0600. |
 | `server.lock` | the server | Held for its whole life, so there is one server per user. |
 
@@ -43,7 +43,7 @@ The server sends `hello`, `minutes` and `record` when a client connects, then `r
 
 | Message | Fields |
 | --- | --- |
-| `hello` | `protocol` (1), `exe` (its own path, links resolved), `built` (that file's modification time when the server started, seconds since 1970), `version`, `interval_secs`, `history` (whether it saves any), `history_hours`, and on Linux `power_step`, the command that lets it read the power. Sent again after `reload`. |
+| `hello` | `protocol` (1), `exe` (its own path, links resolved), `built` (that file's modification time when the server started, seconds since 1970), `version`, `interval_secs`, `history` (whether it saves any), `history_hours`, `follows` (it can keep a Live Activity up to date), and on Linux `power_step`, the command that lets it read the power. Sent again after `reload`. |
 | `minutes` | `minutes`: every saved minute, oldest first, each as in `history.jsonl`. Sent again when `reload` changes them. |
 | `minute` | `minute`: the one that just ended. The client drops what is older than `history_hours`. |
 | `connections` | `since`, as asked; `connections`: the rows described under [Connections](#connections). Sent only when asked for. |
@@ -132,11 +132,23 @@ Installing `spo2` on a server, with history if asked, uses one `ssh` connection.
 
 In a terminal wide enough, `spo2 pair` also draws the code as a QR code, as the Mac app does. It holds the link `spo2-pair://KEY/…`, which an iPhone's camera opens in the iPhone app.
 
-Both sides speak `Noise_XK_25519_ChaChaPoly_BLAKE2s` with the prologue `spo2 direct 1`, each message after its length in two bytes, big-endian. The third message carries `{"name": …, "secret": …}`, where only a client that isn't paired yet needs the secret. From then on the server sends all that `server.sock` says, and reads nothing.
+Both sides speak `Noise_XK_25519_ChaChaPoly_BLAKE2s` with the prologue `spo2 direct 1`, each message after its length in two bytes, big-endian. The third message carries `{"name": …, "secret": …}`, where only a client that isn't paired yet needs the secret. The iPhone app may add `follow`, described under [Live Activities](#live-activities). From then on the server sends all that `server.sock` says, and reads nothing.
 
 On the client, `spo2 servers add CODE` pairs and saves the server in `config.json` with `direct`: this computer's private key for it, the server's public key, the port and the addresses. `spo2 stream --from NAME [--once]` connects and prints what the server says. The Mac app runs both, and never uses SSH for such a server. The iPhone app, which can't run programs, does the same itself while it is on screen. Its widgets connect on their own. They hang up after `minutes`, whose last one is their reading, as iOS allows them too little memory for `recent`. Only without saved history do they wait for the first `sample`.
 
 On the watched Mac, the app's Servers page runs the same commands with `--json`. `spo2 pair --json` prints `{"code": …, "expires": …}`. `spo2 pair list --json` prints `{"clients": […], "expires": …}`, with the latest client last and the time at which the last code expires or did, in seconds since 1970, or `null` once a client has used it. While a code can be used, the app looks once a second whether `paired.json` changed, and asks again only then and when the code expires. It keeps the code in memory only.
+
+## Live Activities
+
+iOS stops the iPhone app soon after the user leaves it, so a server keeps the app's Live Activity up to date itself. See [ADR-0007](adr/0007-a-relay-for-live-activities.md).
+
+The app connects and sends `"follow": {"token": …, "key": …, "theme": …}` in its third message. `token` is the address that Apple gave the activity, and `key` is 32 random bytes that the app made for it, both in hex. The server saves them with the client in `paired.json`, for eight hours, in place of earlier ones. The app sends it again every five minutes while it is open. When the user removes the activity in the app, it sends the same with `"ended": true`, and the server forgets the token. Only a server whose `hello` has `follows` does this.
+
+About every 15 seconds the server posts `{"token": …, "sealed": …}` to the relay in `relay/`, with the system's `curl`. `sealed` is `{"reading": …, "theme": …, "live": true}` under ChaCha20-Poly1305 with that key: a 12-byte nonce, the text and its tag, in hex. A `reading` has the CPU, memory, GPU, temperature, power and network rates, and a short CPU graph. Without `curl` or a network nothing is sent.
+
+The relay hands it to Apple and answers with 200. 410 means that the activity has ended, so the server forgets the token. The server tries again after any other answer. `spo2 pair remove` forgets it too. After two minutes without a new reading, the activity says how old its last one is.
+
+`SPO2_RELAY` in the server's environment names another relay.
 
 ## Running over SSH
 

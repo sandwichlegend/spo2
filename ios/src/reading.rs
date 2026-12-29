@@ -5,42 +5,24 @@ use std::ffi::{CStr, CString, c_char};
 use std::io::BufRead;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
 
-use crate::direct_client::{Greeting, open};
+use crate::direct_client::{Follow, Greeting, open};
 use crate::engine::Snapshot;
+use crate::glance::{Glance, percent, thinned};
 use crate::server_list::Direct;
 
 /// What iOS gives a widget to finish in is not much more.
 const PATIENCE: Duration = Duration::from_secs(10);
-/// As many as a small graph can show. A Live Activity may hold 4 KB in all.
-const POINTS: usize = 60;
 /// How long ago, in seconds, the last saved minute may have begun to pass for now.
 const FRESH: u64 = 5 * 60;
 
-/// What the Swift shows. What the server doesn't report is NaN, and `null` in JSON.
-#[derive(Serialize)]
-pub struct Reading {
-    at: u64,
-    cpu: f32,
-    memory: f32,
-    gpu: f32,
-    temperature: f32,
-    watts: f32,
-    down: f32,
-    up: f32,
-    /// CPU until now, oldest first, and how many seconds that goes back.
-    line: Vec<f32>,
-    span: u64,
-}
-
-impl Reading {
+impl Glance {
     pub fn new(s: &Snapshot, line: &[f32], span: u64) -> Self {
-        let memory = if s.memory_total == 0 { f32::NAN } else { s.memory_used as f32 / s.memory_total as f32 * 100.0 };
         Self {
             at: now(),
             cpu: s.cpu_usage,
-            memory,
+            memory: percent(s.memory_used, s.memory_total),
             gpu: s.gpu_usage,
             temperature: s.cpu_temp,
             watts: s.system_watts,
@@ -80,11 +62,6 @@ fn now() -> u64 { SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.a
 
 fn or_nan(v: Option<f32>) -> f32 { v.unwrap_or(f32::NAN) }
 
-/// No more than [`POINTS`]. Those that share one give their highest, so no spike is lost.
-fn thinned(line: &[f32]) -> Vec<f32> {
-    line.chunks(line.len().div_ceil(POINTS).max(1)).map(|few| few.iter().copied().fold(f32::NAN, f32::max).round()).collect()
-}
-
 /// `Minute` in engine/src/history.rs.
 #[derive(Deserialize)]
 #[serde(default)]
@@ -114,15 +91,15 @@ enum Said {
 ///
 /// With `hours` the saved minutes are enough, and come first. iOS stops widgets that take more than some 30 MB, and the
 /// recent samples after them can take 7 MB a server.
-fn read(server: &Direct, hours: usize) -> Option<Reading> {
+fn read(server: &Direct, hours: usize) -> Option<Glance> {
     // Only a client that isn't paired yet needs a name.
-    let said = open(server, &Greeting { name: String::new(), secret: None }).ok()?;
+    let said = open(server, &Greeting { name: String::new(), secret: None, follow: None }).ok()?;
     said.get_ref().stream().set_read_timeout(Some(PATIENCE)).ok()?;
     let mut recent = Vec::new();
     for text in said.split(b'\n') {
         match serde_json::from_slice(&text.ok()?) {
             Ok(Said::Minutes { minutes }) if hours > 0 => {
-                if let Some(reading) = Reading::saved(&minutes, hours) {
+                if let Some(reading) = Glance::saved(&minutes, hours) {
                     return Some(reading);
                 }
             }
@@ -130,7 +107,7 @@ fn read(server: &Direct, hours: usize) -> Option<Reading> {
             Ok(Said::Sample(now)) => {
                 let line: Vec<f32> = recent.iter().chain([&*now]).map(|s| s.cpu_usage).collect();
                 let span = recent.first().map_or(0, |first| now.uptime_secs.saturating_sub(first.uptime_secs));
-                return Some(Reading::new(&now, &line, span));
+                return Some(Glance::new(&now, &line, span));
             }
             _ => {}
         }
@@ -138,7 +115,7 @@ fn read(server: &Direct, hours: usize) -> Option<Reading> {
     None
 }
 
-/// Takes a [`Direct`] and gives a [`Reading`], both as JSON, or null without an answer.
+/// Takes a [`Direct`] and gives a [`Glance`], both as JSON, or null without an answer.
 ///
 /// # Safety
 /// `server` is a C string. What this returns is for `spo2_free`.
@@ -157,4 +134,30 @@ pub unsafe extern "C" fn spo2_read(server: *const c_char, hours: u32) -> *mut c_
 pub unsafe extern "C" fn spo2_free(text: *mut c_char) {
     // SAFETY: `into_raw` made it.
     drop(unsafe { CString::from_raw(text) });
+}
+
+/// Asks a server to keep a Live Activity up to date. Returns whether it will, which older ones don't.
+fn follow(server: &Direct, follow: Follow) -> bool {
+    #[derive(Deserialize)]
+    struct Hello {
+        #[serde(default)]
+        follows: bool,
+    }
+    let Ok(mut said) = open(server, &Greeting { name: String::new(), secret: None, follow: Some(follow) }) else { return false };
+    let mut hello = String::new();
+    said.read_line(&mut hello).is_ok() && serde_json::from_str::<Hello>(&hello).is_ok_and(|hello| hello.follows)
+}
+
+/// Takes a [`Direct`] and a [`Follow`] as JSON.
+///
+/// # Safety
+/// Both are C strings.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn spo2_ask(server: *const c_char, asked: *const c_char) -> bool {
+    // SAFETY: the caller gives C strings.
+    let (server, asked) = unsafe { (CStr::from_ptr(server), CStr::from_ptr(asked)) };
+    match (serde_json::from_slice(server.to_bytes()), serde_json::from_slice(asked.to_bytes())) {
+        (Ok(server), Ok(asked)) => follow(&server, asked),
+        _ => false,
+    }
 }
