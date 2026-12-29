@@ -9,7 +9,7 @@ use serde::Deserialize;
 
 use crate::direct_client::{Follow, Greeting, open};
 use crate::engine::Snapshot;
-use crate::glance::{Glance, percent, thinned};
+use crate::glance::{Glance, graphed, thinned};
 use crate::server_list::Direct;
 
 /// What iOS gives a widget to finish in is not much more.
@@ -18,21 +18,6 @@ const PATIENCE: Duration = Duration::from_secs(10);
 const FRESH: u64 = 5 * 60;
 
 impl Glance {
-    pub fn new(s: &Snapshot, line: &[f32], span: u64) -> Self {
-        Self {
-            at: now(),
-            cpu: s.cpu_usage,
-            memory: percent(s.memory_used, s.memory_total),
-            gpu: s.gpu_usage,
-            temperature: s.cpu_temp,
-            watts: s.system_watts,
-            down: s.net_down,
-            up: s.net_up,
-            line: thinned(line),
-            span,
-        }
-    }
-
     /// The last of a server's saved minutes, and CPU over the `hours` before it. None if they don't reach until now.
     fn saved(minutes: &[Minute], hours: usize) -> Option<Self> {
         let last = minutes.last().filter(|m| m.at + FRESH > now())?;
@@ -48,17 +33,21 @@ impl Glance {
             cpu: or_nan(last.cpu),
             memory: or_nan(last.memory),
             gpu: or_nan(last.gpu),
+            pressure: f32::NAN,
             temperature: or_nan(last.temperature),
             watts: or_nan(last.watts),
+            fan: f32::NAN,
+            battery: f32::NAN,
             down: or_nan(last.net_down),
             up: or_nan(last.net_up),
+            disk: f32::NAN,
             line: thinned(&line),
             span: line.len() as u64 * 60,
         })
     }
 }
 
-fn now() -> u64 { SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs()) }
+pub fn now() -> u64 { SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs()) }
 
 fn or_nan(v: Option<f32>) -> f32 { v.unwrap_or(f32::NAN) }
 
@@ -91,7 +80,7 @@ enum Said {
 ///
 /// With `hours` the saved minutes are enough, and come first. iOS stops widgets that take more than some 30 MB, and the
 /// recent samples after them can take 7 MB a server.
-fn read(server: &Direct, hours: usize) -> Option<Glance> {
+fn read(server: &Direct, hours: usize, graph: &str) -> Option<Glance> {
     // Only a client that isn't paired yet needs a name.
     let said = open(server, &Greeting { name: String::new(), secret: None, follow: None }).ok()?;
     said.get_ref().stream().set_read_timeout(Some(PATIENCE)).ok()?;
@@ -105,9 +94,9 @@ fn read(server: &Direct, hours: usize) -> Option<Glance> {
             }
             Ok(Said::Recent { samples }) => recent = samples,
             Ok(Said::Sample(now)) => {
-                let line: Vec<f32> = recent.iter().chain([&*now]).map(|s| s.cpu_usage).collect();
+                let line: Vec<f32> = recent.iter().chain([&*now]).map(|s| graphed(graph, s)).collect();
                 let span = recent.first().map_or(0, |first| now.uptime_secs.saturating_sub(first.uptime_secs));
-                return Some(Glance::new(&now, &line, span));
+                return Some(Glance::new(self::now(), &now, &line, span));
             }
             _ => {}
         }
@@ -117,13 +106,15 @@ fn read(server: &Direct, hours: usize) -> Option<Glance> {
 
 /// Takes a [`Direct`] and gives a [`Glance`], both as JSON, or null without an answer.
 ///
+/// With no hours, the graph is of what `graph` names.
+///
 /// # Safety
-/// `server` is a C string. What this returns is for `spo2_free`.
+/// The two texts are C strings. What this returns is for `spo2_free`.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn spo2_read(server: *const c_char, hours: u32) -> *mut c_char {
-    // SAFETY: the caller gives a C string.
-    let server = unsafe { CStr::from_ptr(server) };
-    let reading = serde_json::from_slice(server.to_bytes()).ok().and_then(|server| read(&server, hours as usize));
+pub unsafe extern "C" fn spo2_read(server: *const c_char, hours: u32, graph: *const c_char) -> *mut c_char {
+    // SAFETY: the caller gives C strings.
+    let (server, graph) = unsafe { (CStr::from_ptr(server), CStr::from_ptr(graph)) };
+    let reading = serde_json::from_slice(server.to_bytes()).ok().and_then(|server| read(&server, hours as usize, &graph.to_string_lossy()));
     let text = reading.and_then(|reading| CString::new(serde_json::to_vec(&reading).ok()?).ok());
     text.map_or(std::ptr::null_mut(), CString::into_raw)
 }

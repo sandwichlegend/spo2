@@ -9,6 +9,16 @@ import Security
 
 enum Theme: String, Codable { case instrument = "native", aqua, classic }
 
+/// `Metric` in app/src/config.rs, without the clock.
+enum Metric: String, Codable { case cpu, gpu, memory, pressure, temperature, power, fan, network, disk, battery }
+
+/// How the Live Activity looks, as chosen in the app.
+struct Style: Codable, Hashable {
+    var theme: Theme
+    /// The large reading, with the graph, and the small ones.
+    var main = Metric.cpu, others = [Metric.memory, .temperature, .power, .network]
+}
+
 struct Server: Codable, Hashable {
     var `private`: String, server: String, port: Int, addresses: [String]
 }
@@ -21,7 +31,11 @@ struct Paired: Codable, Hashable {
 /// App Group, and it can be read once the iPhone was unlocked after it started.
 struct Shared: Codable, Equatable {
     var theme = Theme.instrument
+    /// Nil from an earlier version, until the app opens.
+    var look: Style?
     var computers: [Paired] = []
+
+    var style: Style { look ?? Style(theme: theme) }
 
     private static let item: [CFString: Any] = [
         kSecClass: kSecClassGenericPassword, kSecAttrService: "computers", kSecAttrAccount: "SpO2",
@@ -48,7 +62,7 @@ struct Shared: Codable, Equatable {
 /// `Reading` in src/reading.rs.
 struct Reading: Codable, Hashable {
     var at: Double
-    var cpu, memory, gpu, temperature, watts, down, up: Double?
+    var cpu, memory, gpu, pressure, temperature, watts, fan, battery, down, up, disk: Double?
     var line: [Double?]
     /// How many seconds the line goes back.
     var span: Double?
@@ -57,13 +71,13 @@ struct Reading: Codable, Hashable {
 }
 
 extension Paired {
-    /// Its reading now, or nil without an answer. The graph goes back `hours`, or with 0 only a few minutes.
-    func read(hours: UInt32) async -> Reading? {
+    /// Its reading now, or nil without an answer. The graph goes back `hours`, or with 0 only a few minutes. Then it can be of something else than CPU.
+    func read(hours: UInt32, graph: Metric = .cpu) async -> Reading? {
         guard let json = try? JSONEncoder().encode(server) else { return nil }
         let text = String(decoding: json, as: UTF8.self)
         return await withCheckedContinuation { done in
             DispatchQueue.global().async {
-                guard let said = spo2_read(text, hours) else { return done.resume(returning: nil) }
+                guard let said = spo2_read(text, hours, graph.rawValue) else { return done.resume(returning: nil) }
                 defer { spo2_free(said) }
                 done.resume(returning: try? JSONDecoder().decode(Reading.self, from: Data(String(cString: said).utf8)))
             }
@@ -73,14 +87,14 @@ extension Paired {
 
 /// `Follow` in engine/src/direct_client.rs.
 struct Asked: Encodable, Hashable {
-    var token: String, key: String, theme: Theme
+    var token: String, key: String, graph: Metric, look: Style
     /// The user removed the activity, so the computer can stop.
     var ended = false
 
-    init?(_ activity: Activity<Follow>, theme: Theme, ended: Bool = false) {
+    init?(_ activity: Activity<Follow>, look: Style, ended: Bool = false) {
         guard let token = activity.pushToken else { return nil }
         self.token = token.hex
-        (key, self.theme, self.ended) = (activity.attributes.key, theme, ended)
+        (key, graph, self.look, self.ended) = (activity.attributes.key, look.main, look, ended)
     }
 }
 
@@ -112,7 +126,7 @@ struct Follow: ActivityAttributes {
 
     struct Shown: Codable {
         var reading: Reading
-        var theme: Theme
+        var look: Style
         /// Whether more readings follow by themselves.
         var live: Bool
     }
@@ -127,11 +141,11 @@ struct Follow: ActivityAttributes {
     func open(_ state: ContentState) -> Shown {
         let plain = Data(hex: state.sealed).flatMap { try? ChaChaPoly.open(ChaChaPoly.SealedBox(combined: $0), using: secret) }
         return plain.flatMap { try? JSONDecoder().decode(Shown.self, from: $0) }
-            ?? Shown(reading: Reading(at: Date.now.timeIntervalSince1970, line: []), theme: .instrument, live: false)
+            ?? Shown(reading: Reading(at: Date.now.timeIntervalSince1970, line: []), look: Style(theme: .instrument), live: false)
     }
 
-    func content(_ reading: Reading, _ theme: Theme, live: Bool, patience: TimeInterval = 15) -> ActivityContent<ContentState> {
-        let plain = try? JSONEncoder().encode(Shown(reading: reading, theme: theme, live: live))
+    func content(_ reading: Reading, _ look: Style, live: Bool, patience: TimeInterval = 15) -> ActivityContent<ContentState> {
+        let plain = try? JSONEncoder().encode(Shown(reading: reading, look: look, live: live))
         let sealed = plain.flatMap { try? ChaChaPoly.seal($0, using: secret).combined.hex } ?? ""
         // The date is for when the readings stop without a word. iOS may take a while to act on it.
         return ActivityContent(state: ContentState(sealed: sealed), staleDate: live ? reading.date + patience : nil)
@@ -147,8 +161,8 @@ struct RefreshFollowed: LiveActivityIntent {
         let shared = Shared.load()
         for activity in Activity<Follow>.activities {
             guard let computer = shared.computers.first(where: { $0.name == activity.attributes.name }) else { continue }
-            if let reading = await computer.read(hours: 0) {
-                await activity.update(activity.attributes.content(reading, shared.theme, live: false))
+            if let reading = await computer.read(hours: 0, graph: shared.style.main) {
+                await activity.update(activity.attributes.content(reading, shared.style, live: false))
             }
         }
         return .result()

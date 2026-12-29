@@ -145,6 +145,56 @@ func perSecond(_ value: Double?) -> String {
 /// "3 h ago", where a graph begins.
 func ago(_ span: Double) -> String { span >= 3600 ? "\(Int(span / 3600)) h ago" : span >= 60 ? "\(Int(span / 60)) min ago" : "\(Int(span)) s ago" }
 
+extension Metric {
+    var name: String {
+        switch self {
+        case .cpu: "CPU"
+        case .gpu: "GPU"
+        case .temperature: "Temp"
+        default: rawValue.capitalized
+        }
+    }
+
+    /// Before a small reading, unless its unit says enough.
+    var sign: String {
+        switch self {
+        case .temperature, .power, .fan: ""
+        case .network: "↓"
+        case .memory: "Mem"
+        default: name
+        }
+    }
+
+    func words(_ value: Double?) -> String? {
+        guard let value else { return nil }
+        let whole = Int(value.rounded())
+        switch self {
+        case .temperature: return "\(whole)°"
+        case .power: return whole > 0 ? "\(whole) W" : nil
+        case .fan: return "\(whole) rpm"
+        case .network, .disk: return perSecond(value)
+        default: return "\(whole)%"
+        }
+    }
+}
+
+extension Reading {
+    subscript(metric: Metric) -> Double? {
+        switch metric {
+        case .cpu: cpu
+        case .gpu: gpu
+        case .memory: memory
+        case .pressure: pressure
+        case .temperature: temperature
+        case .power: watts
+        case .fan: fan
+        case .network: down
+        case .disk: disk
+        case .battery: battery
+        }
+    }
+}
+
 /// "71° · 42 W", of what there is.
 func facts(_ reading: Reading) -> String {
     [reading.temperature.map { "\(Int($0.rounded()))°" }, reading.watts.flatMap { $0 > 0 ? "\(Int($0.rounded())) W" : nil }]

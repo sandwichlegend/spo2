@@ -1,17 +1,17 @@
 //! The iPhone app: every paired server at once, or one of them as the popover shows it, the app's settings,
 //! and pairing. What the finger presses is at least 44 of the screen's points each way.
 
-use rune::{Align, Color, Cx, El, LiveRegion, ScrollSpec, Shape, Side, Tx, col, el, row, text, text_input};
+use rune::{Align, Color, Cx, Drag, Edge, El, LiveRegion, Phase, ScrollSpec, Shape, Side, SwipeEdge, Transition, Tx, col, el, row, text, text_input};
 
 use super::aqua_lcd::{self, INK, MUTED, Place};
 use super::instrument::{self, display::{self, Trace, mono, screen_box}, glyphs};
 use super::pages::{DaySpec, day_for, series};
-use super::parts::{note, press, quiet_fill, section};
+use super::parts::{note, press, switch_face, quiet_fill, section};
 use super::readout::{self, DISK, NET, Reach, TOUCH};
 use super::servers::trouble_reason;
 use super::skin::{Skin, hex};
 use super::{Channel, Page, Ui, aqua, aqua_pages, charts, icons, platinum, platinum_pages};
-use crate::config::Theme;
+use crate::config::{Activity, Metric, Theme};
 use crate::engine::Snapshot;
 use crate::fleet::{ServerSnapshot, ServerState};
 use crate::frame::{Frame, HISTORY, hours, per_second, scale};
@@ -46,7 +46,50 @@ pub fn view(ui: &Ui, cx: &mut Cx<Ui>) -> El {
     // Each keeps its own scroll position.
     let list = col().key(place).w_full().grow(1.0).flex_basis(0.0).min_h(0.0).scroll(ScrollSpec::default()).px(PAD).pb(10.0).children(inside);
     let foot = el().key("foot").h(bottom.max(keyboard));
-    root.child(col().key("body").w_full().h_full().pt(top).child(title(ui, &skin)).child(list).child(foot)).children(ui.choosing.then(|| computers(ui, &skin)))
+    let way = if ui.pulled == 0.0 { ui.slid } else { ui.pulled };
+    let body = col().key(format!("{place} {}", ui.viewed.as_deref().unwrap_or_default())).pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0)).pt(top)
+        .offset(ui.pulled, 0.0)
+        .transition(if way == 0.0 { Transition::none() } else { Transition::push(if way > 0.0 { Edge::Leading } else { Edge::Trailing }) })
+        .child(title(ui, &skin)).child(list).child(foot);
+    // A graph under the finger keeps its own drag, but not one from the edge.
+    let screens = el().key("screens").w_full().h_full().clip_x()
+        .on_drag(|ui: &mut Ui, drag, _: &mut Tx| pull(ui, drag)).claims_drag_axis(true).touch_drag_axis(true)
+        .on_edge_drag(SwipeEdge::Left, 20.0, |ui: &mut Ui, drag, _: &mut Tx| pull(ui, drag))
+        .child(body);
+    root.child(screens).children(ui.choosing.then(|| computers(ui, &skin)))
+}
+
+/// The screen that a swipe to the right (`back`) or left leads to: the settings lead back, and the servers follow each
+/// other after the page with all of them, to which one from the screen's edge always leads.
+fn beside(ui: &Ui, back: bool, edge: bool) -> Option<Option<String>> {
+    if about_app(ui) {
+        return back.then(|| ui.viewed.clone());
+    }
+    let servers = &ui.config.servers;
+    let at = ui.viewed.as_ref().and_then(|name| servers.iter().position(|s| s.name == *name));
+    match (at, back) {
+        (None, true) => None,
+        (None, false) => servers.first().map(|s| Some(s.name.clone())),
+        (Some(at), true) => Some(if edge { None } else { at.checked_sub(1).map(|i| servers[i].name.clone()) }),
+        (Some(at), false) => servers.get(at + 1).map(|s| Some(s.name.clone())),
+    }
+}
+
+/// Moves the screen with the finger, and goes on to the next once it lets go far enough or fast enough.
+fn pull(ui: &mut Ui, drag: &Drag) {
+    let by = drag.dx / ui.zoom;
+    let to = beside(ui, by > 0.0, drag.edge().is_some());
+    if drag.phase != Phase::Up {
+        ui.pulled = if to.is_some() { by } else { by * 0.2 };
+        return;
+    }
+    ui.pulled = 0.0;
+    let flicked = drag.velocity[0] * by.signum() > 400.0 && by.abs() > 15.0;
+    if !drag.cancelled() && (flicked || by.abs() > ACROSS * 0.35) && let Some(server) = to {
+        ui.view(server);
+        ui.go(Page::Overview);
+        ui.slid = by;
+    }
 }
 
 /// The camera read a pairing code, or a widget about one server was pressed.
@@ -439,6 +482,14 @@ fn silent(skin: &Skin, name: String, server: Option<&ServerSnapshot>) -> El {
     }
 }
 
+/// A name and a switch, to press anywhere along the line. One that is `off_limits` can't be switched on now.
+fn switch(skin: &Skin, name: &'static str, on: bool, off_limits: bool, act: impl Fn(&mut Ui, &mut Tx) + 'static) -> El {
+    let words = text(name).key("words").grow(1.0).flex_basis(0.0).min_w(0.0).truncate().font(skin.body()).color(if off_limits { skin.dim } else { skin.text }).a11y_hidden();
+    let line = row().key(format!("switch-{name}")).role("switch").label(name).checked(on).focusable(true).h(TOUCH).grow(1.0).flex_basis(0.0).min_w(0.0).center_y().gap(8.0)
+        .child(words).child(switch_face(skin, "mark", on).a11y_hidden());
+    if off_limits { line.disabled(true).opacity(0.5) } else { line.on_press(act) }
+}
+
 fn settings(ui: &Ui, skin: &Skin) -> Vec<El> {
     const THEMES: [Theme; 3] = [Theme::Instrument, Theme::Aqua, Theme::Classic];
     let gap = |key: &'static str, inside: El| el().key(key).w_full().pt(6.0).pb(8.0).child(inside);
@@ -446,6 +497,27 @@ fn settings(ui: &Ui, skin: &Skin) -> Vec<El> {
     let themes = choices(skin, "themes", "Theme", themes, |segment, i| {
         segment.role("radio").label(THEMES[i].name()).checked(THEMES[i] == ui.config.theme).focusable(true).on_press(move |ui: &mut Ui, _: &mut Tx| ui.set_theme(THEMES[i]))
     });
+    let activity = &ui.config.activity;
+    let mains = Activity::MAINS.map(|m| Choice { dot: None, words: if m == Metric::Temperature { "Temp" } else { m.name() }.to_owned(), on: m == activity.main }).into();
+    let mains = choices(skin, "main", "Main reading", mains, |segment, i| {
+        let metric = Activity::MAINS[i];
+        segment.role("radio").label(metric.name()).checked(metric == ui.config.activity.main).focusable(true).on_press(move |ui: &mut Ui, _: &mut Tx| ui.edit(|c| {
+            c.activity.main = metric;
+            c.activity.repair();
+        }))
+    });
+    let full = activity.others.len() >= Activity::MOST;
+    let others: Vec<Metric> = activity.choices().collect();
+    let others = others.chunks(2).enumerate().map(|(i, pair)| {
+        let cells = pair.iter().map(|&metric| {
+            let on = activity.others.contains(&metric);
+            let name = if metric == Metric::Pressure { "Pressure" } else { metric.name() };
+            switch(skin, name, on, full && !on, move |ui, _| ui.edit(|c| c.activity.toggle(metric)))
+        });
+        row().key(format!("pair-{i}")).w_full().gap(16.0).children(cells).children((pair.len() == 1).then(|| el().key("space").grow(1.0).flex_basis(0.0)))
+    });
+    let mut shown = vec![mains, note(skin, "others-note", "Under it, up to four of these:")];
+    shown.extend(others);
     let servers = ui.config.servers.iter().map(|server| {
         let live = ui.fleet.servers.get(&server.name);
         let status = match live.map(|s| &s.state) {
@@ -469,8 +541,9 @@ fn settings(ui: &Ui, skin: &Skin) -> Vec<El> {
     listed.push(row().key("add-row").w_full().child(press(skin, "add", "Pair with a computer", false, |ui, _| ui.go(Page::Servers))));
     vec![
         gap("theme-cell", section(skin, "theme", "Theme", "", vec![themes])),
+        gap("activity-cell", section(skin, "activity", "Live Activity", "", shown)),
         gap("servers-cell", section(skin, "servers", "Computers", "", listed)),
-        gap("about-cell", note(skin, "about", format!("SpO2 {}. Readings come straight from your computers and stay on this iPhone.", env!("CARGO_PKG_VERSION")))),
+        gap("about-cell", note(skin, "about", format!("SpO2 {}. Readings come straight from your computers and stay on this iPhone. Those for a Live Activity also pass through SpO2’s relay and Apple, encrypted.", env!("CARGO_PKG_VERSION")))),
     ]
 }
 

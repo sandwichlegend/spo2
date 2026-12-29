@@ -16,7 +16,7 @@ use snow::resolvers::{CryptoResolver, DefaultResolver};
 
 use crate::direct::Access;
 use crate::direct_client::{Follow, hex, unhex};
-use crate::glance::{Glance, percent, thinned};
+use crate::glance::{Glance, graphed};
 use crate::serve::report;
 use crate::settings::wall_secs;
 use crate::snapshot::Snapshot;
@@ -40,7 +40,7 @@ impl Followed {
     pub fn new(follow: Follow) -> Option<Self> {
         let is_hex = |text: &str| text.bytes().all(|b| b.is_ascii_hexdigit());
         let sound = (64..=512).contains(&follow.token.len()) && is_hex(&follow.token) && follow.key.len() == 64 && is_hex(&follow.key);
-        (sound && follow.theme.len() < 32).then(|| Self { follow, until: wall_secs() + LIFE })
+        (sound && follow.graph.len() < 32 && follow.look.to_string().len() < 512).then(|| Self { follow, until: wall_secs() + LIFE })
     }
 }
 
@@ -54,22 +54,6 @@ fn seal(key: &str, plain: &[u8]) -> Option<String> {
     cipher.encrypt(u64::from_le_bytes(random), &[], plain, &mut sealed);
     // Noise puts four zeros before the number.
     Some(format!("00000000{}{}", hex(&random), hex(&sealed)))
-}
-
-fn glance(recent: &VecDeque<Snapshot>, at: u64) -> Option<Glance> {
-    let (first, s) = (recent.front()?, recent.back()?);
-    Some(Glance {
-        at,
-        cpu: s.cpu_usage,
-        memory: percent(s.memory_used, s.memory_total),
-        gpu: s.gpu_usage,
-        temperature: s.cpu_temp,
-        watts: s.system_watts,
-        down: s.net_down,
-        up: s.net_up,
-        line: thinned(&recent.iter().map(|s| s.cpu_usage).collect::<Vec<_>>()),
-        span: s.uptime_secs.saturating_sub(first.uptime_secs),
-    })
 }
 
 /// Sends on a thread of its own, as sampling can't wait for a network.
@@ -89,14 +73,19 @@ impl Pusher {
         if followed.is_empty() {
             return;
         }
-        let Some(glance) = glance(recent, at) else { return };
+        let (Some(first), Some(now)) = (recent.front(), recent.back()) else { return };
+        let states: Vec<_> = followed.into_iter().map(|Followed { follow, .. }| {
+            let line: Vec<f32> = recent.iter().map(|s| graphed(&follow.graph, s)).collect();
+            let reading = Glance::new(at, now, &line, now.uptime_secs.saturating_sub(first.uptime_secs));
+            let state = json!({"reading": reading, "look": follow.look, "live": true}).to_string();
+            (follow, state)
+        }).collect();
         self.last = Some(Instant::now());
         let (folder, under_way): (PathBuf, _) = (folder.to_owned(), Arc::clone(&self.under_way));
         thread::spawn(move || {
             let relay = std::env::var("SPO2_RELAY").unwrap_or_else(|_| RELAY.to_owned());
-            for Followed { follow, .. } in followed {
-                let Follow { token, key, theme, .. } = &follow;
-                let Some(sealed) = seal(key, json!({"reading": glance, "theme": theme, "live": true}).to_string().as_bytes()) else { continue };
+            for (Follow { token, key, .. }, state) in &states {
+                let Some(sealed) = seal(key, state.as_bytes()) else { continue };
                 let body = json!({"token": token, "sealed": sealed}).to_string();
                 // It is tried again soon, and without a network there is nothing to say.
                 if post(&relay, &body).is_ok_and(|status| status == "410") {

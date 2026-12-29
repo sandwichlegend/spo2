@@ -175,7 +175,12 @@ pub fn choice(skin: &Skin, key: impl Into<String>, words: &str, on: bool, act: i
 
 /// On or off: a switch in the Instrument theme, a checkbox in the old ones.
 pub fn toggle(skin: &Skin, key: impl Into<String>, label: &str, on: bool, act: impl Fn(&mut Ui, &mut Tx) + 'static) -> El {
-    let base = row().key(key.into()).role("switch").label(label).checked(on).focusable(true).on_press(act);
+    switch_face(skin, key, on).role("switch").label(label).checked(on).focusable(true).on_press(act)
+}
+
+/// Only how a [`toggle`] looks, for a line that is pressed as a whole.
+pub fn switch_face(skin: &Skin, key: impl Into<String>, on: bool) -> El {
+    let base = row().key(key.into());
     match skin.theme {
         Theme::Instrument => {
             let knob = el().key("knob").size(14.0, 14.0).radius(7.0).fill(if on { skin.on_accent } else { Color::WHITE }).shadow(1.0, 2.0, Color::BLACK.alpha(0.25));

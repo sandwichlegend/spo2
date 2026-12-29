@@ -34,6 +34,10 @@ mod reading;
 mod recorder;
 #[path = "../../engine/src/server_list.rs"]
 mod server_list;
+/// Where `glance` looks for it.
+mod snapshot {
+    pub use crate::engine::Snapshot;
+}
 #[path = "../../engine/src/ssh.rs"]
 mod ssh;
 #[path = "../../app/src/strip.rs"]

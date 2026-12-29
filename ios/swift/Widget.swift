@@ -137,24 +137,26 @@ struct Dot: View {
 
 struct Figure: View {
     var value: Double?
+    var of = Metric.cpu
     var size: CGFloat
     var look: Look
     var body: some View {
         HStack(alignment: .firstTextBaseline, spacing: 1) {
             Text(value.map { "\(Int($0.rounded()))" } ?? "–").font(look.figure(size))
-            Text("%").font(look.figure(size * 0.45))
+            Text(of == .temperature ? "°" : "%").font(look.figure(of == .temperature ? size * 0.8 : size * 0.45))
         }
         .contentTransition(.numericText(value: value ?? 0))
         .foregroundStyle(look.cpu(at: value)).widgetAccentable().lineLimit(1).minimumScaleFactor(0.6)
-        .accessibilityElement().accessibilityLabel("CPU \(percent(value))")
+        .accessibilityElement().accessibilityLabel("\(of.name) \(of.words(value) ?? "–")")
     }
 }
 
 struct CPUName: View {
     var value: Double?
+    var of = Metric.cpu
     var look: Look
     var body: some View {
-        Text("CPU").font(look.words(10.5, strong: true)).foregroundStyle(look.theme == .instrument ? look.cpu(at: value) : look.mute).accessibilityHidden(true)
+        Text(of.name).lineLimit(1).font(look.words(10.5, strong: true)).foregroundStyle(look.theme == .instrument ? look.cpu(at: value) : look.mute).accessibilityHidden(true)
     }
 }
 
@@ -163,7 +165,7 @@ struct Fact: View {
     var look: Look
     var body: some View {
         HStack(spacing: 4) {
-            Text(name).foregroundStyle(look.mute)
+            if !name.isEmpty { Text(name).foregroundStyle(look.mute) }
             Text(value).foregroundStyle(look.ink)
         }
         .font(look.words(11)).lineLimit(1).fixedSize().accessibilityElement(children: .combine)
@@ -202,15 +204,13 @@ struct Memory: View {
 struct Past: View {
     var reading: Reading
     var look: Look
-    /// Instead of the time.
-    var end: String?
     var body: some View {
         VStack(spacing: 2) {
             Graph(line: reading.line, look: look, now: reading.cpu)
             HStack {
                 Text(reading.span.map(ago) ?? "")
                 Spacer(minLength: 2)
-                if let end { Text(end) } else { Text(reading.date, style: .time) }
+                Text(reading.date, style: .time)
             }
             .font(look.words(9.5)).foregroundStyle(look.mute).lineLimit(1)
         }
@@ -239,9 +239,10 @@ struct Again<I: AppIntent>: View {
 struct Line<Inside: View>: View {
     var look: Look
     var foot = false
+    var high: CGFloat = 32
     @ViewBuilder var inside: Inside
     var body: some View {
-        HStack(spacing: 7) { inside }.padding(.horizontal, 16).frame(maxWidth: .infinity, minHeight: 32, maxHeight: 32).background(look.edge)
+        HStack(spacing: 7) { inside }.padding(.horizontal, 16).frame(maxWidth: .infinity, minHeight: high, maxHeight: high).background(look.edge)
             .overlay(alignment: foot ? .top : .bottom) {
                 if foot || look.theme == .classic { look.rule.frame(height: 1).padding(.horizontal, look.theme == .classic ? 0 : 16) }
             }
@@ -279,14 +280,13 @@ struct Last: View {
     }
 }
 
-/// One computer across the screen, as on the app's first page. The Live Activity is the same.
+/// One computer across the screen, as on the app's first page.
 struct Wide<End: View>: View {
     var name: String, color: UInt32?
     var reading: Reading
     var look: Look
     /// Whether the reading isn't from now, and whether that is as the computer doesn't answer.
     var old = false, silent = false
-    var ends: String?
     /// After the name.
     @ViewBuilder var end: End
 
@@ -299,7 +299,7 @@ struct Wide<End: View>: View {
                 end
             }
             HStack(alignment: .center, spacing: 14) {
-                Past(reading: reading, look: look, end: ends)
+                Past(reading: reading, look: look)
                 VStack(alignment: .leading, spacing: -2) {
                     CPUName(value: reading.cpu, look: look)
                     Figure(value: reading.cpu, size: 42, look: look)
@@ -530,21 +530,64 @@ struct Ring: View {
     }
 }
 
+/// The small readings, those that the computer has.
+struct Others: View {
+    var shown: Follow.Shown
+    var look: Look
+    var body: some View {
+        let some = shown.look.others.compactMap { metric in metric.words(shown.reading[metric]).map { (metric, $0) } }
+        HStack(spacing: 6) {
+            ForEach(some, id: \.0) { metric, words in
+                if metric != some.first?.0 { Spacer(minLength: 0) }
+                Fact(name: metric.sign, value: words, look: look).accessibilityLabel("\(metric.name) \(words)")
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+    }
+}
+
+/// The Live Activity on the Lock Screen.
+struct Strip: View {
+    var name: String, color: UInt32?
+    var shown: Follow.Shown
+    var live: Bool
+    var body: some View {
+        let look = Look(theme: shown.look.theme), main = shown.look.main, value = shown.reading[main]
+        VStack(spacing: 0) {
+            Line(look: look, high: 30) {
+                Dot(color: color, look: look)
+                Text(name).font(look.words(13.5, strong: true)).foregroundStyle(look.ink).lineLimit(1)
+                Spacer(minLength: 4)
+                Age(reading: shown.reading, live: live, look: look)
+            }
+            HStack(spacing: 14) {
+                Graph(line: shown.reading.line, look: look, now: value)
+                VStack(alignment: .leading, spacing: -3) {
+                    CPUName(value: value, of: main, look: look)
+                    Figure(value: value, of: main, size: 30, look: look)
+                }
+                .frame(width: 76, alignment: .leading)
+            }
+            .faded(!live).padding(.horizontal, 16).padding(.vertical, 4).frame(height: 50)
+            if shown.look.others.isEmpty { Color.clear.frame(height: 6) } else {
+                Line(look: look, foot: true, high: 28) { Others(shown: shown, look: look) }
+            }
+        }
+        .background { look.background }
+    }
+}
+
 struct Followed: Widget {
     var body: some WidgetConfiguration {
         ActivityConfiguration(for: Follow.self) { context in
-            let shown = context.attributes.open(context.state)
-            let look = Look(theme: shown.theme), reading = shown.reading, live = shown.live && !context.isStale
-            Wide(name: context.attributes.name, color: context.attributes.color, reading: reading, look: look, old: !live, ends: live ? "Now" : nil) {
-                Age(reading: reading, live: live, look: look)
-            }
-            .frame(height: 144).background { look.background }
+            let shown = context.attributes.open(context.state), look = Look(theme: shown.look.theme)
+            Strip(name: context.attributes.name, color: context.attributes.color, shown: shown, live: shown.live && !context.isStale)
             .activitySystemActionForegroundColor(look.ink)
             .widgetURL(link(context.attributes.name))
         } dynamicIsland: { context in
             // The island is always black, so only one of the themes fits.
             let shown = context.attributes.open(context.state)
-            let look = Look(theme: .instrument), reading = shown.reading, live = shown.live && !context.isStale
+            let look = Look(theme: .instrument), reading = shown.reading, main = shown.look.main, value = reading[main], live = shown.live && !context.isStale
             return DynamicIsland {
                 DynamicIslandExpandedRegion(.leading) {
                     HStack(spacing: 6) {
@@ -557,33 +600,29 @@ struct Followed: Widget {
                 DynamicIslandExpandedRegion(.bottom) {
                     VStack(spacing: 6) {
                         HStack(spacing: 14) {
-                            Graph(line: reading.line, look: look, now: reading.cpu).frame(height: 44)
+                            Graph(line: reading.line, look: look, now: value).frame(height: 44)
                             VStack(alignment: .leading, spacing: -2) {
-                                CPUName(value: reading.cpu, look: look)
-                                Figure(value: reading.cpu, size: 36, look: look)
+                                CPUName(value: value, of: main, look: look)
+                                Figure(value: value, of: main, size: 36, look: look)
                             }
                             .frame(width: 78, alignment: .leading)
                         }
                         .faded(!live)
                         look.rule.frame(height: 1)
-                        HStack {
-                            Memory(value: reading.memory, wide: 46, look: look)
-                            Spacer(minLength: 4)
-                            Text(facts(reading)).font(look.words(11)).foregroundStyle(look.ink).lineLimit(1)
-                        }
+                        Others(shown: shown, look: look)
                         // Clear of the island's round corners.
                         .padding(.horizontal, 8)
                     }
                     .padding(.horizontal, 4)
                 }
             } compactLeading: {
-                Ring(value: reading.cpu, color: context.attributes.color, look: look).frame(width: 20, height: 20).faded(!live).accessibilityLabel(context.attributes.name)
+                Ring(value: value, color: context.attributes.color, look: look).frame(width: 20, height: 20).faded(!live).accessibilityLabel(context.attributes.name)
             } compactTrailing: {
-                Text(percent(reading.cpu)).font(look.words(14, strong: true)).contentTransition(.numericText(value: reading.cpu ?? 0)).foregroundStyle(live ? look.cpu(at: reading.cpu) : look.mute).accessibilityLabel("CPU \(percent(reading.cpu))")
+                Text(main.words(value) ?? "–").font(look.words(14, strong: true)).contentTransition(.numericText(value: value ?? 0)).foregroundStyle(live ? look.cpu(at: value) : look.mute).accessibilityLabel("\(main.name) \(main.words(value) ?? "–")")
             } minimal: {
-                Ring(value: reading.cpu, color: context.attributes.color, look: look).faded(!live)
-                    .overlay { Text(reading.cpu.map { "\(Int($0.rounded()))" } ?? "–").font(look.words(10, strong: true)).foregroundStyle(live ? look.cpu(at: reading.cpu) : look.mute) }
-                    .accessibilityElement().accessibilityLabel("CPU \(percent(reading.cpu))")
+                Ring(value: value, color: context.attributes.color, look: look).faded(!live)
+                    .overlay { Text(value.map { "\(Int($0.rounded()))" } ?? "–").font(look.words(10, strong: true)).foregroundStyle(live ? look.cpu(at: value) : look.mute) }
+                    .accessibilityElement().accessibilityLabel("\(main.name) \(main.words(value) ?? "–")")
             }
             .keylineTint(look.cpu).widgetURL(link(context.attributes.name))
         }

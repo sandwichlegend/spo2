@@ -40,7 +40,10 @@ pub struct Follow {
     pub token: String,
     /// Seals the readings, so that nobody on the way can read or fake one.
     pub key: String,
-    pub theme: String,
+    /// What the graph is of.
+    pub graph: String,
+    /// How the activity looks, which only the app understands. It comes back with each reading.
+    pub look: serde_json::Value,
     /// The user removed it, so the server can forget it.
     #[serde(default)]
     pub ended: bool,

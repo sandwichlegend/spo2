@@ -38,7 +38,7 @@ private actor Asker {
             Task { for await _ in activity.pushTokenUpdates { await ask(activity) } }
         }
         let shared = Shared.load()
-        guard let new = Asked(activity, theme: shared.theme), let computer = shared.computers.first(where: { $0.name == activity.attributes.name }) else { return }
+        guard let new = Asked(activity, look: shared.style), let computer = shared.computers.first(where: { $0.name == activity.attributes.name }) else { return }
         guard asked[new].map({ $0 < .now }) ?? true else { return }
         asked[new] = .now + 15
         if await computer.ask(new) {
@@ -60,20 +60,20 @@ public func share(_ text: UnsafePointer<CChar>) {
 }
 
 private struct Followed: Decodable {
-    var name: String, color: UInt32?, theme: Theme, reading: Reading
+    var name: String, color: UInt32?, look: Style, reading: Reading
 }
 
 @_cdecl("spo2_follow")
 public func follow(_ text: UnsafePointer<CChar>) -> Bool {
     guard let new: Followed = decode(text) else { return true }
     if let activity = running.first(where: { $0.attributes.name == new.name }) {
-        next { await activity.update(activity.attributes.content(new.reading, new.theme, live: true)) }
+        next { await activity.update(activity.attributes.content(new.reading, new.look, live: true)) }
         Task { await asker.ask(activity) }
         return true
     }
     unfollow()
     let follow = Follow(name: new.name, color: new.color)
-    guard let activity = try? Activity.request(attributes: follow, content: follow.content(new.reading, new.theme, live: true), pushType: .token) else { return false }
+    guard let activity = try? Activity.request(attributes: follow, content: follow.content(new.reading, new.look, live: true), pushType: .token) else { return false }
     Task { await asker.ask(activity) }
     return true
 }
@@ -89,7 +89,7 @@ public func unfollow() {
     for activity in Activity<Follow>.activities {
         next { await activity.end(nil, dismissalPolicy: .immediate) }
         let shared = Shared.load()
-        guard let ended = Asked(activity, theme: shared.theme, ended: true), let computer = shared.computers.first(where: { $0.name == activity.attributes.name }) else { continue }
+        guard let ended = Asked(activity, look: shared.style, ended: true), let computer = shared.computers.first(where: { $0.name == activity.attributes.name }) else { continue }
         Task { _ = await computer.ask(ended) }
     }
 }
@@ -116,7 +116,7 @@ public func rest() {
         next {
             let now = activity.attributes.open(activity.content.state)
             // Long enough for the computer's own readings to arrive.
-            await activity.update(activity.attributes.content(now.reading, now.theme, live: await asker.keeps(activity), patience: 120))
+            await activity.update(activity.attributes.content(now.reading, now.look, live: await asker.keeps(activity), patience: 120))
         }
     }
     next { await MainActor.run { if extra != .invalid { stop() } } }

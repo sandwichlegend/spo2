@@ -4,7 +4,7 @@ use std::ffi::{CString, c_char};
 
 use serde::Serialize;
 
-use crate::config::{Config, Theme};
+use crate::config::{Activity, Config, Metric, Theme};
 use crate::fleet::FleetSnapshot;
 use crate::frame::{HISTORY, Series};
 use crate::glance::Glance;
@@ -22,7 +22,20 @@ unsafe extern "C" {
 #[derive(Serialize)]
 struct Shared<'a> {
     theme: Theme,
+    look: Look<'a>,
     computers: Vec<Computer<'a>>,
+}
+
+/// `Style` in swift/Shared.swift.
+#[derive(Serialize)]
+struct Look<'a> {
+    theme: Theme,
+    #[serde(flatten)]
+    activity: &'a Activity,
+}
+
+impl<'a> Look<'a> {
+    fn of(config: &'a Config) -> Self { Self { theme: config.theme, activity: &config.activity } }
 }
 
 #[derive(Serialize)]
@@ -36,7 +49,7 @@ struct Computer<'a> {
 struct Followed<'a> {
     name: &'a str,
     color: Option<u32>,
-    theme: Theme,
+    look: Look<'a>,
     reading: Glance,
 }
 
@@ -47,7 +60,7 @@ pub fn share(config: &Config) {
     let computers = config.servers.iter().filter_map(|s| {
         Some(Computer { name: &s.name, color: s.marker.color.map(|c| c.hex()), server: s.direct.as_ref()? })
     });
-    let shared = text(&Shared { theme: config.theme, computers: computers.collect() });
+    let shared = text(&Shared { theme: config.theme, look: Look::of(config), computers: computers.collect() });
     // SAFETY: it is a C string, which Swift copies.
     unsafe { spo2_share(shared.as_ptr()) }
 }
@@ -57,8 +70,14 @@ pub fn follow(name: &str, config: &Config, fleet: &FleetSnapshot) -> bool {
     let Some(frame) = fleet.online_frame(name) else { return true };
     let color = config.server(name).and_then(|s| s.marker.color).map(|c| c.hex());
     let (now, oldest) = (frame.now(), frame.back(HISTORY - 1));
-    let reading = Glance::new(now, &frame.line(Series::Cpu, HISTORY), now.uptime_secs.saturating_sub(oldest.uptime_secs));
-    let followed = text(&Followed { name, color, theme: config.theme, reading });
+    let graph = match config.activity.main {
+        Metric::Gpu => Series::Gpu,
+        Metric::Memory => Series::Memory,
+        Metric::Temperature => Series::Temperature,
+        _ => Series::Cpu,
+    };
+    let reading = Glance::new(crate::reading::now(), now, &frame.line(graph, HISTORY), now.uptime_secs.saturating_sub(oldest.uptime_secs));
+    let followed = text(&Followed { name, color, look: Look::of(config), reading });
     // SAFETY: as above.
     unsafe { spo2_follow(followed.as_ptr()) }
 }
