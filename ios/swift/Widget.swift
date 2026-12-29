@@ -39,12 +39,14 @@ struct Moment: TimelineEntry {
     var date = Date.now
     var theme: Theme
     var seen: [Seen]
+    /// What the widget of all computers shows of each, in large with the graph and in small.
+    var main = Metric.cpu, small: Metric? = .memory
 }
 
 /// Reads one computer, or else finds what it said last. The widgets keep that for themselves.
-private func see(_ computer: Paired) async -> Seen {
-    let kept = UserDefaults.standard, key = "last " + computer.server.server
-    if let reading = await computer.read(hours: hours) {
+private func see(_ computer: Paired, _ graph: Metric) async -> Seen {
+    let kept = UserDefaults.standard, key = "last " + computer.server.server + (graph == .cpu ? "" : " " + graph.rawValue)
+    if let reading = await computer.read(hours: hours, graph: graph) {
         kept.set(try? JSONEncoder().encode(reading), forKey: key)
         return Seen(name: computer.name, color: computer.color, reading: reading)
     }
@@ -52,14 +54,14 @@ private func see(_ computer: Paired) async -> Seen {
     return Seen(name: computer.name, color: computer.color, reading: last, answered: false)
 }
 
-private func look(at computers: [Paired], _ theme: Theme) async -> Moment {
+private func look(at computers: [Paired], _ theme: Theme, main: Metric = .cpu, small: Metric? = .memory) async -> Moment {
     let seen = await withTaskGroup(of: (Int, Seen).self) { group in
         for (i, computer) in computers.enumerated() {
-            group.addTask { (i, await see(computer)) }
+            group.addTask { (i, await see(computer, main)) }
         }
         return await group.reduce(into: []) { $0.append($1) }
     }
-    return Moment(theme: theme, seen: seen.sorted { $0.0 < $1.0 }.map(\.1))
+    return Moment(theme: theme, seen: seen.sorted { $0.0 < $1.0 }.map(\.1), main: main, small: small)
 }
 
 struct Computer: AppEntity {
@@ -98,21 +100,49 @@ struct OneProvider: AppIntentTimelineProvider {
     }
 }
 
-struct AllProvider: TimelineProvider {
+/// What a graph from 0 to 100 can show.
+enum Large: String, AppEnum {
+    case cpu, gpu, memory, pressure, temperature
+    static let typeDisplayRepresentation: TypeDisplayRepresentation = "Large Reading"
+    static let caseDisplayRepresentations: [Large: DisplayRepresentation] = [
+        .cpu: "CPU", .gpu: "GPU", .memory: "Memory", .pressure: "Memory pressure", .temperature: "Temperature",
+    ]
+}
+
+/// What a computer's saved minutes hold, so not its fan or battery.
+enum Small: String, AppEnum {
+    case nothing, cpu, gpu, memory, pressure, temperature, power, network, disk
+    static let typeDisplayRepresentation: TypeDisplayRepresentation = "Small Reading"
+    static let caseDisplayRepresentations: [Small: DisplayRepresentation] = [
+        .nothing: "None", .cpu: "CPU", .gpu: "GPU", .memory: "Memory", .pressure: "Memory pressure", .temperature: "Temperature",
+        .power: "Power", .network: "Download", .disk: "Disk",
+    ]
+}
+
+struct ChooseAll: WidgetConfigurationIntent {
+    static let title: LocalizedStringResource = "Computers"
+    /// All of them if the user chose none, so that a new one shows up by itself.
+    @Parameter(title: "Computers") var computers: [Computer]?
+    @Parameter(title: "Large Reading", default: .cpu) var large: Large
+    @Parameter(title: "Small Reading", default: .memory) var small: Small
+}
+
+struct AllProvider: AppIntentTimelineProvider {
     func placeholder(in context: Context) -> Moment { Moment(theme: Shared.load().look.theme, seen: Seen.samples) }
 
-    func getSnapshot(in context: Context, completion: @escaping @Sendable (Moment) -> Void) {
-        if context.isPreview { return completion(placeholder(in: context)) }
-        Task { completion(await now()) }
+    func snapshot(for choice: ChooseAll, in context: Context) async -> Moment {
+        context.isPreview ? placeholder(in: context) : await now(choice)
     }
 
-    func getTimeline(in context: Context, completion: @escaping @Sendable (Timeline<Moment>) -> Void) {
-        Task { completion(Timeline(entries: [await now()], policy: .after(.now + pace))) }
+    func timeline(for choice: ChooseAll, in context: Context) async -> Timeline<Moment> {
+        Timeline(entries: [await now(choice)], policy: .after(.now + pace))
     }
 
-    private func now() async -> Moment {
+    private func now(_ choice: ChooseAll) async -> Moment {
         let shared = Shared.load()
-        return await look(at: shared.computers, shared.look.theme)
+        // In the order that the user chose them.
+        let chosen = (choice.computers ?? []).compactMap { one in shared.computers.first { $0.name == one.id } }
+        return await look(at: chosen.isEmpty ? shared.computers : chosen, shared.look.theme, main: Metric(rawValue: choice.large.rawValue) ?? .cpu, small: Metric(rawValue: choice.small.rawValue))
     }
 }
 
@@ -240,9 +270,11 @@ struct Line<Inside: View>: View {
     var look: Look
     var foot = false
     var high: CGFloat = 32
+    /// Extra room above what is inside.
+    var top: CGFloat = 0
     @ViewBuilder var inside: Inside
     var body: some View {
-        HStack(spacing: 7) { inside }.padding(.horizontal, 16).frame(maxWidth: .infinity, minHeight: high, maxHeight: high).background(look.edge)
+        HStack(spacing: 7) { inside }.padding(.horizontal, 16).padding(.top, top).frame(maxWidth: .infinity, minHeight: high, maxHeight: high).background(look.edge)
             .overlay(alignment: foot ? .top : .bottom) {
                 if foot || look.theme == .classic { look.rule.frame(height: 1).padding(.horizontal, look.theme == .classic ? 0 : 16) }
             }
@@ -432,6 +464,21 @@ struct OneComputer: Widget {
     }
 }
 
+/// The small reading in a row: a share as a bar, anything else in words.
+struct Little: View {
+    var metric: Metric, value: Double?
+    var look: Look
+    var body: some View {
+        let words = metric.words(value) ?? "–", isShare = [.cpu, .gpu, .memory, .pressure].contains(metric)
+        VStack(alignment: .leading, spacing: isShare ? 3 : 1) {
+            Text(metric == .memory ? "Mem" : metric == .network ? "Down" : metric.name).font(look.words(9.5)).foregroundStyle(look.mute)
+            if isShare { Bar(value: value, look: look) } else { Text(words).font(look.words(11)).foregroundStyle(look.ink).minimumScaleFactor(0.8) }
+        }
+        .frame(width: [.network, .disk].contains(metric) ? 52 : metric == .pressure ? 42 : 32, alignment: .leading)
+        .accessibilityElement().accessibilityLabel("\(metric.name) \(words)")
+    }
+}
+
 struct AllView: View {
     @Environment(\.widgetFamily) private var family
     @Environment(\.widgetRenderingMode) private var mode
@@ -440,12 +487,14 @@ struct AllView: View {
     var body: some View {
         let look = Look(theme: moment.theme, plain: mode == .fullColor)
         let room = family == .systemLarge ? 7 : 3, more = moment.seen.count - room
+        let about = [moment.main == .cpu ? nil : moment.main.name, more > 0 ? "+\(more) more" : nil].compactMap { $0 }.joined(separator: " · ")
         Group {
             if moment.seen.isEmpty { Nobody(look: look) } else {
                 VStack(spacing: 0) {
-                    Line(look: look) {
+                    // The words begin as far from the top as from the side.
+                    Line(look: look, high: 37, top: 5) {
                         Text("Computers").font(look.words(13.5, strong: true)).foregroundStyle(look.ink)
-                        if more > 0 { Text("+\(more) more").font(look.words(11)).foregroundStyle(look.mute) }
+                        Text(about).font(look.words(11)).foregroundStyle(look.mute).lineLimit(1)
                         Spacer()
                         Text(moment.date, style: .time).font(look.words(11)).foregroundStyle(look.mute).padding(.trailing, 22)
                     }
@@ -455,9 +504,10 @@ struct AllView: View {
                             if let url = link(one.name) { Link(destination: url) { row(one, look) } }
                         }
                     }
-                    .frame(maxHeight: .infinity, alignment: .top)
+                    // The last graph ends as far from the edge as the header's words begin.
+                    .padding(.bottom, 8).frame(maxHeight: .infinity, alignment: .top)
                 }
-                .overlay(alignment: .topTrailing) { Again(intent: Refresh(), look: look).offset(y: -6) }
+                .overlay(alignment: .topTrailing) { Again(intent: Refresh(), look: look).offset(y: -1) }
             }
         }
         .containerBackground(for: .widget) { look.background }
@@ -468,14 +518,11 @@ struct AllView: View {
             Dot(color: one.answered ? one.color : nil, look: look)
             Text(one.name).font(look.words(13, strong: true)).foregroundStyle(look.ink).minimumScaleFactor(0.8).frame(maxWidth: .infinity, alignment: .leading)
             if let reading = one.reading, one.answered {
-                Graph(line: reading.line, look: look, now: reading.cpu).frame(width: 74).frame(maxHeight: 32).padding(.vertical, 7)
-                VStack(alignment: .leading, spacing: 3) {
-                    Text("Mem").font(look.words(9.5)).foregroundStyle(look.mute)
-                    Bar(value: reading.memory, look: look)
-                }
-                .frame(width: 32).accessibilityElement().accessibilityLabel("Memory \(percent(reading.memory))")
-                Text(percent(reading.cpu)).font(look.words(19, strong: true)).foregroundStyle(look.cpu(at: reading.cpu)).widgetAccentable().minimumScaleFactor(0.7).frame(width: 50, alignment: .trailing)
-                    .accessibilityLabel("CPU \(percent(reading.cpu))")
+                let value = reading[moment.main], words = moment.main.words(value) ?? "–"
+                Graph(line: reading.line, look: look, now: value).frame(width: 74).frame(maxHeight: 32).padding(.vertical, 7)
+                if let small = moment.small { Little(metric: small, value: reading[small], look: look) }
+                Text(words).font(look.words(19, strong: true)).foregroundStyle(look.cpu(at: value)).widgetAccentable().minimumScaleFactor(0.7).frame(width: 50, alignment: .trailing)
+                    .accessibilityLabel("\(moment.main.name) \(words)")
             } else {
                 VStack(alignment: .trailing, spacing: 1) {
                     Text("No answer").font(look.words(11, strong: true)).foregroundStyle(look.ink)
@@ -489,8 +536,8 @@ struct AllView: View {
 
 struct AllComputers: Widget {
     var body: some WidgetConfiguration {
-        StaticConfiguration(kind: "computers", provider: AllProvider()) { AllView(moment: $0) }
-            .configurationDisplayName("All computers").description("Every paired computer’s CPU and memory.")
+        AppIntentConfiguration(kind: "computers", intent: ChooseAll.self, provider: AllProvider()) { AllView(moment: $0) }
+            .configurationDisplayName("Computers").description("Several computers at once. It shows them all until you choose some.")
             .supportedFamilies([.systemMedium, .systemLarge])
             .contentMarginsDisabled()
     }

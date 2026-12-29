@@ -362,7 +362,7 @@ fn gone(ui: &Ui, skin: &Skin) -> Option<El> {
 
 /// One server: the popover's display, its saved history right under it, the busiest processes and the alerts.
 fn server(ui: &Ui, skin: &Skin) -> Vec<El> {
-    let refused = ui.follow_refused.then(|| el().key("refused-cell").w_full().pb(8.0).child(banner(skin, "refused", "Live Activities are off for SpO2. Turn them on in Settings, under Apps.")));
+    let refused = ui.follow_refused.map(|why| el().key("refused-cell").w_full().pb(8.0).child(banner(skin, "refused", why)));
     let (Some(frame), Some(s)) = (ui.source(), ui.shown()) else {
         let quiet = match skin.theme {
             Theme::Instrument => display::offline_display(ui, skin, true, 260.0),
@@ -411,7 +411,7 @@ fn server(ui: &Ui, skin: &Skin) -> Vec<El> {
     refused.into_iter().chain(gone).chain([readings]).chain(alerts(ui, skin, Some(s))).collect()
 }
 
-fn is_followed(ui: &Ui) -> bool { ui.followed.is_some() && ui.followed == ui.viewed }
+fn is_followed(ui: &Ui) -> bool { ui.viewed.as_ref().is_some_and(|name| ui.followed.contains(name)) }
 
 /// Puts the server on show in a Live Activity, or ends that.
 fn follow(ui: &Ui, skin: &Skin) -> El {
@@ -419,7 +419,9 @@ fn follow(ui: &Ui, skin: &Skin) -> El {
     let label = if on { "Remove from Lock Screen" } else { "Show on Lock Screen" };
     tool(skin, "follow", label, on, |ink| icons::symbol("lock.iphone", 17.0, ink), move |ui, _| {
         ui.follow_told = (!on).then(Instant::now);
-        ui.tell(Command::Follow(if on { None } else { ui.viewed.clone() }));
+        if let Some(server) = ui.viewed.clone() {
+            ui.tell(Command::Follow { server, on: !on });
+        }
     })
 }
 
@@ -434,7 +436,7 @@ fn banner(skin: &Skin, key: &'static str, words: &str) -> El {
 
 /// What to expect of that button, over the page for a moment. The next reading takes it away.
 fn follow_told(ui: &Ui, skin: &Skin, down: f32) -> Option<El> {
-    let shows = is_followed(ui) && !ui.follow_refused && ui.follow_told.is_some_and(|at| at.elapsed() < TOLD);
+    let shows = is_followed(ui) && ui.follow_refused.is_none() && ui.follow_told.is_some_and(|at| at.elapsed() < TOLD);
     let said = || banner(skin, "told", "On your Lock Screen for up to 8 hours.").shadow(4.0, 16.0, Color::BLACK.alpha(0.25));
     shows.then(|| el().key("told-cell").pin(Some(PAD), Some(down), Some(PAD), None).transition(Transition::opacity()).child(said()))
 }
@@ -714,8 +716,29 @@ fn preview(ui: &Ui, skin: &Skin) -> El {
     }
 }
 
+const THEMES: [Theme; 3] = [Theme::Instrument, Theme::Aqua, Theme::Classic];
+
+/// The icons to choose from, each over its name.
+fn app_icons(ui: &Ui, skin: &Skin) -> El {
+    const SIDE: f32 = 52.0;
+    const RING: f32 = 3.0;
+    let all = THEMES.map(|theme| {
+        let on = theme == ui.icon;
+        let picture = icons::system(theme.icon()[1], SIDE).unwrap_or_else(|| el().key("picture").size(SIDE, SIDE).radius(SIDE * 0.225).fill(skin.track));
+        let ring = el().key("ring").padding(RING + 1.0).radius(SIDE * 0.225 + RING + 1.0).border(RING - 1.0, if !on { Color::TRANSPARENT } else if skin.classic_look() { Color::BLACK } else { skin.accent });
+        let words = text(theme.name()).key("words").truncate().font(skin.font(skin.sized_in_line(12.5), if on && !skin.framed() { 600.0 } else { 400.0 })).color(if on || skin.framed() { skin.text } else { skin.dim }).a11y_hidden();
+        col().key(theme.name()).grow(1.0).flex_basis(0.0).min_w(0.0).items_center().gap(4.0).child(ring.child(picture)).child(words)
+            .role("radio").label(theme.name()).checked(on).focusable(true).on_press(move |ui: &mut Ui, _: &mut Tx| {
+                if ui.icon != theme {
+                    ui.icon = theme;
+                    ui.tell(Command::Icon(theme));
+                }
+            })
+    });
+    row().key("icons").role("radiogroup").label("App icon").w_full().children(all)
+}
+
 fn settings(ui: &Ui, skin: &Skin) -> Vec<El> {
-    const THEMES: [Theme; 3] = [Theme::Instrument, Theme::Aqua, Theme::Classic];
     let gap = |key: &'static str, inside: El| el().key(key).w_full().pt(6.0).pb(8.0).child(inside);
     let themes = THEMES.map(|theme| Choice { dot: None, words: theme.name().to_owned(), on: theme == ui.config.theme }).into();
     let themes = choices(skin, "themes", "Theme", themes, |segment, i| {
@@ -745,6 +768,7 @@ fn settings(ui: &Ui, skin: &Skin) -> Vec<El> {
     listed.push(row().key("add-row").w_full().child(press(skin, "add", "Pair with a computer", false, |ui, _| ui.go(Page::Servers))));
     vec![
         gap("theme-cell", section(skin, "theme", "Theme", "", vec![themes])),
+        gap("icon-cell", section(skin, "icon", "App icon", "", vec![app_icons(ui, skin)])),
         gap("activity-cell", section(skin, "activity", "Live Activity", "", shown)),
         gap("servers-cell", section(skin, "servers", "Computers", "", listed)),
         gap("about-cell", note(skin, "about", format!("SpO2 {}. Readings come straight from your computers and stay on this iPhone. Those for a Live Activity or an alert also pass through SpO2’s relay and Apple, encrypted.", env!("CARGO_PKG_VERSION")))),

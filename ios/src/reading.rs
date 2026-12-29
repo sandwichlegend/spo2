@@ -18,14 +18,14 @@ const PATIENCE: Duration = Duration::from_secs(10);
 const FRESH: u64 = 5 * 60;
 
 impl Glance {
-    /// The last of a server's saved minutes, and CPU over the `hours` before it. None if they don't reach until now.
-    fn saved(minutes: &[Minute], hours: usize) -> Option<Self> {
+    /// The last of a server's saved minutes, and what `graph` names over the `hours` before it. None if they don't reach until now.
+    fn saved(minutes: &[Minute], hours: usize, graph: &str) -> Option<Self> {
         let last = minutes.last().filter(|m| m.at + FRESH > now())?;
         let mut line = vec![f32::NAN; hours * 60];
         for m in minutes {
             // A server that was off or asleep has no minutes for that time.
             if let Some(i) = (line.len() - 1).checked_sub((last.at.saturating_sub(m.at) / 60) as usize) {
-                line[i] = or_nan(m.cpu);
+                line[i] = m.metric(graph);
             }
         }
         Some(Self {
@@ -33,14 +33,14 @@ impl Glance {
             cpu: or_nan(last.cpu),
             memory: or_nan(last.memory),
             gpu: or_nan(last.gpu),
-            pressure: f32::NAN,
+            pressure: or_nan(last.pressure),
             temperature: or_nan(last.temperature),
             watts: or_nan(last.watts),
             fan: f32::NAN,
             battery: f32::NAN,
             down: or_nan(last.net_down),
             up: or_nan(last.net_up),
-            disk: f32::NAN,
+            disk: last.metric("disk"),
             line: thinned(&line),
             span: line.len() as u64 * 60,
         })
@@ -60,10 +60,31 @@ struct Minute {
     cpu: Option<f32>,
     gpu: Option<f32>,
     memory: Option<f32>,
+    pressure: Option<f32>,
     temperature: Option<f32>,
     watts: Option<f32>,
     net_down: Option<f32>,
     net_up: Option<f32>,
+    disk_read: Option<f32>,
+    disk_write: Option<f32>,
+}
+
+impl Minute {
+    /// Like [`metric`], of what is saved.
+    fn metric(&self, name: &str) -> f32 {
+        let most = |a, b| or_nan(a).max(or_nan(b));
+        match name {
+            "cpu" => or_nan(self.cpu),
+            "gpu" => or_nan(self.gpu),
+            "memory" => or_nan(self.memory),
+            "pressure" => or_nan(self.pressure),
+            "temperature" => or_nan(self.temperature),
+            "power" => or_nan(self.watts),
+            "network" => most(self.net_down, self.net_up),
+            "disk" => most(self.disk_read, self.disk_write),
+            _ => f32::NAN,
+        }
+    }
 }
 
 #[derive(Deserialize)]
@@ -88,7 +109,7 @@ fn read(server: &Direct, hours: usize, graph: &str) -> Option<Glance> {
     for text in said.split(b'\n') {
         match serde_json::from_slice(&text.ok()?) {
             Ok(Said::Minutes { minutes }) if hours > 0 => {
-                if let Some(reading) = Glance::saved(&minutes, hours) {
+                if let Some(reading) = Glance::saved(&minutes, hours, graph) {
                     return Some(reading);
                 }
             }
@@ -106,7 +127,7 @@ fn read(server: &Direct, hours: usize, graph: &str) -> Option<Glance> {
 
 /// Takes a [`Direct`] and gives a [`Glance`], both as JSON, or null without an answer.
 ///
-/// With no hours, the graph is of what `graph` names.
+/// The graph is of what `graph` names.
 ///
 /// # Safety
 /// The two texts are C strings. What this returns is for `spo2_free`.

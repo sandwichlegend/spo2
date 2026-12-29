@@ -53,7 +53,7 @@ extension Paired {
     }
 }
 
-/// Changes to the Live Activity, one after another. Only the thread that looks after the connections makes any.
+/// Changes to the Live Activities, one after another. Only the thread that looks after the connections makes any.
 nonisolated(unsafe) private var last: Task<Void, Never>?
 
 private func next(_ change: @escaping @Sendable () async -> Void) {
@@ -252,20 +252,33 @@ private struct Followed: Decodable {
     var begins: Bool
 }
 
+/// What came of it. `follow` in src/live.rs has the words.
+private enum Began: UInt8 { case shown, gone, off, full, failed }
+
 @_cdecl("spo2_follow")
-public func follow(_ text: UnsafePointer<CChar>) -> Bool {
-    guard let new: Followed = decode(text) else { return true }
+public func follow(_ text: UnsafePointer<CChar>) -> UInt8 { began(text).rawValue }
+
+private func began(_ text: UnsafePointer<CChar>) -> Began {
+    guard let new: Followed = decode(text) else { return .shown }
     if let activity = running.first(where: { $0.attributes.name == new.name }) {
         next { await activity.update(activity.attributes.content(new.reading, new.look, live: true)) }
         Task { await asker.ask(activity) }
-        return true
+        return .shown
     }
-    guard new.begins else { return false }
-    unfollow()
+    guard new.begins else { return .gone }
     let follow = Follow(name: new.name, color: new.color)
-    guard let activity = try? Activity.request(attributes: follow, content: follow.content(new.reading, new.look, live: true), pushType: .token) else { return false }
-    Task { await asker.ask(activity) }
-    return true
+    do {
+        let activity = try Activity.request(attributes: follow, content: follow.content(new.reading, new.look, live: true), pushType: .token)
+        Task { await asker.ask(activity) }
+        return .shown
+    } catch ActivityAuthorizationError.denied {
+        return .off
+    } catch ActivityAuthorizationError.targetMaximumExceeded, ActivityAuthorizationError.globalMaximumExceeded {
+        return .full
+    } catch {
+        NSLog("spo2: can't start a Live Activity: %@", "\(error)")
+        return .failed
+    }
 }
 
 @_cdecl("spo2_followed")
@@ -275,8 +288,9 @@ public func followed(_ name: UnsafePointer<CChar>) -> Bool {
 }
 
 @_cdecl("spo2_unfollow")
-public func unfollow() {
-    for activity in Activity<Follow>.activities {
+public func unfollow(_ name: UnsafePointer<CChar>) {
+    let name = String(cString: name)
+    for activity in Activity<Follow>.activities where activity.attributes.name == name {
         next { await activity.end(nil, dismissalPolicy: .immediate) }
         let shared = Shared.load()
         guard let ended = Asked(activity, look: shared.look, ended: true), let computer = shared.computers.first(where: { $0.name == activity.attributes.name }) else { continue }

@@ -72,6 +72,16 @@ impl Theme {
         }
     }
 
+    /// The name of its app icon in `design`, which the iPhone app can have on the Home Screen, and of a picture of that.
+    #[cfg(any(test, feature = "snapshots", target_os = "ios"))]
+    pub fn icon(self) -> [&'static str; 2] {
+        match self {
+            Theme::Instrument => ["SpO2", "Default.png"],
+            Theme::Aqua => ["SpO2-Aqua", "Aqua.png"],
+            Theme::Classic => ["SpO2-Classic", "Classic.png"],
+        }
+    }
+
     /// Whether it draws its own window frame, as the two old ones do.
     pub fn framed(self) -> bool { matches!(self, Theme::Aqua | Theme::Classic) }
 }
