@@ -11,7 +11,7 @@
 	<key>CFBundleExecutable</key>
 	<string>SpO2</string>
 	<key>CFBundleIconName</key>
-	<string>AppIcon</string>
+	<string>SpO2</string>
 	<key>CFBundleIdentifier</key>
 	<string>com.sandwichlegend.spo2</string>
 	<key>CFBundleInfoDictionaryVersion</key>

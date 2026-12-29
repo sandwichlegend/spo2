@@ -58,7 +58,9 @@ To include the Linux helper for remote setup, follow the [Linux build instructio
 
 Rerun the Mac build command to update. Without `--install`, the app stays in `dist/`.
 
-The build draws the icon, places the `spo2` helper in `Contents/Helpers/`, and signs both the helper and the app for your Mac. To distribute the app to other Macs, follow the [release instructions](#release).
+The build adds the icon from `design/SpO2.icon`, places the `spo2` helper in `Contents/Helpers/`, and signs both the helper and the app for your Mac. To distribute the app to other Macs, follow the [release instructions](#release).
+
+The icon's dark, tinted and clear looks need the full Xcode. With only the command line tools, the app gets the standard look.
 
 ## Use
 

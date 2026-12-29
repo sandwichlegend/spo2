@@ -15,8 +15,6 @@
 //! Set `SIGN_IDENTITY` to choose a signing certificate. `mac` defaults to an ad-hoc signature,
 //! which runs on this Mac only. `release` defaults to `Developer ID Application`.
 
-mod icon;
-
 use std::error::Error;
 use std::path::Path;
 use std::process::{Command, ExitCode};
@@ -41,6 +39,8 @@ const IPA: &str = "dist/SpO2.ipa";
 const PHONE_ID: &str = "com.sandwichlegend.spo2";
 /// The oldest iOS that has all that the widgets use.
 const IOS: &str = "17.0";
+/// `bundle/Info.plist` has it too.
+const MACOS: &str = "13.0";
 /// Goes with both downloads, as some licenses ask for.
 const NOTICES: &str = "bundle/third-party-notices.txt";
 const DEVELOPER_ID: &str = "Developer ID Application";
@@ -91,6 +91,13 @@ fn build(folder: &str, extra: &[&str]) -> Done {
     run("cargo", &args, folder)
 }
 
+/// Puts `design/SpO2.icon` into an app, with all its looks. `partial` is where to write what Info.plist says of it.
+fn icon(folder: &str, platform: &str, oldest: &str, device: &str, partial: &str) -> Done {
+    let target = ["--platform", platform, "--minimum-deployment-target", oldest, "--target-device", device];
+    let what = ["actool", "design/SpO2.icon", "--compile", folder, "--app-icon", "SpO2", "--output-partial-info-plist", partial];
+    output("xcrun", &[&what[..], &target].concat()).map(drop)
+}
+
 fn mac(sign: &str) -> Done {
     for folder in ["app", "engine"] {
         build(folder, &[])?;
@@ -109,11 +116,14 @@ fn mac(sign: &str) -> Done {
         fs::copy(LINUX_BIN, format!("{APP}/Contents/Resources/spo2-linux-x86_64"))?;
     }
 
-    let icons = "dist/SpO2.iconset";
-    remove(icons)?;
-    icon::write(Path::new(icons))?;
-    run("iconutil", &["--convert", "icns", "--output", &format!("{APP}/Contents/Resources/SpO2.icns"), icons], ".")?;
-    remove(icons)?;
+    let resources = format!("{APP}/Contents/Resources");
+    if output("xcrun", &["--find", "actool"]).is_ok() {
+        icon(&resources, "macosx", MACOS, "mac", "dist/icon.plist")?;
+        fs::remove_file("dist/icon.plist")?;
+    } else {
+        // Only Xcode has it, not its command line tools. This is the same icon without its dark, tinted and clear looks.
+        fs::copy("bundle/SpO2.icns", format!("{resources}/SpO2.icns"))?;
+    }
 
     codesign(sign, &["--identifier", "dev.spo2.server"], &helper)?;
     codesign(sign, &[], APP)?;
@@ -272,11 +282,8 @@ fn ios(simulator: bool) -> Done {
 
     fs::copy(NOTICES, format!("{PHONE_APP}/third-party-notices.txt"))?;
     fs::copy("app/assets/ChicagoFLF.ttf", format!("{WIDGETS}/ChicagoFLF.ttf"))?;
-    let icons = "dist/ios/Assets.xcassets";
-    icon::write_phone(Path::new(icons))?;
     let partial = "dist/ios/icon.plist";
-    let icon = ["actool", icons, "--compile", PHONE_APP, "--platform", platform, "--minimum-deployment-target", IOS, "--target-device", "iphone"];
-    output("xcrun", &[&icon[..], &["--app-icon", "AppIcon", "--output-partial-info-plist", partial]].concat())?;
+    icon(PHONE_APP, platform, IOS, "iphone", partial)?;
 
     // TestFlight wants each upload to have a higher build number, and to say what built it.
     let build = output("date", &["-u", "+%Y%m%d%H%M"])?;
