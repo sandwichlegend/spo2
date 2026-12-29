@@ -33,6 +33,8 @@ pub enum ServerMessage<'a> {
         power_step: Option<&'static str>,
         /// Whether it keeps Live Activities up to date, for clients that would otherwise promise too much.
         follows: bool,
+        /// Whether it sends alerts.
+        alerts: bool,
     },
     Minutes { minutes: &'a [Minute] },
     Minute { minute: &'a Minute },

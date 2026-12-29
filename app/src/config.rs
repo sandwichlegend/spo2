@@ -1,6 +1,6 @@
 //! What the user chose: the menu bar's components, the theme, the pace, and added servers.
 
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::io::Write;
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
@@ -265,6 +265,9 @@ pub struct Config {
     /// What the iPhone's Live Activity shows.
     #[serde(default, skip_serializing_if = "Activity::is_usual")]
     pub activity: Activity,
+    /// What the iPhone gets a notification of, by server.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub alerts: BTreeMap<String, Vec<Alert>>,
     /// Added SSH servers, shared with the `spo2` command line.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub servers: Vec<ServerEntry>,
@@ -309,6 +312,14 @@ impl Activity {
         }
         self.others = self.choices().filter(|m| self.others.contains(m)).take(Self::MOST).collect();
     }
+}
+
+/// A reading past its limit is worth a notification. The battery's limit is the least, the others' the most.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Alert {
+    pub metric: Metric,
+    /// In the units of [`Metric::limits`].
+    pub limit: u32,
 }
 
 pub const INTERVALS: [u32; 4] = [1, 2, 5, 10];
@@ -438,6 +449,7 @@ impl Default for Config {
             history_hours: a_day(),
             notify_trouble: false,
             activity: Activity::default(),
+            alerts: BTreeMap::new(),
             servers: Vec::new(),
         }
     }
@@ -513,6 +525,9 @@ impl Config {
 
     pub fn server(&self, name: &str) -> Option<&ServerEntry> { self.servers.iter().find(|s| s.name == name) }
 
+    #[cfg(any(test, feature = "snapshots", target_os = "ios"))]
+    pub fn alerts_of(&self, server: &str) -> &[Alert] { self.alerts.get(server).map_or(&[], Vec::as_slice) }
+
     /// The server an item reads from. `None` is this Mac.
     pub fn server_of(&self, item: &Item) -> Option<&ServerEntry> { self.server(item.server.as_deref()?) }
 
@@ -532,6 +547,7 @@ impl Config {
                 item.look = item.metric.looks()[0];
             }
         }
+        self.alerts.retain(|name, alerts| names.contains(name) && !alerts.is_empty());
         self.activity.repair();
         self.interval_secs = self.interval_secs.clamp(1, 60);
         self.history_hours = self.history_hours.clamp(1, LONGEST_HISTORY);

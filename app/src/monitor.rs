@@ -43,6 +43,7 @@ pub enum Surface {
     Phone,
 }
 
+#[allow(clippy::large_enum_variant, reason = "few are ever sent")]
 pub enum Command {
     /// The user turned `before` into `after`.
     Configure { before: Config, after: Config },

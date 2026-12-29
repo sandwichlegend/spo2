@@ -168,6 +168,9 @@ pub struct Ui {
     /// Whether iOS just refused one, as the user can turn them off.
     #[cfg(any(test, feature = "snapshots", target_os = "ios"))]
     pub follow_refused: bool,
+    /// Why alerts from a server don't work, by its name.
+    #[cfg(any(test, feature = "snapshots", target_os = "ios"))]
+    pub alert_troubles: std::collections::BTreeMap<String, &'static str>,
     /// Whether the user just put this server on the Lock Screen, and is told what to expect.
     #[cfg(any(test, feature = "snapshots", target_os = "ios"))]
     follow_told: bool,
@@ -265,6 +268,8 @@ impl Ui {
             followed: None,
             #[cfg(any(test, feature = "snapshots", target_os = "ios"))]
             follow_refused: false,
+            #[cfg(any(test, feature = "snapshots", target_os = "ios"))]
+            alert_troubles: std::collections::BTreeMap::new(),
             #[cfg(any(test, feature = "snapshots", target_os = "ios"))]
             follow_told: false,
             #[cfg(any(test, feature = "snapshots", target_os = "ios"))]

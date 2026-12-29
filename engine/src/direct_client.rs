@@ -25,13 +25,32 @@ const REACH: Duration = Duration::from_secs(2);
 pub const NO_ANSWER: &str = "no answer. Is it on, and on this network or tailnet?";
 
 /// What a client sends with its key.
-#[derive(Serialize, Deserialize)]
+#[derive(Default, Serialize, Deserialize)]
 pub struct Greeting {
     pub name: String,
     pub secret: Option<String>,
     /// Asks the server to keep a Live Activity up to date.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub follow: Option<Follow>,
+    /// Says when to send a notification.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub alerts: Option<Alerts>,
+}
+
+/// Which readings an iPhone wants to hear of, and how to reach it. Without rules it wants none.
+#[derive(Clone, Serialize, Deserialize)]
+pub struct Alerts {
+    pub token: String,
+    /// Seals them, as with [`Follow`].
+    pub key: String,
+    pub rules: Vec<Rule>,
+}
+
+/// The battery's limit is the least, the others' the most.
+#[derive(Clone, Serialize, Deserialize)]
+pub struct Rule {
+    pub metric: String,
+    pub limit: u32,
 }
 
 /// How to reach a Live Activity. Whoever has the token can change what it shows.

@@ -70,7 +70,7 @@ pub fn main(args: &[String]) -> Result<u8, Failure> {
 fn read_paired(name: &str, once: bool) -> Result<u8, Failure> {
     let entry = load_list(&home_dir()).into_iter().find(|s| s.name == name);
     let server = entry.and_then(|s| s.direct).ok_or_else(|| Failure::nothing(format!("{name} isn't paired")))?;
-    let lines = open(&server, &Greeting { name: host_name(), secret: None, follow: None }).map_err(Failure::nothing)?;
+    let lines = open(&server, &Greeting { name: host_name(), ..Greeting::default() }).map_err(Failure::nothing)?;
     for line in lines.split(b'\n').map_while(Result::ok) {
         let sent = io::stdout().write_all(&[&line[..], b"\n"].concat());
         if sent.is_err() || once && line.starts_with(br#"{"type":"sample""#) {

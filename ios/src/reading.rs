@@ -7,9 +7,9 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde::Deserialize;
 
-use crate::direct_client::{Follow, Greeting, open};
+use crate::direct_client::{Greeting, open};
 use crate::engine::Snapshot;
-use crate::glance::{Glance, graphed, thinned};
+use crate::glance::{Glance, metric, thinned};
 use crate::server_list::Direct;
 
 /// What iOS gives a widget to finish in is not much more.
@@ -82,7 +82,7 @@ enum Said {
 /// recent samples after them can take 7 MB a server.
 fn read(server: &Direct, hours: usize, graph: &str) -> Option<Glance> {
     // Only a client that isn't paired yet needs a name.
-    let said = open(server, &Greeting { name: String::new(), secret: None, follow: None }).ok()?;
+    let said = open(server, &Greeting { name: String::new(), ..Greeting::default() }).ok()?;
     said.get_ref().stream().set_read_timeout(Some(PATIENCE)).ok()?;
     let mut recent = Vec::new();
     for text in said.split(b'\n') {
@@ -94,7 +94,7 @@ fn read(server: &Direct, hours: usize, graph: &str) -> Option<Glance> {
             }
             Ok(Said::Recent { samples }) => recent = samples,
             Ok(Said::Sample(now)) => {
-                let line: Vec<f32> = recent.iter().chain([&*now]).map(|s| graphed(graph, s)).collect();
+                let line: Vec<f32> = recent.iter().chain([&*now]).map(|s| metric(graph, s)).collect();
                 let span = recent.first().map_or(0, |first| now.uptime_secs.saturating_sub(first.uptime_secs));
                 return Some(Glance::new(self::now(), &now, &line, span));
             }
@@ -127,28 +127,31 @@ pub unsafe extern "C" fn spo2_free(text: *mut c_char) {
     drop(unsafe { CString::from_raw(text) });
 }
 
-/// Asks a server to keep a Live Activity up to date. Returns whether it will, which older ones don't.
-fn follow(server: &Direct, follow: Follow) -> bool {
-    #[derive(Deserialize)]
+/// What `Answer` in swift/App.swift knows: 1 if the server heard, 2 if it keeps Live Activities up to date, 4 if it
+/// sends alerts.
+fn greet(server: &Direct, greeting: &Greeting) -> u8 {
+    #[derive(Default, Deserialize)]
+    #[serde(default)]
     struct Hello {
-        #[serde(default)]
         follows: bool,
+        alerts: bool,
     }
-    let Ok(mut said) = open(server, &Greeting { name: String::new(), secret: None, follow: Some(follow) }) else { return false };
+    let Ok(mut said) = open(server, greeting) else { return 0 };
     let mut hello = String::new();
-    said.read_line(&mut hello).is_ok() && serde_json::from_str::<Hello>(&hello).is_ok_and(|hello| hello.follows)
+    let hello = said.read_line(&mut hello).ok().and_then(|_| serde_json::from_str::<Hello>(&hello).ok());
+    hello.map_or(0, |hello| 1 | u8::from(hello.follows) << 1 | u8::from(hello.alerts) << 2)
 }
 
-/// Takes a [`Direct`] and a [`Follow`] as JSON.
+/// Takes a [`Direct`] and a [`Greeting`] as JSON.
 ///
 /// # Safety
 /// Both are C strings.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn spo2_ask(server: *const c_char, asked: *const c_char) -> bool {
+pub unsafe extern "C" fn spo2_ask(server: *const c_char, greeting: *const c_char) -> u8 {
     // SAFETY: the caller gives C strings.
-    let (server, asked) = unsafe { (CStr::from_ptr(server), CStr::from_ptr(asked)) };
-    match (serde_json::from_slice(server.to_bytes()), serde_json::from_slice(asked.to_bytes())) {
-        (Ok(server), Ok(asked)) => follow(&server, asked),
-        _ => false,
+    let (server, greeting) = unsafe { (CStr::from_ptr(server), CStr::from_ptr(greeting)) };
+    match (serde_json::from_slice(server.to_bytes()), serde_json::from_slice(greeting.to_bytes())) {
+        (Ok(server), Ok(greeting)) => greet(&server, &greeting),
+        _ => 0,
     }
 }

@@ -218,7 +218,7 @@ impl Metric {
 
     /// The reading at which a quiet item shows itself unless the user chose another. Memory has
     /// none, as macOS says when it runs short.
-    fn usual_limit(self) -> Option<u32> {
+    pub fn usual_limit(self) -> Option<u32> {
         match self {
             Metric::Cpu | Metric::Gpu => Some(60),
             Metric::Temperature => Some(80),
@@ -228,6 +228,19 @@ impl Metric {
             Metric::Disk => Some(50_000_000),
             Metric::Battery => Some(20),
             Metric::Memory | Metric::Pressure | Metric::Clock => None,
+        }
+    }
+
+    /// Where an alert starts, unlike [`Metric::usual_limit`] with nothing usual past it.
+    #[cfg(any(test, feature = "snapshots", target_os = "ios"))]
+    pub fn alert_limit(self) -> u32 {
+        match self {
+            Metric::Cpu | Metric::Gpu | Metric::Memory | Metric::Temperature => 90,
+            Metric::Pressure => 80,
+            Metric::Power => 100,
+            Metric::Fan => 4000,
+            Metric::Network | Metric::Disk => 100_000_000,
+            Metric::Battery | Metric::Clock => 20,
         }
     }
 
@@ -303,7 +316,7 @@ pub fn memory_percent(s: &Snapshot) -> f32 {
     if s.memory_total == 0 { f32::NAN } else { s.memory_used as f32 / s.memory_total as f32 * 100.0 }
 }
 
-const MISSING: &str = "–";
+pub const MISSING: &str = "–";
 
 fn or_missing(v: f32, words: impl FnOnce(f32) -> String) -> String {
     known(v).map_or_else(|| MISSING.to_owned(), words)

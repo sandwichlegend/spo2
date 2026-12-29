@@ -1,5 +1,6 @@
 //! The thread that looks after the connections: the part of the Mac app's `monitor` that is about servers.
 
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, channel};
 use std::thread;
@@ -36,6 +37,7 @@ pub fn run(mut config: Config, path: &Path, commands: Receiver<Command>, screen:
         screen.update(move |ui, _| (ui.followed, ui.follow_refused) = (followed, refused));
     };
     show_followed(&followed, false);
+    let mut troubles = BTreeMap::new();
     loop {
         if leaves.is_some_and(|at| Instant::now() >= at) {
             leaves = None;
@@ -64,6 +66,11 @@ pub fn run(mut config: Config, path: &Path, commands: Receiver<Command>, screen:
             Err(RecvTimeoutError::Timeout) => {
                 next_tick = Instant::now() + TICK;
                 fleet.tick(Instant::now());
+                let new: BTreeMap<_, _> = config.alerts.keys().filter_map(|name| Some((name.clone(), live::alert_trouble(name)?))).collect();
+                if new != troubles {
+                    troubles.clone_from(&new);
+                    screen.update(move |ui, _| ui.alert_troubles = new);
+                }
             }
             Ok(Event::Fleet(event)) => fleet.handle(event),
             Ok(Event::Paired(failure)) => {
@@ -90,6 +97,8 @@ pub fn run(mut config: Config, path: &Path, commands: Receiver<Command>, screen:
                 }
                 Command::SystemSleep => leaves = Some(Instant::now() + if followed.is_some() { LINGER } else { Duration::ZERO }),
                 Command::SystemWake => {
+                    // The user may have allowed notifications.
+                    live::share(&config);
                     if leaves.take().is_some() {
                         live::rest();
                     } else {

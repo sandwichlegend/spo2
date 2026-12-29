@@ -1,13 +1,14 @@
-//! What only Swift can ask of iOS: the widgets and the Live Activity. The other side is `swift/App.swift`.
+//! What only Swift can ask of iOS: the widgets, the Live Activity and the alerts. The other side is `swift/App.swift`.
 
 use std::ffi::{CString, c_char};
 
 use serde::Serialize;
 
-use crate::config::{Activity, Config, Metric, Theme};
+use crate::config::{Activity, Alert, Config, Metric, Theme};
 use crate::fleet::FleetSnapshot;
 use crate::frame::{HISTORY, Series};
 use crate::glance::Glance;
+use crate::direct_client::hex;
 use crate::server_list::Direct;
 
 unsafe extern "C" {
@@ -15,6 +16,9 @@ unsafe extern "C" {
     fn spo2_follow(followed: *const c_char) -> bool;
     fn spo2_followed(name: *const c_char) -> bool;
     safe fn spo2_unfollow();
+    safe fn spo2_start();
+    fn spo2_token(token: *const c_char);
+    fn spo2_alert_trouble(name: *const c_char) -> u8;
     safe fn spo2_linger();
     safe fn spo2_rest();
 }
@@ -42,6 +46,7 @@ struct Computer<'a> {
     name: &'a str,
     color: Option<u32>,
     server: &'a Direct,
+    alerts: &'a [Alert],
 }
 
 #[derive(Serialize)]
@@ -55,10 +60,10 @@ struct Followed<'a> {
 
 fn text(what: &impl Serialize) -> CString { CString::new(serde_json::to_vec(what).unwrap_or_default()).unwrap_or_default() }
 
-/// Tells the widgets which servers there are, and the theme.
+/// Tells the widgets which servers there are, and the theme, and the servers which alerts to send.
 pub fn share(config: &Config) {
     let computers = config.servers.iter().filter_map(|s| {
-        Some(Computer { name: &s.name, color: s.marker.color.map(|c| c.hex()), server: s.direct.as_ref()? })
+        Some(Computer { name: &s.name, color: s.marker.color.map(|c| c.hex()), server: s.direct.as_ref()?, alerts: config.alerts_of(&s.name) })
     });
     let shared = text(&Shared { look: Look::of(config), computers: computers.collect() });
     // SAFETY: it is a C string, which Swift copies.
@@ -90,6 +95,28 @@ pub fn followed(config: &Config) -> Option<String> {
         unsafe { spo2_followed(name.as_ptr()) }
     });
     config.servers.iter().map(|s| &s.name).find(|name| is(name)).cloned()
+}
+
+/// To be called before the app runs.
+pub fn start() { spo2_start() }
+
+/// iOS gave the app its address for alerts.
+pub fn token(token: &[u8]) {
+    let token = CString::new(hex(token)).unwrap_or_default();
+    // SAFETY: as above.
+    unsafe { spo2_token(token.as_ptr()) }
+}
+
+/// Why alerts from a server don't work, `Trouble` in swift/App.swift.
+pub fn alert_trouble(name: &str) -> Option<&'static str> {
+    let name = CString::new(name).ok()?;
+    // SAFETY: as above.
+    match unsafe { spo2_alert_trouble(name.as_ptr()) } {
+        1 => Some("Notifications are off for SpO2. Turn them on in Settings, under Apps."),
+        2 => Some("Not set up yet. SpO2 keeps trying while it is open and this computer is on."),
+        3 => Some("The spo2 on this computer is too old for alerts. Update it first."),
+        _ => None,
+    }
 }
 
 pub fn unfollow() { spo2_unfollow() }

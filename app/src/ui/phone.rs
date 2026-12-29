@@ -11,10 +11,10 @@ use super::readout::{self, DISK, NET, Reach, TOUCH};
 use super::servers::trouble_reason;
 use super::skin::{Skin, hex};
 use super::{Channel, Page, Ui, aqua, aqua_pages, charts, icons, platinum, platinum_pages};
-use crate::config::{Activity, Metric, Theme};
+use crate::config::{Activity, Alert, Metric, Theme};
 use crate::engine::Snapshot;
 use crate::fleet::{ServerSnapshot, ServerState};
-use crate::frame::{Frame, HISTORY, hours, per_second, scale};
+use crate::frame::{Frame, HISTORY, MISSING, hours, per_second, scale};
 use crate::monitor::Command;
 use crate::times::short_time;
 
@@ -330,6 +330,7 @@ fn server(ui: &Ui, skin: &Skin) -> Vec<El> {
         }
     };
     all.push(el().key("day-cell").w_full().pt(12.0).child(day(ui, skin, s, frame)));
+    all.push(el().key("alerts-cell").w_full().pt(12.0).child(alerts(ui, skin, s)));
     told.into_iter().chain(all).collect()
 }
 
@@ -372,6 +373,47 @@ fn day(ui: &Ui, skin: &Skin, s: &Snapshot, frame: &Frame) -> El {
     let page = if series(ui.page).is_empty() { readout::lead(ui, s).page() } else { ui.page };
     let title = format!("{}, last {}", page.name(), hours(ui.history_hours()));
     day_for(ui, skin, page, frame, DaySpec { plotted: series(page), label: title.clone(), title, point_color: None })
+}
+
+/// What the server on show sends a notification of. Those that are on have their limit under them.
+fn alerts(ui: &Ui, skin: &Skin, s: &Snapshot) -> El {
+    const ORDER: [Metric; 10] = [
+        Metric::Temperature, Metric::Pressure, Metric::Cpu, Metric::Gpu, Metric::Memory, Metric::Battery, Metric::Power, Metric::Fan,
+        Metric::Network, Metric::Disk,
+    ];
+    let server = ui.viewed.clone().unwrap_or_default();
+    let set = |metric: Metric, limit: Option<u32>| {
+        let server = server.clone();
+        move |ui: &mut Ui, _: &mut Tx| ui.edit(|c| {
+            let alerts = c.alerts.entry(server.clone()).or_default();
+            alerts.retain(|a| a.metric != metric);
+            alerts.extend(limit.map(|limit| Alert { metric, limit }));
+            if alerts.is_empty() {
+                c.alerts.remove(&server);
+            }
+        })
+    };
+    let lines = ORDER.into_iter().filter(|m| m.present(s) && m.value(s).0 != MISSING).map(|metric| {
+        let limit = ui.config.alerts_of(&server).iter().find(|a| a.metric == metric).map(|a| a.limit);
+        let line = switch(skin, metric.name(), limit.is_some(), false, set(metric, limit.is_none().then(|| metric.alert_limit())));
+        let step = |key: &'static str, sign: &str, about: &str, up: bool| {
+            let to = metric.step_limit(limit, up).map(|to| to.or(metric.usual_limit()));
+            let button = press(skin, key, sign, false, set(metric, to.unwrap_or(limit))).label(format!("{about} the limit for {}", metric.name())).min_w(TOUCH);
+            button.opacity(if to.is_some() { 1.0 } else { 0.5 })
+        };
+        let words = limit.and_then(|limit| metric.limit_words(Some(limit)));
+        let choice = words.map(|words| row().key("limit").w_full().pb(6.0).center_y().gap(6.0)
+            .child(text(if metric == Metric::Battery { "When under" } else { "When over" }).key("when").grow(1.0).font(skin.body()).color(skin.dim))
+            .child(step("lower", "−", "Lower", false))
+            .child(row().key("value").w(70.0).justify_center().child(text(words).key("words").font(skin.strong()).color(skin.text)))
+            .child(step("raise", "+", "Raise", true)));
+        col().key(format!("alert-{}", metric.name())).w_full().child(row().key("line").w_full().child(line)).children(choice)
+    });
+    let trouble = ui.alert_troubles.get(&server).filter(|_| ui.config.alerts.contains_key(&server));
+    let mut all: Vec<El> = trouble.map(|&why| note(skin, "trouble", why).color(skin.bad).live_region(LiveRegion::Polite)).into_iter().collect();
+    all.push(note(skin, "about", "Get a notification when the average over 30 seconds is past a limit. The next one comes only after the reading was back."));
+    all.push(col().key("lines").w_full().children(lines));
+    section(skin, "alerts", "Alerts", "", all)
 }
 
 /// Every server at once, each on a small display of its own.
@@ -543,7 +585,7 @@ fn settings(ui: &Ui, skin: &Skin) -> Vec<El> {
         gap("theme-cell", section(skin, "theme", "Theme", "", vec![themes])),
         gap("activity-cell", section(skin, "activity", "Live Activity", "", shown)),
         gap("servers-cell", section(skin, "servers", "Computers", "", listed)),
-        gap("about-cell", note(skin, "about", format!("SpO2 {}. Readings come straight from your computers and stay on this iPhone. Those for a Live Activity also pass through SpO2’s relay and Apple, encrypted.", env!("CARGO_PKG_VERSION")))),
+        gap("about-cell", note(skin, "about", format!("SpO2 {}. Readings come straight from your computers and stay on this iPhone. Those for a Live Activity or an alert also pass through SpO2’s relay and Apple, encrypted.", env!("CARGO_PKG_VERSION")))),
     ]
 }
 
@@ -613,7 +655,8 @@ mod tests {
 
     fn phone(theme: Theme, page: Page, viewed: Option<&str>, choosing: bool) -> Runtime<Ui> {
         let servers = ["studio", "box"].map(ServerEntry::new).into();
-        let mut ui = Ui::new(Config { theme, servers, ..Config::default() }, channel().0, |_, _| {}).for_surface(Surface::Phone);
+        let alerts = [("studio".to_owned(), vec![Alert { metric: Metric::Temperature, limit: 85 }])].into();
+        let mut ui = Ui::new(Config { theme, servers, alerts, ..Config::default() }, channel().0, |_, _| {}).for_surface(Surface::Phone);
         ui.zoom = SIZE.0 / ACROSS;
         let frame = crate::sample_frame();
         let down = ServerSnapshot { state: ServerState::Down(crate::ssh::Trouble::Unreachable(String::new())), ..ServerSnapshot::default() };

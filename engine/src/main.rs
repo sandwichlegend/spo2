@@ -1,6 +1,7 @@
 //! The `spo2` program: the server, and every command. It samples the computer, keeps its history,
 //! and answers the app and the command line.
 
+mod alerts;
 mod command;
 mod compare;
 mod connections;

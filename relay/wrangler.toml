@@ -8,9 +8,9 @@ preview_urls = false
 
 [vars]
 APNS_HOST = "api.push.apple.com"
-APNS_TOPIC = "com.sandwichlegend.spo2.push-type.liveactivity"
+APNS_TOPIC = "com.sandwichlegend.spo2"
 
-# For each Live Activity. A server sends four a minute.
+# For each Live Activity, to which a server sends four a minute, and each iPhone with alerts.
 [[ratelimits]]
 name = "PACE"
 namespace_id = "47762"
