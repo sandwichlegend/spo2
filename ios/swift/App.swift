@@ -119,6 +119,7 @@ private let troubles = OSAllocatedUnfairLock<[String: Trouble]>(initialState: [:
 /// Tells the computers which alerts the user wants, until each has heard.
 private actor Alerter {
     private var token: String?
+    /// What each was sent last, unless that failed.
     private var told: [Server: Alerting] = [:]
     /// The computers that may still send some, also after the app was closed.
     private var armed = Set(UserDefaults.standard.stringArray(forKey: "alerting") ?? []) {
@@ -177,15 +178,22 @@ private actor Alerter {
             new = Alerting(token: token, key: computer.server.alertKey.withUnsafeBytes { Data($0).hex }, rules: computer.alerts)
         }
         guard told[computer.server] != new else { return .none }
-        // Unknown until it answers, so that a change back meanwhile is sent too.
-        told[computer.server] = nil
-        if !new.rules.isEmpty { armed.insert(computer.server.server) }
-        let answer = await asker.say(Greeting(alerts: new), to: computer)
-        guard answer.contains(.heard) else { return .waiting }
-        guard answer.contains(.alerts) else { return .old }
+        // The user may have removed it meanwhile.
+        let isPaired = sharing.withLock {
+            armed.insert(computer.server.server)
+            return Shared.load().computers.contains { $0.server == computer.server }
+        }
+        guard isPaired else { return .none }
         told[computer.server] = new
-        if new.rules.isEmpty { armed.remove(computer.server.server) } else { armed.insert(computer.server.server) }
-        return .none
+        let answer = await asker.say(Greeting(alerts: new), to: computer)
+        // Something newer was sent.
+        guard told[computer.server] == new else { return .none }
+        if answer.contains(.alerts) {
+            if new.rules.isEmpty { armed.remove(computer.server.server) }
+            return .none
+        }
+        told[computer.server] = nil
+        return answer.contains(.heard) ? .old : .waiting
     }
 }
 
@@ -225,8 +233,8 @@ private let sharing = NSLock()
 @_cdecl("spo2_share")
 public func share(_ text: UnsafePointer<CChar>) {
     guard var shared: Shared = decode(text) else { return }
-    let armed = UserDefaults.standard.stringArray(forKey: "alerting") ?? []
     sharing.withLock {
+        let armed = UserDefaults.standard.stringArray(forKey: "alerting") ?? []
         let old = Shared.load()
         shared.leaving = ((old.leaving ?? []) + old.computers).filter { gone in
             armed.contains(gone.server.server) && !shared.computers.contains { $0.server == gone.server }
