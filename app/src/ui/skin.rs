@@ -41,6 +41,8 @@ pub struct Skin {
     pub good: Color,
     pub warn: Color,
     pub bad: Color,
+    /// How much larger than usual the user wants text. Only the phone sets it.
+    pub text_size: f32,
 }
 
 pub fn hex(rgb: u32) -> Color { Color::srgb(rgb) }
@@ -80,6 +82,7 @@ impl Skin {
             good: hex(0x138451),
             warn: hex(0xae5108),
             bad: hex(0xd92d2e),
+            text_size: 1.0,
         }
     }
 
@@ -102,6 +105,7 @@ impl Skin {
             good: hex(0x51d996),
             warn: hex(0xffb256),
             bad: hex(0xeb6263),
+            text_size: 1.0,
         }
     }
 
@@ -125,6 +129,7 @@ impl Skin {
             good: hex(0x006e14),
             warn: hex(0x8a5a00),
             bad: hex(0xb81400),
+            text_size: 1.0,
         }
     }
 
@@ -148,6 +153,7 @@ impl Skin {
             good: hex(0x006400),
             warn: hex(0x8a5a00),
             bad: hex(0xb00000),
+            text_size: 1.0,
         }
     }
 
@@ -174,11 +180,17 @@ impl Skin {
         }
     }
 
-    pub fn body(&self) -> TextStyle { self.font(if self.framed() { 11.0 } else { 13.0 }, 400.0) }
+    pub fn body(&self) -> TextStyle { self.font(self.sized(if self.framed() { 11.0 } else { 13.0 }), 400.0) }
     pub fn strong(&self) -> TextStyle {
-        if self.classic_look() { self.display(12.0, 400.0) } else { self.font(if self.aqua_look() { 11.0 } else { 13.0 }, 600.0) }
+        if self.classic_look() { self.display(self.sized(12.0), 400.0) } else { self.font(self.sized(if self.aqua_look() { 11.0 } else { 13.0 }), 600.0) }
     }
-    pub fn small(&self) -> TextStyle { self.font(if self.framed() { 10.0 } else { 11.0 }, 400.0) }
+    pub fn small(&self) -> TextStyle { self.font(self.sized(if self.framed() { 10.0 } else { 11.0 }), 400.0) }
+
+    /// `size` as large as the user wants text.
+    pub fn sized(&self, size: f32) -> f32 { size * self.text_size }
+
+    /// The same where there is only so much room.
+    pub fn sized_in_line(&self, size: f32) -> f32 { size * self.text_size.min(1.25) }
 
     /// The corner of a surface. Classic is square.
     pub fn corner(&self) -> f32 {

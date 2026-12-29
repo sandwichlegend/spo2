@@ -297,20 +297,32 @@ impl Activity {
     fn is_usual(&self) -> bool { *self == Self::default() }
 
     /// All that can stand under the main one.
+    #[cfg(any(test, feature = "snapshots", target_os = "ios"))]
     pub fn choices(&self) -> impl Iterator<Item = Metric> { Metric::ALL.into_iter().filter(|&m| m != Metric::Clock && m != self.main) }
 
-    /// Shows `metric` or stops showing it. They keep the order of the list.
+    /// Makes `metric` the main one. If it was a small one, the two change places.
     #[cfg(any(test, feature = "snapshots", target_os = "ios"))]
-    pub fn toggle(&mut self, metric: Metric) {
-        let had = self.others.contains(&metric);
-        self.others = self.choices().filter(|m| if *m == metric { !had } else { self.others.contains(m) }).collect();
+    pub fn lead(&mut self, metric: Metric) {
+        let old = std::mem::replace(&mut self.main, metric);
+        self.others.iter_mut().filter(|m| **m == metric).for_each(|m| *m = old);
+    }
+
+    /// Puts `metric` in one of the small places, or empties it. One that was in another moves.
+    #[cfg(any(test, feature = "snapshots", target_os = "ios"))]
+    pub fn put(&mut self, at: usize, metric: Option<Metric>) {
+        let mut places: Vec<_> = self.others.iter().map(|&m| Some(m).filter(|m| Some(*m) != metric)).collect();
+        places.resize(places.len().max(at + 1), None);
+        places[at] = metric;
+        self.others = places.into_iter().flatten().collect();
     }
 
     pub fn repair(&mut self) {
         if !Self::MAINS.contains(&self.main) {
             self.main = Metric::Cpu;
         }
-        self.others = self.choices().filter(|m| self.others.contains(m)).take(Self::MOST).collect();
+        let mut seen = HashSet::new();
+        self.others.retain(|&m| m != Metric::Clock && m != self.main && seen.insert(m));
+        self.others.truncate(Self::MOST);
     }
 }
 

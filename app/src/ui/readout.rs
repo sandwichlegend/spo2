@@ -51,7 +51,9 @@ pub fn server_history(ui: &Ui) -> String {
 }
 
 pub fn sample_time(ui: &Ui, back: usize) -> SystemTime {
-    SystemTime::now() - Duration::from_secs(back as u64 * u64::from(ui.interval_secs()))
+    // The phone also shows the last readings of a server that is gone.
+    let gone = ui.viewed.as_ref().and_then(|name| ui.fleet.servers.get(name)).filter(|s| s.frame.is_none()).and_then(|s| s.last_reading);
+    gone.unwrap_or_else(SystemTime::now) - Duration::from_secs(back as u64 * u64::from(ui.interval_secs()))
 }
 
 /// The channel on the display: the chosen one, if this computer has it.
@@ -60,8 +62,9 @@ pub fn lead(ui: &Ui, s: &Snapshot) -> Channel { Channel::available(ui, s).into_i
 /// The times along the foot of a graph, from its left.
 pub fn times(ui: &Ui, compact: bool) -> Vec<String> {
     let live = ui.back_pos().is_none() || (ui.back_pos() == Some(0) && ui.held.is_none());
+    let gone = matches!(moment(ui), Moment::Offline | Moment::Connecting);
     let ticks: &[f32] = if compact { &[0.0, 0.5, 1.0] } else { &[0.0, 0.25, 0.5, 0.75, 1.0] };
-    let words = |&share: &f32| if share == 1.0 && live { "NOW".to_owned() } else { axis_time(sample_time(ui, ((1.0 - share) * HISTORY as f32).round() as usize), !live) };
+    let words = |&share: &f32| if share == 1.0 && live && !gone { "NOW".to_owned() } else { axis_time(sample_time(ui, ((1.0 - share) * HISTORY as f32).round() as usize), !live) };
     ticks.iter().map(words).collect()
 }
 
@@ -106,12 +109,26 @@ pub fn part(ui: &Ui, inside: El, act: impl Fn(&mut Ui, &mut Tx) + 'static) -> El
     if ui.touch() { inside } else { inside.role("button").focusable(true).on_press(act) }
 }
 
+/// The enlarged channel's figure. On a phone it brings back its own saved history under the display.
+pub fn lead_part(ui: &Ui, inside: El, s: &Snapshot, act: impl Fn(&mut Ui, &mut Tx) + 'static) -> El {
+    if !ui.touch() {
+        return part(ui, inside, act);
+    }
+    let lead = lead(ui, s);
+    inside.role("button").label(format!("{}, {}", lead.name(), lead.value(s))).focusable(true).on_press(move |ui: &mut Ui, _: &mut Tx| ui.set_lead(lead))
+}
+
+/// The page whose saved history the phone shows: that of what was pressed last, or else of the enlarged channel.
+#[cfg(any(test, feature = "snapshots", target_os = "ios"))]
+pub fn day_page(ui: &Ui, s: &Snapshot) -> Page { if super::pages::series(ui.page).is_empty() { lead(ui, s).page() } else { ui.page } }
+
 /// On a phone the sensors are one target together.
 pub fn whole_strip(ui: &Ui, strip: El) -> El {
     if !ui.touch() {
         return strip;
     }
-    strip.role("button").label("Sensors").focusable(true).on_press(|ui: &mut Ui, _: &mut Tx| ui.open_in_window(Page::Sensors))
+    let lit = if ui.page != Page::Sensors { Color::TRANSPARENT } else if ui.config.theme == Theme::Instrument { Color::WHITE.alpha(0.09) } else { Color::BLACK.alpha(0.09) };
+    strip.role("button").label("Sensors").focusable(true).fill(lit).on_press(|ui: &mut Ui, _: &mut Tx| ui.open_in_window(Page::Sensors))
 }
 
 /// Makes `plot` take every reading back to the moment under the pointer. A press opens a page, or holds that moment.
@@ -333,15 +350,22 @@ impl Remedy {
     }
 }
 
+/// `words` on a line of their own, which begins with a capital.
+pub fn sentence(words: &str) -> String {
+    let mut letters = words.chars();
+    letters.next().map_or_else(String::new, |first| first.to_uppercase().chain(letters).collect())
+}
+
 pub fn silence(ui: &Ui) -> Silence {
     let name = ui.viewed.clone().unwrap_or_default();
     let label = viewed_label(ui);
     let snap = ui.fleet.servers.get(&name).cloned().unwrap_or_default();
     let quiet = |title: String| Silence { title, reason: None, action: None, last: None };
-    match &snap.state {
+    let state = ui.gone.get(&name).map_or(snap.state, |trouble| ServerState::Down(trouble.clone()));
+    match &state {
         ServerState::Down(trouble) => Silence {
             title: format!("No signal from {label}"),
-            reason: Some(trouble_reason(trouble)),
+            reason: Some(sentence(&trouble_reason(trouble))),
             action: Some(if matches!(trouble, Trouble::Unreachable(_)) { Remedy::TryAgain(name) } else { Remedy::OpenServers }),
             last: snap.last_reading.map(|at| format!("Last reading at {}", short_time(at))),
         },

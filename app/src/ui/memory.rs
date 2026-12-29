@@ -1233,6 +1233,7 @@ pub fn page(ui: &Ui, skin: &Skin, frame: &Frame, s: &Snapshot) -> El {
                 label: title.clone(),
                 title,
                 point_color: Some(|skin, m| pressure_ink(skin, m.pressure_level.unwrap_or(0))),
+                stacked: false,
             },
         )
     } else {
@@ -1242,7 +1243,7 @@ pub fn page(ui: &Ui, skin: &Skin, frame: &Frame, s: &Snapshot) -> El {
             skin,
             Page::Memory,
             frame,
-            pages::DaySpec { plotted: &[Series::Memory], label: title.clone(), title, point_color: None },
+            pages::DaySpec { plotted: &[Series::Memory], label: title.clone(), title, point_color: None, stacked: false },
         )
     };
     let proc_table = || (!s.top_memory().is_empty() || !remote).then(|| pages::processes(ui, skin, s, 12));

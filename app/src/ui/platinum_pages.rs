@@ -265,7 +265,7 @@ pub fn overview_box(ui: &Ui, skin: &Skin, s: &Snapshot, wide: f32, compact: bool
         .items_start()
         .justify_between()
         .child(scope(ui, skin, lead.plotted(), [inner - gutter - reading - air, graph], gutter, compact, compact.then_some(page)))
-        .child(part(ui, read, opens(page, compact)));
+        .child(readout::lead_part(ui, read, s, opens(page, compact)));
 
     let [name, value, gap, side] = if compact { [54.0, 34.0, 7.0, 16.0] } else { [200.0, 60.0, 10.0, 16.0] };
     let others = Channel::available(ui, s).into_iter().filter(|&c| c != lead).enumerate().map(|(n, channel)| {

@@ -166,11 +166,16 @@ pub fn open(server: &Direct, greeting: &Greeting) -> Result<BufReader<Incoming>,
                     return Ok(incoming);
                 }
             }
-            // A server that has nobody paired closes its port.
-            Err(e) if e.kind() == ErrorKind::ConnectionRefused => {}
+            // One that isn't running closes its port, as does one that has nobody paired.
+            Err(e) if e.kind() == ErrorKind::ConnectionRefused => {
+                if why == NO_ANSWER {
+                    why = "SpO2 may not be running there. If it is, pair again with a new code";
+                }
+                continue;
+            }
             Err(_) => continue,
         }
-        why = "it didn't let this computer in. If that goes on, pair again with a new code: on a Mac from Servers in SpO2, on Linux from spo2 pair";
+        why = "it didn't let this device in. If that goes on, pair again with a new code: on a Mac from Servers in SpO2, on Linux from spo2 pair";
     }
     Err(why)
 }

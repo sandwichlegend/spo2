@@ -66,13 +66,19 @@ fn nanoseconds(ticks: u64) -> u64 {
     ticks / denom * numer + ticks % denom * numer / denom
 }
 
+/// The longest name that the kernel keeps. A longer one is cut off.
+const LONGEST: usize = 31;
+
 /// A live process's name from `proc_name`, or `None` when it has exited or has none.
 pub fn live_name(pid: i32) -> Option<String> {
     let mut out = [0u8; 64];
     // SAFETY: at most `out.len()` bytes are written.
     let len = unsafe { libc::proc_name(pid, out.as_mut_ptr().cast(), out.len() as u32) };
     let len = usize::try_from(len).unwrap_or(0).min(out.len());
-    (len > 0).then(|| String::from_utf8_lossy(&out[..len]).into_owned())
+    let name = (len > 0).then(|| String::from_utf8_lossy(&out[..len]).into_owned())?;
+    // Its file has the whole name.
+    let whole = (len >= LONGEST).then(|| path(pid)).flatten().and_then(|path| Some(path.rsplit('/').next()?.to_owned()));
+    Some(whole.filter(|whole| whole.starts_with(&name)).unwrap_or(name))
 }
 
 /// A live process's executable path from `proc_pidpath`, or `None` when it has exited.

@@ -36,7 +36,7 @@ use crate::config::{Config, Item, Look, MarkerShow, MemoryGraph, Metric, Theme};
 use crate::connections::Period;
 use crate::engine::{Snapshot, known};
 use crate::fleet::{FleetSnapshot, ServerState};
-use crate::ssh::Hello;
+use crate::ssh::{Hello, Trouble};
 use crate::frame::{Frame, Series};
 use crate::mac;
 use crate::monitor::{Command, Surface};
@@ -159,9 +159,14 @@ pub struct Ui {
     /// The server that a second press on the phone removes.
     #[cfg(any(test, feature = "snapshots", target_os = "ios"))]
     removing: Option<String>,
-    /// Whether the phone's list of computers is let down.
+    /// The menu that is let down on the phone.
     #[cfg(any(test, feature = "snapshots", target_os = "ios"))]
-    pub choosing: bool,
+    pub let_down: Option<phone::Down>,
+    /// The last readings of each server on the phone, also once it is gone.
+    #[cfg(any(test, feature = "snapshots", target_os = "ios"))]
+    last: HashMap<String, Arc<Frame>>,
+    /// Why each server that is away from the phone is, also while it is tried again.
+    gone: HashMap<String, Trouble>,
     /// The server in the iPhone's Live Activity.
     #[cfg(any(test, feature = "snapshots", target_os = "ios"))]
     pub followed: Option<String>,
@@ -170,10 +175,10 @@ pub struct Ui {
     pub follow_refused: bool,
     /// Why alerts from a server don't work, by its name.
     #[cfg(any(test, feature = "snapshots", target_os = "ios"))]
-    pub alert_troubles: std::collections::BTreeMap<String, &'static str>,
-    /// Whether the user just put this server on the Lock Screen, and is told what to expect.
+    pub alert_troubles: std::collections::BTreeMap<String, AlertTrouble>,
+    /// When the user put this server on the Lock Screen, to tell them for a moment what to expect.
     #[cfg(any(test, feature = "snapshots", target_os = "ios"))]
-    follow_told: bool,
+    follow_told: Option<std::time::Instant>,
     /// How far a finger has pulled the screen sideways, and which way it left.
     #[cfg(any(test, feature = "snapshots", target_os = "ios"))]
     pulled: f32,
@@ -214,6 +219,14 @@ pub struct Ui {
     pub menu: Option<menu::Menu>,
     /// The graph under the pointer.
     pointed: Option<&'static [crate::frame::Series]>,
+}
+
+/// Why alerts from a server don't work, and whether that is more than a moment's wait.
+#[cfg(any(test, feature = "snapshots", target_os = "ios"))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct AlertTrouble {
+    pub words: &'static str,
+    pub bad: bool,
 }
 
 impl Preview {
@@ -263,7 +276,10 @@ impl Ui {
             #[cfg(any(test, feature = "snapshots", target_os = "ios"))]
             removing: None,
             #[cfg(any(test, feature = "snapshots", target_os = "ios"))]
-            choosing: false,
+            let_down: None,
+            #[cfg(any(test, feature = "snapshots", target_os = "ios"))]
+            last: HashMap::new(),
+            gone: HashMap::new(),
             #[cfg(any(test, feature = "snapshots", target_os = "ios"))]
             followed: None,
             #[cfg(any(test, feature = "snapshots", target_os = "ios"))]
@@ -271,7 +287,7 @@ impl Ui {
             #[cfg(any(test, feature = "snapshots", target_os = "ios"))]
             alert_troubles: std::collections::BTreeMap::new(),
             #[cfg(any(test, feature = "snapshots", target_os = "ios"))]
-            follow_told: false,
+            follow_told: None,
             #[cfg(any(test, feature = "snapshots", target_os = "ios"))]
             pulled: 0.0,
             #[cfg(any(test, feature = "snapshots", target_os = "ios"))]
@@ -321,6 +337,19 @@ impl Ui {
         // Its first readings tell what a server has.
         let arrives = self.viewed.is_some() && self.source().is_none();
         self.fleet = fleet;
+        #[cfg(any(test, feature = "snapshots", target_os = "ios"))]
+        if self.touch() {
+            self.last.extend(self.fleet.servers.iter().filter_map(|(name, server)| Some((name.clone(), server.frame.clone()?))));
+            self.last.retain(|name, _| self.fleet.servers.contains_key(name));
+            for (name, server) in &self.fleet.servers {
+                match &server.state {
+                    ServerState::Down(trouble) => _ = self.gone.insert(name.clone(), trouble.clone()),
+                    // While it tries again, the page stays as it is.
+                    ServerState::Connecting => {}
+                    _ => _ = self.gone.remove(name),
+                }
+            }
+        }
         if arrives {
             self.leave_missing_page();
         }
@@ -330,9 +359,12 @@ impl Ui {
 
     fn skin(&self, cx: &Cx<Ui>) -> Skin { Skin::new(self.config.theme, cx.system_dark(), cx.accent()) }
 
-    /// The frame of the computer currently on show: the viewed server while online, or this Mac.
+    /// The frame of the computer currently on show: the viewed server while online, or this Mac. The phone also has
+    /// the last one of a server that is gone, which it dims.
     pub fn source(&self) -> Option<&Arc<Frame>> {
         match &self.viewed {
+            #[cfg(any(test, feature = "snapshots", target_os = "ios"))]
+            Some(name) if self.touch() => self.last.get(name),
             Some(name) => self.fleet.servers.get(name).filter(|s| s.state == ServerState::Online)?.frame.as_ref(),
             None => self.frame.as_ref(),
         }
@@ -355,7 +387,7 @@ impl Ui {
             self.viewed = server;
             #[cfg(any(test, feature = "snapshots", target_os = "ios"))]
             {
-                (self.follow_told, self.follow_refused) = (false, false);
+                (self.follow_told, self.follow_refused) = (None, false);
                 self.slid = 0.0;
             }
             self.back = None;

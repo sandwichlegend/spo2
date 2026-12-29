@@ -1,6 +1,7 @@
 //! What only Swift can ask of iOS: the widgets, the Live Activity and the alerts. The other side is `swift/App.swift`.
 
 use std::ffi::{CString, c_char};
+use std::time::Duration;
 
 use serde::Serialize;
 
@@ -10,6 +11,7 @@ use crate::frame::{HISTORY, Series};
 use crate::glance::Glance;
 use crate::direct_client::hex;
 use crate::server_list::Direct;
+use crate::ui::AlertTrouble;
 
 unsafe extern "C" {
     fn spo2_share(shared: *const c_char);
@@ -107,16 +109,21 @@ pub fn token(token: &[u8]) {
     unsafe { spo2_token(token.as_ptr()) }
 }
 
-/// Why alerts from a server don't work, `Trouble` in swift/App.swift.
-pub fn alert_trouble(name: &str) -> Option<&'static str> {
+/// How long setting alerts up may take before it counts as trouble.
+const SETUP: Duration = Duration::from_secs(20);
+
+/// Why alerts from a server don't work, `Trouble` in swift/App.swift. It has been so for `long`.
+pub fn alert_trouble(name: &str, long: Duration) -> Option<AlertTrouble> {
     let name = CString::new(name).ok()?;
     // SAFETY: as above.
-    match unsafe { spo2_alert_trouble(name.as_ptr()) } {
+    let words = match unsafe { spo2_alert_trouble(name.as_ptr()) } {
         1 => Some("Notifications are off for SpO2. Turn them on in Settings, under Apps."),
+        2 if long < SETUP => return Some(AlertTrouble { words: "Setting up…", bad: false }),
         2 => Some("Not set up yet. SpO2 keeps trying while it is open and this computer is on."),
         3 => Some("The spo2 on this computer is too old for alerts. Update it first."),
         _ => None,
-    }
+    };
+    words.map(|words| AlertTrouble { words, bad: true })
 }
 
 pub fn unfollow() { spo2_unfollow() }

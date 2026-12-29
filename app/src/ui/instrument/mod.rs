@@ -300,7 +300,7 @@ pub fn busiest_rows(ui: &Ui, skin: &Skin, s: &Snapshot, compact: bool, max: usiz
     let by_mem = readout::lead(ui, s).page() == Page::Memory;
     let remote = ui.viewed.is_some();
     let tasks = if by_mem { s.top_memory() } else { s.top_cpu() };
-    let (row_h, icon_sz) = if compact { (24.0, 16.0) } else { (32.0, 18.0) };
+    let (row_h, icon_sz) = if compact { (skin.sized(24.0), 16.0) } else { (32.0, 18.0) };
     let hair = if skin.dark { Color::WHITE.alpha(0.067) } else { hex(0x12122a).alpha(0.063) };
 
     let mut list = col().key("tasks").role("table").label("Busiest processes").w_full();
@@ -314,9 +314,10 @@ pub fn busiest_rows(ui: &Ui, skin: &Skin, s: &Snapshot, compact: bool, max: usiz
             .h(row_h)
             .center_y()
             .gap(8.0)
-            .child(process_icon(task, remote, icon_sz))
+            // They would all be the same on a phone, as every process there is on a server.
+            .children((!ui.touch()).then(|| process_icon(task, remote, icon_sz)))
             .child(text(task.name()).key("name").grow(1.0).flex_basis(0.0).min_w(0.0).truncate().font(skin.body()).color(skin.text))
-            .child(text(amt).key("amt").font(skin.font(13.0, if i == 0 { 550.0 } else { 400.0 })).color(skin.text));
+            .child(text(amt).key("amt").font(skin.font(skin.sized(13.0), if i == 0 { 550.0 } else { 400.0 })).color(skin.text));
         if !compact && i + 1 < tasks.len().min(max) {
             r = r.border_sides([0.0, 0.0, 1.0, 0.0], hair);
         }
