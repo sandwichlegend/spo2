@@ -29,6 +29,8 @@ pub struct Told {
     pub token: String,
     pub alert: Alert,
     pub at: Instant,
+    /// Whether the reading was back since.
+    pub is_back: bool,
 }
 
 /// The average over the last `secs`. None if there aren't that many yet, or no readings.
@@ -48,11 +50,16 @@ fn is_past(name: &str, value: f32, limit: u32) -> bool {
 
 /// Those that `phone` hasn't got yet. Forgets what is over.
 pub fn due(phone: &Alerts, recent: &VecDeque<Snapshot>, told: &mut Vec<Told>, now: Instant) -> Vec<Alert> {
-    told.retain(|t| {
+    told.retain_mut(|t| {
         let Alert { metric, limit, .. } = &t.alert;
-        t.token != phone.token
-            || phone.rules.iter().any(|r| r.metric == *metric && r.limit == *limit)
-                && (now.duration_since(t.at) < QUIET || average(metric, recent, BACK).is_none_or(|v| is_past(metric, v, *limit)))
+        if t.token != phone.token {
+            return true;
+        }
+        let since = now.duration_since(t.at);
+        // Before that, the average has readings from before the alert.
+        t.is_back |= since.as_secs() >= BACK && average(metric, recent, BACK).is_some_and(|v| !is_past(metric, v, *limit));
+        let is_over = t.is_back && since >= QUIET;
+        !is_over && phone.rules.iter().any(|r| r.metric == *metric && r.limit == *limit)
     });
     let is_new = |a: &Alert| !told.iter().any(|t| t.token == phone.token && t.alert.metric == a.metric);
     phone.rules.iter().filter_map(|rule| {
@@ -81,7 +88,7 @@ mod tests {
                     let now = start + Duration::from_secs(at);
                     for alert in due(&phone, &recent, &mut told, now) {
                         heard.push((alert.metric.clone(), alert.value.round()));
-                        told.push(Told { token: phone.token.clone(), alert, at: now });
+                        told.push(Told { token: phone.token.clone(), alert, at: now, is_back: false });
                     }
                 }
             }
@@ -91,7 +98,8 @@ mod tests {
         assert_eq!(run(&[(120, 60.0), (10, 95.0), (60, 60.0)], 50.0), [], "a short spike");
         assert_eq!(run(&[(900, 95.0)], 50.0), hot(86.0), "once, however long it lasts");
         assert_eq!(run(&[(120, 60.0), (60, 95.0)], 50.0), hot(86.0), "again after it was back");
-        assert_eq!(run(&[(120, 60.0), (60, 95.0), (120, 60.0)], 50.0), [], "too soon after the last");
+        assert_eq!(run(&[(120, 60.0), (60, 95.0)], 50.0), [], "too soon after the last");
+        assert_eq!(run(&[(600, 95.0), (120, 60.0)], 50.0), hot(95.0), "but later if it is still past");
         assert_eq!(run(&[(60, 60.0)], 5.0), [("battery".to_owned(), 17.0)], "under its limit");
     }
 }

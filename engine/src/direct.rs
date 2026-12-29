@@ -15,7 +15,7 @@ use serde::{Deserialize, Serialize};
 use snow::Builder;
 
 use crate::direct_client::{Alerts, Greeting, PATIENCE, PATTERN, PROLOGUE, hex, new_key, read_frame, unhex, write_frame};
-use crate::push::{Followed, forget, is_address};
+use crate::push::{Followed, is_address};
 use crate::serve::report;
 use crate::server_list::lock;
 use crate::settings::{PRIVATE, replace, wall_secs};
@@ -165,19 +165,18 @@ fn serve(mut stream: TcpStream, folder: &Path) -> Result<(), Box<dyn Error>> {
     if greeting.secret.is_some() || !Access::load(folder)?.knows(&key) {
         Access::change(folder, |access| access.admit(key.clone(), greeting))?;
     }
-    match follow {
-        Some(ended) if ended.ended => forget(folder, &ended.token)?,
-        Some(follow) => Access::change(folder, |access| {
-            let followed = Followed::new(follow);
-            access.clients.iter_mut().filter(|c| c.key == key).for_each(|c| c.followed.clone_from(&followed));
-            Ok::<_, io::Error>(())
-        })?,
-        None => {}
-    }
-    if let Some(alerts) = alerts {
-        let alerts = Some(alerts).filter(|a| !a.rules.is_empty() && a.rules.len() <= 16 && is_address(&a.token, &a.key));
+    if follow.is_some() || alerts.is_some() {
         Access::change(folder, |access| {
-            access.clients.iter_mut().filter(|c| c.key == key).for_each(|c| c.alerts.clone_from(&alerts));
+            let client = access.clients.iter_mut().find(|c| c.key == key).ok_or(ErrorKind::PermissionDenied)?;
+            match follow {
+                Some(ended) if ended.ended => _ = client.followed.take_if(|f| f.follow.token == ended.token),
+                Some(follow) => client.followed = Followed::new(follow),
+                None => {}
+            }
+            if let Some(alerts) = alerts {
+                let sound = !alerts.rules.is_empty() && alerts.rules.len() <= 16 && is_address(&alerts.token, &alerts.key);
+                client.alerts = sound.then_some(alerts);
+            }
             Ok::<_, io::Error>(())
         })?;
     }

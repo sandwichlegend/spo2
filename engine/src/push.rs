@@ -93,7 +93,7 @@ impl Pusher {
                     token: phone.token.clone(),
                     key: phone.key.clone(),
                     plain: json!(alert).to_string(),
-                    alert: Some(Told { token: phone.token.clone(), alert, at: started }),
+                    alert: Some(Told { token: phone.token.clone(), alert, at: started, is_back: false }),
                 }));
             }
             if let Some(Followed { follow, .. }) = client.followed.filter(|f| wall_secs() < f.until) {
@@ -126,7 +126,7 @@ impl Pusher {
 }
 
 /// Forgets a Live Activity that ended, or an app that was removed.
-pub fn forget(folder: &Path, token: &str) -> io::Result<()> {
+fn forget(folder: &Path, token: &str) -> io::Result<()> {
     Access::change(folder, |access| {
         for client in &mut access.clients {
             client.followed.take_if(|f| f.follow.token == token);

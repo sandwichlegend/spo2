@@ -301,7 +301,7 @@ fn server(ui: &Ui, skin: &Skin) -> Vec<El> {
             Theme::Aqua => aqua_lcd::quiet(ui, skin, 560.0, true),
             Theme::Classic => platinum_pages::quiet(ui, skin, 560.0, true),
         };
-        return told.into_iter().chain([quiet]).collect();
+        return told.into_iter().chain([quiet]).chain(alerts(ui, skin, None)).collect();
     };
     let mut all = match skin.theme {
         Theme::Instrument => {
@@ -330,7 +330,7 @@ fn server(ui: &Ui, skin: &Skin) -> Vec<El> {
         }
     };
     all.push(el().key("day-cell").w_full().pt(12.0).child(day(ui, skin, s, frame)));
-    all.push(el().key("alerts-cell").w_full().pt(12.0).child(alerts(ui, skin, s)));
+    all.extend(alerts(ui, skin, Some(s)));
     told.into_iter().chain(all).collect()
 }
 
@@ -375,13 +375,19 @@ fn day(ui: &Ui, skin: &Skin, s: &Snapshot, frame: &Frame) -> El {
     day_for(ui, skin, page, frame, DaySpec { plotted: series(page), label: title.clone(), title, point_color: None })
 }
 
-/// What the server on show sends a notification of. Those that are on have their limit under them.
-fn alerts(ui: &Ui, skin: &Skin, s: &Snapshot) -> El {
+/// What the server on show sends a notification of. Those that are on have their limit under them, and are there even
+/// without a reading.
+fn alerts(ui: &Ui, skin: &Skin, s: Option<&Snapshot>) -> Option<El> {
     const ORDER: [Metric; 10] = [
         Metric::Temperature, Metric::Pressure, Metric::Cpu, Metric::Gpu, Metric::Memory, Metric::Battery, Metric::Power, Metric::Fan,
         Metric::Network, Metric::Disk,
     ];
     let server = ui.viewed.clone().unwrap_or_default();
+    let chosen = ui.config.alerts_of(&server);
+    if s.is_none() && chosen.is_empty() {
+        return None;
+    }
+    let offered = |m: &Metric| chosen.iter().any(|a| a.metric == *m) || s.is_some_and(|s| m.present(s) && m.value(s).0 != MISSING);
     let set = |metric: Metric, limit: Option<u32>| {
         let server = server.clone();
         move |ui: &mut Ui, _: &mut Tx| ui.edit(|c| {
@@ -393,8 +399,8 @@ fn alerts(ui: &Ui, skin: &Skin, s: &Snapshot) -> El {
             }
         })
     };
-    let lines = ORDER.into_iter().filter(|m| m.present(s) && m.value(s).0 != MISSING).map(|metric| {
-        let limit = ui.config.alerts_of(&server).iter().find(|a| a.metric == metric).map(|a| a.limit);
+    let lines = ORDER.into_iter().filter(offered).map(|metric| {
+        let limit = chosen.iter().find(|a| a.metric == metric).map(|a| a.limit);
         let line = switch(skin, metric.name(), limit.is_some(), false, set(metric, limit.is_none().then(|| metric.alert_limit())));
         let step = |key: &'static str, sign: &str, about: &str, up: bool| {
             let to = metric.step_limit(limit, up).map(|to| to.or(metric.usual_limit()));
@@ -409,11 +415,11 @@ fn alerts(ui: &Ui, skin: &Skin, s: &Snapshot) -> El {
             .child(step("raise", "+", "Raise", true)));
         col().key(format!("alert-{}", metric.name())).w_full().child(row().key("line").w_full().child(line)).children(choice)
     });
-    let trouble = ui.alert_troubles.get(&server).filter(|_| ui.config.alerts.contains_key(&server));
+    let trouble = ui.alert_troubles.get(&server).filter(|_| !chosen.is_empty());
     let mut all: Vec<El> = trouble.map(|&why| note(skin, "trouble", why).color(skin.bad).live_region(LiveRegion::Polite)).into_iter().collect();
     all.push(note(skin, "about", "Get a notification when the average over 30 seconds is past a limit. The next one comes only after the reading was back."));
     all.push(col().key("lines").w_full().children(lines));
-    section(skin, "alerts", "Alerts", "", all)
+    Some(el().key("alerts-cell").w_full().pt(12.0).child(section(skin, "alerts", "Alerts", "", all)))
 }
 
 /// Every server at once, each on a small display of its own.

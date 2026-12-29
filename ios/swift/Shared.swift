@@ -35,6 +35,8 @@ struct Paired: Codable, Hashable {
 struct Shared: Codable, Equatable {
     var look = Style(theme: .instrument)
     var computers: [Paired] = []
+    /// Those removed here that may still send alerts, until they heard. Only the app sets it.
+    var leaving: [Paired]?
 
     private static let item: [CFString: Any] = [
         kSecClass: kSecClassGenericPassword, kSecAttrService: "computers", kSecAttrAccount: "SpO2",

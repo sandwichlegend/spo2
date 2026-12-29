@@ -143,7 +143,18 @@ private actor Alerter {
 
     /// Whether to try again.
     private func run() async -> Bool {
-        let computers = Shared.load().computers.filter { !$0.alerts.isEmpty || armed.contains($0.server.server) }
+        let shared = Shared.load()
+        for gone in shared.leaving ?? [] {
+            Task {
+                guard await asker.say(Greeting(alerts: Alerting()), to: gone).contains(.heard) else { return }
+                sharing.withLock {
+                    var shared = Shared.load()
+                    shared.leaving?.removeAll { $0 == gone }
+                    shared.save()
+                }
+            }
+        }
+        let computers = shared.computers.filter { !$0.alerts.isEmpty || armed.contains($0.server.server) }
         guard !computers.isEmpty else { return false }
         // It asks the user only the first time.
         let allowed = (try? await UNUserNotificationCenter.current().requestAuthorization(options: [.alert, .sound])) ?? false
@@ -166,12 +177,14 @@ private actor Alerter {
             new = Alerting(token: token, key: computer.server.alertKey.withUnsafeBytes { Data($0).hex }, rules: computer.alerts)
         }
         guard told[computer.server] != new else { return .none }
+        // Unknown until it answers, so that a change back meanwhile is sent too.
+        told[computer.server] = nil
         if !new.rules.isEmpty { armed.insert(computer.server.server) }
         let answer = await asker.say(Greeting(alerts: new), to: computer)
         guard answer.contains(.heard) else { return .waiting }
         guard answer.contains(.alerts) else { return .old }
         told[computer.server] = new
-        if new.rules.isEmpty { armed.remove(computer.server.server) }
+        if new.rules.isEmpty { armed.remove(computer.server.server) } else { armed.insert(computer.server.server) }
         return .none
     }
 }
@@ -206,17 +219,21 @@ private let taps = Taps()
 @_cdecl("spo2_start")
 public func start() { UNUserNotificationCenter.current().delegate = taps }
 
+/// Held to change what is shared.
+private let sharing = NSLock()
+
 @_cdecl("spo2_share")
 public func share(_ text: UnsafePointer<CChar>) {
-    guard let shared: Shared = decode(text) else { return }
-    let old = Shared.load()
-    if shared != old {
+    guard var shared: Shared = decode(text) else { return }
+    let armed = UserDefaults.standard.stringArray(forKey: "alerting") ?? []
+    sharing.withLock {
+        let old = Shared.load()
+        shared.leaving = ((old.leaving ?? []) + old.computers).filter { gone in
+            armed.contains(gone.server.server) && !shared.computers.contains { $0.server == gone.server }
+        }
+        guard shared != old else { return }
         shared.save()
         WidgetCenter.shared.reloadAllTimelines()
-    }
-    // One that was removed here still knows this iPhone.
-    for gone in old.computers where !gone.alerts.isEmpty && !shared.computers.contains(where: { $0.server == gone.server }) {
-        Task { _ = await asker.say(Greeting(alerts: Alerting()), to: gone) }
     }
     Task { await alerter.tell() }
 }
