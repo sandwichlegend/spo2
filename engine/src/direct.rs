@@ -92,6 +92,12 @@ impl Access {
         self.code = None;
         let name: String = greeting.name.chars().filter(|c| c.is_alphanumeric() || " .-_".contains(*c)).take(64).collect();
         self.clients.retain(|c| c.key != key);
+        // Every iPhone gives the same name, and a client is removed by it.
+        let (given, mut name, mut count) = (name.clone(), name, 1);
+        while self.clients.iter().any(|c| c.name == name) {
+            count += 1;
+            name = format!("{given} {count}");
+        }
         self.clients.push(PairedClient { name, key, followed: None });
         Ok(())
     }
@@ -237,10 +243,13 @@ mod tests {
         let again = code(Duration::from_secs(60));
         assert_eq!(connect(port, &server, &laptop, Some(&again)).unwrap(), b"hello\n");
         assert!(connect(port, &server, &other, Some(&again)).is_err(), "a code that a paired client used");
+        let second = code(Duration::from_secs(60));
+        assert_eq!(connect(port, &server, &other, Some(&second)).unwrap(), b"hello\n");
         assert!(connect(port, &other, &laptop, None).is_err(), "another server's key");
 
         assert_eq!(fs::metadata(folder.join("paired.json")).unwrap().permissions().mode() & 0o777, 0o600);
-        assert_eq!(Access::load(&folder).unwrap().clients[0].name, "rm laptop");
+        let names: Vec<String> = Access::load(&folder).unwrap().clients.into_iter().map(|c| c.name).collect();
+        assert_eq!(names, ["rm laptop", "rm laptop 2"], "each can be removed on its own");
         assert!(expects_anyone(), "a client is paired");
         Access::change(&folder, |access| {
             access.clients.clear();

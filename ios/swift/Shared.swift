@@ -30,12 +30,8 @@ struct Paired: Codable, Hashable {
 /// What the app tells the widgets. It holds keys, so it is in the keychain, which both can open. This needs no
 /// App Group, and it can be read once the iPhone was unlocked after it started.
 struct Shared: Codable, Equatable {
-    var theme = Theme.instrument
-    /// Nil from an earlier version, until the app opens.
-    var look: Style?
+    var look = Style(theme: .instrument)
     var computers: [Paired] = []
-
-    var style: Style { look ?? Style(theme: theme) }
 
     private static let item: [CFString: Any] = [
         kSecClass: kSecClassGenericPassword, kSecAttrService: "computers", kSecAttrAccount: "SpO2",
@@ -161,8 +157,8 @@ struct RefreshFollowed: LiveActivityIntent {
         let shared = Shared.load()
         for activity in Activity<Follow>.activities {
             guard let computer = shared.computers.first(where: { $0.name == activity.attributes.name }) else { continue }
-            if let reading = await computer.read(hours: 0, graph: shared.style.main) {
-                await activity.update(activity.attributes.content(reading, shared.style, live: false))
+            if let reading = await computer.read(hours: 0, graph: shared.look.main) {
+                await activity.update(activity.attributes.content(reading, shared.look, live: false))
             }
         }
         return .result()

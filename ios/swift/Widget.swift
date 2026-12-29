@@ -81,7 +81,7 @@ struct Choose: WidgetConfigurationIntent {
 }
 
 struct OneProvider: AppIntentTimelineProvider {
-    func placeholder(in context: Context) -> Moment { Moment(theme: Shared.load().theme, seen: [Seen.samples[0]]) }
+    func placeholder(in context: Context) -> Moment { Moment(theme: Shared.load().look.theme, seen: [Seen.samples[0]]) }
 
     func snapshot(for choice: Choose, in context: Context) async -> Moment {
         context.isPreview ? placeholder(in: context) : await now(choice)
@@ -94,12 +94,12 @@ struct OneProvider: AppIntentTimelineProvider {
     private func now(_ choice: Choose) async -> Moment {
         let shared = Shared.load()
         let one = shared.computers.first { $0.name == choice.computer?.id } ?? shared.computers.first
-        return await look(at: one.map { [$0] } ?? [], shared.theme)
+        return await look(at: one.map { [$0] } ?? [], shared.look.theme)
     }
 }
 
 struct AllProvider: TimelineProvider {
-    func placeholder(in context: Context) -> Moment { Moment(theme: Shared.load().theme, seen: Seen.samples) }
+    func placeholder(in context: Context) -> Moment { Moment(theme: Shared.load().look.theme, seen: Seen.samples) }
 
     func getSnapshot(in context: Context, completion: @escaping @Sendable (Moment) -> Void) {
         if context.isPreview { return completion(placeholder(in: context)) }
@@ -112,7 +112,7 @@ struct AllProvider: TimelineProvider {
 
     private func now() async -> Moment {
         let shared = Shared.load()
-        return await look(at: shared.computers, shared.theme)
+        return await look(at: shared.computers, shared.look.theme)
     }
 }
 

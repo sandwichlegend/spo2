@@ -27,6 +27,7 @@ private actor Asker {
     private var asked: [Asked: Date] = [:]
     private var watched: Set<String> = []
     private var kept: Set<String> = []
+    private var before: [Server: Task<Bool, Never>] = [:]
 
     /// Whether the computer will.
     func keeps(_ activity: Activity<Follow>) -> Bool { kept.contains(activity.id) }
@@ -38,15 +39,26 @@ private actor Asker {
             Task { for await _ in activity.pushTokenUpdates { await ask(activity) } }
         }
         let shared = Shared.load()
-        guard let new = Asked(activity, look: shared.style), let computer = shared.computers.first(where: { $0.name == activity.attributes.name }) else { return }
+        guard running.contains(where: { $0.id == activity.id }) else { return }
+        guard let new = Asked(activity, look: shared.look), let computer = shared.computers.first(where: { $0.name == activity.attributes.name }) else { return }
         guard asked[new].map({ $0 < .now }) ?? true else { return }
         asked[new] = .now + 15
-        if await computer.ask(new) {
+        if await say(new, to: computer) {
             asked[new] = .now + 5 * 60
             kept.insert(activity.id)
         } else {
             kept.remove(activity.id)
         }
+    }
+
+    /// One after another, so that the last word is the one that counts.
+    func say(_ asked: Asked, to computer: Paired) async -> Bool {
+        let task = Task { [last = before[computer.server]] in
+            _ = await last?.value
+            return await computer.ask(asked)
+        }
+        before[computer.server] = task
+        return await task.value
     }
 }
 
@@ -61,6 +73,8 @@ public func share(_ text: UnsafePointer<CChar>) {
 
 private struct Followed: Decodable {
     var name: String, color: UInt32?, look: Style, reading: Reading
+    /// The user just asked for it. Without that, one that is gone was removed on the Lock Screen.
+    var begins: Bool
 }
 
 @_cdecl("spo2_follow")
@@ -71,6 +85,7 @@ public func follow(_ text: UnsafePointer<CChar>) -> Bool {
         Task { await asker.ask(activity) }
         return true
     }
+    guard new.begins else { return false }
     unfollow()
     let follow = Follow(name: new.name, color: new.color)
     guard let activity = try? Activity.request(attributes: follow, content: follow.content(new.reading, new.look, live: true), pushType: .token) else { return false }
@@ -89,8 +104,8 @@ public func unfollow() {
     for activity in Activity<Follow>.activities {
         next { await activity.end(nil, dismissalPolicy: .immediate) }
         let shared = Shared.load()
-        guard let ended = Asked(activity, look: shared.style, ended: true), let computer = shared.computers.first(where: { $0.name == activity.attributes.name }) else { continue }
-        Task { _ = await computer.ask(ended) }
+        guard let ended = Asked(activity, look: shared.look, ended: true), let computer = shared.computers.first(where: { $0.name == activity.attributes.name }) else { continue }
+        Task { _ = await asker.say(ended, to: computer) }
     }
 }
 

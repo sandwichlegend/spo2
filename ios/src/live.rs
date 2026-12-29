@@ -21,7 +21,6 @@ unsafe extern "C" {
 
 #[derive(Serialize)]
 struct Shared<'a> {
-    theme: Theme,
     look: Look<'a>,
     computers: Vec<Computer<'a>>,
 }
@@ -51,6 +50,7 @@ struct Followed<'a> {
     color: Option<u32>,
     look: Look<'a>,
     reading: Glance,
+    begins: bool,
 }
 
 fn text(what: &impl Serialize) -> CString { CString::new(serde_json::to_vec(what).unwrap_or_default()).unwrap_or_default() }
@@ -60,13 +60,14 @@ pub fn share(config: &Config) {
     let computers = config.servers.iter().filter_map(|s| {
         Some(Computer { name: &s.name, color: s.marker.color.map(|c| c.hex()), server: s.direct.as_ref()? })
     });
-    let shared = text(&Shared { theme: config.theme, look: Look::of(config), computers: computers.collect() });
+    let shared = text(&Shared { look: Look::of(config), computers: computers.collect() });
     // SAFETY: it is a C string, which Swift copies.
     unsafe { spo2_share(shared.as_ptr()) }
 }
 
-/// Puts a server's latest reading in its Live Activity, which begins with the first. Returns false if iOS won't have it.
-pub fn follow(name: &str, config: &Config, fleet: &FleetSnapshot) -> bool {
+/// Puts a server's latest reading in its Live Activity, which first `begins` if the user just asked for it. Returns
+/// false if there is none.
+pub fn follow(name: &str, begins: bool, config: &Config, fleet: &FleetSnapshot) -> bool {
     let Some(frame) = fleet.online_frame(name) else { return true };
     let color = config.server(name).and_then(|s| s.marker.color).map(|c| c.hex());
     let (now, oldest) = (frame.now(), frame.back(HISTORY - 1));
@@ -77,7 +78,7 @@ pub fn follow(name: &str, config: &Config, fleet: &FleetSnapshot) -> bool {
         _ => Series::Cpu,
     };
     let reading = Glance::new(crate::reading::now(), now, &frame.line(graph, HISTORY), now.uptime_secs.saturating_sub(oldest.uptime_secs));
-    let followed = text(&Followed { name, color, look: Look::of(config), reading });
+    let followed = text(&Followed { name, color, look: Look::of(config), reading, begins });
     // SAFETY: as above.
     unsafe { spo2_follow(followed.as_ptr()) }
 }

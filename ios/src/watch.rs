@@ -28,6 +28,8 @@ pub fn run(mut config: Config, path: &Path, commands: Receiver<Command>, screen:
     let mut next_tick = Instant::now() + TICK;
     live::share(&config);
     let mut followed = live::followed(&config);
+    // Until a new one has its first reading.
+    let mut begins = false;
     let mut leaves: Option<Instant> = None;
     let show_followed = |followed: &Option<String>, refused: bool| {
         let followed = followed.clone();
@@ -42,10 +44,13 @@ pub fn run(mut config: Config, path: &Path, commands: Receiver<Command>, screen:
         }
         if let Some(news) = fleet.news() {
             if let Some(name) = &followed
-                && !live::follow(name, &config, &news)
+                && news.online_frame(name).is_some()
             {
-                followed = None;
-                show_followed(&followed, true);
+                if !live::follow(name, begins, &config, &news) {
+                    followed = None;
+                    show_followed(&followed, begins);
+                }
+                begins = false;
             }
             screen.update(move |ui, tx| {
                 ui.receive_fleet(news);
@@ -79,6 +84,7 @@ pub fn run(mut config: Config, path: &Path, commands: Receiver<Command>, screen:
                 Command::PairServer(code) => fleet.pair(&code),
                 Command::Follow(name) => {
                     followed = name;
+                    begins = followed.is_some();
                     show_followed(&followed, false);
                     if followed.is_some() { fleet.repeat() } else { live::unfollow() }
                 }
@@ -90,7 +96,9 @@ pub fn run(mut config: Config, path: &Path, commands: Receiver<Command>, screen:
                         fleet.on_wake();
                     }
                     // The user may have ended it meanwhile.
-                    followed = live::followed(&config);
+                    if !begins {
+                        followed = live::followed(&config);
+                    }
                     show_followed(&followed, false);
                 }
                 _ => {}
@@ -100,11 +108,12 @@ pub fn run(mut config: Config, path: &Path, commands: Receiver<Command>, screen:
         if let Some(new) = changed {
             config = new;
             fleet.reconcile(&config);
-            live::share(&config);
+            // It can only be told to stop while it is still shared.
             if followed.take_if(|name| config.server(name).is_none()).is_some() {
                 live::unfollow();
                 show_followed(&followed, false);
             }
+            live::share(&config);
             fleet.set_viewed(&config, every(&config));
             screen.set_color_scheme(config.theme.scheme());
             let config = config.clone();
