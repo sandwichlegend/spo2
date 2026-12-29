@@ -30,13 +30,17 @@ fn line_distance([x, y]: [f64; 2], side: f64) -> f64 {
     BEAT.windows(2).map(to_segment).fold(f64::INFINITY, f64::min)
 }
 
-/// RGBA rows, top first, sampled 4 × 4 times a pixel.
-fn draw(side: u32) -> Vec<u8> {
-    let s = f64::from(side);
-    let (inset, radius, width) = (s * 0.098, s * 0.18, s * 0.042);
+/// How much of the side is left empty on each side of the tile.
+const MARGIN: f64 = 0.098;
+
+/// RGBA rows, top first, sampled 4 × 4 times a pixel. `filled` is the tile alone, to its square corners.
+fn draw(side: u32, filled: bool) -> Vec<u8> {
+    let s = if filled { f64::from(side) / (1.0 - 2.0 * MARGIN) } else { f64::from(side) };
+    let inset = s * MARGIN;
+    let (cut, radius, width) = (if filled { inset } else { 0.0 }, if filled { 0.0 } else { s * 0.18 }, s * 0.042);
     let half = s / 2.0 - inset;
     let mut pixels = Vec::with_capacity((side * side * 4) as usize);
-    for (row, col) in (0..side).flat_map(|row| (0..side).map(move |col| (f64::from(row), f64::from(col)))) {
+    for (row, col) in (0..side).flat_map(|row| (0..side).map(move |col| (f64::from(row) + cut, f64::from(col) + cut))) {
         let (mut tile, mut pen) = (0.0, 0.0);
         for sample in 0..16 {
             let [sx, sy] = [sample % 4, sample / 4].map(|i| (f64::from(i) + 0.5) / 4.0);
@@ -64,8 +68,22 @@ pub fn write(folder: &Path) -> io::Result<()> {
             let side = size * scale;
             let mut png = png::Encoder::new(File::create(folder.join(format!("icon_{size}x{size}{suffix}.png")))?, side, side);
             png.set_color(png::ColorType::Rgba);
-            png.write_header()?.write_image_data(&draw(side))?;
+            png.write_header()?.write_image_data(&draw(side, false))?;
         }
     }
     Ok(())
+}
+
+/// Fills `folder` with what `actool` turns into an iPhone icon. iOS rounds the corners itself, and refuses
+/// transparency.
+pub fn write_phone(folder: &Path) -> io::Result<()> {
+    const SIDE: u32 = 1024;
+    let set = folder.join("AppIcon.appiconset");
+    std::fs::create_dir_all(&set)?;
+    let mut png = png::Encoder::new(File::create(set.join("icon.png"))?, SIDE, SIDE);
+    png.set_color(png::ColorType::Rgb);
+    let pixels: Vec<u8> = draw(SIDE, true).chunks(4).flat_map(|pixel| [pixel[0], pixel[1], pixel[2]]).collect();
+    png.write_header()?.write_image_data(&pixels)?;
+    let contents = r#"{"images":[{"filename":"icon.png","idiom":"universal","platform":"ios","size":"1024x1024"}],"info":{"author":"xcode","version":1}}"#;
+    std::fs::write(set.join("Contents.json"), contents)
 }

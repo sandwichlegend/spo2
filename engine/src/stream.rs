@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 use serde::Serialize;
 
 use crate::command::{Args, Failure, unknown};
-use crate::direct::{Greeting, open};
+use crate::direct_client::{Greeting, open};
 use crate::link::{hold_stop_signals, pipe_closed, stopped_by};
 use crate::machine::{Sampler, data_dir, host_name, power_step_needed};
 use crate::message::ServerMessage;

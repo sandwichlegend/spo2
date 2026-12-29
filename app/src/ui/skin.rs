@@ -9,8 +9,9 @@ use crate::config::Theme;
 
 /// San Francisco, by the name inside its font file. It falls back to Rune's own sans.
 const SYSTEM: Family = Family::Named(".SF NS, System Font");
-const GENEVA: Family = Family::Named("Geneva");
-const LUCIDA_GRANDE: Family = Family::Named("Lucida Grande");
+/// An iPhone has neither of these two, so they fall back to what it has that is closest.
+const GENEVA: Family = Family::Named("Geneva, Verdana");
+const LUCIDA_GRANDE: Family = Family::Named("Lucida Grande, Helvetica Neue");
 /// The font of Mac OS 8's own titles and buttons.
 const CHICAGO: Family = Family::Named("ChicagoFLF");
 

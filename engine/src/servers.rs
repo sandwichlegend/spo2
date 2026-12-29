@@ -10,7 +10,8 @@ use serde_json::{Value, json};
 
 use crate::command::{Args, Failure, say, say_json, unknown};
 use crate::install::own_path;
-use crate::pair_command::{CODE, join};
+use crate::direct_client::CODE;
+use crate::pair_command::join;
 use crate::server_list::{MarkerColor, MarkerIcon, ServerEntry, check_name, lock, ssh_config_names};
 use crate::settings::{config_path, home_dir, read_config, save_config};
 use crate::ssh::{self, System, Trouble, short_reason, spo2_script};

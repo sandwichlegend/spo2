@@ -21,7 +21,9 @@ use crate::frame::{Frame, HISTORY, recent};
 use crate::history::{Minute, keep_minute};
 use crate::monitor::{Event, Message};
 use crate::recorder::Record;
-use crate::server_list::{ServerEntry, ssh_config_names};
+#[cfg(target_os = "ios")]
+use crate::paired;
+use crate::server_list::{Direct, ServerEntry, ssh_config_names};
 use crate::ssh::{self, Hello, StreamLine, Trouble};
 
 const LONGEST_BACKOFF: u64 = 30;
@@ -106,17 +108,19 @@ enum News {
     Installed(Result<(String, Option<String>), String>),
 }
 
+type Stop = Box<dyn FnOnce() + Send>;
+
 #[derive(Default)]
 struct Server {
     /// Whether the menu bar reads from it.
     watched: bool,
-    /// Whether `spo2` reads it without SSH.
-    paired: bool,
+    /// How to read it without SSH, if it is paired.
+    paired: Option<Direct>,
     state: ServerState,
     /// Which connection's events count. 0 when none do.
     epoch: u64,
-    /// The `ssh` of the stream, test or install.
-    ssh: Option<u32>,
+    /// Ends the `ssh` of the stream, test or install.
+    ssh: Option<Stop>,
     /// Since when that `ssh` has had no answer.
     waiting: Option<Instant>,
     read_at: Option<Instant>,
@@ -162,9 +166,8 @@ impl Server {
 
     /// Ends the stream, test or install. Its `ssh` still reports that it closed, which is no news by then.
     fn disconnect(&mut self) {
-        if let Some(pid) = self.ssh.take() {
-            // SAFETY: terminating our own spawned ssh child process.
-            unsafe { libc::kill(pid as i32, libc::SIGTERM) };
+        if let Some(stop) = self.ssh.take() {
+            stop();
         }
         (self.epoch, self.waiting, self.retry_at) = (0, None, None);
         self.past.clear();
@@ -188,22 +191,45 @@ impl Server {
                 return;
             }
         };
+        let pid = ssh.id();
+        // SAFETY: terminating our own spawned ssh child process.
+        let stop = Box::new(move || _ = unsafe { libc::kill(pid as i32, libc::SIGTERM) });
+        (self.state, self.waiting) = (state, Some(Instant::now()));
+        self.listen(name, starter, stop, move |tell| work(ssh, tell));
+    }
+
+    /// Runs `work`, which `stop` ends, on a thread of its own. Only what it says from now on counts.
+    fn listen(&mut self, name: &str, starter: &mut Starter, stop: Stop, work: impl FnOnce(&dyn Fn(News)) -> News + Send + 'static) {
         starter.last_epoch += 1;
-        self.epoch = starter.last_epoch;
-        (self.state, self.ssh, self.waiting) = (state, Some(ssh.id()), Some(Instant::now()));
+        (self.epoch, self.ssh) = (starter.last_epoch, Some(stop));
         let (name, epoch, events) = (name.to_owned(), self.epoch, starter.events.clone());
         thread::spawn(move || {
             let tell = |news| _ = events.send(Event::Fleet(FleetEvent { name: name.clone(), epoch, news }));
-            tell(work(ssh, &tell));
+            tell(work(&tell));
+        });
+    }
+
+    /// Opens the stream of a paired server. An iPhone app can't run `spo2` for it.
+    #[cfg(target_os = "ios")]
+    fn connect(&mut self, name: &str, starter: &mut Starter) {
+        self.update = None;
+        self.disconnect();
+        let Some(server) = self.paired.clone() else { return };
+        let (line, target) = (Arc::new(paired::Line::default()), name.to_owned());
+        let held = line.clone();
+        self.state = ServerState::Connecting;
+        self.listen(name, starter, Box::new(move || held.hang_up()), move |tell| {
+            News::Ended(paired::follow(&target, &server, &line, |said| tell(News::Line(said))))
         });
     }
 
     /// Opens the stream of a server that the menu bar reads, and tests any other.
+    #[cfg(not(target_os = "ios"))]
     fn connect(&mut self, name: &str, starter: &mut Starter) {
         self.update = None;
         let (home, target) = (starter.home.clone(), name.to_owned());
         if self.watched {
-            let ssh = if self.paired {
+            let ssh = if self.paired.is_some() {
                 starter.spo2(&["stream", "--from", name])
             } else {
                 ssh::stream(&home, name, WITH_HISTORY, &["--interval", &starter.interval_secs.to_string()])
@@ -216,7 +242,7 @@ impl Server {
                 }))
             });
         } else {
-            let ssh = if self.paired {
+            let ssh = if self.paired.is_some() {
                 starter.spo2(&["stream", "--from", name, "--once"])
             } else {
                 ssh::stream(&home, name, "", &["--once"])
@@ -311,6 +337,10 @@ impl Fleet {
         })
     }
 
+    /// Has [`Self::news`] tell everything again.
+    #[cfg(target_os = "ios")]
+    pub fn repeat(&mut self) { self.changed = true; }
+
     pub fn refresh_suggestions(&mut self, config: &Config) {
         let mut names = ssh_config_names(&self.starter.home);
         names.retain(|name| config.server(name).is_none());
@@ -343,7 +373,8 @@ impl Fleet {
         for ServerEntry { name, direct, .. } in &config.servers {
             self.changed |= !self.servers.contains_key(name);
             let server = self.servers.entry(name.clone()).or_default();
-            let newly_paired = !mem::replace(&mut server.paired, direct.is_some()) && server.paired;
+            let newly_paired = server.paired != *direct && direct.is_some();
+            server.paired.clone_from(direct);
             let was_watched = mem::replace(&mut server.watched, watched.contains(&**name));
             if newly_paired {
                 server.connect(name, &mut self.starter);
@@ -371,10 +402,19 @@ impl Fleet {
     }
 
     /// Has `spo2` pair with a server and add it to `config.json`, where the app finds it.
+    #[cfg(not(target_os = "ios"))]
     pub fn pair(&mut self, code: &str) {
         self.paired(Some("Pairing…".to_owned()));
         let (spo2, events) = (self.starter.spo2(&["servers", "add", code]), self.starter.events.clone());
         thread::spawn(move || _ = events.send(Event::Paired(output(spo2).err())));
+    }
+
+    /// Pairs with a server and adds it to `config.json`, as `spo2` does on a Mac.
+    #[cfg(target_os = "ios")]
+    pub fn pair(&mut self, code: &str) {
+        self.paired(Some("Pairing…".to_owned()));
+        let (code, events) = (code.to_owned(), self.starter.events.clone());
+        thread::spawn(move || _ = events.send(Event::Paired(paired::pair(&code).err())));
     }
 
     pub fn paired(&mut self, news: Option<String>) { (self.pairing, self.changed) = (news, true); }

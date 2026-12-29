@@ -130,9 +130,11 @@ Installing `spo2` on a server, with history if asked, uses one `ssh` connection.
 
 `spo2 pair` prints a code: `spo2-pair/KEY/SECRET/PORT/ADDRESSES/NAME`, with the server's public key and a secret in hex. It works once, for ten minutes. `spo2 pair list` and `spo2 pair remove NAME` manage who paired. The server listens on TCP port 47762 only while a computer is paired or a code can still be used. When another program has that port, `spo2 pair` says so and gives no code. See [ADR-0004](adr/0004-paired-clients-connect-directly.md).
 
+In a terminal wide enough, `spo2 pair` also draws the code as a QR code, as the Mac app does. It holds the link `spo2-pair://KEY/…`, which an iPhone's camera opens in the iPhone app.
+
 Both sides speak `Noise_XK_25519_ChaChaPoly_BLAKE2s` with the prologue `spo2 direct 1`, each message after its length in two bytes, big-endian. The third message carries `{"name": …, "secret": …}`, where only a client that isn't paired yet needs the secret. From then on the server sends all that `server.sock` says, and reads nothing.
 
-On the client, `spo2 servers add CODE` pairs and saves the server in `config.json` with `direct`: this computer's private key for it, the server's public key, the port and the addresses. `spo2 stream --from NAME [--once]` connects and prints what the server says. The app runs both, and never uses SSH for such a server.
+On the client, `spo2 servers add CODE` pairs and saves the server in `config.json` with `direct`: this computer's private key for it, the server's public key, the port and the addresses. `spo2 stream --from NAME [--once]` connects and prints what the server says. The Mac app runs both, and never uses SSH for such a server. The iPhone app, which can't run programs, does the same itself while it is on screen. Its widgets connect on their own. They hang up after `minutes`, whose last one is their reading, as iOS allows them too little memory for `recent`. Only without saved history do they wait for the first `sample`.
 
 On the watched Mac, the app's Servers page runs the same commands with `--json`. `spo2 pair --json` prints `{"code": …, "expires": …}`. `spo2 pair list --json` prints `{"clients": […], "expires": …}`, with the latest client last and the time at which the last code expires or did, in seconds since 1970, or `null` once a client has used it. While a code can be used, the app looks once a second whether `paired.json` changed, and asks again only then and when the code expires. It keeps the code in memory only.
 

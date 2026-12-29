@@ -2,8 +2,9 @@
 
 use rune::{Color, El, Shape, Tx, col, el, row, text};
 
-use super::{Ui, aqua};
+use super::{Ui, aqua, platinum_pages};
 use super::platinum::{face, group_box, push, shade, tick, trough};
+use super::readout::TOUCH;
 use super::skin::{Skin, hex};
 use crate::config::Theme;
 
@@ -133,6 +134,20 @@ fn control(skin: &Skin, key: String, words: &str, weight: Weight, grouped: bool)
 
 pub fn button(skin: &Skin, key: impl Into<String>, words: &str, act: impl Fn(&mut Ui, &mut Tx) + 'static) -> El {
     control(skin, key.into(), words, Weight::Plain, false).role("button").label(words).on_press(act)
+}
+
+pub fn quiet_fill(skin: &Skin) -> Color { if skin.dark { hex(0x39393d) } else { Color::WHITE } }
+
+/// A button for a finger, on the phone, in the shape of its theme. The `main` one is what to do next.
+pub fn press(skin: &Skin, key: &'static str, words: &str, main: bool, act: impl Fn(&mut Ui, &mut Tx) + 'static) -> El {
+    let made = row().key(key).role("button").label(words).focusable(true).h(TOUCH).px(18.0).center().on_press(act);
+    let said = |ink: Color| text(words.to_owned()).key("words").font(if skin.classic_look() { skin.display(12.0, 400.0) } else { skin.font(12.5, 500.0) }).color(ink).a11y_hidden();
+    match skin.theme {
+        Theme::Instrument if main => made.radius(TOUCH / 2.0).fill(skin.accent).child(said(skin.on_accent)),
+        Theme::Instrument => made.radius(TOUCH / 2.0).fill(quiet_fill(skin)).border(0.6, skin.hairline).child(said(skin.text)),
+        Theme::Aqua => aqua::segment_of(TOUCH, made, [true, true], main).child(said(Color::BLACK)),
+        Theme::Classic => platinum_pages::segment(made, true, false).child(said(Color::BLACK)),
+    }
 }
 
 /// The button for what to do next.

@@ -210,6 +210,17 @@ fn is_older(version: &str, than: &str) -> bool {
     numbers(version).zip(numbers(than)).is_some_and(|(a, b)| a < b)
 }
 
+/// Why the server can't be read, if it speaks another protocol.
+pub fn other_protocol(target: &str, hello: &Hello) -> Option<Trouble> {
+    let (protocol, update_remote) = (hello.protocol, hello.protocol < PROTOCOL);
+    let reason = if update_remote {
+        format!("{target} has an older spo2 (protocol {protocol}, this client needs {PROTOCOL}). Update spo2 on {target}.")
+    } else {
+        format!("{target} has a newer spo2 (protocol {protocol}, this client knows {PROTOCOL}). Update SpO2 on this computer.")
+    };
+    (protocol != PROTOCOL).then(|| Trouble::VersionMismatch { system: hello.system.clone(), update_remote, reason })
+}
+
 /// Passes on each line of `spo2 stream` until `ssh` ends, then says why it did. That is `None` when the
 /// server's key isn't trusted yet. `once` is for a `spo2` that should stop after one reading.
 pub fn follow<S: DeserializeOwned, M: DeserializeOwned>(
@@ -234,18 +245,12 @@ pub fn follow<S: DeserializeOwned, M: DeserializeOwned>(
         match serde_json::from_str(&line) {
             Ok(StreamLine::Hello(mut hello)) => {
                 hello.system = system.clone().unwrap_or_default();
-                let (protocol, update_remote) = (hello.protocol, hello.protocol < PROTOCOL);
-                if protocol == PROTOCOL {
+                let Some(other) = other_protocol(target, &hello) else {
                     greeted = true;
                     each(StreamLine::Hello(hello));
                     continue;
-                }
-                let reason = if update_remote {
-                    format!("{target} has an older spo2 (protocol {protocol}, this client needs {PROTOCOL}). Update spo2 on {target}.")
-                } else {
-                    format!("{target} has a newer spo2 (protocol {protocol}, this client knows {PROTOCOL}). Update SpO2 on this computer.")
                 };
-                mismatch = Some(Trouble::VersionMismatch { system: hello.system, update_remote, reason });
+                mismatch = Some(other);
                 // SAFETY: it is our own child, not yet waited for.
                 unsafe { libc::kill(ssh.id() as i32, libc::SIGTERM) };
                 break;

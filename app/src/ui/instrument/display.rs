@@ -6,11 +6,11 @@ use super::glyphs::{self, glyph};
 use crate::config::MemoryGraph;
 use crate::engine::{Snapshot, known};
 use crate::frame::{HISTORY, Series, scale};
-use crate::mac::clock_time;
+use crate::times::clock_time;
 use crate::ui::charts::color_runs;
 use crate::ui::memory::pressure_color;
 use crate::ui::pages::{self, heat_ink};
-use crate::ui::readout::{self, DISK, Kind, NET, Silence, sample_time, silence, tracked};
+use crate::ui::readout::{self, DISK, Kind, NET, Silence, sample_time, silence, TOUCH, part, tracked};
 use crate::ui::skin::{Skin, hex};
 use crate::ui::{Channel, Page, Ui};
 
@@ -184,7 +184,7 @@ pub(in crate::ui) fn cursor(shape: Shape, back: Option<usize>, [w, h]: [f32; 2])
     }
 }
 
-fn graticule([w, h]: [f32; 2]) -> Shape {
+pub fn graticule([w, h]: [f32; 2]) -> Shape {
     let mut shape = Shape::new();
     for i in 0..8 {
         shape = shape.rect([0.0, h * i as f32 / 8.0, w, 1.0], grid_ink());
@@ -346,7 +346,7 @@ pub(in crate::ui) fn scope_panel_colored(
         .pt(if compact { 6.0 } else { 0.0 })
         .pb(if compact { 0.0 } else { 3.0 })
         .gap(7.0)
-        .child(tracked(plot, series, open_on_press))
+        .child(tracked(ui, plot, series, open_on_press))
         .child(row().key("units").w_full().justify_between().children(units))
 }
 
@@ -372,10 +372,10 @@ pub fn offline_display(ui: &Ui, skin: &Skin, compact: bool, fill_height: f32) ->
                 .label(words)
                 .focusable(true)
                 .mt(13.0)
-                .h(27.0)
-                .px(14.0)
+                .h(if ui.touch() { TOUCH } else { 27.0 })
+                .px(if ui.touch() { 20.0 } else { 14.0 })
                 .center()
-                .radius(13.5)
+                .radius(if ui.touch() { TOUCH / 2.0 } else { 13.5 })
                 .fill(Color::WHITE.alpha(0.11))
                 .hover(Color::WHITE.alpha(0.18))
                 .on_press(move |ui: &mut Ui, _: &mut Tx| remedy.act(ui, compact))
@@ -399,7 +399,7 @@ pub fn offline_display(ui: &Ui, skin: &Skin, compact: bool, fill_height: f32) ->
 pub fn overview_display(ui: &Ui, skin: &Skin, s: &Snapshot, compact: bool) -> El {
     let available = Channel::available(ui, s);
     let lead = readout::lead(ui, s);
-    let lead_color = lead.ink(s);
+    let lead_color = readout::lead_busy(ui, s).unwrap_or_else(|| lead.ink(s));
     let long = lead.parts(s).0.len() >= 3;
     let (big, tracking) = match (compact, long) {
         (true, true) => (34.0, -1.5),
@@ -412,13 +412,10 @@ pub fn overview_display(ui: &Ui, skin: &Skin, s: &Snapshot, compact: bool) -> El
     let lead_page = lead.page();
     let big_figure = col()
         .key("lead-figure")
-        .role("button")
         .label(format!("Open {} page, {} {}", lead.page().name(), lead.name(), lead.value(s)))
-        .focusable(true)
         .hover_group()
         .w(if compact { 79.0 } else { 202.0 })
         .radius(6.0)
-        .on_press(open_page(lead_page))
         .child(if compact { caption(lead.spec().caption, 10.0, 0.8, lead_color) } else { caption(lead.spec().caption, 12.0, 1.3, lead_color) })
         .child(figure(skin, lead.parts(s), [big, 1.01, tracking, if compact { 2.0 } else { 5.0 }], lead_color))
         .child(gauge(lead.fraction(s), lead_color, if compact { 7.0 } else { 12.0 }).mt(if compact { 4.0 } else { 7.0 }));
@@ -431,7 +428,7 @@ pub fn overview_display(ui: &Ui, skin: &Skin, s: &Snapshot, compact: bool) -> El
         .center_y()
         .gap(if compact { 12.0 } else { 34.0 })
         .child(scope_panel_colored(ui, lead.plotted(), vec![lead_color], lead.inks(ui), compact, if compact { 63.0 } else { 117.0 }, compact.then_some(lead_page)))
-        .child(big_figure);
+        .child(part(ui, big_figure, open_page(lead_page)));
 
     let others: Vec<Channel> = available.iter().copied().filter(|&c| c != lead).collect();
     let back = ui.back_pos();
@@ -464,13 +461,10 @@ pub fn overview_display(ui: &Ui, skin: &Skin, s: &Snapshot, compact: bool) -> El
 
         let opens = row()
             .key("open-channel")
-            .role("button")
             .label(format!("Open {} page", ch.page().name()))
-            .focusable(true)
             .self_start()
             .hover_group()
             .radius(4.0)
-            .on_press(open_page(ch.page()))
             .child(if compact { caption(ch.spec().caption, 10.0, 0.0, color) } else { caption(ch.spec().caption, 11.0, 1.3, color) });
         let size = match (compact, ch.parts(s).0.len() >= 3) {
             (true, true) => 20.0,
@@ -483,7 +477,7 @@ pub fn overview_display(ui: &Ui, skin: &Skin, s: &Snapshot, compact: bool) -> El
             (true, false) => 52.0,
             (false, true) => 202.0,
             (false, false) => 110.0,
-        }).child(opens).child(figure(skin, ch.parts(s), [size, 1.08, -1.0, 2.0], color));
+        }).child(part(ui, opens, open_page(ch.page()))).child(figure(skin, ch.parts(s), [size, 1.08, -1.0, 2.0], color));
 
         let mut tile = row()
             .key(format!("channel-{}", ch.name()))
@@ -545,11 +539,9 @@ fn sensor_strip(ui: &Ui, skin: &Skin, s: &Snapshot, compact: bool) -> Option<El>
             Kind::Up => &glyphs::CLOCK,
         };
         let ink = if it.kind == Kind::Heat { heat_ink(skin, s.cpu_temp, hex(SCREEN_INK)) } else { hex(SCREEN_INK) };
-        row()
+        let cell = row()
             .key(if it.kind == Kind::Heat { "temp" } else { it.label })
-            .role("button")
             .label(format!("{} {}, open {}", it.label, it.value, page.name()))
-            .focusable(true)
             .center_y()
             .gap(if compact { 4.0 } else { 7.0 })
             .px(3.0)
@@ -557,13 +549,14 @@ fn sensor_strip(ui: &Ui, skin: &Skin, s: &Snapshot, compact: bool) -> Option<El>
             .h(if compact { 26.0 } else { 30.0 })
             .radius(5.0)
             .hover(Color::WHITE.alpha(0.06))
-            .on_press(move |ui: &mut Ui, _: &mut Tx| if compact { ui.open_in_window(page) } else { ui.go(page) })
             .child(glyph(symbol, sym_sz, hex(SCREEN_MUT)))
             .children(show_label.then(|| text(it.label).key("lbl").font(skin.font(font_sz, 400.0)).color(hex(SCREEN_MUT)).a11y_hidden()))
-            .child(text(it.value).key("val").font(skin.font(font_sz, 550.0)).color(ink).a11y_hidden())
+            .child(text(it.value).key("val").font(skin.font(font_sz, 550.0)).color(ink).a11y_hidden());
+        part(ui, cell, move |ui: &mut Ui, _: &mut Tx| if compact { ui.open_in_window(page) } else { ui.go(page) })
     });
 
-    Some(row().key("sensors-strip").w_full().h(if compact { 35.0 } else { 42.0 }).center_y().justify_between().border_sides([1.0, 0.0, 0.0, 0.0], inner_rule()).children(cells))
+    let strip = readout::whole_strip(ui, row().key("sensors-strip"));
+    Some(strip.w_full().h(if ui.touch() { TOUCH } else if compact { 35.0 } else { 42.0 }).center_y().justify_between().border_sides([1.0, 0.0, 0.0, 0.0], inner_rule()).children(cells))
 }
 
 /// Dark display at the top of a metric page (CPU, GPU, Memory, Sensors, Network, Disk, Battery).

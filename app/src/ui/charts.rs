@@ -1,6 +1,6 @@
 //! Readings as pictures: graphs of the last minutes and of the day, and columns of cores.
 
-use rune::{Color, El, Shape, ShapeGradient, Tx, col, el, row, text};
+use rune::{Color, El, Phase, Shape, ShapeGradient, Tx, col, el, row, text};
 
 use super::{Ui, aqua, aqua_lcd};
 use super::memory::srgb_over;
@@ -10,7 +10,7 @@ use crate::config::Theme;
 use crate::engine::{Core, known};
 use crate::frame::{HISTORY, Series, ghz, scale};
 use crate::history::Minute;
-use crate::mac::{tick_name, utc_offset};
+use crate::times::{tick_name, utc_offset};
 
 /// How a graph sits on its page.
 #[derive(Clone, Copy, PartialEq)]
@@ -30,19 +30,32 @@ pub fn graph(ui: &Ui, skin: &Skin, key: &'static str, series: &'static [Series],
     let back = ui.back_pos();
     let name = series.iter().map(|s| s.name()).collect::<Vec<_>>().join(" and ");
     let data = PlotData { lines, colors: None, bounds, span: HISTORY };
-    plot(skin, key, data, back, fit)
-        .role("img")
-        .label(format!("{name} over the last {HISTORY} readings"))
-        .on_pointer_move_local(move |ui: &mut Ui, at, _: &mut Tx| {
-            ui.pointed = Some(series);
-            ui.rewind(Some(points_back(at.x, at.w, HISTORY)));
-        })
-        .on_hover_change(move |ui: &mut Ui, inside, _: &mut Tx| {
-            // The graph the pointer went to hears of it first.
-            if !inside && ui.pointed == Some(series) {
-                ui.rewind(None);
-            }
-        })
+    let plot = plot(skin, key, data, back, fit).role("img").label(format!("{name} over the last {HISTORY} readings"));
+    pointing(ui, plot, HISTORY, move |ui, back| ui.point(series, back))
+}
+
+/// Tells `act` how many of `count` points back the pointer is, and when it leaves. A finger says so by moving
+/// sideways, as up and down scrolls the page.
+pub fn pointing(ui: &Ui, plot: El, count: usize, act: impl Fn(&mut Ui, Option<usize>) + Clone + 'static) -> El {
+    if ui.touch() {
+        return plot
+            .on_drag(move |ui: &mut Ui, drag, _: &mut Tx| {
+                #[cfg(target_os = "ios")]
+                let before = (ui.back, ui.day_back);
+                act(ui, (drag.phase != Phase::Up).then(|| points_back(drag.x, drag.w, count)));
+                #[cfg(target_os = "ios")]
+                if drag.phase != Phase::Up && before != (ui.back, ui.day_back) {
+                    crate::mac::tick();
+                }
+            })
+            .touch_drag_axis(true);
+    }
+    let left = act.clone();
+    plot.on_pointer_move_local(move |ui: &mut Ui, at, _: &mut Tx| act(ui, Some(points_back(at.x, at.w, count)))).on_hover_change(move |ui: &mut Ui, inside, _: &mut Tx| {
+        if !inside {
+            left(ui, None);
+        }
+    })
 }
 
 /// The saved history. Pointing at it picks the minute the page describes.
@@ -60,15 +73,7 @@ pub fn day_graph(
     let bounds = scale(series, lines.iter().flatten().copied());
     let count = points.len();
     let data = PlotData { lines, colors, bounds, span: count };
-    plot(skin, "day-graph", data, ui.day_back, Fit::Page)
-        .role("img")
-        .label(label)
-        .on_pointer_move_local(move |ui: &mut Ui, at, _: &mut Tx| ui.rewind_day(Some(points_back(at.x, at.w, count))))
-        .on_hover_change(|ui: &mut Ui, inside, _: &mut Tx| {
-            if !inside {
-                ui.rewind_day(None);
-            }
-        })
+    pointing(ui, plot(skin, "day-graph", data, ui.day_back, Fit::Page).role("img").label(label), count, Ui::rewind_day)
 }
 
 struct PlotData {
