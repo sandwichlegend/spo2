@@ -27,6 +27,7 @@ private actor Asker {
     private var asked: [Asked: Date] = [:]
     private var watched: Set<String> = []
     private var kept: Set<String> = []
+    private var stopped: Set<String> = []
     private var before: [Server: Task<Bool, Never>] = [:]
 
     /// Whether the computer will.
@@ -39,7 +40,7 @@ private actor Asker {
             Task { for await _ in activity.pushTokenUpdates { await ask(activity) } }
         }
         let shared = Shared.load()
-        guard running.contains(where: { $0.id == activity.id }) else { return }
+        guard !stopped.contains(activity.id) else { return }
         guard let new = Asked(activity, look: shared.look), let computer = shared.computers.first(where: { $0.name == activity.attributes.name }) else { return }
         guard asked[new].map({ $0 < .now }) ?? true else { return }
         asked[new] = .now + 15
@@ -49,6 +50,11 @@ private actor Asker {
         } else {
             kept.remove(activity.id)
         }
+    }
+
+    func stop(_ activity: Activity<Follow>, with ended: Asked, on computer: Paired) async {
+        stopped.insert(activity.id)
+        _ = await say(ended, to: computer)
     }
 
     /// One after another, so that the last word is the one that counts.
@@ -105,7 +111,7 @@ public func unfollow() {
         next { await activity.end(nil, dismissalPolicy: .immediate) }
         let shared = Shared.load()
         guard let ended = Asked(activity, look: shared.look, ended: true), let computer = shared.computers.first(where: { $0.name == activity.attributes.name }) else { continue }
-        Task { _ = await asker.say(ended, to: computer) }
+        Task { await asker.stop(activity, with: ended, on: computer) }
     }
 }
 
