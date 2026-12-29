@@ -629,6 +629,8 @@ struct Followed: Widget {
         ActivityConfiguration(for: Follow.self) { context in
             let shown = context.attributes.open(context.state), look = Look(theme: shown.look.theme)
             Strip(name: context.attributes.name, color: context.attributes.color, shown: shown, live: shown.live && !context.isStale)
+            // Also on an activity that lies under another, of which iOS shows nothing else.
+            .activityBackgroundTint(look.ground)
             .activitySystemActionForegroundColor(look.ink)
             .widgetURL(link(context.attributes.name))
         } dynamicIsland: { context in

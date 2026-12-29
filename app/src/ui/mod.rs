@@ -182,11 +182,9 @@ pub struct Ui {
     /// When the user put this server on the Lock Screen, to tell them for a moment what to expect.
     #[cfg(any(test, feature = "snapshots", target_os = "ios"))]
     follow_told: Option<std::time::Instant>,
-    /// How far a finger has pulled the screen sideways, and which way it left.
+    /// How far a finger has pulled the screen off, to the right.
     #[cfg(any(test, feature = "snapshots", target_os = "ios"))]
     pulled: f32,
-    #[cfg(any(test, feature = "snapshots", target_os = "ios"))]
-    slid: f32,
     /// Whether the steps to pair are those for Linux.
     #[cfg(any(test, feature = "snapshots", target_os = "ios"))]
     pair_linux: bool,
@@ -296,8 +294,6 @@ impl Ui {
             #[cfg(any(test, feature = "snapshots", target_os = "ios"))]
             pulled: 0.0,
             #[cfg(any(test, feature = "snapshots", target_os = "ios"))]
-            slid: 0.0,
-            #[cfg(any(test, feature = "snapshots", target_os = "ios"))]
             pair_linux: false,
             save_choice: true,
             order: SortableState::new(),
@@ -393,7 +389,6 @@ impl Ui {
             #[cfg(any(test, feature = "snapshots", target_os = "ios"))]
             {
                 (self.follow_told, self.follow_refused) = (None, None);
-                self.slid = 0.0;
             }
             self.back = None;
             self.held = None;
@@ -598,10 +593,6 @@ impl Ui {
 
     pub fn go(&mut self, page: Page) {
         let was_network = self.page == Page::Network;
-        #[cfg(any(test, feature = "snapshots", target_os = "ios"))]
-        {
-            self.slid = 0.0;
-        }
         self.page = page;
         self.menu = None;
         self.back = None;

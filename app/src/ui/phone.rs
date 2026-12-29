@@ -3,7 +3,7 @@
 
 use std::time::{Duration, Instant};
 
-use rune::{Align, Color, Cx, Drag, Edge, El, LiveRegion, Phase, ScrollSpec, Shape, Side, SwipeEdge, Transition, Tx, col, el, row, text, text_input};
+use rune::{Align, Anim, Color, Cx, Drag, Edge, El, LiveRegion, Phase, ScrollSpec, Shape, Side, Spring, SpringPair, SwipeEdge, Transition, Tx, col, el, row, text, text_input};
 
 use super::aqua_lcd::{self, INK, MUTED, Place};
 use super::instrument::{self, display::{self, Trace, mono, screen_box}, glyphs};
@@ -27,6 +27,8 @@ const PAD: f32 = 12.0;
 const WIDE: f32 = ACROSS - 2.0 * PAD;
 /// How much of its strength an old reading keeps.
 const OLD: f32 = 0.55;
+/// How a page slides over another, about as iOS does it.
+const SLIDE: Spring = Spring::new(0.4, 0.0);
 /// How long the user is told what the phone button did.
 const TOLD: Duration = Duration::from_secs(4);
 
@@ -46,65 +48,88 @@ pub fn view(ui: &Ui, cx: &mut Cx<Ui>) -> El {
     let keyboard = cx.keyboard_inset() / ui.zoom;
     let skin = Skin { text_size: cx.system_text_scale().clamp(0.85, 1.6), ..ui.skin(cx) };
     let skin = if skin.framed() { skin } else { skin.floating() };
-    let root = col().key("phone").w_full().h_full();
-    let root = match skin.theme {
-        Theme::Instrument => root.fill(hex(if skin.dark { 0x1e1e20 } else { 0xf2f2f4 })),
-        Theme::Aqua => root.children(aqua::sheet(true)),
-        Theme::Classic => root.fill(hex(0xdddddd)),
+    // The page with all servers lies under every other, which slides over it and is pulled off again.
+    let place = Screen::of(ui);
+    let covered = if place == Screen::All { 0.0 } else { 1.0 - ui.pulled / ACROSS };
+    let page = |place: Screen| {
+        let (key, inside) = match place {
+            Screen::All => ("all", all(ui, &skin)),
+            Screen::Server => ("server", server(ui, &skin)),
+            Screen::Settings => ("settings", settings(ui, &skin)),
+            Screen::Pairing => ("pairing", pairing(ui, &skin)),
+        };
+        // Each keeps its own scroll position.
+        let list = col().key(key).w_full().grow(1.0).flex_basis(0.0).min_h(0.0).scroll(ScrollSpec::default()).px(PAD).pb(10.0 + if keyboard > 0.0 { 0.0 } else { bottom }).children(inside);
+        let whose = if place == Screen::Server { ui.viewed.as_deref().unwrap_or_default() } else { "" };
+        col().key(format!("{key} {whose}")).w_full().h_full().pt(top).transition(Transition::none()).child(title(ui, &skin, place)).child(list).child(el().key("foot").h(keyboard))
     };
-    let (place, inside) = match ui.page {
-        Page::General => ("settings", settings(ui, &skin)),
-        Page::Servers => ("pairing", pairing(ui, &skin)),
-        _ if ui.viewed.is_some() => ("server", server(ui, &skin)),
-        _ => ("all", all(ui, &skin)),
+    let motion = if ui.pulled == 0.0 { SLIDE.into() } else { Anim::INSTANT };
+    let layer = |key: &'static str, page: El| {
+        let layer = col().key(key).pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0)).offset_motion(motion);
+        let layer = match skin.theme {
+            Theme::Instrument => layer.fill(hex(if skin.dark { 0x1e1e20 } else { 0xf2f2f4 })),
+            Theme::Aqua => layer.children(aqua::sheet(true)),
+            Theme::Classic => layer.fill(hex(0xdddddd)),
+        };
+        layer.child(page)
     };
-    // Each keeps its own scroll position.
-    let list = col().key(place).w_full().grow(1.0).flex_basis(0.0).min_h(0.0).scroll(ScrollSpec::default()).px(PAD).pb(10.0 + if keyboard > 0.0 { 0.0 } else { bottom }).children(inside);
-    let foot = el().key("foot").h(keyboard);
-    let way = if ui.pulled == 0.0 { ui.slid } else { ui.pulled };
-    let body = col().key(format!("{place} {}", ui.viewed.as_deref().unwrap_or_default())).pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0)).pt(top)
-        .offset(ui.pulled, 0.0)
-        .transition(if way == 0.0 { Transition::none() } else { Transition::push(if way > 0.0 { Edge::Leading } else { Edge::Trailing }) })
-        .child(title(ui, &skin)).child(list).child(foot);
+    let under = layer("under", page(Screen::All)).offset(-0.3 * ACROSS * covered, 0.0);
+    let under = if place == Screen::All { under } else { under.inert().a11y_hidden() };
+    let shade = el().key("shade").pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0)).fill(Color::BLACK).opacity(0.14 * covered).inert().a11y_hidden();
+    let over = (place != Screen::All).then(|| {
+        // It leaves from where the finger let go of it, in step with the page under it.
+        let slide = Transition::asymmetric(Transition::move_edge(Edge::Trailing), Transition::offset(ACROSS - ui.pulled, 0.0)).fade_last(0.01).springs(SpringPair::new(SLIDE, SLIDE));
+        layer("over", page(place)).offset(ui.pulled, 0.0).transition(slide)
+    });
+    let screens = el().key("screens").w_full().h_full().clip_x().child(under).child(shade).children(over);
     // A graph under the finger keeps its own drag, but not one from the edge.
-    let screens = el().key("screens").w_full().h_full().clip_x()
-        .on_drag(|ui: &mut Ui, drag, _: &mut Tx| pull(ui, drag)).claims_drag_axis(true).touch_drag_axis(true)
-        .on_edge_drag(SwipeEdge::Left, 20.0, |ui: &mut Ui, drag, _: &mut Tx| pull(ui, drag))
-        .child(body);
-    root.child(screens).children(follow_told(ui, &skin, top + 52.0)).children(ui.let_down.and_then(|down| menu(ui, &skin, down)))
+    let screens = if place == Screen::All { screens } else {
+        screens.on_drag(|ui: &mut Ui, drag, tx: &mut Tx| pull(ui, drag, tx)).claims_drag_axis(true).touch_drag_axis(true)
+            .on_edge_drag(SwipeEdge::Left, 20.0, |ui: &mut Ui, drag, tx: &mut Tx| pull(ui, drag, tx))
+    };
+    col().key("phone").w_full().h_full().child(screens).children(follow_told(ui, &skin, top + 52.0)).children(ui.let_down.and_then(|down| menu(ui, &skin, down)))
 }
 
-/// The screen that a swipe to the right (`back`) or left leads to: the settings lead back, and the servers follow each
-/// other after the page with all of them, to which one from the screen's edge always leads.
-fn beside(ui: &Ui, back: bool, edge: bool) -> Option<Option<String>> {
-    if about_app(ui) {
-        return back.then(|| ui.viewed.clone());
-    }
-    let servers = &ui.config.servers;
-    let at = ui.viewed.as_ref().and_then(|name| servers.iter().position(|s| s.name == *name));
-    match (at, back) {
-        (None, true) => None,
-        (None, false) => servers.first().map(|s| Some(s.name.clone())),
-        (Some(at), true) => Some(if edge { None } else { at.checked_sub(1).map(|i| servers[i].name.clone()) }),
-        (Some(at), false) => servers.get(at + 1).map(|s| Some(s.name.clone())),
+/// What fills the screen.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Screen {
+    All,
+    Server,
+    Settings,
+    Pairing,
+}
+
+impl Screen {
+    fn of(ui: &Ui) -> Self {
+        match ui.page {
+            Page::General => Self::Settings,
+            Page::Servers => Self::Pairing,
+            _ if ui.viewed.is_some() => Self::Server,
+            _ => Self::All,
+        }
     }
 }
 
-/// Moves the screen with the finger, and goes on to the next once it lets go far enough or fast enough.
-fn pull(ui: &mut Ui, drag: &Drag) {
-    let by = drag.dx / ui.zoom;
-    let to = beside(ui, by > 0.0, drag.edge().is_some());
+/// Moves the page with the finger, and back to all servers once it lets go far enough or fast enough.
+fn pull(ui: &mut Ui, drag: &Drag, tx: &mut Tx) {
+    let by = (drag.dx / ui.zoom).clamp(0.0, ACROSS);
+    // Also while it moves, as the last move may share a frame with letting go, which would then land at once.
+    tx.animated();
     if drag.phase != Phase::Up {
-        ui.pulled = if to.is_some() { by } else { by * 0.2 };
+        ui.pulled = by;
         return;
     }
     ui.pulled = 0.0;
-    let flicked = drag.velocity[0] * by.signum() > 400.0 && by.abs() > 15.0;
-    if !drag.cancelled() && (flicked || by.abs() > ACROSS * 0.35) && let Some(server) = to {
-        ui.view(server);
-        ui.go(Page::Overview);
-        ui.slid = by;
+    let speed = drag.velocity[0];
+    let flicked = speed > 300.0 && by > 15.0;
+    if !drag.cancelled() && speed > -300.0 && (flicked || by > ACROSS * 0.35) {
+        go_back(ui);
     }
+}
+
+fn go_back(ui: &mut Ui) {
+    ui.view(None);
+    ui.go(Page::Overview);
 }
 
 /// The camera read a pairing code, or a widget about one server was pressed.
@@ -139,11 +164,9 @@ fn unescaped(text: &str) -> String {
 #[cfg(target_os = "ios")]
 pub fn paired(ui: &mut Ui) {
     ui.server_draft.clear();
-    ui.view(None);
-    ui.go(Page::Overview);
+    go_back(ui);
 }
 
-fn about_app(ui: &Ui) -> bool { matches!(ui.page, Page::General | Page::Servers) }
 
 /// A button of one sign beside the title. One that is `on` is lit.
 fn tool(skin: &Skin, key: &'static str, label: &'static str, on: bool, sign: impl Fn(Color) -> El, act: impl Fn(&mut Ui, &mut Tx) + 'static) -> El {
@@ -157,29 +180,28 @@ fn tool(skin: &Skin, key: &'static str, label: &'static str, on: bool, sign: imp
 }
 
 /// Whose readings these are, and whether they are live. A computer's page has the way back where the others have the gear.
-fn title(ui: &Ui, skin: &Skin) -> El {
-    let words = match (ui.page, &ui.viewed) {
-        (Page::General, _) => "Settings".to_owned(),
-        (Page::Servers, _) => "Pair".to_owned(),
-        _ if ui.config.servers.is_empty() => "SpO2".to_owned(),
-        (_, viewed) => viewed.clone().unwrap_or_else(|| ALL.to_owned()),
+fn title(ui: &Ui, skin: &Skin, place: Screen) -> El {
+    let words = match place {
+        Screen::Settings => "Settings".to_owned(),
+        Screen::Pairing => "Pair".to_owned(),
+        Screen::Server => ui.viewed.clone().unwrap_or_default(),
+        Screen::All if ui.config.servers.is_empty() => "SpO2".to_owned(),
+        Screen::All => ALL.to_owned(),
     };
+    let on_one = place == Screen::Server;
+    let about_app = matches!(place, Screen::Settings | Screen::Pairing);
     let font = if skin.classic_look() { skin.display(skin.sized_in_line(18.0), 400.0) } else { skin.font(skin.sized_in_line(18.0), 700.0) };
-    let status = (!about_app(ui) && ui.viewed.is_some()).then(|| match skin.theme {
+    let status = on_one.then(|| match skin.theme {
         Theme::Instrument => instrument::status(ui, skin, true),
         Theme::Aqua => aqua_pages::status(ui, skin, true),
         Theme::Classic => platinum_pages::status(ui, skin, true),
     });
-    let on_one = !about_app(ui) && ui.viewed.is_some();
     let back = on_one.then(|| {
         let sign = |ink| el().key("sign").size(9.0, 15.0).a11y_hidden().shape(Shape::new().stroke(vec![[7.5, 1.0], [1.5, 7.5], [7.5, 14.0]], 2.0, ink));
-        tool(skin, "back", "All computers", false, sign, |ui, _| {
-            ui.view(None);
-            ui.go(Page::Overview);
-        })
+        tool(skin, "back", "All computers", false, sign, |ui, _| go_back(ui))
     });
-    let end = if about_app(ui) {
-        Some(press(skin, "done", "Done", false, |ui, _| ui.go(Page::Overview)))
+    let end = if about_app {
+        Some(press(skin, "done", "Done", false, |ui, _| go_back(ui)))
     } else if on_one {
         // There is nothing to put there of one that is offline.
         (is_online(ui) || is_followed(ui)).then(|| follow(ui, skin))
@@ -192,7 +214,7 @@ fn title(ui: &Ui, skin: &Skin) -> El {
         Some(tool(skin, "settings", "Settings", false, sign, |ui, _| ui.go(Page::General)))
     };
     let name = text(words.clone()).key("name").font(font).color(skin.text).truncate().min_w(0.0);
-    let name = if about_app(ui) || ui.config.servers.is_empty() {
+    let name = if about_app || ui.config.servers.is_empty() {
         row().key("place").child(name)
     } else {
         let arrow = el().key("arrow").size(11.0, 7.0).a11y_hidden();
@@ -832,7 +854,7 @@ fn pairing(ui: &Ui, skin: &Skin) -> Vec<El> {
 mod tests {
     use std::sync::mpsc::channel;
 
-    use rune::{Env, Runtime};
+    use rune::{Env, Runtime, TouchPhase};
 
     use super::*;
     use crate::config::Config;
@@ -887,5 +909,22 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn a_swipe_right_slides_back_to_all_servers() {
+        let mut rt = phone(Theme::Instrument, Page::Overview, Some("studio"), None);
+        rt.touch(1, TouchPhase::Started, 100.0, 700.0, 1.0);
+        for (x, time) in [(150.0, 1.1), (300.0, 1.2)] {
+            rt.touch(1, TouchPhase::Moved, x, 700.0, time);
+            rt.frame(1.0 / 60.0);
+        }
+        // iOS often tells of the last move and of letting go in one frame.
+        rt.touch(1, TouchPhase::Moved, 301.0, 700.0, 1.21);
+        rt.touch(1, TouchPhase::Ended, 301.0, 700.0, 1.21);
+        rt.frame(1.0 / 60.0);
+        assert_eq!(rt.state.viewed, None);
+        let over = rt.elements().into_iter().find(|e| e.path.ends_with("over")).expect("it is still sliding away");
+        assert!(over.rect[0] < SIZE.0 / 2.0 + 20.0, "{}", over.rect[0]);
     }
 }

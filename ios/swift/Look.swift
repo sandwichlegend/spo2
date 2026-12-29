@@ -50,6 +50,9 @@ struct Look {
         }
     }
 
+    /// About as light, for what iOS draws itself. A grey, as iOS makes any colour in it far stronger.
+    var ground: Color { hex([.instrument: 0x161616, .aqua: 0xe8e8e8, .classic: 0xffffff][theme]!) }
+
     /// The grey behind the first and last line in Classic.
     @ViewBuilder var edge: some View {
         if theme == .classic, plain { hex(0xdddddd) } else { Color.clear }
