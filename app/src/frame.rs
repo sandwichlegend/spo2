@@ -184,18 +184,18 @@ impl Metric {
         }
     }
 
-    /// The reading in words, and the widest it gets, which fixes its width in the menu bar.
+    /// The reading in words, and the usual one whose room it keeps in the menu bar. A wider one takes more.
     pub fn value(self, s: &Snapshot) -> (String, &'static str) {
         match self {
-            Metric::Cpu => (percent(s.cpu_usage), "100%"),
-            Metric::Gpu => (percent(s.gpu_usage), "100%"),
-            Metric::Memory => (percent(memory_percent(s)), "100%"),
-            Metric::Pressure => (percent(s.memory_pressure_percent), "100%"),
+            Metric::Cpu => (percent(s.cpu_usage), "88%"),
+            Metric::Gpu => (percent(s.gpu_usage), "88%"),
+            Metric::Memory => (percent(memory_percent(s)), "88%"),
+            Metric::Pressure => (percent(s.memory_pressure_percent), "88%"),
             Metric::Clock => (ghz(s.cpu_mhz().unwrap_or(f32::NAN)), "4.4 GHz"),
-            Metric::Temperature => (degrees(s.cpu_temp), "100°"),
-            Metric::Power => (watts(s.system_watts), "100 W"),
-            Metric::Fan => (rpm(s.fans().iter().copied().reduce(f32::max).unwrap_or(f32::NAN)), "8888 rpm"),
-            Metric::Battery => (percent(s.battery_percent), "100%"),
+            Metric::Temperature => (degrees(s.cpu_temp), "88°"),
+            Metric::Power => (watts(s.system_watts), "8.8 W"),
+            Metric::Fan => (rpm(s.fans().iter().copied().reduce(f32::max).unwrap_or(f32::NAN)), "0 rpm"),
+            Metric::Battery => (percent(s.battery_percent), "88%"),
             Metric::Network => (format!("↓{} ↑{}", rate(s.net_down), rate(s.net_up)), "↓888 MB ↑888 MB"),
             Metric::Disk => (format!("R {} W {}", rate(s.disk_read), rate(s.disk_write)), "R 888 MB W 888 MB"),
         }

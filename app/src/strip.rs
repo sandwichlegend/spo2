@@ -54,6 +54,8 @@ pub struct Strip {
     pub width: usize,
     pub coverage: Vec<u8>,
     pills: Vec<Pill>,
+    /// Where each group ends, and the server it is of. `None` is this Mac.
+    ends: Vec<(usize, Option<String>)>,
 }
 
 /// The color behind one group.
@@ -80,6 +82,13 @@ impl Strip {
     pub fn points(&self) -> (f32, f32) { (self.width as f32 / SCALE, HEIGHT) }
 
     pub fn pixels(&self) -> (u32, u32) { (self.width as u32, (HEIGHT * SCALE) as u32) }
+
+    /// The server whose readings are `x` points right of the middle, or else nearest to it. `None` is this Mac.
+    pub fn server_at(&self, x: f32) -> Option<&str> {
+        let x = x * SCALE + self.width as f32 / 2.0;
+        let gap = GROUP_GAP * SCALE / 2.0;
+        self.ends.iter().find(|(end, _)| x < *end as f32 + gap).or(self.ends.last())?.1.as_deref()
+    }
 
     pub fn has_color(&self) -> bool { !self.pills.is_empty() }
 
@@ -182,7 +191,7 @@ fn draw(groups: &[Group]) -> Strip {
     let mut measure = Pen { strip: None, x: 0.0, opacity: 1.0, faintest: 0.0 };
     measure.groups(groups);
     let width = (measure.x * SCALE).ceil().max(2.0) as usize;
-    let mut strip = Strip { width, coverage: vec![0; width * (HEIGHT * SCALE) as usize], pills: Vec::new() };
+    let mut strip = Strip { width, coverage: vec![0; width * (HEIGHT * SCALE) as usize], pills: Vec::new(), ends: Vec::new() };
     Pen { strip: Some(&mut strip), x: 0.0, opacity: 1.0, faintest: 0.0 }.groups(groups);
     strip
 }
@@ -219,6 +228,9 @@ impl Pen<'_> {
                 if let Some(strip) = &mut self.strip {
                     strip.pills.push(Pill { columns, color, opacity: self.opacity });
                 }
+            }
+            if let Some(strip) = &mut self.strip {
+                strip.ends.push(((self.x * SCALE).ceil() as usize, group.items[0].server.clone()));
             }
         }
     }
@@ -296,14 +308,18 @@ impl Pen<'_> {
     fn item(&mut self, item: &Item, frame: &Frame) {
         let (s, &Item { metric, look, naming, .. }) = (frame.now(), item);
         self.name(item, metric.fraction(s));
-        let (value, widest) = metric.value(s);
+        let (value, usual) = metric.value(s);
         match look {
-            Look::Value => self.value(&value, widest),
-            Look::Labelled => self.labelled(metric, &value, widest),
+            Look::Value => match metric {
+                Metric::Network => self.rates(["↓", "↑"], [s.net_down, s.net_up]),
+                Metric::Disk => self.rates(["R ", "W "], [s.disk_read, s.disk_write]),
+                _ => self.value(&value, usual),
+            },
+            Look::Labelled => self.labelled(metric, &value, usual),
             Look::Stacked => match metric {
                 Metric::Network => self.pair(["↑", "↓"], [s.net_up, s.net_down]),
                 Metric::Disk => self.pair(["R", "W"], [s.disk_read, s.disk_write]),
-                _ => self.stacked(metric, system(10.5, true), &value, widest, 0.0),
+                _ => self.stacked(metric, system(10.5, true), &value, usual, 0.0),
             },
             Look::Bar => {
                 let small = system(7.5, true);
@@ -324,7 +340,7 @@ impl Pen<'_> {
             Look::RingValue => {
                 self.ring(metric, naming, s);
                 self.x += 4.0;
-                self.value(&value, widest);
+                self.value(&value, usual);
             }
             Look::Gauge => {
                 // Three quarters of a turn, from lower left to lower right.
@@ -349,7 +365,7 @@ impl Pen<'_> {
             Look::GraphValue => {
                 self.graph(metric.series(), frame);
                 self.x += 4.0;
-                self.value(&value, widest);
+                self.value(&value, usual);
             }
             Look::Cores => self.cores(s.cores()),
         }
@@ -364,25 +380,35 @@ impl Pen<'_> {
         self.x += font.width(text);
     }
 
-    /// In room for the widest value, so the bar doesn't shuffle as digits change. It keeps to the
-    /// left, by what names it.
-    fn value(&mut self, value: &str, widest: &str) {
+    /// In room for the usual value, so the bar doesn't shuffle as digits change. It keeps to the right,
+    /// as room left after it would widen the gap to the next item.
+    fn value(&mut self, value: &str, usual: &str) {
         let font = system(12.0, false);
-        let width = font.width(widest).max(font.width(value));
-        self.draw(font, self.x, 15.2, value, 1.0);
-        self.x += width;
+        let (own, usual) = (font.width(value), font.width(usual));
+        self.draw(font, self.x + (usual - own).max(0.0), 15.2, value, 1.0);
+        self.x += usual.max(own);
     }
 
-    fn labelled(&mut self, metric: Metric, value: &str, widest: &str) {
+    /// Two rates side by side, each after its mark.
+    fn rates(&mut self, marks: [&str; 2], rates: [f32; 2]) {
+        let font = system(12.0, false);
+        for (i, (mark, v)) in marks.into_iter().zip(rates).enumerate() {
+            self.x += if i > 0 { font.width(" ") } else { 0.0 };
+            self.text(font, 15.2, mark, 1.0);
+            self.value(&rate(v), "888 MB");
+        }
+    }
+
+    fn labelled(&mut self, metric: Metric, value: &str, usual: &str) {
         self.text(system(12.0, false), 15.2, &self.caption(metric), SMALL);
         self.x += 4.0;
-        self.value(value, widest);
+        self.value(value, usual);
     }
 
     /// The caption over the value, at least `room` wide.
-    fn stacked(&mut self, metric: Metric, font: Font, value: &str, widest: &str, room: f32) {
+    fn stacked(&mut self, metric: Metric, font: Font, value: &str, usual: &str, room: f32) {
         let (small, caption) = (system(7.5, true), self.caption(metric));
-        let width = small.width(&caption).max(font.width(widest)).max(room);
+        let width = small.width(&caption).max(font.width(usual)).max(font.width(value)).max(room);
         self.centred(small, 8.6, &caption, SMALL, width);
         self.centred(font, 18.4, value, 1.0, width);
         self.x += width;
@@ -596,6 +622,54 @@ mod tests {
             let pixels = strip.rgba(ink);
             let shows = |rgb: [u8; 3]| pixels.as_chunks::<4>().0.iter().any(|px| px[3] > 0 && px[..3] == rgb);
             assert!(shows(MarkerColor::Orange.rgb()) && shows(MarkerColor::Orange.ink()) && shows(ink));
+        }
+    }
+
+    #[test]
+    fn no_reading_leaves_room_after_it_and_digits_dont_move_the_bar() {
+        let readings = |v: f32| {
+            let bytes = v * 1000.0;
+            let now = Snapshot {
+                cpu_usage: v, gpu_usage: v, memory_total: 100, memory_used: v as u64, memory_pressure_percent: v, cpu_temp: v, system_watts: v,
+                battery_present: 1, battery_percent: v, net_down: bytes, net_up: bytes, disk_read: bytes, disk_write: bytes,
+                fans: vec![1000.0 + v],
+                cores: vec![Core { kind: 'P', usage: v, mhz: 3000.0 }],
+                ..Snapshot::default()
+            };
+            Frame::new(VecDeque::from([Arc::new(now)]), Record::default(), Arc::default(), None)
+        };
+        for metric in Metric::ALL {
+            for (&look, naming) in metric.looks().iter().flat_map(|look| [Naming::Nothing, Naming::Icon].map(|naming| (look, naming))) {
+                let item = Item { naming, ..Item::new(metric, look, None) };
+                let strip = |v| render_item(&config(), &item, &readings(v), &FleetSnapshot::default());
+                for v in [0.0, 5.0, 12.0, 44.0, 100.0] {
+                    let strip = strip(v);
+                    let last = (0..strip.coverage.len()).filter(|&at| strip.coverage[at] > 0).map(|at| at % strip.width).max().unwrap();
+                    let room = (strip.width - 1 - last) as f32 / SCALE;
+                    // Stacked words are centred, so a short one has some room on both sides.
+                    let most = if look == Look::Stacked { 6.0 } else { 2.0 };
+                    assert!(room <= most, "{room} points after {metric:?} as {look:?} at {v}");
+                }
+                assert_eq!(strip(5.0).width, strip(98.0).width, "{metric:?} as {look:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_press_finds_the_server_whose_readings_it_is_on() {
+        let mut config = config();
+        // This Mac first, then both of the server's.
+        config.items.swap(0, 1);
+        for color in [None, Some(MarkerColor::Purple)] {
+            config.servers[0].marker.color = color;
+            for item in &mut config.items {
+                item.marker = MarkerShow::ALL;
+            }
+            let strip = render(&config, &frame(), &FleetSnapshot::default());
+            let half = strip.points().0 / 2.0;
+            let mac = render_item(&config, &config.items[0], &frame(), &FleetSnapshot::default()).points().0;
+            let found = [-half - 3.0, -half + mac, mac + GROUP_GAP - half, half - 1.0, half + 3.0].map(|x| strip.server_at(x));
+            assert_eq!(found, [None, None, Some("prod"), Some("prod"), Some("prod")]);
         }
     }
 

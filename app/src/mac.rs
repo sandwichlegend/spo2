@@ -323,6 +323,8 @@ pub struct Place {
     pub item: [f32; 2],
     pub item_bottom: f32,
     pub screen: [f32; 2],
+    /// How far right of the item's middle the pointer is, if it is on the item.
+    pub pointer: Option<f32>,
 }
 
 /// Where the menu bar item is, and the left and right of the usable part of its screen. Call it on
@@ -346,6 +348,7 @@ pub fn status_item_place() -> Option<Place> {
         item: [item.min().x as f32, item.max().x as f32],
         item_bottom: (height - item.min().y) as f32,
         screen: [screen.min().x as f32, screen.max().x as f32],
+        pointer: under_mouse(item).then(|| (mouse.x - item.mid().x) as f32),
     })
 }
 
