@@ -16,6 +16,7 @@ use crate::server_list::{Marker, MarkerColor, MarkerIcon};
 pub const HEIGHT: f32 = 22.0;
 const SCALE: f32 = 2.0;
 const GAP: f32 = 8.0;
+/// Between two computers. Next to a pill, [`GAP`] is enough.
 const GROUP_GAP: f32 = 16.0;
 /// The rate whose room is kept. A wider one takes more.
 const USUAL_RATE: &str = "8.8 MB";
@@ -56,7 +57,7 @@ pub struct Strip {
     pub width: usize,
     pub coverage: Vec<u8>,
     pills: Vec<Pill>,
-    /// Where each group ends, and the server it is of. `None` is this Mac.
+    /// Where each group ends, with half the gap after it, and the server it is of. `None` is this Mac.
     ends: Vec<(usize, Option<String>)>,
 }
 
@@ -88,8 +89,7 @@ impl Strip {
     /// The server whose readings are `x` points right of the middle, or else nearest to it. `None` is this Mac.
     pub fn server_at(&self, x: f32) -> Option<&str> {
         let x = x * SCALE + self.width as f32 / 2.0;
-        let gap = GROUP_GAP * SCALE / 2.0;
-        self.ends.iter().find(|(end, _)| x < *end as f32 + gap).or(self.ends.last())?.1.as_deref()
+        self.ends.iter().find(|(end, _)| x < *end as f32).or(self.ends.last())?.1.as_deref()
     }
 
     pub fn has_color(&self) -> bool { !self.pills.is_empty() }
@@ -202,7 +202,11 @@ impl Pen<'_> {
     fn groups(&mut self, groups: &[Group]) {
         for (i, group) in groups.iter().enumerate() {
             if i > 0 {
-                self.x += GROUP_GAP;
+                let gap = if group.pill.is_some() || groups[i - 1].pill.is_some() { GAP } else { GROUP_GAP };
+                self.x += gap;
+                if let Some((end, _)) = self.strip.as_mut().and_then(|strip| strip.ends.last_mut()) {
+                    *end += (gap * SCALE / 2.0) as usize;
+                }
             }
             self.opacity = if group.frame.is_some() { 1.0 } else { OFFLINE };
             self.faintest = if group.pill.is_some() { 0.85 } else { 0.0 };
