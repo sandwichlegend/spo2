@@ -15,8 +15,10 @@ use crate::server_list::{Marker, MarkerColor, MarkerIcon};
 
 pub const HEIGHT: f32 = 22.0;
 const SCALE: f32 = 2.0;
-const GAP: f32 = 12.0;
+const GAP: f32 = 8.0;
 const GROUP_GAP: f32 = 16.0;
+/// The rate whose room is kept. A wider one takes more.
+const USUAL_RATE: &str = "8.8 MB";
 const MARKER_GAP: f32 = 5.0;
 /// The room a pill has at each end, and above and below it.
 const PILL_PAD: f32 = 7.0;
@@ -395,7 +397,7 @@ impl Pen<'_> {
         for (i, (mark, v)) in marks.into_iter().zip(rates).enumerate() {
             self.x += if i > 0 { font.width(" ") } else { 0.0 };
             self.text(font, 15.2, mark, 1.0);
-            self.value(&rate(v), "888 MB");
+            self.value(&rate(v), USUAL_RATE);
         }
     }
 
@@ -417,9 +419,9 @@ impl Pen<'_> {
     fn pair(&mut self, marks: [&str; 2], rates: [f32; 2]) {
         let font = system(9.0, false);
         let mark = font.width(marks[0]).max(font.width(marks[1])) + 3.0;
-        let width = mark + font.width("888 MB");
-        for ((sign, v), baseline) in marks.into_iter().zip(rates).zip([9.4, 18.8]) {
-            let value = rate(v);
+        let values = rates.map(rate);
+        let width = mark + values.iter().map(|value| font.width(value)).fold(font.width(USUAL_RATE), f32::max);
+        for ((sign, value), baseline) in marks.into_iter().zip(values).zip([9.4, 18.8]) {
             self.draw(font, self.x, baseline, sign, SMALL);
             self.draw(font, self.x + width - font.width(&value), baseline, &value, 1.0);
         }
