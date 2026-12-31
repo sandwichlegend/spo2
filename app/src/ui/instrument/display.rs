@@ -533,7 +533,8 @@ fn sensor_strip(ui: &Ui, skin: &Skin, s: &Snapshot, compact: bool) -> Option<El>
             Kind::Heat => &glyphs::HEAT,
             Kind::Power => &glyphs::BOLT,
             Kind::Fan => &glyphs::FAN,
-            Kind::Battery => &glyphs::BATTERY,
+            Kind::Battery { charging: false } => &glyphs::BATTERY,
+            Kind::Battery { charging: true } => &glyphs::CHARGING,
             Kind::Memory => &glyphs::MEMORY,
             Kind::Load => &glyphs::PULSE,
             Kind::Up => &glyphs::CLOCK,
@@ -541,7 +542,7 @@ fn sensor_strip(ui: &Ui, skin: &Skin, s: &Snapshot, compact: bool) -> Option<El>
         let ink = if it.kind == Kind::Heat { heat_ink(skin, s.cpu_temp, hex(SCREEN_INK)) } else { hex(SCREEN_INK) };
         let cell = row()
             .key(if it.kind == Kind::Heat { "temp" } else { it.label })
-            .label(format!("{} {}, open {}", it.label, it.value, page.name()))
+            .label(it.spoken())
             .center_y()
             .gap(if compact { 4.0 } else { 7.0 })
             .px(3.0)

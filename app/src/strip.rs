@@ -265,8 +265,8 @@ impl Pen<'_> {
         self.x += ICON;
     }
 
-    /// Draws what says which metric an item is, if anything does. `charge` is how full a battery is.
-    fn name(&mut self, item: &Item, charge: f32) -> bool {
+    /// Draws what says which metric an item is, if anything does. The battery's icon shows its state in `s`.
+    fn name(&mut self, item: &Item, s: Option<&Snapshot>) -> bool {
         if !item.takes_naming() {
             return false;
         }
@@ -275,7 +275,7 @@ impl Pen<'_> {
             // Its arrows say it already.
             (Naming::Icon, _) if (item.metric, item.look) == (Metric::Network, Look::Stacked) => return false,
             (Naming::Icon, Some(svg)) => self.icon(svg),
-            (Naming::Icon, None) => self.battery(charge),
+            (Naming::Icon, None) => self.battery(s.map_or(0.0, |s| item.metric.fraction(s)), s.is_some_and(Snapshot::charging)),
             (Naming::Caption, _) => {
                 let font = system(6.5, true);
                 let letters = item.metric.letters().split_terminator("").skip(1);
@@ -290,18 +290,47 @@ impl Pen<'_> {
         true
     }
 
-    /// A battery as macOS draws it, full to `charge`.
-    fn battery(&mut self, charge: f32) {
+    /// A battery as macOS draws it, full to `charge`, with a bolt over it while it charges.
+    fn battery(&mut self, charge: f32, charging: bool) {
         let (left, width) = (self.x, 22.0);
         self.round([left, 5.0, width, 12.0], 3.5, Some(1.0), 0.6);
         self.round([left + 2.0, 7.0, (width - 4.0) * charge, 8.0], 1.5, None, 1.0);
         self.rect(left + width + 0.5, 9.0, 1.5, 4.0, 0.6);
+        if charging {
+            self.bolt(left + width / 2.0);
+        }
         self.x += width + 2.0;
+    }
+
+    /// A bolt around `middle`, with a clear edge so that it shows over a full battery and an empty one.
+    fn bolt(&mut self, middle: f32) {
+        const CORNERS: [[f32; 2]; 6] = [[1.5, -7.5], [-4.5, 1.0], [-0.5, 1.0], [-1.5, 7.5], [4.5, -1.0], [0.5, -1.0]];
+        const EDGE: f32 = 1.25;
+        let Some(strip) = &mut self.strip else { return };
+        let reach = 6.0;
+        for row in 0..(HEIGHT * SCALE) as usize {
+            for column in ((middle - reach) * SCALE) as usize..(((middle + reach) * SCALE) as usize).min(strip.width) {
+                let (x, y) = ((column as f32 + 0.5) / SCALE - middle, (row as f32 + 0.5) / SCALE - HEIGHT / 2.0);
+                let (mut nearest, mut inside) = (f32::MAX, false);
+                for (i, [ax, ay]) in CORNERS.into_iter().enumerate() {
+                    let [bx, by] = CORNERS[(i + 1) % CORNERS.len()];
+                    let (dx, dy) = (bx - ax, by - ay);
+                    let along = (((x - ax) * dx + (y - ay) * dy) / (dx * dx + dy * dy)).clamp(0.0, 1.0);
+                    nearest = nearest.min((x - ax - along * dx).hypot(y - ay - along * dy));
+                    inside ^= (ay > y) != (by > y) && x < ax + (y - ay) / dy * dx;
+                }
+                let depth = if inside { nearest } else { -nearest };
+                let cover = |depth: f32| (depth * SCALE + 0.5).clamp(0.0, 1.0);
+                let pixel = &mut strip.coverage[row * strip.width + column];
+                let under = f32::from(*pixel) * (1.0 - cover(depth + EDGE));
+                *pixel = (cover(depth) * self.opacity * 255.0).max(under).round() as u8;
+            }
+        }
     }
 
     /// Dashes, so that a server that is offline never shows an old reading or a zero.
     fn offline(&mut self, item: &Item) {
-        let named = self.name(item, 0.0);
+        let named = self.name(item, None);
         match item.look {
             _ if named => self.value("–", "–"),
             Look::Value => self.value("–", "–"),
@@ -313,7 +342,12 @@ impl Pen<'_> {
 
     fn item(&mut self, item: &Item, frame: &Frame) {
         let (s, &Item { metric, look, naming, .. }) = (frame.now(), item);
-        self.name(item, metric.fraction(s));
+        self.name(item, Some(s));
+        // Without its icon, a battery that charges has the bolt before its reading.
+        if metric == Metric::Battery && s.charging() && !(item.takes_naming() && naming == Naming::Icon) {
+            self.bolt(self.x + 4.5);
+            self.x += 12.0;
+        }
         let (value, usual) = metric.value(s);
         match look {
             Look::Value => match metric {
@@ -660,6 +694,21 @@ mod tests {
                 if metric != Metric::Fan {
                     assert_eq!(strip(5.0).width, strip(98.0).width, "{metric:?} as {look:?}");
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn a_charging_battery_shows_it_however_it_looks() {
+        let draw = |item: &Item, battery_charging| {
+            let s = Snapshot { battery_present: 1, battery_percent: 23.0, battery_charging, ..Snapshot::default() };
+            let frame = Frame::new(VecDeque::from([Arc::new(s)]), Record::default(), Arc::default(), None);
+            render_item(&config(), item, &frame, &FleetSnapshot::default()).coverage
+        };
+        for &look in Metric::Battery.looks() {
+            for naming in [Naming::Icon, Naming::Caption, Naming::Nothing] {
+                let item = Item { naming, ..Item::new(Metric::Battery, look, None) };
+                assert!(draw(&item, 1) != draw(&item, 0), "{look:?} named by {naming:?}");
             }
         }
     }

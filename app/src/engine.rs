@@ -231,6 +231,9 @@ impl Snapshot {
         }
     }
 
+    /// Whether the battery is filling, not merely plugged in.
+    pub fn charging(&self) -> bool { self.battery_charging == 1 }
+
     /// The clock of the fastest awake core.
     pub fn cpu_mhz(&self) -> Option<f32> {
         self.cores.iter().filter_map(|c| known(c.mhz)).reduce(f32::max)

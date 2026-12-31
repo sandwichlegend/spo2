@@ -401,7 +401,7 @@ pub enum Kind {
     Heat,
     Power,
     Fan,
-    Battery,
+    Battery { charging: bool },
     Memory,
     Load,
     Up,
@@ -415,13 +415,21 @@ pub struct Sensor {
     pub page: Page,
 }
 
+impl Sensor {
+    /// What VoiceOver says, as it can't see the bolt.
+    pub fn spoken(&self) -> String {
+        let state = if self.kind == (Kind::Battery { charging: true }) { ", charging" } else { "" };
+        format!("{} {}{state}, open {}", self.label, self.value, self.page.name())
+    }
+}
+
 pub fn sensors(ui: &Ui, s: &Snapshot, compact: bool) -> Vec<Sensor> {
     let heat = || known(s.cpu_temp).map(|t| Sensor { kind: Kind::Heat, label: "CPU", value: degrees(t), page: Page::Sensors });
     let power = known(s.system_watts).map(|w| Sensor { kind: Kind::Power, label: "Power", value: watts(w), page: Page::Sensors });
     let fan = s.fans().iter().copied().filter_map(known).reduce(f32::max).map(|f| Sensor { kind: Kind::Fan, label: "Fan", value: if f < 1.0 { "Off".into() } else { rpm(f) }, page: Page::Sensors });
     let used = |compact| (s.memory_total > 0).then(|| Sensor { kind: Kind::Memory, label: "Memory", value: memory_of(s.memory_used, s.memory_total, compact), page: Page::Memory });
     if ui.viewed.is_none() {
-        let battery = known(s.battery_percent).filter(|_| s.battery_present != 0).map(|b| Sensor { kind: Kind::Battery, label: "Battery", value: percent(b), page: Page::Battery });
+        let battery = known(s.battery_percent).filter(|_| s.battery_present != 0).map(|b| Sensor { kind: Kind::Battery { charging: s.charging() }, label: "Battery", value: percent(b), page: Page::Battery });
         let memory = used(compact).map(|m| if compact { m } else { Sensor { value: format!("{} · {}", m.value, pressure(s)), ..m } });
         let mut all: Vec<Sensor> = [heat(), power, fan, battery, memory].into_iter().flatten().collect();
         if compact && all.len() > 4 {
