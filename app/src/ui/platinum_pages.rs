@@ -313,18 +313,19 @@ fn strip(ui: &Ui, skin: &Skin, s: &Snapshot, compact: bool) -> Option<El> {
         let picture = match one.kind {
             Kind::Heat => Some(Page::Sensors),
             Kind::Memory => Some(Page::Memory),
-            Kind::Battery => Some(Page::Battery),
+            Kind::Battery { .. } => Some(Page::Battery),
             _ => None,
         };
+        let charging = one.kind == Kind::Battery { charging: true };
         // In the popover a picture does for a name.
         let named = !compact || picture.is_none() || (!many && one.kind != Kind::Memory);
         let cell = row()
             .key(one.label.to_owned() + if one.kind == Kind::Heat { "-heat" } else { "" })
-            .label(format!("{} {}, open {}", one.label, one.value, one.page.name()))
+            .label(one.spoken())
             .h(22.0)
             .center_y()
             .gap(if compact { 4.0 } else { 6.0 })
-            .children(picture.map(|page| icons::art(page, 16.0)))
+            .children(picture.map(|page| if charging { icons::charging(icons::art(page, 16.0), 16.0) } else { icons::art(page, 16.0) }))
             .children(named.then(|| quieter(skin, size, one.label).key("name")))
             .child(plain(skin, size, one.value).key("value"));
         part(ui, cell, opens(one.page, compact))

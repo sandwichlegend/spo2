@@ -4,6 +4,7 @@
 use rune::{Align, Color, El, Shadow, Shape, ShapeGradient, Tx, col, el, row, text};
 
 use super::aqua::icon;
+use super::icons;
 use super::pages::{glance, series};
 use super::parts::{button, press};
 use super::readout::{self, Kind, Silence, TOUCH, part, sample_time, silence, tracked};
@@ -273,18 +274,22 @@ fn strip(ui: &Ui, skin: &Skin, s: &Snapshot, compact: bool) -> Option<El> {
         let picture = match one.kind {
             Kind::Heat => Some((Page::Sensors, 17.0)),
             Kind::Memory => Some((Page::Memory, 24.0)),
-            Kind::Battery => Some((Page::Battery, 20.0)),
+            Kind::Battery { .. } => Some((Page::Battery, 20.0)),
             _ => None,
         };
+        let charging = one.kind == Kind::Battery { charging: true };
         // In the popover a picture does for a name.
         let named = !compact || picture.is_none() || (!many && one.kind != Kind::Memory);
         let cell = row()
             .key(one.label.to_owned() + if one.kind == Kind::Heat { "-heat" } else { "" })
-            .label(format!("{} {}, open {}", one.label, one.value, one.page.name()))
+            .label(one.spoken())
             .h(26.0)
             .center_y()
             .gap(if compact { 4.0 } else { 6.0 })
-            .children(picture.map(|(page, side)| icon(page, if compact { side * 0.85 } else { side })))
+            .children(picture.map(|(page, side)| {
+                let side = if compact { side * 0.85 } else { side };
+                if charging { icons::charging(icon(page, side), side) } else { icon(page, side) }
+            }))
             .children(named.then(|| small(skin, size, one.label.to_owned()).key("name").a11y_hidden()))
             .child(text(one.value).key("value").font(skin.font(size, 400.0)).color(hex(INK)).a11y_hidden());
         part(ui, cell, opens(one.page, compact))

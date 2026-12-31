@@ -3,9 +3,10 @@
 use std::cell::RefCell;
 use std::collections::HashMap;
 
-use rune::{Color, El, ImageFilter, Pixels, el};
+use rune::{Color, El, ImageFilter, LineCap, Path, Pixels, Shape, el};
 
 use super::Page;
+use super::skin::hex;
 use crate::engine::Task;
 use crate::mac;
 
@@ -65,6 +66,14 @@ pub fn art(page: Page, side: f32) -> El {
         drawn.art.entry(at as u8).or_insert_with(draw).clone()
     });
     el().key("art").size(side, side).pixels(&pixels).image_filter(ImageFilter::Nearest).a11y_hidden()
+}
+
+/// A battery's picture, `side` points square, with a bolt over it.
+pub fn charging(battery: El, side: f32) -> El {
+    let k = side / 32.0;
+    let bolt = Path::new().polygon([[17.0, 5.0], [8.5, 17.5], [14.0, 17.5], [12.0, 27.0], [21.5, 14.0], [15.5, 14.0]].map(|p| p.map(|v| v * k)));
+    let shape = Shape::new().stroke_path(&bolt, 4.0 * k, LineCap::Round, Color::BLACK).fill_path(&bolt, hex(0xffd83d));
+    el().key("charging").size(side, side).a11y_hidden().child(battery).child(el().key("bolt").absolute(0.0, 0.0).size(side, side).shape(shape))
 }
 
 /// One of the pictures macOS itself keeps, `side` points square.

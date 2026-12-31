@@ -419,7 +419,12 @@ fn demo_code_failed(_ui: &mut Ui) {
 
 fn demo_battery(_ui: &mut Ui) {
     #[cfg(feature = "snapshots")]
-    engine::demo::apply_battery(_ui);
+    engine::demo::apply_battery(_ui, false);
+}
+
+fn demo_charging(_ui: &mut Ui) {
+    #[cfg(feature = "snapshots")]
+    engine::demo::apply_battery(_ui, true);
 }
 
 fn demo_missing_sensors(_ui: &mut Ui) {
@@ -449,6 +454,7 @@ const SCENES: &[Scene] = &[
     ("pressure-lead-high", |ui| pressure_lead(ui, 2)),
     ("held", |ui| { demo_fleet(ui); ui.hold(Some(44)); record(ui, |r| r.run = None); }),
     ("battery", |ui| { demo_battery(ui); demo_fleet(ui); record(ui, |r| r.run = None); }),
+    ("charging", |ui| { demo_charging(ui); demo_fleet(ui); }),
     ("missing-sensors", |ui| { demo_missing_sensors(ui); record(ui, |r| r.run = None); }),
     ("cpu", |ui| ui.go(Page::Cpu)),
     ("gpu", |ui| ui.go(Page::Gpu)),
@@ -514,6 +520,7 @@ const SCENES: &[Scene] = &[
     ("aqua-server-prod-memory", |ui| { theme(ui, Theme::Aqua); demo_fleet(ui); memory_view(ui, MemoryView::DisplayMap); ui.view(Some("prod-linux".into())); ui.go(Page::Memory); }),
     ("aqua-held", |ui| { theme(ui, Theme::Aqua); demo_fleet(ui); ui.hold(Some(44)); }),
     ("aqua-battery", |ui| { demo_battery(ui); theme(ui, Theme::Aqua); demo_fleet(ui); }),
+    ("aqua-charging", |ui| { demo_charging(ui); theme(ui, Theme::Aqua); demo_fleet(ui); }),
     ("aqua-battery-page", |ui| { demo_battery(ui); theme(ui, Theme::Aqua); ui.go(Page::Battery) }),
     ("aqua-missing-sensors", |ui| { demo_missing_sensors(ui); theme(ui, Theme::Aqua); }),
     ("aqua-cpu", |ui| { theme(ui, Theme::Aqua); ui.go(Page::Cpu) }),
@@ -555,6 +562,7 @@ const SCENES: &[Scene] = &[
     ("classic-server-prod-memory", |ui| { theme(ui, Theme::Classic); demo_fleet(ui); memory_view(ui, MemoryView::DisplayMap); ui.view(Some("prod-linux".into())); ui.go(Page::Memory); }),
     ("classic-held", |ui| { theme(ui, Theme::Classic); demo_fleet(ui); ui.hold(Some(44)); }),
     ("classic-battery", |ui| { demo_battery(ui); theme(ui, Theme::Classic); demo_fleet(ui); }),
+    ("classic-charging", |ui| { demo_charging(ui); theme(ui, Theme::Classic); demo_fleet(ui); }),
     ("classic-battery-page", |ui| { demo_battery(ui); theme(ui, Theme::Classic); ui.go(Page::Battery) }),
     ("classic-missing-sensors", |ui| { demo_missing_sensors(ui); theme(ui, Theme::Classic); }),
     ("classic-cpu", |ui| { theme(ui, Theme::Classic); ui.go(Page::Cpu) }),

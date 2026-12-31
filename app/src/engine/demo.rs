@@ -619,16 +619,16 @@ pub fn apply_six_servers(ui: &mut crate::ui::Ui) {
 }
 
 /// Adds battery readings to every sample on this Mac.
-pub fn apply_battery(ui: &mut crate::ui::Ui) {
+pub fn apply_battery(ui: &mut crate::ui::Ui, charging: bool) {
     let Some(frame) = &ui.frame else { return };
     let past: VecDeque<Arc<Snapshot>> = (0..frame.samples())
         .rev()
         .map(|b| {
             let mut s = frame.back(b).clone();
             s.battery_present = 1;
-            s.battery_percent = 84.0;
-            s.battery_charging = 0;
-            s.battery_minutes = 260;
+            s.battery_percent = if charging { 23.0 } else { 84.0 };
+            s.battery_charging = charging.into();
+            s.battery_minutes = if charging { 166 } else { 260 };
             s.battery_health = 96.0;
             s.battery_cycles = 142;
             s.battery_watts = 11.4;
