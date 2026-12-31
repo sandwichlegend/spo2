@@ -1,6 +1,6 @@
 [package]
 name = "spo2-bundle"
-version = "0.6.1"
+version = "0.6.2"
 edition = "2024"
 license = "MIT"
 description = "Builds SpO2.app and the Linux server"
